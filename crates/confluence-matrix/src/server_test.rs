@@ -1,0 +1,929 @@
+//! Runs the backend against a scripted homeserver on the loopback interface.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use confluence_core::backend::{BackendRef, Host, LoginContext};
+use confluence_core::model::*;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::timeline::tests::FakeHost;
+
+const ACCOUNT: &str = "matrix-1";
+const ROOM: &str = "!room:test";
+
+#[derive(Default)]
+struct Script {
+    /// `METHOD path body` of the requests that change something.
+    log: Mutex<Vec<String>>,
+    revoked: Mutex<bool>,
+    /// Leaves out the unread counts.
+    uncounted: bool,
+    encrypted: bool,
+    /// Global account data by type, as kept by the server.
+    account_data: Mutex<HashMap<String, Value>>,
+    /// Makes the waiting sync answer with the account data.
+    changed: Mutex<bool>,
+    /// Rooms added to the first sync.
+    more_rooms: Vec<(&'static str, Value)>,
+    /// Files by media id. The others get a placeholder.
+    media: HashMap<&'static str, Vec<u8>>,
+    downloads: Mutex<Vec<String>>,
+    /// Adds receipts of the account itself to the second sync.
+    read_elsewhere: bool,
+    /// Room updates for the waiting sync to deliver.
+    updates: Mutex<Vec<Value>>,
+    /// Messages of the hole before `$after:test`, served in pages.
+    hole: usize,
+    /// Puts history without end before the hole, instead of the messages of
+    /// the second sync.
+    endless: bool,
+    /// Makes the requests for those pages fail.
+    pages_down: Mutex<bool>,
+    /// `from` of the requests for older events, failed ones included.
+    pages: Mutex<Vec<String>>,
+    /// Makes the requests about keys and secret storage fail.
+    keys_down: Mutex<bool>,
+}
+
+fn message(id: &str, sender: &str, ts: i64, body: &str) -> Value {
+    json!({"type": "m.room.message", "event_id": id, "sender": sender, "origin_server_ts": ts,
+        "content": {"msgtype": "m.text", "body": body}})
+}
+
+fn state(kind: &str, key: &str, content: Value) -> Value {
+    json!({"type": kind, "state_key": key, "event_id": format!("${}", kind.replace('.', "")),
+        "sender": "@bot:test", "origin_server_ts": 1, "content": content})
+}
+
+fn first_sync() -> Value {
+    let member = |user: &str, name: &str| {
+        let mut event = state("m.room.member", user, json!({"membership": "join", "displayname": name}));
+        event["event_id"] = json!(format!("$member-{name}"));
+        event
+    };
+    json!({"next_batch": "s1", "rooms": {"join": {ROOM: {
+        "summary": {"m.heroes": ["@ana:test", "@bot:test"], "m.joined_member_count": 3, "m.invited_member_count": 0},
+        "state": {"events": [
+            state("m.room.create", "", json!({"creator": "@bot:test", "room_version": "10"})),
+            state("m.bridge", "wa", json!({"bridgebot": "@bot:test", "protocol": {"id": "whatsapp"},
+                "com.beeper.room_type": "dm"})),
+            member("@ana:test", "Ana"), member("@me:test", "Me"), member("@bot:test", "Bot"),
+        ]},
+        "timeline": {"limited": true, "prev_batch": "p1", "events": [
+            message("$old:test", "@ana:test", 1000, "old"),
+            message("$mine:test", "@me:test", 2000, "mine"),
+        ]},
+        "unread_notifications": {"notification_count": 2, "highlight_count": 0},
+    }}}})
+}
+
+fn second_sync() -> Value {
+    json!({"next_batch": "s2", "rooms": {"join": {ROOM: {
+        "timeline": {"limited": false, "events": [
+            {"type": "m.sticker", "event_id": "$sticker:test", "sender": "@me:test", "origin_server_ts": 2999,
+             "content": {"body": "v1.smile", "url": "mxc://test/s", "info": {"mimetype": "image/png", "w": 9, "h": 9}}},
+            message("$new:test", "@ana:test", 3000, "new"),
+            {"type": "m.reaction", "event_id": "$r:test", "sender": "@ana:test", "origin_server_ts": 3001,
+             "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$mine:test", "key": "👍"}}},
+        ]},
+        "ephemeral": {"events": [
+            {"type": "m.typing", "content": {"user_ids": ["@ana:test", "@me:test"]}},
+            {"type": "m.receipt", "content": {"$new:test": {"m.read": {"@ana:test": {"ts": 3000}}}}},
+        ]},
+        "unread_notifications": {"notification_count": 3, "highlight_count": 0},
+    }}}})
+}
+
+/// A limited sync: the server left out what came before its only event.
+fn limited_sync() -> Value {
+    json!({ROOM: {"timeline": {"limited": true, "prev_batch": "g0", "events": [
+        message("$after:test", "@ana:test", 9000, "after"),
+    ]}}})
+}
+
+const PAGE: usize = 50;
+
+impl Script {
+    /// A page of the hole, the newest first as the server gives them. The
+    /// last one reaches into what the second sync brought. The tokens of the
+    /// history without end start with `o`.
+    fn page(&self, from: &str) -> Value {
+        if let Some(age) = from.strip_prefix('o').and_then(|age| age.parse::<i64>().ok()) {
+            let chunk = [message(&format!("$o{age}:test"), "@ana:test", 900 - age, "long ago")];
+            return json!({"start": from, "end": format!("o{}", age + 1), "chunk": chunk});
+        }
+        let read = from.trim_start_matches('g').parse::<usize>().unwrap_or(0) * PAGE;
+        let left = self.hole.saturating_sub(read);
+        let mut chunk: Vec<Value> = (left.saturating_sub(PAGE)..left)
+            .rev()
+            .map(|i| message(&format!("$h{i}:test"), "@ana:test", 4000 + i as i64, "missed"))
+            .collect();
+        if left > PAGE {
+            return json!({"start": from, "end": format!("g{}", read / PAGE + 1), "chunk": chunk});
+        }
+        if self.endless {
+            return json!({"start": from, "end": "o0", "chunk": chunk});
+        }
+        let stored = second_sync()["rooms"]["join"][ROOM]["timeline"]["events"].take();
+        chunk.extend(stored.as_array().unwrap().iter().rev().cloned());
+        json!({"start": from, "end": "p1", "chunk": chunk})
+    }
+
+    fn sync(&self, mut response: Value) -> (u16, Value) {
+        if self.uncounted {
+            response["rooms"]["join"][ROOM].as_object_mut().unwrap().remove("unread_notifications");
+        }
+        if self.read_elsewhere && response["next_batch"] == "s2" {
+            // The older event comes first in the content.
+            response["rooms"]["join"][ROOM]["ephemeral"]["events"][1]["content"] = json!({
+                "$mine:test": {"m.read.private": {"@me:test": {"ts": 5000}}},
+                "$new:test": {"m.read": {"@ana:test": {"ts": 3000}, "@me:test": {"ts": 5001}}},
+            });
+        }
+        if self.encrypted && response["next_batch"] == "s1" {
+            let encryption = state("m.room.encryption", "", json!({"algorithm": "m.megolm.v1.aes-sha2"}));
+            response["rooms"]["join"][ROOM]["state"]["events"].as_array_mut().unwrap().push(encryption);
+        }
+        if response["next_batch"] == "s1" {
+            for (id, room) in &self.more_rooms {
+                response["rooms"]["join"][*id] = room.clone();
+            }
+            response["account_data"] = self.account_data_events();
+        }
+        (200, response)
+    }
+
+    fn account_data_events(&self) -> Value {
+        let data = self.account_data.lock().unwrap();
+        let events: Vec<Value> = data.iter().map(|(kind, content)| json!({"type": kind, "content": content})).collect();
+        json!({"events": events})
+    }
+
+    fn set_account_data(&self, kind: &str, content: Value) {
+        self.account_data.lock().unwrap().insert(kind.to_string(), content);
+        *self.changed.lock().unwrap() = true;
+    }
+
+    fn file(&self, target: &str) -> Option<Vec<u8>> {
+        let id = target.split('?').next()?.split_once("/media/download/")?.1.rsplit('/').next()?;
+        self.downloads.lock().unwrap().push(id.to_string());
+        self.media.get(id).cloned()
+    }
+
+    async fn answer(&self, method: &str, target: &str, body: &str) -> (u16, Value) {
+        let path = target.split('?').next().unwrap_or_default();
+        let not_found = (404, json!({"errcode": "M_NOT_FOUND", "error": "not here"}));
+        if *self.revoked.lock().unwrap() {
+            return (401, json!({"errcode": "M_UNKNOWN_TOKEN", "error": "gone", "soft_logout": false}));
+        }
+        match (method, path) {
+            (_, "/_matrix/client/versions") => (200, json!({"versions": ["v1.11"]})),
+            ("GET", "/_matrix/client/v3/login") => (200, json!({"flows": [{"type": "m.login.password"}]})),
+            ("POST", "/_matrix/client/v3/login") => {
+                (200, json!({"user_id": "@me:test", "device_id": "DEV", "access_token": "token"}))
+            }
+            ("GET", "/_matrix/client/v3/sync") if !target.contains("since=") => self.sync(first_sync()),
+            ("GET", "/_matrix/client/v3/sync") if target.contains("since=s1") => self.sync(second_sync()),
+            ("GET", "/_matrix/client/v3/sync") => {
+                // The SDK skips a response whose token it already has.
+                let since = target.split("since=s").nth(1).and_then(|s| s.split('&').next()?.parse::<u32>().ok());
+                let since = since.unwrap_or(2);
+                let next = format!("s{}", since + 1);
+                // A sync that does not wait is answered at once.
+                let rounds = if target.contains("timeout=0&") || target.ends_with("timeout=0") { 1 } else { 100 };
+                for _ in 0..rounds {
+                    if *self.revoked.lock().unwrap() {
+                        return (401, json!({"errcode": "M_UNKNOWN_TOKEN", "error": "gone"}));
+                    }
+                    if std::mem::take(&mut *self.changed.lock().unwrap()) {
+                        return (200, json!({"next_batch": next, "account_data": self.account_data_events()}));
+                    }
+                    let update = self.updates.lock().unwrap().pop();
+                    if let Some(rooms) = update {
+                        return (200, json!({"next_batch": next, "rooms": {"join": rooms}}));
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                (200, json!({"next_batch": format!("s{since}")}))
+            }
+            ("POST", "/_matrix/client/v3/keys/upload") => {
+                (200, json!({"one_time_key_counts": {"signed_curve25519": 50}}))
+            }
+            (_, path) if *self.keys_down.lock().unwrap() && path.ends_with("/keys/query") => {
+                (501, json!({"errcode": "M_UNRECOGNIZED", "error": "not now"}))
+            }
+            ("GET", path) if *self.keys_down.lock().unwrap() && path.ends_with("/m.secret_storage.default_key") => {
+                (501, json!({"errcode": "M_UNRECOGNIZED", "error": "not now"}))
+            }
+            ("POST", "/_matrix/client/v3/keys/query") => (200, json!({"device_keys": {}})),
+            ("GET", "/_matrix/client/v1/media/config") => (200, json!({"m.upload.size": 1000000})),
+            ("GET", path) if path.ends_with("/members") => {
+                let mut events = first_sync()["rooms"]["join"][ROOM]["state"]["events"].as_array().unwrap().clone();
+                events.retain(|event| event["type"] == "m.room.member");
+                events.iter_mut().for_each(|event| event["room_id"] = json!(ROOM));
+                (200, json!({"chunk": events}))
+            }
+            (_, path) if path.contains("/account_data/") => {
+                let kind = path.rsplit('/').next().unwrap_or_default();
+                if method == "PUT" {
+                    self.log.lock().unwrap().push(format!("{method} {path} {body}"));
+                    self.set_account_data(kind, serde_json::from_str(body).unwrap());
+                    return (200, json!({}));
+                }
+                self.account_data.lock().unwrap().get(kind).map_or(not_found, |content| (200, content.clone()))
+            }
+            ("GET", path) if path.ends_with("/missing") => not_found,
+            ("GET", path) if path.ends_with("/broken") => {
+                (502, json!({"errcode": "M_UNKNOWN", "error": "the other server does not answer"}))
+            }
+            ("GET", path) if path.contains("/media/download/") => (200, json!("stands for the file")),
+            ("GET", path) if path.ends_with("/messages") => {
+                let from = target.split("from=").nth(1).and_then(|from| from.split('&').next()).unwrap_or_default();
+                self.pages.lock().unwrap().push(from.to_string());
+                if !from.starts_with(['g', 'o']) {
+                    let chunk = [message("$older:test", "@ana:test", 500, "older")];
+                    return (200, json!({"start": "p1", "chunk": chunk}));
+                }
+                if *self.pages_down.lock().unwrap() {
+                    return (501, json!({"errcode": "M_UNRECOGNIZED", "error": "not now"}));
+                }
+                (200, self.page(from))
+            }
+            ("POST" | "PUT", path) if path.contains("/rooms/") || path.contains("/upload") => {
+                self.log.lock().unwrap().push(format!("{method} {path} {body}"));
+                (200, json!({"event_id": "$sent:test", "content_uri": "mxc://test/file"}))
+            }
+            _ => {
+                eprintln!("no answer for {method} {target}");
+                not_found
+            }
+        }
+    }
+
+    async fn serve(self: Arc<Self>, mut stream: TcpStream) -> std::io::Result<()> {
+        let mut data = Vec::new();
+        let mut chunk = [0; 4096];
+        let head = loop {
+            if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end + 4;
+            }
+            let read = stream.read(&mut chunk).await?;
+            if read == 0 {
+                return Ok(());
+            }
+            data.extend_from_slice(&chunk[..read]);
+        };
+        let header = String::from_utf8_lossy(&data[..head]).to_string();
+        let length = header
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while data.len() < head + length {
+            let read = stream.read(&mut chunk).await?;
+            data.extend_from_slice(&chunk[..read]);
+        }
+        let mut request = header.split(' ');
+        let (method, target) = (request.next().unwrap_or_default(), request.next().unwrap_or_default());
+        let body = String::from_utf8_lossy(&data[head..head + length]).to_string();
+        if let Some(file) = self.file(target) {
+            let head = format!("HTTP/1.1 200 X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", file.len());
+            stream.write_all(head.as_bytes()).await?;
+            return stream.write_all(&file).await;
+        }
+        let (status, reply) = self.answer(method, target, &body).await;
+        let reply = reply.to_string();
+        let response = format!(
+            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        );
+        stream.write_all(response.as_bytes()).await
+    }
+}
+
+async fn start_server(script: Script) -> (Arc<Script>, String) {
+    let script = Arc::new(script);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let serving = script.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(serving.clone().serve(stream));
+        }
+    });
+    (script, url)
+}
+
+async fn wait_for(what: &str, condition: impl Fn() -> bool) {
+    for _ in 0..400 {
+        if condition() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn stored(host: &FakeHost, id: &str) -> Option<Message> {
+    host.messages.lock().unwrap().get(id).cloned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whole_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(FakeHost { dir: dir.path().to_path_buf(), ..Default::default() });
+    let (script, url) = start_server(Script::default()).await;
+    let (_input, receiver) = async_channel::unbounded();
+    let ctx = LoginContext { host: host.clone(), account: ACCOUNT.into(), flow: 1, input: receiver };
+    let start = LoginStart::MatrixPassword { homeserver: url, user: "me".into(), password: "secret".into() };
+    let backend = crate::login(ctx, start).await.expect("login");
+    backend.connect().await.unwrap();
+
+    wait_for("the live message", || stored(&host, "$new:test").is_some()).await;
+    wait_for("the typing notice", || !host.typists.lock().unwrap().is_empty()).await;
+    assert!(host.states.lock().unwrap().contains(&AccountState::Online));
+    assert_eq!(*host.typists.lock().unwrap(), vec!["Ana".to_string()]);
+
+    let chat = host.chats.lock().unwrap().get(ROOM).cloned().unwrap();
+    assert_eq!(chat.name, "Ana");
+    assert_eq!(chat.kind, ChatKind::Direct);
+    assert_eq!(chat.network.as_deref(), Some("whatsapp"));
+    assert_eq!(chat.unread, 3);
+
+    assert_eq!(stored(&host, "$old:test").unwrap().sender_name, "Ana");
+    // Only the message that arrived after the first sync is announced.
+    assert_eq!(*host.notified.lock().unwrap(), vec!["$new:test".to_string()]);
+    wait_for("the receipt", || stored(&host, "$mine:test").unwrap().status == Delivery::Read).await;
+    assert_eq!(stored(&host, "$mine:test").unwrap().reactions.len(), 1);
+
+    assert!(!backend.load_older(ROOM, 20).await.unwrap());
+    assert_eq!(stored(&host, "$older:test").unwrap().content, Content::Text { body: "older".into() });
+
+    assert_eq!(backend.send_text(ROOM, "hello", Some("$old:test")).await.unwrap(), "$sent:test");
+    let voice = dir.path().join("note.ogg");
+    std::fs::write(&voice, b"OggS").unwrap();
+    let media = OutgoingMedia {
+        kind: MediaKind::Voice,
+        path: voice.to_str().unwrap().into(),
+        mime: Some("audio/ogg; codecs=opus".into()),
+        caption: None,
+        duration_ms: Some(1200),
+        waveform: vec![0, 100],
+    };
+    backend.send_media(ROOM, media).await.unwrap();
+    backend.mark_read(ROOM).await.unwrap();
+    backend.set_typing(ROOM, true).await.unwrap();
+
+    let log = script.log.lock().unwrap().clone();
+    let sent: Vec<Value> = log
+        .iter()
+        .filter(|line| line.contains("/send/m.room.message/"))
+        .map(|line| serde_json::from_str(line.splitn(3, ' ').nth(2).unwrap()).unwrap())
+        .collect();
+    assert_eq!(sent[0]["body"], "hello");
+    assert_eq!(sent[0]["m.relates_to"]["m.in_reply_to"]["event_id"], "$old:test");
+    assert_eq!(sent[1]["msgtype"], "m.audio");
+    assert_eq!(sent[1]["org.matrix.msc3245.voice"], json!({}));
+    assert_eq!(sent[1]["org.matrix.msc1767.audio"], json!({"duration": 1200, "waveform": [0, 1024]}));
+    assert_eq!(sent[1]["info"]["mimetype"], "audio/ogg; codecs=opus");
+    assert!(log.iter().any(|line| line.contains("/read_markers") && line.contains("m.fully_read")), "{log:?}");
+    assert!(log.iter().any(|line| line.contains("/typing/")), "{log:?}");
+
+    backend.disconnect().await;
+    assert_eq!(host.states.lock().unwrap().last(), Some(&AccountState::Offline));
+    drop(backend);
+
+    // Resume from what the login stored, and lose the session.
+    let restored = crate::restore(host.clone(), ACCOUNT).await.expect("restore");
+    host.states.lock().unwrap().clear();
+    restored.connect().await.unwrap();
+    wait_for("the restored session", || host.states.lock().unwrap().contains(&AccountState::Online)).await;
+    assert_eq!(host.notified.lock().unwrap().len(), 1);
+    *script.revoked.lock().unwrap() = true;
+    wait_for("the end of the session", || host.states.lock().unwrap().contains(&AccountState::NeedsLogin)).await;
+    restored.logout().await.unwrap();
+}
+
+/// Receives a sticker, sends another and returns the requests and its data.
+async fn exchange_stickers(encrypted: bool) -> (Vec<String>, Vec<u8>) {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(FakeHost { dir: dir.path().to_path_buf(), ..Default::default() });
+    let (script, url) = start_server(Script { encrypted, ..Default::default() }).await;
+    let (_input, receiver) = async_channel::unbounded();
+    let ctx = LoginContext { host: host.clone(), account: ACCOUNT.into(), flow: 1, input: receiver };
+    let start = LoginStart::MatrixPassword { homeserver: url, user: "me".into(), password: "secret".into() };
+    let backend = crate::login(ctx, start).await.expect("login");
+    backend.connect().await.unwrap();
+    wait_for("the received sticker", || stored(&host, "$sticker:test").is_some()).await;
+
+    let Content::Media(received) = stored(&host, "$sticker:test").unwrap().content else { panic!("no media") };
+    assert_eq!((received.kind, received.mime.as_str()), (MediaKind::Sticker, "image/png"));
+    let path = backend.fetch_media(ROOM, "$sticker:test").await.unwrap();
+    assert!(path.ends_with(".png") && std::path::Path::new(&path).exists(), "{path}");
+
+    let data = crate::media::tests::webp_file(false, 512, 512);
+    let file = dir.path().join("abc.webp");
+    std::fs::write(&file, &data).unwrap();
+    let media = OutgoingMedia {
+        kind: MediaKind::Sticker,
+        path: file.to_str().unwrap().into(),
+        mime: None,
+        caption: None,
+        duration_ms: None,
+        waveform: vec![],
+    };
+    assert_eq!(backend.send_media(ROOM, media).await.unwrap(), "$sent:test");
+    backend.disconnect().await;
+    let log = script.log.lock().unwrap().clone();
+    (log, data)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stickers_are_sent_as_stickers() {
+    let (log, data) = exchange_stickers(false).await;
+    let sent = log.iter().find(|line| line.contains("/send/m.sticker/")).expect("a sticker event");
+    let content: Value = serde_json::from_str(sent.splitn(3, ' ').nth(2).unwrap()).unwrap();
+    assert_eq!(content["url"], "mxc://test/file");
+    assert_eq!(content["info"]["mimetype"], "image/webp");
+    let uploaded = String::from_utf8_lossy(&data);
+    assert!(log.iter().any(|line| line.contains("/upload") && line.contains(&*uploaded)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stickers_are_encrypted_in_encrypted_rooms() {
+    let (log, _) = exchange_stickers(true).await;
+    assert!(log.iter().any(|line| line.contains("/send/m.room.encrypted/")), "{log:?}");
+    assert!(!log.iter().any(|line| line.contains("/send/m.sticker/")), "{log:?}");
+    let upload = log.iter().find(|line| line.contains("/upload")).expect("an upload");
+    assert!(!upload.contains("WEBP"), "the file was uploaded in the clear");
+}
+
+/// A room with nothing but image packs, given as `(type, key, content)`.
+fn pack_room(space: bool, members: u32, packs: &[(&str, &str, Value)]) -> Value {
+    let mut create = json!({"creator": "@bot:test", "room_version": "10"});
+    if space {
+        create["type"] = json!("m.space");
+    }
+    let mut events = vec![state("m.room.create", "", create), state("m.room.name", "", json!({"name": "Pack room"}))];
+    events.extend(packs.iter().enumerate().map(|(i, (kind, key, content))| {
+        let mut event = state(kind, key, content.clone());
+        event["event_id"] = json!(format!("$pack{i}:test"));
+        event
+    }));
+    json!({"state": {"events": events}, "summary": {"m.joined_member_count": members},
+        "timeline": {"limited": false, "events": []}})
+}
+
+fn png(side: u8) -> Vec<u8> {
+    let mut data = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    data.extend([0, 0, 0, side, 0, 0, 0, side, 8, 6, 0, 0, 0]);
+    data
+}
+
+struct Session {
+    dir: tempfile::TempDir,
+    host: Arc<FakeHost>,
+    script: Arc<Script>,
+    backend: BackendRef,
+}
+
+async fn start_session(script: Script) -> Session {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(FakeHost { dir: dir.path().to_path_buf(), ..Default::default() });
+    let (script, url) = start_server(script).await;
+    let (_input, receiver) = async_channel::unbounded();
+    let ctx = LoginContext { host: host.clone(), account: ACCOUNT.into(), flow: 1, input: receiver };
+    let start = LoginStart::MatrixPassword { homeserver: url, user: "me".into(), password: "secret".into() };
+    let backend = crate::login(ctx, start).await.expect("login");
+    backend.connect().await.unwrap();
+    Session { dir, host, script, backend }
+}
+
+/// Stops the program and starts it again with what it stored.
+async fn restart(host: &Arc<FakeHost>, backend: BackendRef) -> BackendRef {
+    backend.disconnect().await;
+    drop(backend);
+    host.states.lock().unwrap().clear();
+    let restored = crate::restore(host.clone(), ACCOUNT).await.expect("restore");
+    restored.connect().await.unwrap();
+    restored
+}
+
+fn links(host: &FakeHost) -> crate::links::Links {
+    crate::links::Links::open(&host.data_dir(ACCOUNT).join("links.db")).unwrap()
+}
+
+fn hex(data: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn packs_are_imported_once() {
+    let image = |id: &str| json!({"url": format!("mxc://test/{id}")});
+    let bridged = json!({"display_name": "Frogs", "fi.mau.bridged_pack": {"network": "whatsapp", "url": "u"}});
+    let own = json!({"images": {
+        "one": image("own"), "same": image("copy"), "gone": image("missing"), "text": image("text"),
+        "smile": {"url": "mxc://test/smile", "usage": ["emoticon"]},
+    }});
+    let script = Script {
+        more_rooms: vec![
+            (
+                "!packs:test",
+                pack_room(
+                    false,
+                    9,
+                    &[
+                        (
+                            "im.ponies.room_emotes",
+                            "cats",
+                            json!({"images": {"a": image("cat")}, "pack": {"display_name": "Cats"}}),
+                        ),
+                        ("m.room.image_pack", "dogs", json!({"images": {"a": image("dog")}})),
+                        ("im.ponies.room_emotes", "off", json!({"images": {"a": image("off")}})),
+                    ],
+                ),
+            ),
+            (
+                "!space:test",
+                pack_room(
+                    true,
+                    2,
+                    &[
+                        ("m.room.image_pack", "u", json!({"images": {"a": image("frog")}, "pack": bridged})),
+                        ("m.room.image_pack", "v", json!({"images": {"a": image("plain")}})),
+                    ],
+                ),
+            ),
+            (
+                "!shared:test",
+                pack_room(
+                    true,
+                    50,
+                    &[("m.room.image_pack", "u", json!({"images": {"a": image("other")}, "pack": bridged}))],
+                ),
+            ),
+        ],
+        media: HashMap::from([
+            ("own", png(1)),
+            ("copy", png(1)),
+            ("text", b"no image".to_vec()),
+            ("cat", png(2)),
+            ("dog", png(3)),
+            ("frog", crate::media::tests::webp_file(true, 512, 512)),
+        ]),
+        ..Default::default()
+    };
+    script.set_account_data("im.ponies.user_emotes", own);
+    script.set_account_data(
+        "im.ponies.emote_rooms",
+        json!({"rooms": {"!packs:test": {"cats": {}}, "!no:test": {"": {}}}}),
+    );
+    script.set_account_data("m.image_pack.rooms", json!({"rooms": {"!packs:test": {"cats": {}, "dogs": {}}}}));
+    *script.changed.lock().unwrap() = false;
+    let Session { dir, host, script, backend } = start_session(script).await;
+
+    let packs = || {
+        let mut packs: Vec<_> = host.stickers.lock().unwrap().iter().map(|s| s.1.pack.clone().unwrap()).collect();
+        packs.sort();
+        packs
+    };
+    let keywords = |data: &[u8]| -> Vec<Vec<String>> {
+        let stickers = host.stickers.lock().unwrap();
+        stickers.iter().filter(|s| s.0 == data).map(|s| s.1.keywords.clone()).collect()
+    };
+    // The copy comes with a name of its own.
+    wait_for("the packs", || packs().len() >= 5).await;
+    assert_eq!(packs(), ["Cats", "Frogs", "Matrix", "Matrix", "Pack room"]);
+    assert_eq!(keywords(&png(1)), [["one"], ["same"]]);
+    assert_eq!(keywords(&png(2)), [["a"]]);
+    wait_for("the end of the sync", || stored(&host, "$new:test").is_some()).await;
+
+    // Another change to the pack, then another start: only what is new and the
+    // file the server refused are asked for.
+    let count = |id: &str| script.downloads.lock().unwrap().iter().filter(|d| *d == id).count();
+    let mut own = script.account_data.lock().unwrap()["im.ponies.user_emotes"].clone();
+    own["images"]["more"] = image("late");
+    own["images"]["one"]["body"] = json!("Hello");
+    script.set_account_data("im.ponies.user_emotes", own);
+    wait_for("the new sticker", || count("late") == 1).await;
+    wait_for("the new keyword", || keywords(&png(1)).len() == 3).await;
+    assert_eq!(keywords(&png(1))[2], ["one", "Hello"]);
+    backend.disconnect().await;
+    drop(backend);
+    let refusals = count("missing");
+    let restored = crate::restore(host.clone(), ACCOUNT).await.expect("restore");
+    restored.connect().await.unwrap();
+    wait_for("another attempt", || count("missing") > refusals).await;
+    restored.disconnect().await;
+    assert_eq!(count("own"), 2);
+    for id in ["copy", "cat", "dog", "frog", "text"] {
+        assert_eq!(count(id), 1, "{id}");
+    }
+    for id in ["smile", "off", "plain", "other"] {
+        assert_eq!(count(id), 0, "{id}");
+    }
+    assert_eq!(packs().len(), 6);
+    let left = std::fs::read_dir(dir.path().join("media")).unwrap().flatten();
+    assert_eq!(left.filter(|f| f.file_name().to_string_lossy().starts_with("pack-")).count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn favourites_go_to_the_own_pack() {
+    let original = json!({"images": {"mine": {"url": "mxc://test/mine", "extra": {"a": 1}}},
+        "pack": {"display_name": "Me", "attribution": "x"}, "org.example": [1, 2]});
+    let script = Script { media: HashMap::from([("mine", png(1))]), ..Default::default() };
+    script.set_account_data("im.ponies.user_emotes", original.clone());
+    *script.changed.lock().unwrap() = false;
+    let Session { dir, host, script, backend } = start_session(script).await;
+    wait_for("the pack", || host.stickers.lock().unwrap().len() == 1).await;
+    wait_for("the end of the sync", || stored(&host, "$new:test").is_some()).await;
+
+    let data = crate::media::tests::webp_file(false, 512, 512);
+    let file = dir.path().join("a.webp");
+    std::fs::write(&file, &data).unwrap();
+    let code = format!("sticker-{}", &hex(&data)[..16]);
+    let pack = || script.account_data.lock().unwrap()["im.ponies.user_emotes"].clone();
+    let requests = |what: &str| script.log.lock().unwrap().iter().filter(|line| line.contains(what)).count();
+
+    backend.sticker_favorite(&file, true).await.unwrap();
+    backend.sticker_favorite(&file, true).await.unwrap();
+    let entry = pack()["images"][&code].clone();
+    assert_eq!(entry["url"], "mxc://test/file");
+    assert_eq!(entry["usage"], json!(["sticker"]));
+    assert_eq!((&entry["info"]["w"], &entry["info"]["mimetype"]), (&json!(512), &json!("image/webp")));
+    assert_eq!((requests("/media/"), requests("/account_data/")), (1, 1));
+
+    backend.sticker_favorite(&file, false).await.unwrap();
+    assert_eq!(pack(), original);
+    backend.sticker_favorite(&file, false).await.unwrap();
+    assert_eq!(requests("/account_data/"), 2);
+
+    // The file is on the server already.
+    backend.sticker_favorite(&file, true).await.unwrap();
+    assert_eq!((requests("/media/"), requests("/account_data/")), (1, 3));
+    // A sticker that another client put there is not touched.
+    let mine = dir.path().join("mine.png");
+    std::fs::write(&mine, png(1)).unwrap();
+    backend.sticker_favorite(&mine, true).await.unwrap();
+    backend.sticker_favorite(&mine, false).await.unwrap();
+    assert_eq!(requests("/account_data/"), 3);
+
+    // Another client removes the favourite, once this one has seen it.
+    wait_for("the echo", || !*script.changed.lock().unwrap()).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    script.set_account_data("im.ponies.user_emotes", original);
+    wait_for("the removal", || *host.unstarred.lock().unwrap() == [hex(&data)]).await;
+    assert_eq!(host.stickers.lock().unwrap().len(), 1);
+    backend.disconnect().await;
+}
+
+/// The same account in this program on two devices.
+#[tokio::test(flavor = "multi_thread")]
+async fn favourites_reach_other_devices() {
+    let data = crate::media::tests::webp_file(false, 512, 512);
+    let script = Script { media: HashMap::from([("star", data.clone())]), ..Default::default() };
+    let code = format!("sticker-{}", &hex(&data)[..16]);
+    script.set_account_data("im.ponies.user_emotes", json!({"images": {code: {"url": "mxc://test/star"}}}));
+    let Session { dir: _dir, host, script, backend } = start_session(script).await;
+    let info = StickerInfo { favorite: true, pack: Some("Matrix".into()), ..Default::default() };
+    wait_for("the favourite", || *host.stickers.lock().unwrap() == [(data.clone(), info.clone())]).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    script.set_account_data("im.ponies.user_emotes", json!({"images": {}}));
+    wait_for("the removal", || *host.unstarred.lock().unwrap() == [hex(&data)]).await;
+    assert_eq!(script.downloads.lock().unwrap().len(), 1);
+    backend.disconnect().await;
+}
+
+/// The case of a server that sends no unread counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_by_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(FakeHost { dir: dir.path().to_path_buf(), ..Default::default() });
+    let (_script, url) = start_server(Script { uncounted: true, ..Default::default() }).await;
+    let (_input, receiver) = async_channel::unbounded();
+    let ctx = LoginContext { host: host.clone(), account: ACCOUNT.into(), flow: 1, input: receiver };
+    let start = LoginStart::MatrixPassword { homeserver: url, user: "me".into(), password: "secret".into() };
+    let backend = crate::login(ctx, start).await.expect("login");
+    backend.connect().await.unwrap();
+    wait_for("the live message", || stored(&host, "$new:test").is_some()).await;
+    assert_eq!(host.chats.lock().unwrap().get(ROOM).unwrap().unread, 1);
+    assert_eq!(*host.notified.lock().unwrap(), vec!["$new:test".to_string()]);
+    backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restore_needs_no_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(FakeHost { dir: dir.path().to_path_buf(), ..Default::default() });
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    assert!(crate::restore(host.clone(), ACCOUNT).await.is_err());
+    // Nothing listens there.
+    let session = r#"{"homeserver":"http://127.0.0.1:9/","user_id":"@me:test","device_id":"D","access_token":"t"}"#;
+    host.secrets.lock().unwrap().insert("session".into(), session.into());
+    host.secrets.lock().unwrap().insert("store-passphrase".into(), "p".into());
+    let backend = crate::restore(host.clone(), ACCOUNT).await.expect("restore");
+    backend.connect().await.unwrap();
+    let failed = |state: &AccountState| matches!(state, AccountState::Error { .. });
+    wait_for("the error state", || host.states.lock().unwrap().iter().any(failed)).await;
+    backend.disconnect().await;
+}
+
+/// The account read the chat on another device, up to its newest message.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_newest_own_receipt_counts() {
+    let script = Script { uncounted: true, read_elsewhere: true, ..Default::default() };
+    let Session { dir: _dir, host, script: _script, backend } = start_session(script).await;
+    wait_for("the live message", || stored(&host, "$new:test").is_some()).await;
+    wait_for("the receipts", || stored(&host, "$mine:test").unwrap().status == Delivery::Read).await;
+    assert_eq!(host.chats.lock().unwrap().get(ROOM).unwrap().unread, 0);
+    assert!(host.notified.lock().unwrap().is_empty());
+    backend.disconnect().await;
+}
+
+/// A long absence: the sync leaves out more than a few pages, the server
+/// fails in between and the program is restarted before the hole is filled.
+#[tokio::test(flavor = "multi_thread")]
+async fn holes_are_filled_to_the_end() {
+    const HOLE: usize = 330;
+    let script = Script { hole: HOLE, pages_down: Mutex::new(true), ..Default::default() };
+    let Session { dir: _dir, host, script, backend } = start_session(script).await;
+    wait_for("the live message", || stored(&host, "$new:test").is_some()).await;
+    script.updates.lock().unwrap().push(limited_sync());
+    wait_for("the message after the hole", || stored(&host, "$after:test").is_some()).await;
+    let asked = || script.pages.lock().unwrap().len();
+    wait_for("a second attempt", || asked() >= 2).await;
+    let links = links(&host);
+    let [gap] = &links.gaps()[..] else { panic!("no hole is recorded") };
+    assert_eq!((gap.chat.as_str(), gap.since, gap.head.as_str()), (ROOM, 3000, "$after:test"));
+
+    let before = asked();
+    let restored = restart(&host, backend).await;
+    wait_for("an attempt after the restart", || asked() > before).await;
+    assert_eq!(links.gaps().len(), 1);
+    *script.pages_down.lock().unwrap() = false;
+    wait_for("the oldest message of the hole", || stored(&host, "$h0:test").is_some()).await;
+    assert!((0..HOLE).all(|i| stored(&host, &format!("$h{i}:test")).is_some()));
+    wait_for("the end of the hole", || links.gaps().is_empty()).await;
+    restored.disconnect().await;
+
+    // A page at a time, up to the messages stored before the hole and no further.
+    let pages = script.pages.lock().unwrap().clone();
+    let failed = pages.iter().take_while(|from| *from == "g0").count() - 1;
+    assert!(failed >= 3, "{pages:?}");
+    assert_eq!(pages[failed..], ["g0", "g1", "g2", "g3", "g4", "g5", "g6"]);
+    // What the hole held is history.
+    assert_eq!(*host.notified.lock().unwrap(), ["$new:test", "$after:test"]);
+}
+
+/// The page that reaches the stored messages was read by something else, as
+/// a visit to the chat does: the history before them is not the hole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hole_does_not_lead_into_older_history() {
+    let script = Script { hole: 30, endless: true, ..Default::default() };
+    let Session { dir: _dir, host, script, backend } = start_session(script).await;
+    wait_for("the live message", || stored(&host, "$new:test").is_some()).await;
+    script.updates.lock().unwrap().push(limited_sync());
+    wait_for("the oldest message of the hole", || stored(&host, "$h0:test").is_some()).await;
+    let links = links(&host);
+    wait_for("the end of the hole", || links.gaps().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    backend.disconnect().await;
+    assert_eq!(*script.pages.lock().unwrap(), ["g0", "o0"]);
+}
+
+/// The program ended after the SDK stored a sync response and before the
+/// daemon had its events.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_cut_short_is_taken_up() {
+    let script = Script { uncounted: true, ..Default::default() };
+    let Session { dir: _dir, host, script: _script, backend } = start_session(script).await;
+    wait_for("the live message", || stored(&host, "$new:test").is_some()).await;
+    wait_for("the reaction", || stored(&host, "$mine:test").unwrap().reactions.len() == 1).await;
+    let online = || host.states.lock().unwrap().contains(&AccountState::Online);
+    let processed = || links(&host).note(crate::sync::PROCESSED);
+
+    // A message the daemon lost some other way is not looked for at each start.
+    host.messages.lock().unwrap().remove("$new:test");
+    let restored = restart(&host, backend).await;
+    wait_for("the second run", online).await;
+    assert_eq!(processed().as_deref(), Some("s2"));
+    assert!(stored(&host, "$new:test").is_none());
+    restored.disconnect().await;
+
+    // As a stop in the middle of the second response leaves things.
+    host.messages.lock().unwrap().remove("$sticker:test");
+    host.chats.lock().unwrap().get_mut(ROOM).unwrap().unread = 0;
+    host.notified.lock().unwrap().clear();
+    links(&host).set_note(crate::sync::PROCESSED, "s1");
+    let restored = restart(&host, restored).await;
+    wait_for("the third run", online).await;
+    assert_eq!(stored(&host, "$new:test").unwrap().content, Content::Text { body: "new".into() });
+    assert!(stored(&host, "$sticker:test").is_some());
+    assert_eq!(stored(&host, "$mine:test").unwrap().reactions.len(), 1);
+    assert_eq!(host.chats.lock().unwrap().get(ROOM).unwrap().unread, 1);
+    // They are old by now.
+    assert!(host.notified.lock().unwrap().is_empty());
+    assert_eq!(processed().as_deref(), Some("s2"));
+    assert!(links(&host).gaps().is_empty());
+    restored.disconnect().await;
+}
+
+/// One file the server cannot provide does not keep the next ones out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_sticker_does_not_stop_the_rest() {
+    let image = |id: &str| json!({"url": format!("mxc://test/{id}")});
+    let own = json!({"images": {"a": image("broken"), "b": {"url": "mxc://test"}, "c": image("fine")}});
+    let script = Script { media: HashMap::from([("fine", png(1))]), ..Default::default() };
+    script.set_account_data("im.ponies.user_emotes", own);
+    *script.changed.lock().unwrap() = false;
+    let Session { dir: _dir, host, script, backend } = start_session(script).await;
+    wait_for("the sticker after the failing one", || host.stickers.lock().unwrap().len() == 1).await;
+    assert_eq!(host.stickers.lock().unwrap()[0].0, png(1));
+    wait_for("the end of the sync", || stored(&host, "$new:test").is_some()).await;
+    backend.disconnect().await;
+    let downloads = script.downloads.lock().unwrap().clone();
+    assert!(downloads.iter().any(|id| id == "broken"), "{downloads:?}");
+    assert_eq!(downloads.iter().filter(|id| *id == "fine").count(), 1);
+    // The address that names no file is not asked for.
+    assert!(downloads.iter().all(|id| id == "broken" || id == "fine"), "{downloads:?}");
+}
+
+/// What the sticker sync keeps on the account is no favourite, and each of
+/// the two goes without the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_are_kept_apart_from_favourites() {
+    let other = format!("mirror-{}", &hex(&png(2))[..16]);
+    let original = json!({"images": {"mine": {"url": "mxc://test/mine"}, &other: {"url": "mxc://test/copy"}}});
+    let script = Script { media: HashMap::from([("mine", png(1)), ("copy", png(2))]), ..Default::default() };
+    script.set_account_data("im.ponies.user_emotes", original.clone());
+    *script.changed.lock().unwrap() = false;
+    let Session { dir, host, script, backend } = start_session(script).await;
+    // The copy another device made comes as a sticker of the account.
+    wait_for("the pack", || host.stickers.lock().unwrap().len() == 2).await;
+    let copy = StickerInfo { favorite: false, pack: Some("Matrix".into()), ..Default::default() };
+    assert!(host.stickers.lock().unwrap().contains(&(png(2), copy)));
+    assert!(host.stickers.lock().unwrap().iter().all(|sticker| !sticker.1.favorite));
+    wait_for("the end of the sync", || stored(&host, "$new:test").is_some()).await;
+
+    let data = crate::media::tests::webp_file(false, 512, 512);
+    let file = dir.path().join("a.webp");
+    std::fs::write(&file, &data).unwrap();
+    let (star, mirror) = (format!("sticker-{}", &hex(&data)[..16]), format!("mirror-{}", &hex(&data)[..16]));
+    let pack = || script.account_data.lock().unwrap()["im.ponies.user_emotes"].clone();
+    let names = || -> Vec<String> { pack()["images"].as_object().unwrap().keys().cloned().collect() };
+    let has = |name: &String| names().contains(name);
+    let requests = |what: &str| script.log.lock().unwrap().iter().filter(|line| line.contains(what)).count();
+
+    backend.mirror_sticker(&file, &[]).await.unwrap();
+    backend.mirror_sticker(&file, &[]).await.unwrap();
+    assert!(has(&mirror) && !has(&star), "{:?}", names());
+    assert_eq!(pack()["images"][&mirror]["url"], "mxc://test/file");
+    assert_eq!(pack()["images"][&mirror]["usage"], json!(["sticker"]));
+    assert_eq!((requests("/media/"), requests("/account_data/")), (1, 1));
+
+    // The favourite is another entry for the same file.
+    backend.sticker_favorite(&file, true).await.unwrap();
+    assert!(has(&mirror) && has(&star), "{:?}", names());
+    assert_eq!(pack()["images"][&star]["url"], "mxc://test/file");
+    assert_eq!((requests("/media/"), requests("/account_data/")), (1, 2));
+    backend.sticker_favorite(&file, false).await.unwrap();
+    assert!(has(&mirror) && !has(&star), "{:?}", names());
+
+    backend.sticker_favorite(&file, true).await.unwrap();
+    backend.unmirror_sticker(&file).await.unwrap();
+    backend.unmirror_sticker(&file).await.unwrap();
+    assert!(!has(&mirror) && has(&star), "{:?}", names());
+    assert_eq!((requests("/media/"), requests("/account_data/")), (1, 5));
+    backend.sticker_favorite(&file, false).await.unwrap();
+    assert_eq!(pack(), original);
+
+    // None of it told the library to drop a favourite or brought a file back.
+    wait_for("the echo", || !*script.changed.lock().unwrap()).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(host.unstarred.lock().unwrap().is_empty());
+    assert_eq!(host.stickers.lock().unwrap().len(), 2);
+    backend.disconnect().await;
+}
+
+/// Without an answer about the keys when it starts, the SDK never says
+/// whether the account has a recovery key.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_need_for_the_key_is_found_out_later() {
+    let script = Script { keys_down: Mutex::new(true), ..Default::default() };
+    script.set_account_data("m.secret_storage.default_key", json!({"key": "abc"}));
+    *script.changed.lock().unwrap() = false;
+    let Session { dir: _dir, host, script, backend } = start_session(script).await;
+    wait_for("the live message", || stored(&host, "$new:test").is_some()).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(host.verification.lock().unwrap().is_empty());
+    *script.keys_down.lock().unwrap() = false;
+    wait_for("the report", || !host.verification.lock().unwrap().is_empty()).await;
+    assert!(host.verification.lock().unwrap().iter().all(|needed| *needed));
+    backend.disconnect().await;
+}

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Front profile -->
+  <path d="M42 16H88L116 44V80L88 108H52L14 120V44z" fill="#241f31"/>
+  <!-- Facets, lit from above -->
+  <path d="M42 12H88L80 34H50z" fill="#b5b2ae"/>
+  <path d="M88 12L116 40L94 48L80 34z" fill="#9a9996"/>
+  <path d="M116 40V76L94 68V48z" fill="#5e5c64"/>
+  <path d="M116 76L88 104L80 82L94 68z" fill="#4a4554"/>
+  <path d="M88 104H52L50 82H80z" fill="#3d3846"/>
+  <path d="M14 40L42 12L50 34L36 48z" fill="#c8c6c2"/>
+  <path d="M14 116V40L36 48V68z" fill="#77767b"/>
+  <!-- Ember facet: the accent colour, and the tail of the bubble -->
+  <path d="M52 104L14 116L36 68L50 82z" fill="#ff7800"/>
+  <!-- Table -->
+  <path d="M50 34H80L94 48V68L80 82H50L36 68V48z" fill="#2e2a38"/>
+  <path d="M50 34H80L36 68V48z" fill="#4f4b59"/>
+</svg>

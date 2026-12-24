@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Confluence
+GenericName=Messaging
+GenericName[es]=Mensajería
+Comment=Messaging for Matrix, WhatsApp and Telegram
+Comment[es]=Mensajería para Matrix, WhatsApp y Telegram
+Exec=confluence
+Icon=app.confluence.Confluence
+Terminal=false
+Categories=Network;InstantMessaging;GTK;
+Keywords=chat;matrix;whatsapp;telegram;beeper;messages;stickers;
+StartupNotify=true
+DBusActivatable=true
+X-Purism-FormFactor=Workstation;Mobile;

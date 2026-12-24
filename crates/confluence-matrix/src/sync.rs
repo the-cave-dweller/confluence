@@ -1,0 +1,789 @@
+//! The sync loop and the processing of its responses.
+//!
+//! Uses the classic `/sync` rather than sliding sync: every homeserver has it,
+//! and it is what clients known to work with Beeper's bridged rooms use.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use futures_util::StreamExt;
+use futures_util::pin_mut;
+use matrix_sdk::config::{SyncSettings, SyncToken};
+use matrix_sdk::cross_process_lock::MappedCrossProcessLockState;
+use matrix_sdk::deserialized_responses::{TimelineEvent, TimelineEventKind};
+use matrix_sdk::encryption::recovery::RecoveryState;
+use matrix_sdk::event_cache::{DecryptionRetryRequest, EventCacheError, RedecryptorReport};
+use matrix_sdk::linked_chunk::{ChunkContent, LinkedChunkId};
+use matrix_sdk::media::MediaFormat;
+use matrix_sdk::ruma::api::client::filter::{Filter, FilterDefinition};
+use matrix_sdk::ruma::api::client::sync::sync_events::v3;
+use matrix_sdk::ruma::api::error::ErrorKind;
+use matrix_sdk::ruma::events::room::MediaSource;
+use matrix_sdk::ruma::presence::PresenceState;
+use matrix_sdk::ruma::{EventId, OwnedEventId, RoomId, UInt};
+use matrix_sdk::store::StateStoreDataKey;
+use matrix_sdk::sync::{JoinedRoomUpdate, State, SyncResponse};
+use matrix_sdk::{Room, RoomState};
+use serde_json::Value;
+use confluence_core::model::{AccountState, ChatKind, Content, MediaKind, Timestamp};
+
+use crate::backend::Session;
+use crate::links::{Gap, Marks};
+use crate::mapping::{self, RoomContext};
+use crate::media;
+use crate::packs;
+use crate::timeline::{Batch, apply_marks};
+
+/// Set once the first sync has been stored.
+const SYNCED: &str = "synced";
+const POLL: Duration = Duration::from_secs(30);
+/// The server may need minutes to prepare the first response of a big account.
+const FIRST_SYNC: Duration = Duration::from_secs(600);
+const SHORTEST_ROUND: Duration = Duration::from_millis(250);
+/// Failures in a row before the account shows an error.
+const QUIET_FAILURES: u32 = 2;
+const LONGEST_WAIT: u64 = 60;
+/// Older messages are no news when their key arrives or their chat is joined.
+const RECENT: Timestamp = 10 * 60 * 1000;
+/// Events asked for at a time to fill the hole a limited sync leaves in a chat.
+const GAP_PAGE: u16 = 50;
+/// Pause before each of those requests, so that a long absence does not take
+/// the connection from the messages. The tests do not wait that long.
+const GAP_PAUSE: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 250 });
+/// Time the event cache gets to store a sync response, and the time it is
+/// given when the response has no event to look for.
+const TAKE_IN: Timestamp = 60 * 1000;
+const SETTLE: Timestamp = 1000;
+/// Longest wait before holes that keep failing are tried again. A new
+/// connection tries them at once.
+const LONGEST_GAP_WAIT: u64 = 60 * 60;
+/// Token of the last sync response that was handed to the daemon whole.
+pub const PROCESSED: &str = "processed";
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Phase {
+    /// First sync of the account: everything is history.
+    First,
+    /// First response after a start: what arrived while away.
+    CatchUp,
+    Live,
+}
+
+/// Whether the server ended the session, so that only a new login helps.
+pub fn session_ended(error: &matrix_sdk::Error) -> bool {
+    matches!(
+        error.client_api_error_kind(),
+        Some(ErrorKind::UnknownToken(_) | ErrorKind::MissingToken | ErrorKind::UserDeactivated)
+    )
+}
+
+/// Whether the server will not give the older events of a room, as opposed to
+/// a failure that may pass.
+fn refused(error: &matrix_sdk::Error) -> bool {
+    error.as_client_api_error().is_some_and(|error| matches!(error.status_code.as_u16(), 400 | 403 | 404))
+}
+
+fn backoff(failures: u32) -> Duration {
+    Duration::from_secs((1u64 << failures.saturating_sub(1).min(6)).min(LONGEST_WAIT))
+}
+
+fn settings(phase: Phase, failures: u32) -> SyncSettings {
+    let mut filter = FilterDefinition::with_lazy_loading();
+    filter.presence = Filter::ignore_all();
+    // Enough for a preview at first; more later, so that gaps are rare.
+    filter.room.timeline.limit = Some(UInt::from(if phase == Phase::First { 10u32 } else { 50 }));
+    let timeout = match phase {
+        Phase::First => FIRST_SYNC,
+        // Returns at once, to be online soon. The limit of the request is added
+        // to this, so a slow answer gets more time at each attempt.
+        Phase::CatchUp => POLL * failures.min(10),
+        Phase::Live => POLL,
+    };
+    let token = match phase {
+        // Repeats a first sync that was interrupted before it was stored.
+        Phase::First => SyncToken::NoToken,
+        _ => SyncToken::ReusePrevious,
+    };
+    SyncSettings::new()
+        .token(token)
+        .filter(v3::Filter::FilterDefinition(filter))
+        .timeout(timeout)
+        // A background service must not show the user as online all day.
+        .set_presence(PresenceState::Offline)
+}
+
+fn json(event: &TimelineEvent) -> Value {
+    let mut json: Value = event.raw().deserialize_as_unchecked().unwrap_or(Value::Null);
+    // The SDK corrects times set in the future, which would pin a chat on top.
+    if let (Some(ts), Some(event)) = (event.timestamp(), json.as_object_mut()) {
+        event.insert("origin_server_ts".to_string(), i64::from(ts.get()).into());
+    }
+    json
+}
+
+pub fn now() -> Timestamp {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as Timestamp)
+}
+
+impl Session {
+    pub async fn sync_loop(self: Arc<Self>) {
+        let mut phase = if self.links.flag(SYNCED) { Phase::CatchUp } else { Phase::First };
+        if phase == Phase::CatchUp {
+            self.recover().await;
+            let session = self.clone();
+            self.spawn(async move { session.refresh_all().await });
+        }
+        let mut failures = 0;
+        let mut processed = None;
+        loop {
+            let started = Instant::now();
+            match self.client.sync_once(settings(phase, failures)).await {
+                Ok(response) => {
+                    {
+                        // A stop waits for this: the SDK has stored the
+                        // response and will not give it again.
+                        let _handing = self.handing.lock().await;
+                        let token = response.next_batch.clone();
+                        self.process(response, phase).await;
+                        // A server with nothing new repeats its token.
+                        if processed.as_ref() != Some(&token) {
+                            self.links.set_note(PROCESSED, &token);
+                            processed = Some(token);
+                        }
+                    }
+                    if failures > 0 || phase != Phase::Live {
+                        self.host.account_state(&self.account, AccountState::Online);
+                        log::info!("[matrix] {} online", self.account);
+                    }
+                    if failures > 0 || phase != Phase::Live {
+                        self.pack_wake.notify_one();
+                        self.gap_wake.notify_one();
+                        self.recovery_wake.notify_one();
+                    }
+                    if phase != Phase::Live {
+                        self.links.set_flag(SYNCED);
+                        let session = self.clone();
+                        self.spawn(async move { session.refresh_profile().await });
+                    }
+                    failures = 0;
+                    phase = Phase::Live;
+                    tokio::time::sleep(SHORTEST_ROUND.saturating_sub(started.elapsed())).await;
+                }
+                Err(e) if session_ended(&e) => {
+                    log::warn!("[matrix] {}: the server ended the session", self.account);
+                    self.host.account_state(&self.account, AccountState::NeedsLogin);
+                    return;
+                }
+                Err(e) => {
+                    failures += 1;
+                    log::warn!("[matrix] sync of {} failed ({failures}): {e}", self.account);
+                    let state = if failures > QUIET_FAILURES {
+                        AccountState::Error { message: "No connection to the server".into() }
+                    } else {
+                        AccountState::Connecting
+                    };
+                    self.host.account_state(&self.account, state);
+                    tokio::select! {
+                        () = tokio::time::sleep(backoff(failures)) => {}
+                        () = self.wake.notified() => {}
+                    }
+                }
+            }
+        }
+    }
+
+    async fn refresh_profile(&self) {
+        if let Ok(name) = self.client.account().get_display_name().await {
+            self.host.account_profile(&self.account, self.me.as_str(), name.as_deref());
+        }
+    }
+
+    async fn refresh_all(self: &Arc<Self>) {
+        for room in self.client.joined_rooms() {
+            self.refresh_chat(&room, 0, None).await;
+        }
+    }
+
+    /// Hands over what is left of a sync response that the SDK stored and this
+    /// program did not finish with, because it was stopped in between. Only
+    /// what the event cache kept of it can be found again.
+    async fn recover(self: &Arc<Self>) {
+        let token = self.client.state_store().get_kv_data(StateStoreDataKey::SyncToken).await;
+        let Some(token) = token.ok().flatten().and_then(|token| token.into_sync_token()) else { return };
+        if self.links.note(PROCESSED).as_deref() == Some(token.as_str()) {
+            return;
+        }
+        log::info!("[matrix] {}: taking up a sync that was cut short", self.account);
+        for room in self.client.left_rooms() {
+            self.leave(room.room_id());
+        }
+        for room in self.client.joined_rooms() {
+            if let Err(e) = self.recover_room(&room).await {
+                log::warn!("[matrix] sync cut short in {}: {e:#}", room.room_id());
+            }
+        }
+        self.links.set_note(PROCESSED, &token);
+    }
+
+    /// The newest events the SDK stored of a room. Read from its store: the
+    /// event cache would keep them in memory, and this is asked of every room.
+    async fn newest_stored(&self, room: &Room) -> anyhow::Result<Vec<TimelineEvent>> {
+        let store = self.client.event_cache_store().lock().await?;
+        let (MappedCrossProcessLockState::Clean(store) | MappedCrossProcessLockState::Dirty(store)) = store;
+        let (chunk, _) = store.load_last_chunk(LinkedChunkId::Room(room.room_id())).await?;
+        Ok(match chunk.map(|chunk| chunk.content) {
+            Some(ChunkContent::Items(events)) => events,
+            _ => Vec::new(),
+        })
+    }
+
+    /// Hands over the newest events the SDK stored of a room that the daemon
+    /// does not have. It asks the server for nothing: what may be missing
+    /// before them is left to the filling of holes.
+    async fn recover_room(self: &Arc<Self>, room: &Room) -> anyhow::Result<()> {
+        if room.is_space() {
+            return Ok(());
+        }
+        let chat = room.room_id().as_str();
+        let events = self.newest_stored(room).await?;
+        let stored = |event: &TimelineEvent| {
+            event.event_id().is_some_and(|id| self.host.get_message(&self.account, chat, id.as_str()).is_some())
+        };
+        // Responses are handed over in order, so what is missing comes last.
+        let handed = events.iter().rposition(stored).map_or(0, |last| last + 1);
+        let missed = &events[handed..];
+        if missed.is_empty() {
+            return Ok(());
+        }
+        let before = self.host.get_chat(&self.account, chat);
+        let newest = missed.iter().filter_map(|e| e.timestamp()).map(|ts| ts.get().into()).max().unwrap_or(0);
+        let Some(kind) = self.refresh_chat(room, newest, None).await else { return Ok(()) };
+        // Read from the store, an event without push actions has none that
+        // ask for a notification.
+        let announced = |event: &TimelineEvent| event.push_actions().is_some() && announces(event);
+        let recent = now() - RECENT;
+        let notify = |event: &TimelineEvent| {
+            event.timestamp().is_some_and(|ts| Timestamp::from(ts.get()) > recent) && announced(event)
+        };
+        if self.ingest(room, kind == ChatKind::Direct, missed, false, notify).await == 0 {
+            return Ok(());
+        }
+        // For a server that does not count the unread messages.
+        let arrived = missed.iter().filter(|e| announced(e) && e.sender().is_some_and(|sender| sender != self.me));
+        let arrived = arrived.filter(|e| stored(e)).count() as u32;
+        if arrived > 0 {
+            let unread = before.as_ref().map_or(0, |chat| chat.unread) + arrived;
+            self.refresh_chat(room, newest, Some(unread)).await;
+        }
+        // Nothing the daemon had is in sight: the response may reach further
+        // back than these events, or have left a hole.
+        if handed == 0
+            && let Some(before) = before.filter(|chat| chat.last_ts > 0)
+        {
+            let gap = Gap { chat: chat.to_string(), since: before.last_ts, head: String::new(), opened: now() };
+            self.links.open_gap(&gap);
+        }
+        Ok(())
+    }
+
+    pub fn is_direct(&self, room: &Room) -> bool {
+        self.host.get_chat(&self.account, room.room_id().as_str()).is_some_and(|chat| chat.kind == ChatKind::Direct)
+    }
+
+    async fn process(self: &Arc<Self>, response: SyncResponse, phase: Phase) {
+        for id in response.rooms.left.keys() {
+            self.leave(id);
+        }
+        for id in response.rooms.invited.keys() {
+            log::info!("[matrix] invitation to {id} left pending");
+        }
+        for (id, update) in response.rooms.joined {
+            if let Some(room) = self.client.get_room(&id) {
+                self.joined(&room, update, phase).await;
+            }
+        }
+        let kinds: Vec<String> =
+            response.account_data.iter().filter_map(|e| e.get_field("type").ok().flatten()).collect();
+        let changed = |kind: &str| kinds.iter().any(|k| k == kind);
+        if kinds.iter().any(|kind| packs::is_pack_data(kind)) {
+            self.pack_wake.notify_one();
+        }
+        // These decide the kind and the muting of rooms without new events.
+        if phase != Phase::First && (changed("m.push_rules") || changed("m.direct")) {
+            self.refresh_all().await;
+        }
+    }
+
+    fn leave(&self, id: &RoomId) {
+        if self.host.get_chat(&self.account, id.as_str()).is_some() {
+            self.host.remove_chat(&self.account, id.as_str());
+        }
+        self.links.forget_chat(id.as_str());
+        self.forget_bridge(id.as_str());
+    }
+
+    async fn joined(self: &Arc<Self>, room: &Room, update: JoinedRoomUpdate, phase: Phase) {
+        let chat = room.room_id().as_str();
+        let state = match &update.state {
+            State::Before(events) | State::After(events) => events,
+        };
+        let timeline_state =
+            update.timeline.events.iter().any(|e| e.raw().get_field::<Value>("state_key").ok().flatten().is_some());
+        if !state.is_empty() || timeline_state {
+            self.forget_bridge(chat);
+        }
+        let in_timeline = update.timeline.events.iter().map(|e| e.raw().get_field::<String>("type"));
+        let mut kinds = state.iter().map(|e| e.get_field::<String>("type")).chain(in_timeline);
+        if kinds.any(|kind| kind.ok().flatten().is_some_and(|kind| packs::is_room_pack(&kind))) {
+            self.pack_wake.notify_one();
+        }
+        let before = self.host.get_chat(&self.account, chat);
+        let known = before.is_some();
+        let events = &update.timeline.events;
+        let newest = events.iter().filter_map(|e| e.timestamp()).map(|ts| ts.get().into()).max().unwrap_or(0);
+        // Until where the account has read, here or on another device: the
+        // newest of the events its receipts name.
+        let mut read_now: Option<Timestamp> = None;
+        for raw in &update.ephemeral {
+            let Ok(event) = raw.deserialize_as_unchecked::<Value>() else { continue };
+            for id in own_receipts(&event["content"], self.me.as_str()) {
+                let ts = match events.iter().find(|e| e.event_id() == Some(&*id)).and_then(|e| e.timestamp()) {
+                    Some(ts) => Some(ts.get().into()),
+                    None => self.event_time(room, &id).await,
+                };
+                read_now = read_now.max(ts);
+            }
+        }
+        let arrived = events
+            .iter()
+            .filter(|e| announces(e) && e.sender().is_some_and(|sender| sender != self.me))
+            .filter(|e| e.timestamp().is_some_and(|ts| Timestamp::from(ts.get()) > read_now.unwrap_or(0)))
+            .count() as u32;
+        let counted = match (phase, read_now) {
+            (Phase::First, None) => 0,
+            (_, Some(_)) => arrived,
+            _ => self.host.get_chat(&self.account, chat).map_or(0, |chat| chat.unread) + arrived,
+        };
+        let Some(kind) = self.refresh_chat(room, newest, Some(counted)).await else { return };
+
+        let recent = now() - RECENT;
+        let notify = move |event: &TimelineEvent| {
+            if !known && event.timestamp().is_none_or(|ts| Timestamp::from(ts.get()) < recent) {
+                return false;
+            }
+            // Skips what was already read on another device.
+            let read = event.timestamp().is_some_and(|ts| Timestamp::from(ts.get()) <= read_now.unwrap_or(0));
+            phase != Phase::First && !read && announces(event)
+        };
+        self.ingest(room, kind == ChatKind::Direct, events, phase == Phase::First, notify).await;
+        self.ephemeral(room, &update).await;
+
+        // Kept until it is filled, which may take longer than this run. With
+        // nothing stored before it, what the sync left out is older history,
+        // which is read when the chat asks for it.
+        if update.timeline.limited && phase != Phase::First
+            && let Some(before) = before.filter(|chat| chat.last_ts > 0)
+        {
+            let head = events.last().and_then(|event| event.event_id()).map(ToString::to_string).unwrap_or_default();
+            self.links.open_gap(&Gap { chat: chat.to_string(), since: before.last_ts, head, opened: now() });
+            self.gap_wake.notify_one();
+        }
+    }
+
+    /// Converts and stores events, given oldest first. Returns how many
+    /// messages are new.
+    pub async fn ingest(
+        self: &Arc<Self>,
+        room: &Room,
+        direct: bool,
+        events: &[TimelineEvent],
+        history: bool,
+        notify: impl Fn(&TimelineEvent) -> bool,
+    ) -> usize {
+        if events.is_empty() {
+            return 0;
+        }
+        let chat = room.room_id().as_str();
+        let parsed: Vec<Value> = events.iter().map(json).collect();
+        let names = self.names(room, parsed.iter().flat_map(mapping::mentioned_users)).await;
+        let bridge = self.bridge(room).await;
+        let context = RoomContext {
+            account: &self.account,
+            chat,
+            me: self.me.as_str(),
+            direct,
+            bot: bridge.bot.as_deref(),
+            names: &names,
+        };
+        let mut batch = Batch::new(&*self.host, &self.links, &self.account, chat, self.me.as_str());
+        for (event, json) in events.iter().zip(&parsed) {
+            let session = match &event.kind {
+                TimelineEventKind::UnableToDecrypt { utd_info, .. } => {
+                    Some(utd_info.session_id.as_deref().unwrap_or_default())
+                }
+                _ => None,
+            };
+            let mapped = mapping::map_event(&context, json, session.is_some());
+            batch.apply(mapped, session, notify(event));
+        }
+        let added = batch.finish(history);
+        // The first sync covers every room; previews can wait for a visit.
+        if self.links.flag(SYNCED) {
+            for json in &parsed {
+                self.fetch_preview(chat, json);
+            }
+        }
+        added
+    }
+
+    /// Downloads the small preview that came with an image or a video.
+    fn fetch_preview(self: &Arc<Self>, chat: &str, event: &Value) {
+        let Some(id) = event.get("event_id").and_then(Value::as_str) else { return };
+        let Some(source) = mapping::sources(event).and_then(|s| s.thumbnail) else { return };
+        let missing = self.host.get_message(&self.account, chat, id).is_some_and(|message| match message.content {
+            Content::Media(m) => {
+                matches!(m.kind, MediaKind::Image | MediaKind::Video) && m.thumbnail.is_none() && m.path.is_none()
+            }
+            _ => false,
+        });
+        if !missing || !self.first_attempt(id) {
+            return;
+        }
+        let (session, chat, id) = (self.clone(), chat.to_string(), id.to_string());
+        self.spawn(async move {
+            if let Err(e) = session.store_preview(&chat, &id, source).await {
+                log::debug!("[matrix] preview of {id}: {e:#}");
+            }
+        });
+    }
+
+    async fn store_preview(&self, chat: &str, id: &str, source: MediaSource) -> anyhow::Result<()> {
+        let _permit = self.downloads.acquire().await?;
+        let path = self.host.media_dir(&self.account).join(format!("{}-preview", media::file_stem(id)));
+        if !path.exists() {
+            media::download(&self.client, source, MediaFormat::File, &path).await?;
+        }
+        if let Some(mut message) = self.host.get_message(&self.account, chat, id)
+            && let Content::Media(media) = &mut message.content
+        {
+            media.thumbnail = path.to_str().map(str::to_string);
+            self.host.upsert_message(message, false);
+        }
+        Ok(())
+    }
+
+    async fn ephemeral(&self, room: &Room, update: &JoinedRoomUpdate) {
+        let chat = room.room_id().as_str();
+        for raw in &update.ephemeral {
+            let Ok(event) = raw.deserialize_as_unchecked::<Value>() else { continue };
+            let content = &event["content"];
+            match event["type"].as_str() {
+                Some("m.typing") => {
+                    let users: Vec<&str> = content["user_ids"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .filter(|user| *user != self.me)
+                        .collect();
+                    let names = self.names(room, users.iter().copied()).await;
+                    let shown = users
+                        .iter()
+                        .map(|user| names.get(*user).cloned().unwrap_or_else(|| mapping::localpart(user).to_string()))
+                        .collect();
+                    self.host.typing(&self.account, chat, shown);
+                }
+                Some("m.receipt") => self.receipts(room, content, &update.timeline.events).await,
+                _ => {}
+            }
+        }
+    }
+
+    async fn receipts(&self, room: &Room, content: &Value, timeline: &[TimelineEvent]) {
+        let chat = room.room_id().as_str();
+        let bot = self.bridge(room).await.bot;
+        let times: HashMap<&EventId, Timestamp> =
+            timeline.iter().filter_map(|event| Some((event.event_id()?, event.timestamp()?.get().into()))).collect();
+        let mut marks = Marks::default();
+        for receipt in read_receipts(content, self.me.as_str(), bot.as_deref()) {
+            let Ok(id) = <&EventId>::try_from(receipt.event) else { continue };
+            let ts = match times.get(id) {
+                Some(ts) => Some(*ts),
+                None => self.event_time(room, id).await,
+            };
+            // An unknown event is older than everything stored.
+            let Some(ts) = ts else { continue };
+            if receipt.read {
+                marks.read = marks.read.max(ts);
+            }
+            marks.delivered = marks.delivered.max(ts);
+        }
+        apply_marks(&*self.host, &self.links, &self.account, chat, marks);
+    }
+
+    async fn event_time(&self, room: &Room, id: &EventId) -> Option<Timestamp> {
+        if let Some(message) = self.host.get_message(&self.account, room.room_id().as_str(), id.as_str()) {
+            return Some(message.ts);
+        }
+        let event = self.event_cache(room).await.ok()?.find_event(id).await.ok()??;
+        event.timestamp().map(|ts| ts.get().into())
+    }
+
+    /// Fills the holes that limited syncs left in the chats, those of earlier
+    /// runs included: a page of each in turn, so that a long one does not hold
+    /// the others back.
+    pub async fn gap_loop(self: Arc<Self>) {
+        loop {
+            self.gap_wake.notified().await;
+            let mut failures = 0;
+            loop {
+                let gaps = self.links.gaps();
+                if gaps.is_empty() {
+                    break;
+                }
+                let mut answered = false;
+                for gap in &gaps {
+                    tokio::time::sleep(GAP_PAUSE).await;
+                    match self.fill_page(gap).await {
+                        Ok(closed) => {
+                            answered = true;
+                            if closed {
+                                self.links.close_gap(gap);
+                            }
+                        }
+                        Err(e) => log::warn!("[matrix] gap in {}: {e:#}", gap.chat),
+                    }
+                }
+                // Nothing but failures: the connection is down, or the server
+                // cannot give what is left.
+                failures = if answered { 0 } else { failures + 1 };
+                if failures > 0 {
+                    let wait = (1u64 << (failures - 1).min(12)).min(LONGEST_GAP_WAIT);
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_secs(wait)) => {}
+                        () = self.gap_wake.notified() => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads one page back in a chat with a hole. True once the hole is
+    /// closed: the page reached a message stored before it opened, lies
+    /// wholly before it, or is the start of the chat.
+    async fn fill_page(self: &Arc<Self>, gap: &Gap) -> anyhow::Result<bool> {
+        let room = RoomId::parse(&gap.chat).ok().and_then(|id| self.client.get_room(&id));
+        let Some(room) = room.filter(|room| room.state() == RoomState::Joined) else { return Ok(true) };
+        let cache = self.event_cache(&room).await?;
+        // The event cache takes the sync response in from another task. Until
+        // then, reading back would start on the far side of the hole.
+        let waited = now() - gap.opened;
+        let taken_in = match EventId::parse(&gap.head) {
+            Ok(head) => !(0..TAKE_IN).contains(&waited) || cache.find_event(&head).await?.is_some(),
+            Err(_) => !(0..SETTLE).contains(&waited),
+        };
+        if !taken_in {
+            return Ok(false);
+        }
+        let outcome = match cache.pagination().run_backwards_once(GAP_PAGE).await {
+            Ok(outcome) => outcome,
+            Err(EventCacheError::PaginationError(e)) if refused(&e) => {
+                log::warn!("[matrix] the gap in {} stays: {e}", gap.chat);
+                return Ok(true);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let events: Vec<TimelineEvent> = outcome.events.into_iter().rev().collect();
+        // Pages read before the hole is reached, and the ones that fill it,
+        // may hold stored messages too; those are newer.
+        let reached = events.iter().filter_map(|event| event.event_id()).any(|id| {
+            let stored = self.host.get_message(&self.account, &gap.chat, id.as_str());
+            stored.is_some_and(|message| message.ts <= gap.since)
+        });
+        // Something else read past the stored messages meanwhile: from here
+        // on there is only the older history of the chat.
+        let older = |event: &TimelineEvent| event.timestamp().is_some_and(|ts| Timestamp::from(ts.get()) < gap.since);
+        let passed = !events.is_empty() && events.iter().all(older);
+        let direct = self.is_direct(&room);
+        self.ingest(&room, direct, &events, true, |_| false).await;
+        if events.is_empty() && !outcome.from_network && !outcome.reached_start {
+            // What the SDK answers once its client is gone.
+            anyhow::bail!("the event cache gave nothing");
+        }
+        Ok(reached || passed || outcome.reached_start)
+    }
+
+    /// Replaces placeholders when the keys of their messages arrive.
+    pub async fn watch_keys(self: Arc<Self>) {
+        let Some(cache) = self.client.event_cache() else { return };
+        let reports = cache.subscribe_to_decryption_reports();
+        pin_mut!(reports);
+        while let Some(report) = reports.next().await {
+            match report {
+                Ok(RedecryptorReport::ResolvedUtds { room_id, events }) => {
+                    if let Some(room) = self.client.get_room(&room_id) {
+                        self.decrypted(&room, events.into_iter().collect()).await;
+                    }
+                }
+                Ok(RedecryptorReport::Lagging | RedecryptorReport::BackupAvailable) | Err(_) => {
+                    self.retry_undecrypted();
+                }
+            }
+        }
+    }
+
+    async fn decrypted(self: &Arc<Self>, room: &Room, ids: Vec<OwnedEventId>) {
+        if room.state() != RoomState::Joined || room.is_space() {
+            return;
+        }
+        let Ok(cache) = self.event_cache(room).await else { return };
+        let mut events = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Ok(Some(event)) = cache.find_event(&id).await
+                && !event.kind.is_utd()
+            {
+                events.push(event);
+            }
+        }
+        events.sort_by_key(|event| event.timestamp());
+        let recent = now() - RECENT;
+        let direct = self.is_direct(room);
+        let notify = |event: &TimelineEvent| {
+            event.timestamp().is_some_and(|ts| Timestamp::from(ts.get()) > recent)
+                && event.push_actions().is_some_and(|actions| actions.iter().any(|a| a.should_notify()))
+        };
+        self.ingest(room, direct, &events, false, notify).await;
+    }
+
+    /// Asks the SDK to try again with the keys it has now, which also looks
+    /// for the missing ones in the backup.
+    pub fn retry_undecrypted(&self) {
+        let Some(cache) = self.client.event_cache() else { return };
+        let mut rooms: HashMap<String, Vec<String>> = HashMap::new();
+        for (chat, session) in self.links.undecrypted_sessions(500) {
+            rooms.entry(chat).or_default().push(session);
+        }
+        for (chat, sessions) in rooms {
+            let Ok(room_id) = RoomId::parse(&chat) else { continue };
+            cache.request_decryption(DecryptionRetryRequest {
+                room_id,
+                utd_session_ids: sessions.into_iter().collect(),
+                refresh_info_session_ids: Default::default(),
+            });
+        }
+    }
+
+    pub async fn watch_recovery(self: Arc<Self>) {
+        let states = self.client.encryption().recovery().state_stream();
+        pin_mut!(states);
+        let mut failures = 0;
+        loop {
+            let retry = async {
+                match failures {
+                    0 => std::future::pending().await,
+                    _ => tokio::time::sleep(backoff(failures)).await,
+                }
+            };
+            tokio::select! {
+                state = states.next() => match state {
+                    // The SDK is still asking the server. If it gets no
+                    // answer, the sync loop wakes this once it is connected.
+                    Some(RecoveryState::Unknown) => continue,
+                    Some(_) => {}
+                    None => return,
+                },
+                () = self.recovery_wake.notified() => {}
+                () = retry => {}
+            }
+            failures = if self.verification_changed().await { 0 } else { failures + 1 };
+        }
+    }
+}
+
+/// Whether the push rules ask for a notification of a message.
+fn announces(event: &TimelineEvent) -> bool {
+    let kind = event.raw().get_field::<String>("type").ok().flatten();
+    let shown = matches!(kind.as_deref(), Some("m.room.message" | "m.room.encrypted" | "m.sticker"));
+    shown && event.push_actions().is_none_or(|actions| actions.iter().any(|a| a.should_notify()))
+}
+
+/// Events up to which the account itself has read the chat. One content can
+/// name several: with a public and a private receipt, or one for each thread.
+fn own_receipts(content: &Value, me: &str) -> Vec<OwnedEventId> {
+    let mine = |receipts: &Value| {
+        // A receipt in a thread says nothing about the rest of the chat.
+        let whole = |receipt: &Value| receipt["thread_id"].as_str().is_none_or(|thread| thread == "main");
+        ["m.read", "m.read.private"].iter().filter_map(|kind| receipts.get(kind)?.get(me)).any(whole)
+    };
+    let receipts = content.as_object().into_iter().flatten().filter(|(_, receipts)| mine(receipts));
+    receipts.filter_map(|(event, _)| EventId::parse(event).ok()).collect()
+}
+
+#[derive(Debug, PartialEq)]
+struct ReadReceipt<'a> {
+    event: &'a str,
+    /// False for the bridge bot, whose receipt only means that the message
+    /// reached the other network.
+    read: bool,
+}
+
+fn read_receipts<'a>(content: &'a Value, me: &str, bot: Option<&str>) -> Vec<ReadReceipt<'a>> {
+    let mut found = Vec::new();
+    for (event, receipts) in content.as_object().into_iter().flatten() {
+        let readers: Vec<&String> = receipts
+            .get("m.read")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|users| users.keys())
+            .filter(|user| *user != me)
+            .collect();
+        if !readers.is_empty() {
+            found.push(ReadReceipt { event, read: readers.iter().any(|user| Some(user.as_str()) != bot) });
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn waits_grow_up_to_a_minute() {
+        assert_eq!(backoff(1).as_secs(), 1);
+        assert_eq!(backoff(4).as_secs(), 8);
+        assert_eq!(backoff(40).as_secs(), 60);
+    }
+
+    #[test]
+    fn receipts_of_people_and_bots() {
+        let content = json!({
+            "$a": {"m.read": {"@ana:x": {"ts": 1}, "@bot:x": {"ts": 1}}},
+            "$b": {"m.read": {"@bot:x": {"ts": 1}}},
+            "$c": {"m.read": {"@me:x": {"ts": 1}}},
+            "$d": {"m.read.private": {"@me:x": {"ts": 1}}},
+        });
+        assert_eq!(
+            read_receipts(&content, "@me:x", Some("@bot:x")),
+            vec![ReadReceipt { event: "$a", read: true }, ReadReceipt { event: "$b", read: false }]
+        );
+        assert!(read_receipts(&json!(null), "@me:x", None).is_empty());
+        // Both own receipts count; which event is newer is for the caller.
+        assert_eq!(own_receipts(&content, "@me:x"), ["$c", "$d"]);
+        assert!(own_receipts(&json!({}), "@me:x").is_empty());
+        assert!(own_receipts(&json!({"user_ids": ["@me:x"]}), "@me:x").is_empty());
+    }
+
+    #[test]
+    fn receipts_in_threads_are_left_out() {
+        let content = json!({
+            "$a": {"m.read": {"@me:x": {"ts": 1, "thread_id": "main"}}},
+            "$b": {"m.read": {"@me:x": {"ts": 2, "thread_id": "$root"}}},
+            "$c": {"m.read.private": {"@me:x": {"ts": 3}}, "m.read": {"@me:x": {"ts": 3, "thread_id": "$root"}}},
+            "$d": {"m.read": {"@ana:x": {"ts": 4}}},
+        });
+        assert_eq!(own_receipts(&content, "@me:x"), ["$a", "$c"]);
+    }
+}

@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "LicenseRef-Reserved-Commerce-Covenant-1.0"
+
+[workspace.dependencies]
+confluence-core = { path = "crates/confluence-core" }
+confluence-matrix = { path = "crates/confluence-matrix" }
+confluence-whatsapp = { path = "crates/confluence-whatsapp" }
+confluence-telegram = { path = "crates/confluence-telegram" }
+confluence-convert = { path = "crates/confluence-convert" }
+anyhow = "1"
+async-trait = "0.1"
+async-channel = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "net", "io-util", "process", "signal"] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true
+
+# Dependencies are built optimized even in debug builds: the crypto of both
+# protocols is unusably slow otherwise.
+[profile.dev.package."*"]
+opt-level = 2

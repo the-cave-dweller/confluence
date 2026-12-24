@@ -1,0 +1,6 @@
+/target
+/dist
+# Telegram API credentials of whoever builds the program.
+/telegram-api.env
+__pycache__/
+*.pyc

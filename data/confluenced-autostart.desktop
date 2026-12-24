@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Confluence service
+Name[es]=Servicio de Confluence
+Comment=Keeps Matrix, WhatsApp and Telegram connected in the background
+Comment[es]=Mantiene Matrix, WhatsApp y Telegram conectados en segundo plano
+Exec=confluenced
+NoDisplay=true
+Terminal=false
+# Sessions that start user units from systemd use confluenced.service instead:
+# the first key keeps systemd from making a second unit out of this entry
+# (Plasma and others), the next one is for gnome-session.
+X-systemd-skip=true
+X-GNOME-HiddenUnderSystemd=true
+X-GNOME-Autostart-Phase=Applications

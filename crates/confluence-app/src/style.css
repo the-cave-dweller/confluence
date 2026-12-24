@@ -1,0 +1,141 @@
+/* Message bubbles */
+.bubble {
+  padding: 7px 11px;
+  border-radius: 16px;
+}
+.bubble.theirs {
+  background-color: @card_bg_color;
+  color: @card_fg_color;
+  border-bottom-left-radius: 4px;
+  box-shadow: 0 1px 2px alpha(black, 0.1);
+}
+.bubble.mine {
+  background-color: alpha(@accent_bg_color, 0.24);
+  border-bottom-right-radius: 4px;
+}
+.bubble.sticker {
+  background-color: transparent;
+  box-shadow: none;
+  padding: 2px 4px;
+}
+.bubble .deleted {
+  font-style: italic;
+}
+.bubble-picture {
+  border-radius: 10px;
+}
+.quote {
+  padding: 3px 8px;
+  border-left: 3px solid @accent_color;
+  border-radius: 4px;
+  background-color: alpha(currentColor, 0.07);
+}
+.reaction {
+  padding: 1px 6px;
+  border-radius: 10px;
+  background-color: alpha(currentColor, 0.09);
+}
+.reaction.mine {
+  background-color: alpha(@accent_bg_color, 0.4);
+}
+.reaction-pick {
+  font-size: 1.3em;
+  padding: 2px 6px;
+  min-width: 0;
+}
+
+/* Day headers, membership changes, call log lines */
+.service-line {
+  padding: 3px 10px;
+  margin: 4px 0;
+  border-radius: 10px;
+  background-color: alpha(currentColor, 0.08);
+}
+
+/* Chat list */
+.unread-badge {
+  padding: 1px 7px;
+  min-width: 8px;
+  border-radius: 10px;
+  font-size: 0.8em;
+  font-weight: bold;
+  background-color: @accent_bg_color;
+  color: @accent_fg_color;
+}
+.unread-badge.muted {
+  background-color: alpha(currentColor, 0.3);
+}
+
+/* Composer */
+.composer {
+  padding: 6px;
+}
+.composer-entry {
+  border-radius: 20px;
+  background-color: @card_bg_color;
+}
+.composer-entry textview,
+.composer-entry textview text {
+  background: none;
+}
+.reply-bar {
+  padding: 2px 2px 2px 10px;
+  border-left: 3px solid @accent_color;
+}
+.recording-dot {
+  font-size: 0.8em;
+}
+
+/* Calls */
+.call-button {
+  min-width: 56px;
+  min-height: 56px;
+}
+.call-button.success {
+  background-color: @success_bg_color;
+  color: @success_fg_color;
+}
+.call-video {
+  border-radius: 12px;
+  background-color: black;
+}
+
+.sticker-panel {
+  padding-top: 2px;
+}
+
+.sticker-panel button.flat {
+  min-height: 28px;
+  min-width: 28px;
+  padding: 2px 6px;
+}
+
+.sticker-panel button.sticker-cell {
+  padding: 2px;
+  min-width: 0;
+  min-height: 0;
+}
+
+.sticker-badge {
+  opacity: 0.75;
+  padding: 1px;
+  border-radius: 6px;
+  background-color: alpha(@window_bg_color, 0.7);
+}
+
+.theme-swatch {
+  border-radius: 18px;
+  box-shadow: inset 0 0 0 1px alpha(currentColor, 0.15);
+}
+
+.theme-swatch.system {
+  background-image: linear-gradient(135deg, @accent_bg_color 50%, @card_bg_color 50%);
+}
+
+button.sticker-pick {
+  padding: 4px;
+}
+
+button.sticker-pick:checked {
+  background-color: alpha(@accent_bg_color, 0.35);
+}

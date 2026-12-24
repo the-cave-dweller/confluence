@@ -1,0 +1,20 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    if command -v gtk4-update-icon-cache >/dev/null 2>&1; then
+        gtk4-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+    fi
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q /usr/share/applications || true
+    fi
+    # A running service keeps the old binary until restarted: do that for
+    # every user who is logged in, through their own systemd. A service that
+    # was started outside systemd is not reached and stays until logout.
+    if command -v systemctl >/dev/null 2>&1; then
+        for uid in $(systemctl list-units 'user@*.service' --state=active --plain --no-legend 2>/dev/null |
+            sed -n 's/^user@\([0-9][0-9]*\)\.service.*/\1/p'); do
+            SYSTEMD_BUS_TIMEOUT=15s systemctl --user -M "$uid@" daemon-reload >/dev/null 2>&1 || true
+            SYSTEMD_BUS_TIMEOUT=15s systemctl --user -M "$uid@" --no-block try-restart confluenced.service >/dev/null 2>&1 || true
+        done
+    fi
+fi

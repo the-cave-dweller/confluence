@@ -1,0 +1,20 @@
+[Unit]
+Description=Confluence messaging service
+Documentation=file:///usr/share/doc/confluence/README.md
+# Notifications need the session's bus and shell.
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/confluenced
+Restart=on-failure
+RestartSec=5
+# Status 1 is a start that failed, most often because another confluenced
+# already serves this user (the app starts one when it finds none). Trying
+# again every few seconds would not change that.
+RestartPreventExitStatus=1
+# Sessions and message history are private to the user.
+UMask=0077
+
+[Install]
+WantedBy=graphical-session.target

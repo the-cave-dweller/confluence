@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
+#include "Theme.h"
+
+#include "Log.h"
+#include "Paths.h"
+#include "Texts.h"
+
+#include <QEvent>
+#include <QFile>
+#include <QFontInfo>
+#include <QGuiApplication>
+#include <QJsonDocument>
+#include <QPalette>
+#include <QRegularExpression>
+#include <QSaveFile>
+#include <QSettings>
+#include <QStyleHints>
+#include <array>
+
+namespace {
+
+struct Preset {
+    const char *name;
+    // Accent, own bubble, others' bubble, background; empty clears them.
+    std::array<const char *, 4> colors;
+};
+constexpr Preset PRESETS[] = {
+    {"System", {}},
+    {"Ocean", {"#1c71d8", "#1a5fb4", "#263a52", "#101a26"}},
+    {"Forest", {"#26a269", "#1f7a4f", "#24382d", "#0f1a14"}},
+    {"Sunset", {"#e66100", "#c64600", "#4a3026", "#1f1410"}},
+    {"Grape", {"#9141ac", "#813d9c", "#3d2b47", "#17101c"}},
+    {"Rose", {"#e01b6a", "#b5154f", "#fbe3ec", "#fff5f8"}},
+    {"Sand", {"#986a44", "#e8d5b5", "#ffffff", "#f3eadb"}},
+};
+constexpr const char *COLOR_KEYS[] = {"accent", "bubble_mine", "bubble_theirs", "background"};
+
+QString file()
+{
+    return paths::configDir() + QStringLiteral("/appearance.json");
+}
+
+QColor mix(const QColor &a, const QColor &b, qreal share)
+{
+    const auto blend = [share](int x, int y) { return int(std::lround(x * (1 - share) + y * share)); };
+    return QColor(blend(a.red(), b.red()), blend(a.green(), b.green()), blend(a.blue(), b.blue()));
+}
+
+// Perceived lightness, 0 to 1.
+qreal lightness(const QColor &c)
+{
+    return (0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()) / 255;
+}
+
+QColor textOn(const QColor &c)
+{
+    return lightness(c) > 0.6 ? QColor(0, 0, 0, 222) : QColor(Qt::white);
+}
+
+QColor withAlpha(QColor c, qreal alpha)
+{
+    c.setAlphaF(float(alpha));
+    return c;
+}
+
+// The highlight of Plasma's colour scheme. The palette has it too when the
+// platform theme of KDE is there, which is not always so.
+QColor plasmaAccent()
+{
+    if (!qEnvironmentVariable("XDG_CURRENT_DESKTOP").split(QLatin1Char(':')).contains(QLatin1String("KDE")))
+        return {};
+    const QString home = qEnvironmentVariable("XDG_CONFIG_HOME", QDir::homePath() + QStringLiteral("/.config"));
+    const QSettings globals(home + QStringLiteral("/kdeglobals"), QSettings::IniFormat);
+    for (const char *key : {"Colors:Selection/BackgroundNormal", "AccentColor"}) {
+        const QStringList parts = globals.value(QLatin1String(key)).toStringList();
+        if (parts.size() >= 3)
+            return QColor(parts[0].toInt(), parts[1].toInt(), parts[2].toInt());
+    }
+    return {};
+}
+
+} // namespace
+
+Theme::Theme(QObject *parent)
+    : QObject(parent)
+{
+    load();
+    apply();
+    connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this, &Theme::apply);
+    qApp->installEventFilter(this);
+    // The other interface may be open too. A file replaced by another shows as
+    // a change of its folder; one written in place, only as its own.
+    QDir().mkpath(paths::configDir());
+    watcher_.addPaths({paths::configDir(), file()});
+    const auto reread = [this] {
+        if (!watcher_.files().contains(file()))
+            watcher_.addPath(file());
+        const QJsonObject before = look_;
+        load();
+        if (look_ != before)
+            apply();
+    };
+    connect(&watcher_, &QFileSystemWatcher::directoryChanged, this, reread);
+    connect(&watcher_, &QFileSystemWatcher::fileChanged, this, reread);
+}
+
+bool Theme::eventFilter(QObject *object, QEvent *event)
+{
+    if (object == qApp && (event->type() == QEvent::ApplicationPaletteChange || event->type() == QEvent::ApplicationFontChange))
+        QMetaObject::invokeMethod(this, &Theme::apply, Qt::QueuedConnection);
+    return false;
+}
+
+void Theme::load()
+{
+    QFile saved(file());
+    if (!saved.open(QIODevice::ReadOnly))
+        return;
+    const QJsonDocument document = QJsonDocument::fromJson(saved.readAll());
+    if (document.isObject())
+        look_ = document.object();
+}
+
+void Theme::save()
+{
+    // Every field, as the GTK interface writes them.
+    QJsonObject out = look_;
+    if (!out.contains(QLatin1String("scheme")))
+        out["scheme"] = "system";
+    if (!out.contains(QLatin1String("text_percent")))
+        out["text_percent"] = 0;
+    for (const char *key : {"accent", "bubble_mine", "bubble_theirs", "background", "wallpaper", "radius"})
+        if (!out.contains(QLatin1String(key)))
+            out[QLatin1String(key)] = QJsonValue::Null;
+    QDir().mkpath(paths::configDir());
+    QSaveFile saved(file());
+    if (!saved.open(QIODevice::WriteOnly) || saved.write(QJsonDocument(out).toJson()) < 0 || !saved.commit())
+        qCWarning(LOG) << "[theme] saving the appearance:" << saved.errorString();
+}
+
+void Theme::apply()
+{
+    if (std::exchange(applying_, true))
+        return;
+    const auto chosen = [this](const char *key) {
+        static const QRegularExpression color(QStringLiteral("^#[0-9a-fA-F]{6}$"));
+        const QString value = look_[QLatin1String(key)].toString();
+        return color.match(value).hasMatch() ? QColor(value) : QColor();
+    };
+
+    // The desktop is asked for the scheme, so its dialogs follow; where it
+    // cannot give it, the colours below stand in.
+    const QString scheme = look_["scheme"].toString();
+    QStyleHints *hints = QGuiApplication::styleHints();
+    hints->setColorScheme(scheme == QLatin1String("dark") ? Qt::ColorScheme::Dark : scheme == QLatin1String("light") ? Qt::ColorScheme::Light : Qt::ColorScheme::Unknown);
+    const QPalette palette = QGuiApplication::palette();
+    const bool paletteDark = lightness(palette.color(QPalette::Window)) < 0.5;
+    if (scheme == QLatin1String("dark") || scheme == QLatin1String("light"))
+        dark_ = scheme == QLatin1String("dark");
+    else
+        dark_ = hints->colorScheme() == Qt::ColorScheme::Unknown ? paletteDark : hints->colorScheme() == Qt::ColorScheme::Dark;
+
+    if (dark_ == paletteDark) {
+        window_ = palette.color(QPalette::Window);
+        text_ = palette.color(QPalette::WindowText);
+    } else {
+        window_ = dark_ ? QColor(0x24, 0x24, 0x28) : QColor(0xf5, 0xf5, 0xf7);
+        text_ = dark_ ? QColor(0xf2, 0xf2, 0xf2) : QColor(0x1e, 0x1e, 0x22);
+    }
+    // Cards stand a little above the window, whatever its colour.
+    card_ = dark_ ? mix(window_, Qt::white, 0.08) : lightness(window_) > 0.985 ? mix(window_, Qt::black, 0.05) : mix(window_, Qt::white, 0.75);
+    dim_ = withAlpha(text_, 0.65);
+    line_ = withAlpha(text_, 0.13);
+    hover_ = withAlpha(text_, 0.06);
+    press_ = withAlpha(text_, 0.13);
+
+    accent_ = chosen("accent");
+    if (!accent_.isValid())
+        accent_ = plasmaAccent();
+    if (!accent_.isValid())
+        accent_ = palette.color(QPalette::Active, QPalette::Highlight);
+    onAccent_ = textOn(accent_);
+    accentText_ = dark_ ? mix(accent_, Qt::white, 0.45) : mix(accent_, Qt::black, 0.2);
+
+    mine_ = chosen("bubble_mine");
+    onMine_ = mine_.isValid() ? textOn(mine_) : text_;
+    if (!mine_.isValid())
+        mine_ = mix(window_, accent_, 0.24);
+    theirs_ = chosen("bubble_theirs");
+    onTheirs_ = theirs_.isValid() ? textOn(theirs_) : text_;
+    if (!theirs_.isValid())
+        theirs_ = card_;
+    background_ = chosen("background");
+    onBackground_ = background_.isValid() ? textOn(background_) : text_;
+    if (!background_.isValid())
+        background_ = window_;
+    error_ = dark_ ? QColor(0xff, 0x7b, 0x72) : QColor(0xc0, 0x1c, 0x28);
+    success_ = QColor(0x26, 0xa2, 0x69);
+
+    fontSize_ = std::max(14, QFontInfo(QGuiApplication::font()).pixelSize());
+    small_ = std::max(12, int(std::lround(fontSize_ * 0.85)));
+    applying_ = false;
+    Q_EMIT changed();
+}
+
+qreal Theme::messageScale() const
+{
+    const int percent = look_["text_percent"].toInt();
+    return percent > 0 ? std::clamp(percent, 70, 200) / 100.0 : 1.0;
+}
+
+int Theme::radius() const
+{
+    return look_["radius"].isDouble() ? std::clamp(look_["radius"].toInt(), 0, 28) : 16;
+}
+
+QVariantMap Theme::look() const
+{
+    QVariantMap out;
+    for (auto it = look_.begin(); it != look_.end(); ++it)
+        if (!it.value().isNull())
+            out.insert(it.key(), it.value().toVariant());
+    return out;
+}
+
+QVariantList Theme::presets() const
+{
+    QVariantList out;
+    for (const Preset &preset : PRESETS) {
+        const QString name = QString::fromLatin1(preset.name);
+        out.append(QVariantMap{{"name", name}, {"title", ::text(name)}, {"accent", QString::fromLatin1(preset.colors[0])}});
+    }
+    return out;
+}
+
+void Theme::set(const QString &key, const QVariant &value)
+{
+    if (value.isNull()) {
+        look_.remove(key);
+    } else if (key == QLatin1String("text_percent")) {
+        // A hundred is the default, kept as zero.
+        look_[key] = value.toInt() == 100 ? 0 : value.toInt();
+    } else if (key == QLatin1String("radius")) {
+        if (value.toInt() == 16)
+            look_.remove(key);
+        else
+            look_[key] = value.toInt();
+    } else {
+        look_[key] = value.toString();
+    }
+    save();
+    apply();
+}
+
+void Theme::applyPreset(const QString &name)
+{
+    for (const Preset &preset : PRESETS) {
+        if (name != QLatin1String(preset.name))
+            continue;
+        for (int i = 0; i < 4; ++i) {
+            if (preset.colors[i])
+                look_[QLatin1String(COLOR_KEYS[i])] = QString::fromLatin1(preset.colors[i]);
+            else
+                look_.remove(QLatin1String(COLOR_KEYS[i]));
+        }
+        look_.remove(QStringLiteral("wallpaper"));
+    }
+    save();
+    apply();
+}

@@ -1,0 +1,22 @@
+{
+  "Cut": "Cortar",
+  "Paste": "Pegar",
+  "Select all": "Seleccionar todo",
+  "Close": "Cerrar",
+  "Done": "Listo",
+  "Version {}": "Versión {}",
+  "Licence: Reserved Commerce Covenant 1.0 · personal, non-commercial use": "Licencia: Reserved Commerce Covenant 1.0 · uso personal, no comercial",
+  "Colour": "Color",
+  "Hue": "Tono",
+  "Saturation": "Saturación",
+  "Brightness": "Brillo",
+  "Colour code": "Código del color",
+  "Pack": "Paquete",
+  "Play": "Reproducir",
+  "Pause": "Pausar",
+  "Less": "Menos",
+  "More": "Más",
+  "Clear": "Borrar el texto",
+  "not connected to the background service": "sin conexión con el servicio de fondo",
+  "the background service went away": "el servicio de fondo se cerró"
+}

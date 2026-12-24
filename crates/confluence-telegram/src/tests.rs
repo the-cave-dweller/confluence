@@ -1,0 +1,796 @@
+//! Drives the receiving side against an in-memory daemon. Nothing here
+//! touches the network.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use grammers_tl_types as tl;
+use confluence_convert::Animated;
+use confluence_core::backend::Host;
+use confluence_core::model::*;
+use tl::{Deserializable, Identifiable};
+use tokio::sync::mpsc;
+
+use crate::background::Errand;
+use crate::dialogs::{self, testing::show_dialog};
+use crate::peers::{Peer, channel};
+use crate::shared::{Shared, lock};
+use crate::stickers::{self, Missing};
+use crate::store::{OwnSet, SideStore};
+use crate::updates;
+
+/// A directory that goes away with the test. Not in /tmp, which is memory.
+pub struct Scratch(PathBuf);
+
+impl Scratch {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn scratch(name: &str) -> Scratch {
+    let dir = PathBuf::from(format!("/var/tmp/confluence-telegram-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    Scratch(dir)
+}
+
+// Telegram's types, whose dozens of optional fields are absent when their
+// encoded flags are zero.
+
+pub fn user(id: i64, name: &str) -> tl::types::User {
+    let mut u = tl::types::User::from_bytes(&[&[0; 8][..], &id.to_le_bytes()].concat()).unwrap();
+    u.first_name = Some(name.into());
+    u.access_hash = Some(id * 10);
+    u
+}
+
+pub fn supergroup(id: i64, title: &str) -> tl::types::Channel {
+    let photo = 0x37c1011cu32.to_le_bytes();
+    let bytes = [&[0; 8][..], &id.to_le_bytes(), &[0; 4], &photo, &[0; 4]].concat();
+    let mut c = tl::types::Channel::from_bytes(&bytes).unwrap();
+    c.title = title.into();
+    c.megagroup = true;
+    c.access_hash = Some(id * 10);
+    c
+}
+
+/// A message in the chat with this user, from them.
+pub fn text(id: i32, chat: i64, body: &str) -> tl::types::Message {
+    let peer = tl::types::PeerUser::CONSTRUCTOR_ID.to_le_bytes();
+    let bytes = [&[0; 8][..], &id.to_le_bytes(), &peer, &chat.to_le_bytes(), &[0; 8]].concat();
+    let mut m = tl::types::Message::from_bytes(&bytes).unwrap();
+    m.date = 1_700_000_000 + id;
+    m.message = body.into();
+    m
+}
+
+pub fn reply(id: i32) -> tl::types::MessageReplyHeader {
+    let mut h = tl::types::MessageReplyHeader::from_bytes(&[0; 4]).unwrap();
+    h.reply_to_msg_id = Some(id);
+    h
+}
+
+pub fn reaction_count(emoji: &str, count: i32, mine: bool) -> tl::enums::ReactionCount {
+    let reaction = tl::types::ReactionEmoji { emoticon: emoji.into() }.into();
+    tl::types::ReactionCount { chosen_order: mine.then_some(0), reaction, count }.into()
+}
+
+pub fn reaction_list(min: bool, results: Vec<tl::enums::ReactionCount>) -> tl::enums::MessageReactions {
+    tl::types::MessageReactions {
+        min,
+        can_see_list: false,
+        reactions_as_tags: false,
+        results,
+        recent_reactions: None,
+        top_reactors: None,
+    }
+    .into()
+}
+
+pub fn doc(id: i64, mime: &str, attributes: Vec<tl::enums::DocumentAttribute>) -> tl::types::Document {
+    tl::types::Document {
+        id,
+        access_hash: id * 10,
+        file_reference: vec![1],
+        date: 0,
+        mime_type: mime.into(),
+        size: 1000,
+        thumbs: None,
+        video_thumbs: None,
+        dc_id: 2,
+        attributes,
+    }
+}
+
+pub fn sticker_doc(id: i64, mime: &str) -> tl::types::Document {
+    let sticker = tl::types::DocumentAttributeSticker {
+        mask: false,
+        alt: "😺".into(),
+        stickerset: tl::types::InputStickerSetId { id: 77, access_hash: 78 }.into(),
+        mask_coords: None,
+    };
+    let name = tl::types::DocumentAttributeFilename { file_name: "sticker.webp".into() };
+    doc(id, mime, vec![tl::types::DocumentAttributeImageSize { w: 512, h: 512 }.into(), sticker.into(), name.into()])
+}
+
+/// A sticker set, made by this account or by somebody else.
+pub fn sticker_set(id: i64, title: &str, creator: bool) -> tl::enums::StickerSet {
+    let mut s = tl::types::StickerSet::from_bytes(&[0; 36]).unwrap();
+    (s.id, s.access_hash, s.title, s.creator, s.hash) = (id, id + 1, title.into(), creator, 1);
+    s.into()
+}
+
+pub fn document_media(d: tl::types::Document) -> tl::enums::MessageMedia {
+    let mut m = tl::types::MessageMediaDocument::from_bytes(&[0; 4]).unwrap();
+    m.document = Some(d.into());
+    m.into()
+}
+
+pub fn photo_media(id: i64, sizes: Vec<tl::enums::PhotoSize>) -> tl::enums::MessageMedia {
+    let photo = tl::types::Photo {
+        has_stickers: false,
+        id,
+        access_hash: 1,
+        file_reference: vec![1],
+        date: 0,
+        sizes,
+        video_sizes: None,
+        dc_id: 2,
+    };
+    let mut m = tl::types::MessageMediaPhoto::from_bytes(&[0; 4]).unwrap();
+    m.photo = Some(photo.into());
+    m.into()
+}
+
+pub fn webp(width: u32, height: u32) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(width, height).write_to(&mut out, image::ImageFormat::WebP).unwrap();
+    out.into_inner()
+}
+
+// The daemon
+
+#[derive(Default)]
+struct Daemon {
+    dir: PathBuf,
+    chats: Mutex<BTreeMap<String, Chat>>,
+    messages: Mutex<HashMap<(String, String), Message>>,
+    notified: Mutex<Vec<String>>,
+    /// The numbers of each page of history, in the order they were given.
+    pages: Mutex<Vec<Vec<String>>>,
+    states: Mutex<Vec<AccountState>>,
+    typing: Mutex<Vec<Vec<String>>>,
+    stickers: Mutex<Vec<(PathBuf, StickerInfo)>>,
+    unstarred: Mutex<Vec<String>>,
+}
+
+impl Host for Daemon {
+    fn account_state(&self, _: &str, state: AccountState) {
+        lock(&self.states).push(state);
+    }
+    fn account_profile(&self, _: &str, _: &str, _: Option<&str>) {}
+    fn account_needs_verification(&self, _: &str, _: bool) {}
+    fn upsert_chat(&self, chat: Chat) {
+        lock(&self.chats).insert(chat.id.clone(), chat);
+    }
+    fn get_chat(&self, _: &str, chat: &str) -> Option<Chat> {
+        lock(&self.chats).get(chat).cloned()
+    }
+    fn remove_chat(&self, _: &str, chat: &str) {
+        lock(&self.chats).remove(chat);
+        lock(&self.messages).retain(|(c, _), _| c != chat);
+    }
+    fn upsert_message(&self, m: Message, notify: bool) {
+        if notify {
+            lock(&self.notified).push(m.id.clone());
+        }
+        lock(&self.messages).insert((m.chat.clone(), m.id.clone()), m);
+    }
+    fn upsert_messages(&self, messages: Vec<Message>) {
+        lock(&self.pages).push(messages.iter().map(|m| m.id.clone()).collect());
+        for m in messages {
+            self.upsert_message(m, false);
+        }
+    }
+    fn get_message(&self, _: &str, chat: &str, id: &str) -> Option<Message> {
+        lock(&self.messages).get(&(chat.into(), id.into())).cloned()
+    }
+    fn remove_message(&self, _: &str, chat: &str, id: &str) {
+        lock(&self.messages).remove(&(chat.into(), id.into()));
+    }
+    fn typing(&self, _: &str, _: &str, users: Vec<String>) {
+        lock(&self.typing).push(users);
+    }
+    fn call(&self, _: CallInfo) {}
+    fn login_step(&self, _: u64, _: LoginStep) {}
+    fn add_sticker(&self, _: &Path, _: bool, _: Timestamp) {
+        panic!("stickers are reported with their origin");
+    }
+    fn sync_sticker(&self, _: &str, file: &Path, info: StickerInfo) {
+        lock(&self.stickers).push((file.into(), info));
+    }
+    fn unstar_sticker(&self, id: &str) {
+        lock(&self.unstarred).push(id.into());
+    }
+    fn data_dir(&self, _: &str) -> PathBuf {
+        self.dir.clone()
+    }
+    fn media_dir(&self, _: &str) -> PathBuf {
+        self.dir.clone()
+    }
+    fn save_secret(&self, _: &str, _: &str, _: &str) {}
+    fn load_secret(&self, _: &str, _: &str) -> Option<String> {
+        None
+    }
+}
+
+struct Bench {
+    host: Arc<Daemon>,
+    shared: Arc<Shared>,
+    errands: mpsc::UnboundedReceiver<Errand>,
+    stickers: mpsc::UnboundedReceiver<stickers::Errand>,
+    _dir: Scratch,
+}
+
+const ME: i64 = 1;
+const ANA: i64 = 5;
+
+fn bench(name: &str) -> Bench {
+    let dir = scratch(name);
+    let host = Arc::new(Daemon { dir: dir.path().into(), ..Daemon::default() });
+    let (errands, todo) = mpsc::unbounded_channel();
+    let (sticker_errands, stickers) = mpsc::unbounded_channel();
+    let shared = Arc::new(Shared::new(host.clone(), "tg-1", SideStore::in_memory(), errands, sticker_errands));
+    let mut me = user(ME, "Me");
+    me.is_self = true;
+    shared.signed_in_as(&me.into()).unwrap();
+    shared.learn(&[user(ANA, "Ana").into()], &[supergroup(9, "Trip").into()]);
+    Bench { host, shared, errands: todo, stickers, _dir: dir }
+}
+
+impl Bench {
+    fn live(&self, m: tl::types::Message) {
+        let u = tl::types::UpdateNewMessage { message: m.into(), pts: 0, pts_count: 0 };
+        self.update(u);
+    }
+    fn update(&self, u: impl Into<tl::enums::Update>) {
+        updates::handle(&self.shared, &u.into());
+    }
+    fn message(&self, chat: i64, id: i32) -> Option<Message> {
+        self.host.get_message("", &chat.to_string(), &id.to_string())
+    }
+    fn chat(&self, chat: i64) -> Option<Chat> {
+        self.host.get_chat("", &chat.to_string())
+    }
+    fn notified(&self) -> Vec<String> {
+        std::mem::take(&mut lock(&self.host.notified))
+    }
+}
+
+fn dialog(chat: i64, top: i32, read: i32, unread: i32) -> tl::types::Dialog {
+    tl::types::Dialog {
+        pinned: false,
+        unread_mark: false,
+        view_forum_as_messages: false,
+        peer: tl::types::PeerUser { user_id: chat }.into(),
+        top_message: top,
+        read_inbox_max_id: read,
+        read_outbox_max_id: 0,
+        unread_count: unread,
+        unread_mentions_count: 0,
+        unread_reactions_count: 0,
+        unread_poll_votes_count: 0,
+        notify_settings: tl::types::PeerNotifySettings::from_bytes(&[0; 4]).unwrap().into(),
+        pts: None,
+        draft: None,
+        folder_id: None,
+        ttl_period: None,
+    }
+}
+
+/// Builds the real backend on an empty store. It must notice that nobody is
+/// signed in and stay off the network.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unlinked_session_asks_for_a_login() {
+    let dir = scratch("session");
+    let host = Arc::new(Daemon { dir: dir.path().into(), ..Daemon::default() });
+    let backend = crate::restore(host.clone(), "tg-1").await.unwrap();
+    backend.connect().await.unwrap();
+    assert_eq!(*lock(&host.states), [AccountState::Connecting, AccountState::NeedsLogin]);
+    assert!(backend.send_text("5", "hi", None).await.is_err());
+    backend.disconnect().await;
+    assert_eq!(lock(&host.states).last(), Some(&AccountState::Offline));
+}
+
+#[tokio::test]
+async fn live_messages_count_and_notify_once() {
+    let b = bench("live");
+    b.live(text(10, ANA, "hi"));
+    b.live(text(10, ANA, "hi"));
+    let m = b.message(ANA, 10).unwrap();
+    assert_eq!((m.sender_name.as_str(), m.outgoing, m.ts), ("Ana", false, 1_700_000_010_000));
+    let chat = b.chat(ANA).unwrap();
+    assert_eq!((chat.name.as_str(), chat.unread, chat.kind), ("Ana", 1, ChatKind::Direct));
+    assert_eq!(b.notified(), ["10"]);
+
+    let mut own = text(11, ANA, "from the phone");
+    own.out = true;
+    b.live(own);
+    let m = b.message(ANA, 11).unwrap();
+    assert_eq!((m.sender.as_str(), m.sender_name.as_str(), m.status), ("1", "Me", Delivery::Sent));
+    assert_eq!(b.chat(ANA).unwrap().unread, 1);
+    assert!(b.notified().is_empty());
+}
+
+#[tokio::test]
+async fn groups_name_the_sender_and_notes_to_self_are_read() {
+    let b = bench("groups");
+    let mut m = text(3, 0, "hello");
+    m.peer_id = tl::types::PeerChannel { channel_id: 9 }.into();
+    m.from_id = Some(tl::types::PeerUser { user_id: ANA }.into());
+    m.reply_to = Some(reply(2).into());
+    b.update(tl::types::UpdateNewChannelMessage { message: m.into(), pts: 0, pts_count: 0 });
+    let shown = b.message(channel(9), 3).unwrap();
+    assert_eq!((shown.sender_name.as_str(), shown.reply_to.as_deref()), ("Ana", Some("2")));
+    let chat = b.chat(channel(9)).unwrap();
+    assert_eq!((chat.name.as_str(), chat.kind), ("Trip", ChatKind::Group));
+
+    b.live(text(4, ME, "note"));
+    let note = b.message(ME, 4).unwrap();
+    assert_eq!((note.outgoing, note.status), (true, Delivery::Read));
+    assert_eq!(b.chat(ME).unwrap().name, "Saved Messages");
+}
+
+#[tokio::test]
+async fn edits_reactions_and_deletions_change_the_message() {
+    let b = bench("edits");
+    b.live(text(10, ANA, "helo"));
+    let mut m = text(10, ANA, "hello");
+    m.edit_date = Some(1_700_000_100);
+    b.update(tl::types::UpdateEditMessage { message: m.into(), pts: 0, pts_count: 0 });
+    let shown = b.message(ANA, 10).unwrap();
+    assert_eq!((shown.content, shown.edited), (Content::Text { body: "hello".into() }, true));
+    assert_eq!(b.notified(), ["10"]);
+    // Older than what is here: showing it would leave a hole before it.
+    b.update(tl::types::UpdateEditMessage { message: text(2, ANA, "old").into(), pts: 0, pts_count: 0 });
+    assert_eq!(b.message(ANA, 2), None);
+
+    b.update(tl::types::UpdateMessageReactions {
+        peer: tl::types::PeerUser { user_id: ANA }.into(),
+        msg_id: 10,
+        top_msg_id: None,
+        saved_peer_id: None,
+        reactions: reaction_list(false, vec![reaction_count("👍", 1, true)]),
+    });
+    assert_eq!(b.message(ANA, 10).unwrap().reactions, [Reaction { emoji: "👍".into(), count: 1, mine: true }]);
+
+    b.update(tl::types::UpdateDeleteMessages { messages: vec![10, 99], pts: 0, pts_count: 0 });
+    assert_eq!((b.message(ANA, 10), b.chat(ANA).unwrap().unread), (None, 0));
+}
+
+#[tokio::test]
+async fn reading_goes_both_ways() {
+    let b = bench("reading");
+    let mut own = text(10, ANA, "a");
+    own.out = true;
+    b.live(own);
+    b.live(text(11, ANA, "b"));
+    b.live(text(12, ANA, "c"));
+    let peer = || tl::types::PeerUser { user_id: ANA }.into();
+    b.update(tl::types::UpdateReadHistoryOutbox { peer: peer(), max_id: 11, pts: 0, pts_count: 0 });
+    assert_eq!(b.message(ANA, 10).unwrap().status, Delivery::Read);
+    let read = |max_id, still_unread_count| tl::types::UpdateReadHistoryInbox {
+        folder_id: None,
+        peer: peer(),
+        top_msg_id: None,
+        max_id,
+        still_unread_count,
+        pts: 0,
+        pts_count: 0,
+    };
+    b.update(read(11, 1));
+    assert_eq!(b.chat(ANA).unwrap().unread, 1);
+    b.shared.store.owe_read(ANA).unwrap();
+    b.shared.update_chat(ANA, |c| c.unread = 0);
+    // Late news of an earlier point do not bring the count back.
+    b.update(read(11, 1));
+    assert_eq!(b.chat(ANA).unwrap().unread, 0);
+    assert_eq!(b.shared.store.owed_reads().unwrap(), [(ANA, 12)]);
+}
+
+#[tokio::test]
+async fn typing_shows_until_the_message_comes() {
+    let b = bench("typing");
+    let action = tl::enums::SendMessageAction::SendMessageTypingAction;
+    b.update(tl::types::UpdateUserTyping { user_id: ANA, top_msg_id: None, action });
+    b.live(text(10, ANA, "hi"));
+    assert_eq!(*lock(&b.host.typing), [vec!["Ana".to_string()], vec![]]);
+}
+
+#[tokio::test]
+async fn known_files_survive_new_versions_of_a_message() {
+    let b = bench("files");
+    let photo = |id| {
+        let mut m = text(10, ANA, "look");
+        m.media = Some(photo_media(id, vec![tl::types::PhotoSize { r#type: "x".into(), w: 8, h: 8, size: 9 }.into()]));
+        m
+    };
+    b.live(photo(3));
+    updates::change(&b.shared, ANA, 10, |m| {
+        if let Content::Media(m) = &mut m.content {
+            m.path = Some("/here.jpg".into());
+        }
+    });
+    let path = |b: &Bench| match b.message(ANA, 10).unwrap().content {
+        Content::Media(m) => m.path,
+        other => panic!("{other:?}"),
+    };
+    b.update(tl::types::UpdateEditMessage { message: photo(3).into(), pts: 0, pts_count: 0 });
+    assert_eq!(path(&b).as_deref(), Some("/here.jpg"));
+    b.update(tl::types::UpdateEditMessage { message: photo(4).into(), pts: 0, pts_count: 0 });
+    assert_eq!(path(&b), None);
+}
+
+#[tokio::test]
+async fn moving_stickers_show_a_still_picture_until_they_are_converted() {
+    let mut b = bench("moving");
+    let sticker = |id| {
+        let mut m = text(id, ANA, "");
+        m.media = Some(document_media(sticker_doc(4, "video/webm")));
+        m
+    };
+    b.live(sticker(10));
+    let queued: Vec<_> = std::iter::from_fn(|| b.errands.try_recv().ok()).collect();
+    assert!(queued.contains(&Errand::Thumbnail { chat: ANA, id: 10 }), "{queued:?}");
+    std::fs::write(crate::media::sticker_thumbnail(&b.shared, 4), b"x").unwrap();
+    b.live(sticker(11));
+    let Content::Media(m) = b.message(ANA, 11).unwrap().content else { panic!() };
+    assert_eq!((m.kind, m.mime.as_str()), (MediaKind::Sticker, "video/webm"));
+    assert!(m.thumbnail.unwrap().ends_with("thumb-doc-4.webp"));
+    assert_eq!(b.stickers.try_recv(), Ok(stickers::Errand::Animate { chat: ANA, id: 10 }));
+
+    // Whatever the converter says about this file, the message stays.
+    let record = stickers::from_document(&sticker_doc(4, "video/webm")).unwrap();
+    b.shared.note_sticker(&record);
+    let path = stickers::file(&b.shared, 4);
+    let original = path.with_extension("webm");
+    std::fs::write(&original, b"no video").unwrap();
+    let failed = stickers::finish(&b.shared, 4, Some(Animated::Webm), &original, &path).await.unwrap_err();
+    assert!(stickers::is_unconvertible(&failed));
+    assert!(lock(&b.host.stickers).is_empty());
+
+    // Once converted, new messages with it are drawable from the start.
+    std::fs::write(&path, webp(6, 6)).unwrap();
+    stickers::finish(&b.shared, 4, Some(Animated::Webm), &original, &path).await.unwrap();
+    b.live(sticker(12));
+    let Content::Media(m) = b.message(ANA, 12).unwrap().content else { panic!() };
+    assert_eq!((m.mime.as_str(), m.path.as_deref()), ("image/webp", path.to_str()));
+    // And its file leads back to the document, to send it again.
+    let hash = stickers::file_hash(&webp(6, 6));
+    assert_eq!(b.shared.store.stickers_with(&hash).unwrap()[0].doc, 4);
+    b.shared.on_favorites(&[sticker_doc(4, "video/webm").into()], Missing::Removed);
+    assert_eq!(lock(&b.host.stickers).pop().unwrap().0, path);
+}
+
+#[tokio::test]
+async fn own_stickers_stay_drawable_when_the_server_repeats_them() {
+    let b = bench("own");
+    let mut m = text(10, ANA, "");
+    m.out = true;
+    m.media = Some(document_media(sticker_doc(4, "video/webm")));
+    updates::keep_sent(&b.shared, &m.clone().into(), Some("/library/a.webp".into()));
+    b.live(m);
+    let Content::Media(m) = b.message(ANA, 10).unwrap().content else { panic!() };
+    assert_eq!((m.mime.as_str(), m.path.as_deref()), ("image/webp", Some("/library/a.webp")));
+}
+
+#[tokio::test]
+async fn the_chat_list_fills_gaps_without_losing_notifications() {
+    let b = bench("dialogs");
+    // First time: the list is history.
+    let to_fill = show_dialog(&b.shared, dialog(ANA, 10, 8, 2), vec![text(10, ANA, "hi").into()], true);
+    assert_eq!((to_fill, b.chat(ANA).unwrap().unread), (vec![ANA], 2));
+    assert!(b.message(ANA, 10).is_some() && b.notified().is_empty());
+
+    // Later: three more came while away.
+    show_dialog(&b.shared, dialog(ANA, 13, 8, 5), vec![text(13, ANA, "d").into()], false);
+    assert_eq!(b.shared.store.chat(ANA).unwrap().gap_from, Some(10));
+    assert_eq!((b.chat(ANA).unwrap().unread, b.message(ANA, 13)), (5, None));
+    let missed: Vec<tl::enums::Message> = [13, 12, 11].map(|id| text(id, ANA, "x").into()).into();
+    dialogs::announce(&b.shared, &missed);
+    assert_eq!(b.notified(), ["11", "12", "13"]);
+    assert_eq!(b.chat(ANA).unwrap().unread, 5);
+    b.live(text(14, ANA, "e"));
+    assert_eq!(b.chat(ANA).unwrap().unread, 6);
+}
+
+#[tokio::test]
+async fn history_reaches_the_daemon_oldest_first() {
+    let b = bench("history");
+    // As the server lists a page: newest first, the last two of the same
+    // second.
+    let page: Vec<tl::enums::Message> = [12, 11, 10]
+        .map(|id| {
+            let mut m = text(id, ANA, "x");
+            m.date = 1_700_000_000 + id.min(11);
+            m.into()
+        })
+        .into();
+    updates::keep_history(&b.shared, &page);
+    assert_eq!(*lock(&b.host.pages), [["10", "11", "12"]]);
+    assert_eq!(b.message(ANA, 11).unwrap().ts, b.message(ANA, 12).unwrap().ts);
+}
+
+#[tokio::test]
+async fn leaving_a_group_removes_it_and_new_names_show() {
+    let b = bench("leaving");
+    b.shared.update_chat(channel(9), |_| {});
+    b.shared.learn(&[], &[supergroup(9, "Holidays").into()]);
+    assert_eq!(b.chat(channel(9)).unwrap().name, "Holidays");
+    let mut c = supergroup(9, "Holidays");
+    c.left = true;
+    b.shared.learn(&[], &[c.into()]);
+    assert_eq!(b.chat(channel(9)), None);
+}
+
+#[tokio::test]
+async fn muting_follows_the_chat_or_the_default() {
+    let b = bench("muting");
+    b.shared.update_chat(ANA, |_| {});
+    let settings = |mute_until| {
+        let mut s = tl::types::PeerNotifySettings::from_bytes(&[0; 4]).unwrap();
+        s.mute_until = mute_until;
+        let peer = tl::types::NotifyPeer { peer: tl::types::PeerUser { user_id: ANA }.into() }.into();
+        tl::types::UpdateNotifySettings { peer, notify_settings: s.into() }
+    };
+    b.update(settings(Some(i32::MAX)));
+    assert!(b.chat(ANA).unwrap().muted);
+    b.update(settings(Some(0)));
+    assert!(!b.chat(ANA).unwrap().muted);
+    b.shared.set_muted_by_default(crate::peers::Kind::User, true);
+    b.update(settings(None));
+    assert!(b.chat(ANA).unwrap().muted);
+}
+
+// Stickers
+
+/// Pretends to have downloaded a sticker and returns its hash.
+async fn arrive(b: &Bench, doc: i64) -> String {
+    let path = stickers::file(&b.shared, doc);
+    let bytes = webp(doc as u32, 1);
+    std::fs::write(&path, &bytes).unwrap();
+    stickers::finish(&b.shared, doc, None, &path, &path).await.unwrap();
+    stickers::deliver(&b.shared, doc, &path).unwrap();
+    stickers::file_hash(&bytes)
+}
+
+fn favorites(b: &Bench, docs: &[i64], missing: Missing) {
+    let docs: Vec<_> = docs.iter().map(|d| sticker_doc(*d, "image/webp").into()).collect();
+    b.shared.on_favorites(&docs, missing);
+}
+
+#[tokio::test]
+async fn favourites_reach_the_library_once_and_leave_it_when_removed() {
+    let b = bench("favourites");
+    favorites(&b, &[4, 5], Missing::Removed);
+    assert!(lock(&b.host.stickers).is_empty());
+    assert!(b.shared.store.next_sticker().unwrap().is_some());
+    let hash = arrive(&b, 4).await;
+    let (path, info) = lock(&b.host.stickers).pop().unwrap();
+    assert_eq!(path, stickers::file(&b.shared, 4));
+    assert_eq!(info, StickerInfo { favorite: true, keywords: vec!["😺".into()], ..StickerInfo::default() });
+    arrive(&b, 5).await;
+    lock(&b.host.stickers).clear();
+
+    // The user may have deleted them from the library by now.
+    favorites(&b, &[4, 5], Missing::Removed);
+    assert!(lock(&b.host.stickers).is_empty());
+
+    favorites(&b, &[5], Missing::Removed);
+    assert_eq!(std::mem::take(&mut *lock(&b.host.unstarred)), [hash]);
+    // One that had to make room is not the user's choice.
+    favorites(&b, &[], Missing::PushedOut);
+    favorites(&b, &[], Missing::Removed);
+    assert!(lock(&b.host.unstarred).is_empty());
+}
+
+#[tokio::test]
+async fn recents_and_packs_carry_what_telegram_knows() {
+    let b = bench("packs");
+    b.shared.on_recents(&[sticker_doc(4, "image/webp").into()], &[1_700_000_000]);
+    arrive(&b, 4).await;
+    assert_eq!(lock(&b.host.stickers).pop().unwrap().1.used_ts, 1_700_000_000_000);
+
+    let set = |mask: bool| {
+        let mut s = tl::types::StickerSet::from_bytes(&[0; 36]).unwrap();
+        (s.id, s.access_hash, s.title, s.hash, s.masks) = (77, 78, "Cats".into(), 1, mask);
+        tl::enums::StickerSet::from(s)
+    };
+    b.shared.on_packs(&[set(true)]);
+    assert!(b.shared.store.unread_packs().unwrap().is_empty());
+    b.shared.on_packs(&[set(false)]);
+    assert_eq!(b.shared.store.unread_packs().unwrap(), [77]);
+
+    let pack = |emoji: &str, documents| tl::types::StickerPack { emoticon: emoji.into(), documents }.into();
+    let mut full = tl::types::messages::StickerSet {
+        set: set(false),
+        packs: vec![pack("😺", vec![4, 6]), pack("🎉", vec![4])],
+        keywords: Vec::new(),
+        documents: vec![sticker_doc(4, "image/webp").into(), sticker_doc(6, crate::convert::TGS).into()],
+    };
+    b.shared.on_pack(&full);
+    let (_, info) = lock(&b.host.stickers).pop().unwrap();
+    assert_eq!((info.pack.as_deref(), info.keywords), (Some("Cats"), vec!["😺".to_string(), "🎉".into()]));
+    b.shared.on_pack(&full);
+    assert!(lock(&b.host.stickers).is_empty());
+    assert_eq!(b.shared.store.sticker(6).unwrap().unwrap().mime, crate::convert::TGS);
+
+    // One the app put there itself is no news.
+    b.shared.store.set_mirrored("abc", 8, 77).unwrap();
+    full.documents = vec![sticker_doc(8, "image/webp").into()];
+    b.shared.on_pack(&full);
+    assert!(lock(&b.host.stickers).is_empty());
+    assert!(!b.shared.store.sticker(8).unwrap().unwrap().wanted());
+}
+
+#[tokio::test]
+async fn mirrored_files_are_known_by_the_number_their_set_gave_them() {
+    let b = bench("mirror");
+    let set = OwnSet { id: 77, access_hash: 78, number: 1, count: 1 };
+    let record = stickers::from_document(&sticker_doc(4, "image/webp")).unwrap();
+    let answer = tl::types::messages::StickerSet {
+        set: tl::types::StickerSet::from_bytes(&[0; 36]).unwrap().into(),
+        packs: Vec::new(),
+        keywords: Vec::new(),
+        documents: vec![sticker_doc(8, "image/webp").into(), sticker_doc(9, "image/webp").into()],
+    };
+    crate::mirror::record_added(&b.shared, "abc", Path::new("/library/a.webp"), &record, set, &answer).unwrap();
+    let store = &b.shared.store;
+    assert_eq!(store.mirrored("abc").unwrap(), Some((9, 77)));
+    assert!(store.is_mirror(9).unwrap() && !store.is_mirror(8).unwrap());
+    assert_eq!(store.own_sets().unwrap()[0].count, 2);
+    let known = &store.stickers_with("abc").unwrap()[0];
+    assert_eq!((known.doc, known.wanted()), (9, false));
+    store.drop_own_set(77).unwrap();
+    assert_eq!((store.mirrored("abc").unwrap(), store.own_sets().unwrap()), (None, Vec::new()));
+}
+
+#[tokio::test]
+async fn own_sets_are_found_again_after_linking_anew() {
+    let b = bench("relink");
+    let set = |id, title: &str, creator| {
+        let mut s = tl::types::StickerSet::from_bytes(&[0; 36]).unwrap();
+        (s.id, s.access_hash, s.title, s.creator, s.count) = (id, id * 10, title.into(), creator, 3);
+        tl::enums::StickerSet::from(s)
+    };
+    // Anybody may call theirs the same.
+    let installed = [set(1, "Cats", true), set(2, "Confluence", false), set(3, "Confluence 2", true), set(4, "Confluence", true)];
+    assert!(crate::mirror::adopt(&b.shared, &installed).unwrap());
+    let own = |id, number| OwnSet { id, access_hash: id * 10, number, count: 3 };
+    assert_eq!(b.shared.store.own_sets().unwrap(), [own(4, 1), own(3, 2)]);
+    // Known ones are no find, and what is recorded about them stays.
+    b.shared.store.save_own_set(&OwnSet { count: 120, ..own(4, 1) }).unwrap();
+    assert!(!crate::mirror::adopt(&b.shared, &installed).unwrap());
+    assert_eq!(b.shared.store.own_sets().unwrap()[0].count, 120);
+
+    b.shared.store.save_set_name(1, "confluence_abc").unwrap();
+    assert_eq!(b.shared.store.set_name(1).unwrap().as_deref(), Some("confluence_abc"));
+    b.shared.store.drop_own_set(4).unwrap();
+    assert_eq!(b.shared.store.set_name(1).unwrap(), None);
+}
+
+#[tokio::test]
+async fn own_sets_are_no_packs_to_bring_in() {
+    let mut b = bench("own-sets");
+    // A set as another device of the account left it, or this one before it
+    // was linked anew: nothing here says what is in it.
+    let hash = "0123456789abcdef".repeat(4);
+    b.shared.on_packs(&[sticker_set(77, "Confluence", true), sticker_set(90, "Confluence", false)]);
+    assert_eq!(b.shared.store.own_sets().unwrap().iter().map(|s| s.id).collect::<Vec<_>>(), [77]);
+    assert_eq!(b.shared.store.unread_packs().unwrap(), [77, 90]);
+    let said = tl::types::StickerKeyword { document_id: 6, keyword: vec![hash[..32].to_string()] };
+    let full = tl::types::messages::StickerSet {
+        set: sticker_set(77, "Confluence", true),
+        packs: vec![tl::types::StickerPack { emoticon: "😺".into(), documents: vec![4, 6] }.into()],
+        keywords: vec![said.into()],
+        documents: vec![sticker_doc(4, "image/webp").into(), sticker_doc(6, "video/webm").into()],
+    };
+    b.shared.on_pack(&full);
+    // None of it is for the library,
+    assert_eq!(b.shared.store.next_sticker().unwrap(), None);
+    assert!(lock(&b.host.stickers).is_empty() && b.stickers.try_recv().is_err());
+    assert!(b.shared.store.sticker(4).unwrap().is_some_and(|s| s.pack.is_none()));
+    // and the copy that says so is known for the file it was made from.
+    assert_eq!(b.shared.store.mirrored(&hash).unwrap(), Some((6, 77)));
+    assert_eq!(b.shared.store.own_sets().unwrap()[0].count, 2);
+    assert!(b.shared.store.has_untraced_copies().unwrap());
+
+    // A still copy is the file itself, so one that was downloaded is known
+    // for it the next time the set is read.
+    let still = arrive(&b, 4).await;
+    b.shared.on_pack(&full);
+    assert_eq!(b.shared.store.mirrored(&still).unwrap(), Some((4, 77)));
+    assert!(!b.shared.store.has_untraced_copies().unwrap());
+    assert!(lock(&b.host.stickers).is_empty());
+
+    // Used on another device and seen in a chat, the moving one is still no
+    // new sticker: converted back it is another file than the library's.
+    let path = stickers::file(&b.shared, 6);
+    std::fs::write(&path, webp(6, 6)).unwrap();
+    stickers::finish(&b.shared, 6, Some(Animated::Webm), &path.with_extension("webm"), &path).await.unwrap();
+    b.shared.on_recents(&[sticker_doc(6, "video/webm").into()], &[1_700_000_000]);
+    b.shared.on_favorites(&[sticker_doc(6, "video/webm").into()], Missing::Removed);
+    stickers::deliver(&b.shared, 6, &path).unwrap();
+    assert!(lock(&b.host.stickers).is_empty() && b.stickers.try_recv().is_err());
+    // The still one is the same file, and the library hears of its use.
+    b.shared.on_recents(&[sticker_doc(4, "image/webp").into()], &[1_700_000_000]);
+    assert_eq!(lock(&b.host.stickers).pop().unwrap().0, stickers::file(&b.shared, 4));
+
+    // Where the file the copy was made from is at hand, as on the device
+    // that put it there, it is that file the library hears about.
+    let set = b.shared.store.own_sets().unwrap().remove(0);
+    let record = stickers::from_document(&sticker_doc(6, "video/webm")).unwrap();
+    crate::mirror::record_added(&b.shared, &hash, &stickers::file(&b.shared, 4), &record, set, &full).unwrap();
+    b.shared.on_recents(&[sticker_doc(6, "video/webm").into()], &[1_700_000_001]);
+    assert_eq!(lock(&b.host.stickers).pop().unwrap().0, stickers::file(&b.shared, 4));
+}
+
+#[tokio::test]
+async fn stars_set_here_wait_for_the_server() {
+    let mut b = bench("stars");
+    let mut m = text(10, ANA, "");
+    m.media = Some(document_media(sticker_doc(4, "image/webp")));
+    b.live(m);
+    // Seen in a chat and downloaded: known, but not for the library.
+    let record = stickers::from_document(&sticker_doc(4, "image/webp")).unwrap();
+    b.shared.store.note_sticker(&record).unwrap();
+    arrive(&b, 4).await;
+    assert!(lock(&b.host.stickers).is_empty());
+
+    let file = stickers::file(&b.shared, 4);
+    b.shared.star_sticker(&file, true).await.unwrap();
+    assert_eq!(b.stickers.try_recv(), Ok(stickers::Errand::Star(4)));
+    // A list from before the star does not take it away.
+    favorites(&b, &[], Missing::Removed);
+    assert!(lock(&b.host.unstarred).is_empty());
+    assert!(b.shared.store.sticker(4).unwrap().unwrap().favorite);
+    assert_eq!(b.shared.store.unsent_stars().unwrap(), [4]);
+    b.shared.star_sticker(&file, false).await.unwrap();
+    // Nor does one from before it was taken back restore it.
+    favorites(&b, &[4], Missing::Removed);
+    assert!(!b.shared.store.sticker(4).unwrap().unwrap().favorite);
+
+    let unseen = b.host.dir.join("unseen.webp");
+    std::fs::write(&unseen, webp(3, 3)).unwrap();
+    b.shared.star_sticker(&unseen, true).await.unwrap();
+    assert_eq!(b.shared.store.owed_uploads().unwrap().len(), 1);
+    b.shared.star_sticker(&unseen, false).await.unwrap();
+    assert!(b.shared.store.owed_uploads().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn files_that_are_not_pictures_are_dropped() {
+    let b = bench("broken");
+    favorites(&b, &[4], Missing::Removed);
+    let path = stickers::file(&b.shared, 4);
+    std::fs::write(&path, b"\x1f\x8b\x08").unwrap();
+    assert!(stickers::finish(&b.shared, 4, None, &path, &path).await.is_err());
+    assert!(!path.exists() && lock(&b.host.stickers).is_empty());
+}
+
+#[tokio::test]
+async fn strangers_need_an_introduction() {
+    let b = bench("strangers");
+    assert!(b.shared.input(ANA).is_ok());
+    b.shared.learn_peer(&Peer { id: 6, name: "Leo".into(), partial: true, ..Peer::default() });
+    assert!(b.shared.input(6).is_err());
+    assert_eq!((b.shared.person(6), b.shared.person(ME)), ("Leo".to_string(), "You".to_string()));
+}

@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="liquor" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#8ff0a4"/>
+      <stop offset="0.5" stop-color="#33d17a"/>
+      <stop offset="1" stop-color="#1b7f50"/>
+    </linearGradient>
+    <clipPath id="bowl">
+      <path d="M26 28H102C102 62 90 88 64 88S26 62 26 28z"/>
+    </clipPath>
+  </defs>
+  <!-- Foot and stem -->
+  <path d="M36 112a8 8 0 0 1 8-8H84a8 8 0 0 1 8 8v2a4 4 0 0 1-4 4H40a4 4 0 0 1-4-4z" fill="#1b7f50"/>
+  <path d="M54 84H74V98C74 102 78 104 84 104C89 104 92 108 92 112H36C36 108 39 104 44 104C50 104 54 102 54 98z" fill="#57e389"/>
+  <!-- Bowl -->
+  <path d="M20 24H108C108 64 94 94 64 94S20 64 20 24z" fill="#26a269"/>
+  <path d="M26 24H102C102 62 90 88 64 88S26 62 26 24z" fill="url(#liquor)"/>
+  <!-- Louche: water clouding the spirit -->
+  <g clip-path="url(#bowl)">
+    <path d="M58 24C60 40 40 42 40 58C40 74 58 82 72 76C86 70 86 50 72 48C62 47 58 58 66 62C58 64 50 54 56 46C62 38 74 38 70 24z" fill="#ecfff0"/>
+  </g>
+  <!-- Slotted spoon -->
+  <path transform="translate(0 4)" d="M28 18C36 8 48 6 60 6C76 6 86 10 94 14H116a4 4 0 0 1 0 8H94C86 26 76 30 60 30C48 30 36 28 28 18z" fill="#77767b"/>
+  <path d="M28 18C36 8 48 6 60 6C76 6 86 10 94 14H116a4 4 0 0 1 0 8H94C86 26 76 30 60 30C48 30 36 28 28 18z" fill="#deddda"/>
+  <g fill="#5e5c64">
+    <circle cx="46" cy="18" r="4.5"/>
+    <circle cx="62" cy="18" r="4.5"/>
+    <circle cx="78" cy="18" r="4.5"/>
+  </g>
+</svg>

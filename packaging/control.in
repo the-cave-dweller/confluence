@@ -1,0 +1,29 @@
+Package: confluence-@UI@
+Version: @VERSION@
+Section: net
+Priority: optional
+Architecture: @ARCH@
+Installed-Size: @SIZE@
+Depends: @DEPENDS@
+Recommends: @RECOMMENDS@
+Suggests: gstreamer1.0-plugins-ugly
+Provides: confluence
+Conflicts: confluence
+Replaces: confluence
+Maintainer: Confluence maintainers <root@localhost>
+Description: Messaging for Matrix, WhatsApp and Telegram on phones and desktops
+ Confluence is a chat app made for Linux phones that also works on the
+ desktop. Each account is a Matrix account (Beeper included),
+ WhatsApp linked directly as a companion device, or Telegram.
+ .
+ A background service keeps the accounts connected, stores history and
+ notifies of new messages while the window is closed. Voice messages are
+ recorded with a microphone button; WhatsApp accounts can place voice and
+ video calls.
+ .
+ One sticker library is shared by all accounts: stickers are converted
+ between the formats of the networks, can be kept alike on all of them, and
+ are exported and imported as pack files. Colours, chat bubbles and the
+ chat background can be changed.
+ .
+ @ABOUT@

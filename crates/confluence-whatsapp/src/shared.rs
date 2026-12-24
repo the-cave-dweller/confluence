@@ -1,0 +1,404 @@
+//! State shared by the connection, the event worker and the UI's requests,
+//! with the operations on chats and names all of them need.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Result, anyhow};
+use confluence_core::backend::HostRef;
+use confluence_core::model::*;
+use sha2::{Digest, Sha256};
+use tokio::sync::{mpsc, oneshot};
+use whatsapp_rust::prelude::*;
+
+use crate::background::Errand;
+use crate::calls::Calls;
+use crate::jid;
+use crate::login::LoginEvent;
+use crate::store::SideStore;
+use crate::worker::Job;
+
+/// How long a "typing" notice lasts without a new one.
+const TYPING_LIFETIME: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Default, Debug)]
+pub struct Me {
+    pub pn: Option<String>,
+    pub lid: Option<String>,
+    pub name: String,
+}
+
+pub struct Shared {
+    pub host: HostRef,
+    pub account: String,
+    pub store: SideStore,
+    /// Ordered work for the event worker.
+    pub jobs: async_channel::Sender<Job>,
+    /// Slow lookups done one at a time, away from the message flow.
+    pub errands: mpsc::UnboundedSender<Errand>,
+    pub login: Mutex<Option<mpsc::UnboundedSender<LoginEvent>>>,
+    pub calls: Calls,
+    pub runtime: tokio::runtime::Handle,
+    client: Mutex<Option<Arc<Client>>>,
+    me: Mutex<Me>,
+    /// Serializes read-modify-write of the daemon's chats.
+    chats: Mutex<()>,
+    typing: Mutex<HashMap<String, HashMap<String, Instant>>>,
+    /// Requests for older history waiting for the phone, by request id.
+    history: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+}
+
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn now_ms() -> Timestamp {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+/// Logs a failed local operation. Losing one receipt or name must not stop
+/// the messages behind it.
+pub fn check<T: Default>(what: &str, result: Result<T>) -> T {
+    result.unwrap_or_else(|e| {
+        log::error!("[whatsapp] {what}: {e:#}");
+        T::default()
+    })
+}
+
+/// A file name made from an identifier of the network.
+pub fn safe_name(id: &str) -> String {
+    let name: String =
+        id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    name.chars().take(120).collect()
+}
+
+/// A file name for what belongs to one message of one chat. Identifiers are
+/// chosen by whoever sends the message: the same one may come up in another
+/// chat, or be shaped like the name of some other file kept here.
+pub fn message_file(chat: &str, id: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update((chat.len() as u64).to_be_bytes());
+    hash.update(chat);
+    hash.update(id);
+    hash.finalize()[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+impl Shared {
+    pub fn new(
+        host: HostRef,
+        account: &str,
+        store: SideStore,
+        jobs: async_channel::Sender<Job>,
+        errands: mpsc::UnboundedSender<Errand>,
+    ) -> Self {
+        Shared {
+            calls: Calls::new(),
+            host,
+            account: account.to_string(),
+            store,
+            jobs,
+            errands,
+            login: Mutex::new(None),
+            runtime: tokio::runtime::Handle::current(),
+            client: Mutex::new(None),
+            me: Mutex::new(Me::default()),
+            chats: Mutex::new(()),
+            typing: Mutex::new(HashMap::new()),
+            history: Mutex::new(HashMap::new()),
+        }
+    }
+
+    // Connection
+
+    pub fn client(&self) -> Result<Arc<Client>> {
+        lock(&self.client).clone().ok_or_else(|| anyhow!("WhatsApp is not connected"))
+    }
+
+    /// The client, only while messages can go out.
+    pub fn online(&self) -> Result<Arc<Client>> {
+        self.client().and_then(|c| if c.is_session_ready() { Ok(c) } else { Err(anyhow!("WhatsApp is offline")) })
+    }
+
+    pub fn set_client(&self, client: Option<Arc<Client>>) {
+        *lock(&self.client) = client;
+    }
+
+    pub fn state(&self, state: AccountState) {
+        self.host.account_state(&self.account, state);
+    }
+
+    pub fn media_dir(&self) -> PathBuf {
+        let dir = self.host.media_dir(&self.account);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            log::error!("[whatsapp] creating the media directory: {e}");
+        }
+        dir
+    }
+
+    // The account's own user
+
+    /// Reads the linked number and name from the client and reports them.
+    pub fn refresh_me(&self) {
+        let Ok(client) = self.client() else { return };
+        let me =
+            Me { pn: client.pn().map(|j| jid::bare(&j)), lid: client.lid().map(|j| jid::bare(&j)), name: client.push_name() };
+        if let (Some(lid), Some(pn)) = (&me.lid, &me.pn) {
+            check("saving the own address", self.store.learn_lid(lid, pn));
+        }
+        if let Some(pn) = &me.pn {
+            let name = Some(me.name.as_str()).filter(|n| !n.is_empty());
+            self.host.account_profile(&self.account, &jid::fallback_name(pn), name);
+        }
+        *lock(&self.me) = me;
+    }
+
+    /// Remembers the address handed out by pairing, before the client has it.
+    pub fn learn_own_address(&self, pn: &Jid, lid: &Jid) {
+        let mut me = lock(&self.me);
+        me.pn = Some(jid::bare(pn));
+        me.lid = Some(jid::bare(lid));
+    }
+
+    pub fn me(&self) -> Me {
+        lock(&self.me).clone()
+    }
+
+    pub fn is_me(&self, id: &str) -> bool {
+        let me = lock(&self.me);
+        me.pn.as_deref() == Some(id) || me.lid.as_deref() == Some(id)
+    }
+
+    // People and chats
+
+    /// Identifier Confluence files a person or chat under.
+    pub fn canonical(&self, jid: &Jid) -> String {
+        self.store.canonical(&jid::bare(jid))
+    }
+
+    /// Name of a person, or their number when nothing better is known.
+    pub fn person(&self, id: &str) -> String {
+        if self.is_me(id) {
+            return "You".into();
+        }
+        let names = check("reading a name", self.store.names(id));
+        names.contact.or(names.push).unwrap_or_else(|| jid::fallback_name(id))
+    }
+
+    /// Same, from an address as it came over the wire.
+    pub fn person_at(&self, address: &str) -> String {
+        match jid::parse(address) {
+            Some(j) => self.person(&self.canonical(&j)),
+            None => address.to_string(),
+        }
+    }
+
+    /// Name of a chat, when something better than its address is known.
+    fn known_name(&self, id: &str) -> Option<String> {
+        if jid::kind(id) != ChatKind::Direct {
+            return check("reading a group", self.store.group(id)).0;
+        }
+        if self.is_me(id) {
+            let name = self.me().name;
+            return Some(if name.is_empty() { "You".into() } else { format!("{name} (you)") });
+        }
+        let names = check("reading a name", self.store.names(id));
+        names.contact.or(names.push)
+    }
+
+    pub fn chat_name(&self, id: &str) -> String {
+        self.known_name(id).unwrap_or_else(|| jid::fallback_name(id))
+    }
+
+    /// Changes a chat, creating it first when it is new.
+    pub fn update_chat(&self, id: &str, change: impl FnOnce(&mut Chat)) {
+        let _guard = lock(&self.chats);
+        let known = self.host.get_chat(&self.account, id);
+        let created = known.is_none();
+        let mut chat = known.clone().unwrap_or_else(|| Chat {
+            account: self.account.clone(),
+            id: id.to_string(),
+            name: self.chat_name(id),
+            kind: jid::kind(id),
+            ..Chat::default()
+        });
+        change(&mut chat);
+        if known.as_ref() != Some(&chat) {
+            self.host.upsert_chat(chat);
+        }
+        if created {
+            self.look_up(id);
+        }
+    }
+
+    /// Changes a chat only if the daemon has it.
+    pub fn update_known_chat(&self, id: &str, change: impl FnOnce(&mut Chat)) {
+        if self.host.get_chat(&self.account, id).is_some() {
+            self.update_chat(id, change);
+        }
+    }
+
+    /// Asks for what a chat's messages do not carry: picture, subject, members.
+    pub fn look_up(&self, id: &str) {
+        if jid::kind(id) == ChatKind::Group {
+            let _ = self.errands.send(Errand::Group(id.to_string()));
+        }
+        let _ = self.errands.send(Errand::Avatar { id: id.to_string(), changed: false });
+    }
+
+    /// Brings a chat's name up to date after learning one.
+    pub fn refresh_name(&self, id: &str) {
+        if let Some(name) = self.known_name(id) {
+            self.update_known_chat(id, |c| c.name = name);
+        }
+    }
+
+    /// Saves names of a person and shows them.
+    pub fn learn_names(&self, id: &str, contact: Option<&str>, push: Option<&str>) {
+        if check("saving a name", self.store.set_names(id, contact, push)) {
+            self.refresh_name(id);
+        }
+    }
+
+    /// Learns that two addresses are the same person and joins their chats.
+    pub fn learn_pair(&self, a: &Jid, b: &Jid) {
+        if let Some((lid, pn)) = jid::lid_pair(a, b) {
+            self.learn_lid(&lid, &pn);
+        }
+    }
+
+    pub fn learn_lid(&self, lid: &str, pn: &str) {
+        if !check("saving an address", self.store.learn_lid(lid, pn)) {
+            return;
+        }
+        let moved = check("joining chats", self.store.rename_chat(lid, pn));
+        let Some(old) = self.host.get_chat(&self.account, lid) else {
+            self.refresh_name(pn);
+            return;
+        };
+        let messages: Vec<Message> = moved
+            .iter()
+            .filter(|id| self.host.get_message(&self.account, pn, id).is_none())
+            .filter_map(|id| self.host.get_message(&self.account, lid, id))
+            .map(|m| {
+                let sender = if m.sender == lid { pn.to_string() } else { m.sender };
+                Message { chat: pn.to_string(), sender, ..m }
+            })
+            .collect();
+        let existed = self.host.get_chat(&self.account, pn).is_some();
+        self.update_chat(pn, |c| {
+            c.unread += old.unread;
+            c.muted |= old.muted;
+            c.pinned |= old.pinned;
+            c.archived = old.archived && (c.archived || !existed);
+            c.avatar = c.avatar.take().or(old.avatar);
+        });
+        self.host.upsert_messages(messages);
+        self.host.remove_chat(&self.account, lid);
+        self.refresh_name(pn);
+    }
+
+    /// How many people a message to this chat reaches; `u32::MAX` if unknown.
+    pub fn recipients(&self, chat: &str) -> u32 {
+        match jid::kind(chat) {
+            ChatKind::Group => {
+                check("reading a group", self.store.group(chat)).1.map_or(u32::MAX, |n| n.saturating_sub(1).max(1))
+            }
+            _ => 1,
+        }
+    }
+
+    // Typing
+
+    pub fn typing(self: &Arc<Self>, chat: &str, user: &str, active: bool) {
+        {
+            let mut typing = lock(&self.typing);
+            let users = typing.entry(chat.to_string()).or_default();
+            let changed = if active {
+                users.insert(user.to_string(), Instant::now()).is_none()
+            } else {
+                users.remove(user).is_some()
+            };
+            if !changed {
+                return;
+            }
+        }
+        self.report_typing(chat);
+        if active {
+            // The "stopped" notice gets lost when the peer drops offline.
+            let (shared, chat, user) = (self.clone(), chat.to_string(), user.to_string());
+            self.runtime.spawn(async move {
+                while shared.still_typing(&chat, &user) {
+                    tokio::time::sleep(TYPING_LIFETIME).await;
+                }
+                shared.report_typing(&chat);
+            });
+        }
+    }
+
+    /// Drops the user's typing mark once it is too old.
+    fn still_typing(&self, chat: &str, user: &str) -> bool {
+        let mut typing = lock(&self.typing);
+        let Some(users) = typing.get_mut(chat) else { return false };
+        match users.get(user) {
+            Some(last) if last.elapsed() < TYPING_LIFETIME => true,
+            _ => {
+                users.remove(user);
+                false
+            }
+        }
+    }
+
+    fn report_typing(&self, chat: &str) {
+        let users: Vec<String> = {
+            let mut typing = lock(&self.typing);
+            let users = typing.get(chat).map(|u| u.keys().cloned().collect()).unwrap_or_default();
+            typing.retain(|_, u| !u.is_empty());
+            users
+        };
+        let names = users.iter().map(|u| self.person(u)).collect();
+        self.host.typing(&self.account, chat, names);
+    }
+
+    // Requests for older history
+
+    pub fn await_history(&self, request: &str) -> oneshot::Receiver<bool> {
+        let (tx, rx) = oneshot::channel();
+        lock(&self.history).insert(request.to_string(), tx);
+        rx
+    }
+
+    pub fn answer_history(&self, request: &str, more: bool) {
+        if let Some(tx) = lock(&self.history).remove(request) {
+            let _ = tx.send(more);
+        }
+    }
+
+    pub fn forget_history(&self, request: &str) {
+        lock(&self.history).remove(request);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_names_stay_inside_the_directory() {
+        assert_eq!(safe_name("3EB0-AB_9"), "3EB0-AB_9");
+        assert_eq!(safe_name("../../etc/passwd"), "______etc_passwd");
+        assert_eq!(safe_name(&"a".repeat(500)).len(), 120);
+    }
+
+    #[test]
+    fn message_files_are_told_apart_by_chat() {
+        let name = message_file("120363000000000001@g.us", "3EB0AB");
+        assert_eq!(name, message_file("120363000000000001@g.us", "3EB0AB"));
+        assert!(name.len() == 32 && name.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(name, message_file("34600111222@s.whatsapp.net", "3EB0AB"));
+        assert_ne!(name, message_file("120363000000000001@g.us", "3EB0AC"));
+        // Where the chat ends and the identifier begins is part of the name.
+        assert_ne!(message_file("ab", "c"), message_file("a", "bc"));
+    }
+}

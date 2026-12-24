@@ -1,0 +1,429 @@
+//! The daemon's database: accounts, chats, message history and small secrets.
+//!
+//! Chats and messages are kept as JSON next to the few columns queries need,
+//! so the model can grow without migrations.
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, params};
+use confluence_core::model::*;
+
+pub struct Store {
+    db: Connection,
+}
+
+/// An account as stored: the live state is not persisted.
+pub struct StoredAccount {
+    pub id: String,
+    pub protocol: Protocol,
+    pub label: String,
+    pub display_name: Option<String>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "NORMAL")?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS accounts(
+                 id TEXT PRIMARY KEY, protocol TEXT NOT NULL, label TEXT NOT NULL, display_name TEXT);
+             CREATE TABLE IF NOT EXISTS chats(
+                 account TEXT NOT NULL, id TEXT NOT NULL, last_ts INTEGER NOT NULL, data TEXT NOT NULL,
+                 PRIMARY KEY(account, id));
+             CREATE TABLE IF NOT EXISTS messages(
+                 account TEXT NOT NULL, chat TEXT NOT NULL, id TEXT NOT NULL, ts INTEGER NOT NULL,
+                 data TEXT NOT NULL, PRIMARY KEY(account, chat, id));
+             CREATE INDEX IF NOT EXISTS messages_by_time ON messages(account, chat, ts);
+             CREATE TABLE IF NOT EXISTS secrets(
+                 account TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+                 PRIMARY KEY(account, key));
+             CREATE TABLE IF NOT EXISTS stickers(
+                 id TEXT PRIMARY KEY, last_used INTEGER NOT NULL, data TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS removed_stickers(id TEXT PRIMARY KEY);",
+        )?;
+        Ok(Store { db })
+    }
+
+    #[cfg(test)]
+    pub fn in_memory() -> Self {
+        let dir = std::env::temp_dir().join(format!("confluence-store-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{:?}.db", std::thread::current().id()));
+        let _ = std::fs::remove_file(&path);
+        Store::open(&path).unwrap()
+    }
+
+    pub fn accounts(&self) -> Result<Vec<StoredAccount>> {
+        let mut st = self.db.prepare("SELECT id, protocol, label, display_name FROM accounts ORDER BY rowid")?;
+        let rows = st.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, protocol, label, display_name) = row?;
+            // An account of a protocol this build does not know is left alone.
+            if let Some(protocol) = Protocol::parse(&protocol) {
+                out.push(StoredAccount { id, protocol, label, display_name });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_account(&self, a: &Account) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO accounts(id, protocol, label, display_name) VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET label = ?3, display_name = ?4",
+            params![a.id, a.protocol.as_str(), a.label, a.display_name],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_account(&self, account: &str) -> Result<()> {
+        for table in ["messages", "chats", "secrets"] {
+            self.db.execute(&format!("DELETE FROM {table} WHERE account = ?1"), params![account])?;
+        }
+        self.db.execute("DELETE FROM accounts WHERE id = ?1", params![account])?;
+        Ok(())
+    }
+
+    pub fn chats(&self, account: Option<&str>) -> Result<Vec<Chat>> {
+        let mut out = Vec::new();
+        let mut push = |data: String| {
+            if let Ok(chat) = serde_json::from_str::<Chat>(&data) {
+                out.push(chat);
+            }
+        };
+        match account {
+            Some(a) => {
+                let mut st = self.db.prepare("SELECT data FROM chats WHERE account = ?1 ORDER BY last_ts DESC")?;
+                for row in st.query_map(params![a], |r| r.get::<_, String>(0))? {
+                    push(row?);
+                }
+            }
+            None => {
+                let mut st = self.db.prepare("SELECT data FROM chats ORDER BY last_ts DESC")?;
+                for row in st.query_map([], |r| r.get::<_, String>(0))? {
+                    push(row?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn chat(&self, account: &str, chat: &str) -> Result<Option<Chat>> {
+        let data: Option<String> = self
+            .db
+            .query_row("SELECT data FROM chats WHERE account = ?1 AND id = ?2", params![account, chat], |r| r.get(0))
+            .optional()?;
+        Ok(data.and_then(|d| serde_json::from_str(&d).ok()))
+    }
+
+    pub fn save_chat(&self, chat: &Chat) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO chats(account, id, last_ts, data) VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(account, id) DO UPDATE SET last_ts = ?3, data = ?4",
+            params![chat.account, chat.id, chat.last_ts, serde_json::to_string(chat)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_chat(&self, account: &str, chat: &str) -> Result<()> {
+        self.db.execute("DELETE FROM messages WHERE account = ?1 AND chat = ?2", params![account, chat])?;
+        self.db.execute("DELETE FROM chats WHERE account = ?1 AND id = ?2", params![account, chat])?;
+        Ok(())
+    }
+
+    pub fn message(&self, account: &str, chat: &str, id: &str) -> Result<Option<Message>> {
+        let data: Option<String> = self
+            .db
+            .query_row(
+                "SELECT data FROM messages WHERE account = ?1 AND chat = ?2 AND id = ?3",
+                params![account, chat, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(data.and_then(|d| serde_json::from_str(&d).ok()))
+    }
+
+    pub fn save_message(&self, m: &Message) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO messages(account, chat, id, ts, data) VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(account, chat, id) DO UPDATE SET ts = ?4, data = ?5",
+            params![m.account, m.chat, m.id, m.ts, serde_json::to_string(m)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_messages(&mut self, messages: &[Message]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        {
+            let mut st = tx.prepare(
+                "INSERT INTO messages(account, chat, id, ts, data) VALUES(?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(account, chat, id) DO UPDATE SET ts = ?4, data = ?5",
+            )?;
+            for m in messages {
+                st.execute(params![m.account, m.chat, m.id, m.ts, serde_json::to_string(m)?])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_message(&self, account: &str, chat: &str, id: &str) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM messages WHERE account = ?1 AND chat = ?2 AND id = ?3",
+            params![account, chat, id],
+        )?;
+        Ok(())
+    }
+
+    /// Up to `limit` messages older than `before`, oldest first, and whether
+    /// the store holds more before them.
+    ///
+    /// A time is all a client has to ask for the next page with, and several
+    /// messages may share one (some networks count in whole seconds). Those
+    /// are never split between two pages, so a page can hold more than
+    /// `limit`.
+    pub fn messages(&self, account: &str, chat: &str, before: Option<Timestamp>, limit: u32) -> Result<(Vec<Message>, bool)> {
+        let before = before.unwrap_or(Timestamp::MAX);
+        let limit = limit.max(1) as usize;
+        let row = |r: &rusqlite::Row| Ok((r.get::<_, String>(0)?, r.get::<_, Timestamp>(1)?));
+        let mut st = self.db.prepare(
+            "SELECT data, ts FROM messages WHERE account = ?1 AND chat = ?2 AND ts < ?3
+             ORDER BY ts DESC, rowid DESC LIMIT ?4",
+        )?;
+        // One extra row tells whether there is more.
+        let mut rows =
+            st.query_map(params![account, chat, before, limit as i64 + 1], row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut more = rows.len() > limit;
+        if more {
+            let oldest = rows[limit - 1].1;
+            if rows[limit].1 == oldest {
+                // The page would end among messages of one time: all of them go in.
+                rows.retain(|(_, ts)| *ts > oldest);
+                let mut st = self.db.prepare(
+                    "SELECT data, ts FROM messages WHERE account = ?1 AND chat = ?2 AND ts = ?3 ORDER BY rowid DESC",
+                )?;
+                for same in st.query_map(params![account, chat, oldest], row)? {
+                    rows.push(same?);
+                }
+                more = self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM messages WHERE account = ?1 AND chat = ?2 AND ts < ?3)",
+                    params![account, chat, oldest],
+                    |r| r.get(0),
+                )?;
+            } else {
+                rows.truncate(limit);
+            }
+        }
+        let mut out: Vec<Message> = rows.iter().filter_map(|(data, _)| serde_json::from_str(data).ok()).collect();
+        out.reverse();
+        Ok((out, more))
+    }
+
+    /// Marks as failed the outgoing messages a previous run of the daemon
+    /// was still sending when it ended: nothing is sending them any more.
+    /// Returns how many there were.
+    pub fn fail_pending(&mut self) -> Result<usize> {
+        let mut unsent = Vec::new();
+        {
+            // Messages on their way carry an id made here until the network gives them one.
+            let mut st = self.db.prepare("SELECT data FROM messages WHERE id LIKE 'local-%'")?;
+            for row in st.query_map([], |r| r.get::<_, String>(0))? {
+                if let Ok(m) = serde_json::from_str::<Message>(&row?)
+                    && m.status == Delivery::Pending
+                {
+                    unsent.push(Message { status: Delivery::Failed, ..m });
+                }
+            }
+        }
+        self.save_messages(&unsent)?;
+        Ok(unsent.len())
+    }
+
+    /// The newest message of a chat, for its list preview.
+    pub fn newest_message(&self, account: &str, chat: &str) -> Result<Option<Message>> {
+        Ok(self.messages(account, chat, None, 1)?.0.pop())
+    }
+
+    pub fn secret(&self, account: &str, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row("SELECT value FROM secrets WHERE account = ?1 AND key = ?2", params![account, key], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn save_secret(&self, account: &str, key: &str, value: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO secrets(account, key, value) VALUES(?1, ?2, ?3)
+             ON CONFLICT(account, key) DO UPDATE SET value = ?3",
+            params![account, key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_secret(&self, account: &str, key: &str) -> Result<()> {
+        self.db.execute("DELETE FROM secrets WHERE account = ?1 AND key = ?2", params![account, key])?;
+        Ok(())
+    }
+
+    pub fn sticker(&self, id: &str) -> Result<Option<Sticker>> {
+        let data: Option<String> =
+            self.db.query_row("SELECT data FROM stickers WHERE id = ?1", params![id], |r| r.get(0)).optional()?;
+        Ok(data.and_then(|d| serde_json::from_str(&d).ok()))
+    }
+
+    pub fn save_sticker(&self, sticker: &Sticker) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO stickers(id, last_used, data) VALUES(?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET last_used = ?2, data = ?3",
+            params![sticker.id, sticker.last_used, serde_json::to_string(sticker)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_sticker(&self, id: &str) -> Result<()> {
+        self.db.execute("DELETE FROM stickers WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Remembers that the user removed a sticker, so that an account's
+    /// next sync does not bring it back.
+    pub fn set_sticker_removed(&self, id: &str, removed: bool) -> Result<()> {
+        if removed {
+            self.db.execute("INSERT OR IGNORE INTO removed_stickers(id) VALUES(?1)", params![id])?;
+        } else {
+            self.db.execute("DELETE FROM removed_stickers WHERE id = ?1", params![id])?;
+        }
+        Ok(())
+    }
+
+    pub fn sticker_removed(&self, id: &str) -> Result<bool> {
+        Ok(self.db.query_row("SELECT 1 FROM removed_stickers WHERE id = ?1", params![id], |_| Ok(())).optional()?.is_some())
+    }
+
+    /// The whole library, most recently used first, then in the order added.
+    pub fn stickers(&self) -> Result<Vec<Sticker>> {
+        let mut st = self.db.prepare("SELECT data FROM stickers ORDER BY last_used DESC, rowid")?;
+        let mut out = Vec::new();
+        for row in st.query_map([], |r| r.get::<_, String>(0))? {
+            if let Ok(sticker) = serde_json::from_str(&row?) {
+                out.push(sticker);
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(id: &str, ts: i64) -> Message {
+        Message {
+            account: "a".into(),
+            chat: "c".into(),
+            id: id.into(),
+            sender: "s".into(),
+            sender_name: "S".into(),
+            outgoing: false,
+            ts,
+            content: Content::Text { body: format!("body {id}") },
+            reply_to: None,
+            reactions: vec![],
+            status: Delivery::Sent,
+            edited: false,
+        }
+    }
+
+    #[test]
+    fn pages_messages_oldest_first() {
+        let mut s = Store::in_memory();
+        let all: Vec<Message> = (1..=5).map(|i| msg(&format!("m{i}"), i * 10)).collect();
+        s.save_messages(&all).unwrap();
+
+        let (page, more) = s.messages("a", "c", None, 2).unwrap();
+        assert_eq!(page.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["m4", "m5"]);
+        assert!(more);
+
+        let (page, more) = s.messages("a", "c", Some(40), 10).unwrap();
+        assert_eq!(page.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["m1", "m2", "m3"]);
+        assert!(!more);
+    }
+
+    #[test]
+    fn messages_of_one_time_stay_on_one_page() {
+        let mut s = Store::in_memory();
+        // Two pairs sent within the same second, as albums are.
+        let times = [10, 20, 20, 30, 40, 40, 50];
+        let all: Vec<Message> = times.iter().enumerate().map(|(i, ts)| msg(&format!("m{}", i + 1), *ts)).collect();
+        s.save_messages(&all).unwrap();
+        let ids = |page: &[Message]| page.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+
+        // The limit falls between m5 and m6: both come.
+        let (page, more) = s.messages("a", "c", None, 2).unwrap();
+        assert_eq!(ids(&page), ["m5", "m6", "m7"]);
+        assert!(more);
+        // Paging by the time of the oldest message shown loses nothing.
+        let mut seen = ids(&page);
+        let mut before = page[0].ts;
+        loop {
+            let (page, more) = s.messages("a", "c", Some(before), 2).unwrap();
+            seen.splice(0..0, ids(&page));
+            if !more {
+                break;
+            }
+            before = page[0].ts;
+        }
+        assert_eq!(seen, ["m1", "m2", "m3", "m4", "m5", "m6", "m7"]);
+
+        // A page that ends exactly on a pair is not said to have more than it has.
+        let (page, more) = s.messages("a", "c", Some(30), 2).unwrap();
+        assert_eq!(ids(&page), ["m2", "m3"]);
+        assert!(more);
+        let (page, more) = s.messages("a", "c", Some(30), 3).unwrap();
+        assert_eq!(ids(&page), ["m1", "m2", "m3"]);
+        assert!(!more);
+        // The newest of a pair is the one stored last.
+        s.delete_message("a", "c", "m7").unwrap();
+        assert_eq!(s.newest_message("a", "c").unwrap().unwrap().id, "m6");
+    }
+
+    #[test]
+    fn messages_left_unsent_are_marked_failed() {
+        let mut s = Store::in_memory();
+        let pending = |id: &str| Message { outgoing: true, status: Delivery::Pending, ..msg(id, 10) };
+        s.save_message(&pending("local-1700000000000-4")).unwrap();
+        s.save_message(&Message { status: Delivery::Failed, ..pending("local-1700000000000-5") }).unwrap();
+        s.save_message(&msg("m1", 20)).unwrap();
+
+        assert_eq!(s.fail_pending().unwrap(), 1);
+        let unsent = s.message("a", "c", "local-1700000000000-4").unwrap().unwrap();
+        assert_eq!(unsent.status, Delivery::Failed);
+        assert_eq!(unsent.content, Content::Text { body: "body local-1700000000000-4".into() });
+        assert_eq!(s.message("a", "c", "m1").unwrap().unwrap().status, Delivery::Sent);
+        assert_eq!(s.fail_pending().unwrap(), 0);
+    }
+
+    #[test]
+    fn upsert_replaces_and_account_delete_clears() {
+        let s = Store::in_memory();
+        s.save_message(&msg("m1", 10)).unwrap();
+        let mut edited = msg("m1", 10);
+        edited.edited = true;
+        s.save_message(&edited).unwrap();
+        assert!(s.message("a", "c", "m1").unwrap().unwrap().edited);
+        assert_eq!(s.messages("a", "c", None, 10).unwrap().0.len(), 1);
+
+        s.save_secret("a", "k", "v").unwrap();
+        assert_eq!(s.secret("a", "k").unwrap().as_deref(), Some("v"));
+        s.save_secret("a", "gone", "v").unwrap();
+        s.delete_secret("a", "gone").unwrap();
+        assert!(s.secret("a", "gone").unwrap().is_none());
+        s.delete_account("a").unwrap();
+        assert!(s.secret("a", "k").unwrap().is_none());
+        assert!(s.messages("a", "c", None, 10).unwrap().0.is_empty());
+    }
+}

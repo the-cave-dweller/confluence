@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="resin" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f8e45c"/>
+      <stop offset="0.5" stop-color="#ffa348"/>
+      <stop offset="1" stop-color="#e66100"/>
+    </linearGradient>
+  </defs>
+  <!-- Front profile -->
+  <path d="M64 12C72 32 108 48 108 78A44 40 0 0 1 20 78C20 48 56 32 64 12z" fill="#a33c00"/>
+  <!-- Resin drop -->
+  <path d="M64 8C72 28 108 44 108 74A44 40 0 0 1 20 74C20 44 56 28 64 8z" fill="url(#resin)"/>
+  <!-- Kept word -->
+  <path d="M52 60H78a12 12 0 0 1 12 12v4a12 12 0 0 1-12 12H62L46 98V87A12 12 0 0 1 40 76V72a12 12 0 0 1 12-12z" fill="#7a2e00"/>
+  <!-- Light on the curved surface -->
+  <path d="M28 72C28 58 38 48 50 38C46 48 36 58 34 74a3 3 0 0 1-6-2z" fill="#ffffff" fill-opacity="0.7"/>
+</svg>

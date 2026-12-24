@@ -1,0 +1,24 @@
+[package]
+name = "confluence-whatsapp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+confluence-core.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+async-channel.workspace = true
+log.workspace = true
+serde_json.workspace = true
+libc = "0.2"
+tokio.workspace = true
+# Same version and bundled SQLite as the daemon's own store.
+rusqlite = { version = "0.43", features = ["bundled"] }
+# Same versions as the WhatsApp library.
+base64 = "0.23"
+sha2 = "0.11"
+# Same as the daemon.
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+whatsapp-rust = { version = "0.9", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "tokio-native", "ureq-client", "ring", "voip"] }

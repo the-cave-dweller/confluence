@@ -1,0 +1,295 @@
+Keeps the keyframes of one property from being used for another.
+
+rasterlottie 0.3.0 keeps the parsed keyframes of each animated property in
+`TimelineSampleCache`, under the address of the property. Some properties
+are not stored in the model: `ShapeItem` builds them from `extra` every time
+they are asked for. These are the rotation of a group transform, the end of
+a trim path, the colours, end point and highlight length of a gradient, the
+roundness of a rectangle, every property of a polystar, the dash pattern of
+a stroke and the transform of a repeater. Being temporaries, two of them are
+often found at the same address, and the second one sampled in a frame is
+then drawn with the keyframes of the first: two groups that turn each their
+own way turn together.
+
+Here those properties are sampled without the cache.
+
+Apply it to the sources of rasterlottie 0.3.0 with `patch -p1`, and build
+with the result through `[patch.crates-io]` in the manifest of the
+workspace. `siblings_keep_their_own_keyframes` in `src/tests.rs` fails
+without it and passes with it.
+
+--- a/src/render/values.rs
++++ b/src/render/values.rs
+@@ -12,6 +12,12 @@
+ };
+ use crate::{AnimatedValue, PositionValue, ShapeItem, Transform, timeline};
+ 
++/// Sampling without the keyframe cache. The cache is keyed by the address of
++/// the property, which only identifies a property owned by the animation
++/// model. Properties rebuilt from `ShapeItem::extra` are temporaries, and two
++/// of them at the same address would otherwise share one set of keyframes.
++pub(super) const UNCACHED: Option<&TimelineSampleCache> = None;
++
+ pub(super) fn distance(lhs: [f32; 2], rhs: [f32; 2]) -> f32 {
+     let dx = rhs[0] - lhs[0];
+     let dy = rhs[1] - lhs[1];
+@@ -77,7 +83,7 @@
+             item.miter_limit.unwrap_or(4.0),
+             timeline_sample_cache,
+         ),
+-        decode_stroke_dash(item, frame, timeline_sample_cache),
++        decode_stroke_dash(item, frame),
+     ))
+ }
+ 
+@@ -88,12 +94,7 @@
+ ) -> Option<TrimStyle> {
+     (item.item_type == "tm").then_some(TrimStyle {
+         start: scalar_at(item.trim_start(), frame, 0.0, timeline_sample_cache),
+-        end: scalar_at(
+-            item.trim_end().as_ref(),
+-            frame,
+-            100.0,
+-            timeline_sample_cache,
+-        ),
++        end: scalar_at(item.trim_end().as_ref(), frame, 100.0, UNCACHED),
+         offset_degrees: scalar_at(item.trim_offset(), frame, 0.0, timeline_sample_cache),
+         mode: item.trim_mode().unwrap_or(1),
+     })
+@@ -109,43 +110,12 @@
+         copies: scalar_at(item.repeater_copies(), frame, 0.0, timeline_sample_cache),
+         offset: scalar_at(item.repeater_offset(), frame, 0.0, timeline_sample_cache),
+         mode: item.repeater_composite_mode().unwrap_or(1),
+-        anchor: vec2_at(
+-            transform.anchor.as_ref(),
+-            frame,
+-            [0.0, 0.0],
+-            timeline_sample_cache,
+-        ),
+-        position: position_vec2_at(
+-            transform.position.as_ref(),
+-            frame,
+-            [0.0, 0.0],
+-            timeline_sample_cache,
+-        ),
+-        scale: vec2_at(
+-            transform.scale.as_ref(),
+-            frame,
+-            [100.0, 100.0],
+-            timeline_sample_cache,
+-        ),
+-        rotation: scalar_at(
+-            transform.rotation.as_ref(),
+-            frame,
+-            0.0,
+-            timeline_sample_cache,
+-        )
+-        .to_radians(),
+-        start_opacity: scalar_at(
+-            transform.start_opacity.as_ref(),
+-            frame,
+-            100.0,
+-            timeline_sample_cache,
+-        ) / 100.0,
+-        end_opacity: scalar_at(
+-            transform.end_opacity.as_ref(),
+-            frame,
+-            100.0,
+-            timeline_sample_cache,
+-        ) / 100.0,
++        anchor: vec2_at(transform.anchor.as_ref(), frame, [0.0, 0.0], UNCACHED),
++        position: position_vec2_at(transform.position.as_ref(), frame, [0.0, 0.0], UNCACHED),
++        scale: vec2_at(transform.scale.as_ref(), frame, [100.0, 100.0], UNCACHED),
++        rotation: scalar_at(transform.rotation.as_ref(), frame, 0.0, UNCACHED).to_radians(),
++        start_opacity: scalar_at(transform.start_opacity.as_ref(), frame, 100.0, UNCACHED) / 100.0,
++        end_opacity: scalar_at(transform.end_opacity.as_ref(), frame, 100.0, UNCACHED) / 100.0,
+     })
+ }
+ 
+@@ -174,7 +144,7 @@
+     timeline_sample_cache: Option<&TimelineSampleCache>,
+ ) -> Option<GradientStyle> {
+     let gradient = item.gradient_data()?;
+-    let samples = sample_numbers(&gradient.colors, frame, timeline_sample_cache)?;
++    let samples = sample_numbers(&gradient.colors, frame, UNCACHED)?;
+     let point_count = gradient.point_count;
+     if point_count == 0 || samples.len() < point_count * 4 {
+         return None;
+@@ -214,8 +184,8 @@
+             [0.0, 0.0],
+             timeline_sample_cache,
+         ),
+-        end: vec2_at(end_point.as_ref(), frame, [0.0, 0.0], timeline_sample_cache),
+-        highlight_length: scalar_at(highlight_length.as_ref(), frame, 0.0, timeline_sample_cache),
++        end: vec2_at(end_point.as_ref(), frame, [0.0, 0.0], UNCACHED),
++        highlight_length: scalar_at(highlight_length.as_ref(), frame, 0.0, UNCACHED),
+         highlight_angle: scalar_at(
+             item.gradient_highlight_angle(),
+             frame,
+@@ -227,20 +197,15 @@
+     })
+ }
+ 
+-fn decode_stroke_dash(
+-    item: &ShapeItem,
+-    frame: f32,
+-    timeline_sample_cache: Option<&TimelineSampleCache>,
+-) -> Option<TinyStrokeDash> {
++fn decode_stroke_dash(item: &ShapeItem, frame: f32) -> Option<TinyStrokeDash> {
+     let entries = item.dash_pattern()?;
+     let mut array = Vec::new();
+     let mut offset = 0.0;
+ 
+     for entry in entries {
+         match entry.name.as_str() {
+-            "d" | "g" => array
+-                .push(scalar_at(Some(&entry.value), frame, 0.0, timeline_sample_cache).max(0.0)),
+-            "o" => offset = scalar_at(Some(&entry.value), frame, 0.0, timeline_sample_cache),
++            "d" | "g" => array.push(scalar_at(Some(&entry.value), frame, 0.0, UNCACHED).max(0.0)),
++            "o" => offset = scalar_at(Some(&entry.value), frame, 0.0, UNCACHED),
+             _ => {}
+         }
+     }
+@@ -287,7 +252,12 @@
+         transform.anchor.as_ref(),
+         transform.position.as_ref(),
+         transform.scale.as_ref(),
+-        transform.rotation.as_ref(),
++        scalar_at(
++            transform.rotation.as_ref(),
++            frame,
++            0.0,
++            timeline_sample_cache,
++        ),
+         transform.opacity.as_ref(),
+         frame,
+         timeline_sample_cache,
+@@ -304,7 +274,7 @@
+         item.anchor.as_ref(),
+         item.position.as_ref(),
+         item.size.as_ref(),
+-        rotation.as_ref(),
++        scalar_at(rotation.as_ref(), frame, 0.0, UNCACHED),
+         item.opacity.as_ref(),
+         frame,
+         timeline_sample_cache,
+@@ -315,7 +285,7 @@
+     anchor: Option<&AnimatedValue>,
+     position: Option<&PositionValue>,
+     scale: Option<&AnimatedValue>,
+-    rotation: Option<&AnimatedValue>,
++    rotation: f32,
+     opacity: Option<&AnimatedValue>,
+     frame: f32,
+     timeline_sample_cache: Option<&TimelineSampleCache>,
+@@ -323,7 +293,6 @@
+     let anchor = vec2_at(anchor, frame, [0.0, 0.0], timeline_sample_cache);
+     let position = position_vec2_at(position, frame, [0.0, 0.0], timeline_sample_cache);
+     let scale = vec2_at(scale, frame, [100.0, 100.0], timeline_sample_cache);
+-    let rotation = scalar_at(rotation, frame, 0.0, timeline_sample_cache);
+ 
+     let mut matrix = PixmapTransform::identity();
+     matrix = matrix.pre_translate(position[0], position[1]);
+--- a/src/render/drawing_paths.rs
++++ b/src/render/drawing_paths.rs
+@@ -7,7 +7,7 @@
+ 
+ use super::{
+     renderer::{RenderTransform, RepeaterStyle, ShapeStyles, StaticPathCache, TrimStyle},
+-    values::{distance, position_vec2_at, scalar_at, vec2_at},
++    values::{UNCACHED, distance, position_vec2_at, scalar_at, vec2_at},
+ };
+ use crate::{AnimatedValue, BezierPath, PositionValue, ShapeItem, ShapePathValue, timeline};
+ 
+@@ -85,8 +85,8 @@
+     )?;
+ 
+     let roundness = item.rectangle_roundness();
+-    let radius = scalar_at(roundness.as_ref(), frame, 0.0, timeline_sample_cache)
+-        .clamp(0.0, width.min(height) * 0.5);
++    let radius =
++        scalar_at(roundness.as_ref(), frame, 0.0, UNCACHED).clamp(0.0, width.min(height) * 0.5);
+     if radius <= f32::EPSILON {
+         return Some(PathBuilder::from_rect(rect));
+     }
+@@ -308,7 +308,7 @@
+     let rotation_value = item.polystar_rotation();
+     let rotation = PI.mul_add(
+         -0.5,
+-        scalar_at(rotation_value.as_ref(), frame, 0.0, timeline_sample_cache).to_radians(),
++        scalar_at(rotation_value.as_ref(), frame, 0.0, UNCACHED).to_radians(),
+     );
+     let direction = if item.shape_direction() == Some(3) {
+         -1.0
+@@ -319,61 +319,35 @@
+     match item.polystar_type()? {
+         1 => build_star_path(&StarPathSpec {
+             center,
+-            points: scalar_at(
+-                item.polystar_points().as_ref(),
+-                frame,
+-                0.0,
+-                timeline_sample_cache,
+-            ),
+-            outer_radius: scalar_at(
+-                item.polystar_outer_radius().as_ref(),
+-                frame,
+-                0.0,
+-                timeline_sample_cache,
+-            )
+-            .abs(),
+-            inner_radius: scalar_at(
+-                item.polystar_inner_radius().as_ref(),
+-                frame,
+-                0.0,
+-                timeline_sample_cache,
+-            )
+-            .abs(),
++            points: scalar_at(item.polystar_points().as_ref(), frame, 0.0, UNCACHED),
++            outer_radius: scalar_at(item.polystar_outer_radius().as_ref(), frame, 0.0, UNCACHED)
++                .abs(),
++            inner_radius: scalar_at(item.polystar_inner_radius().as_ref(), frame, 0.0, UNCACHED)
++                .abs(),
+             outer_roundness: scalar_at(
+                 item.polystar_outer_roundness().as_ref(),
+                 frame,
+                 0.0,
+-                timeline_sample_cache,
++                UNCACHED,
+             ) / 100.0,
+             inner_roundness: scalar_at(
+                 item.polystar_inner_roundness().as_ref(),
+                 frame,
+                 0.0,
+-                timeline_sample_cache,
++                UNCACHED,
+             ) / 100.0,
+             rotation,
+             direction,
+         }),
+         2 => build_polygon_path(
+             center,
+-            scalar_at(
+-                item.polystar_points().as_ref(),
+-                frame,
+-                0.0,
+-                timeline_sample_cache,
+-            ),
+-            scalar_at(
+-                item.polystar_outer_radius().as_ref(),
+-                frame,
+-                0.0,
+-                timeline_sample_cache,
+-            )
+-            .abs(),
++            scalar_at(item.polystar_points().as_ref(), frame, 0.0, UNCACHED),
++            scalar_at(item.polystar_outer_radius().as_ref(), frame, 0.0, UNCACHED).abs(),
+             scalar_at(
+                 item.polystar_outer_roundness().as_ref(),
+                 frame,
+                 0.0,
+-                timeline_sample_cache,
++                UNCACHED,
+             ) / 100.0,
+             rotation,
+             direction,

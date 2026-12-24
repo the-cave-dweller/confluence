@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
+#include "Accounts.h"
+
+#include "Link.h"
+#include "Networks.h"
+#include "Texts.h"
+
+#include <QJsonObject>
+
+namespace {
+
+QString stateText(const QJsonObject &state)
+{
+    const QString name = state["state"].toString();
+    if (name == QLatin1String("offline"))
+        return text("Offline");
+    if (name == QLatin1String("connecting"))
+        return text("Connecting…");
+    if (name == QLatin1String("online"))
+        return text("Online");
+    if (name == QLatin1String("needs_login"))
+        return text("Needs to be linked again");
+    return daemonText(state["message"].toString());
+}
+
+} // namespace
+
+Accounts::Accounts(Link *link, QObject *parent)
+    : QObject(parent)
+    , link_(link)
+{
+    connect(link, &Link::upChanged, this, &Accounts::refresh);
+    connect(link, &Link::event, this, [this](const QJsonObject &event) {
+        const QString kind = event["event"].toString();
+        if (kind == QLatin1String("account")) {
+            const QJsonObject account = event["account"].toObject();
+            qsizetype at = 0;
+            while (at < accounts_.size() && accounts_[at].toObject()["id"] != account["id"])
+                ++at;
+            if (at < accounts_.size())
+                accounts_[at] = account;
+            else
+                accounts_.append(account);
+            refresh();
+        } else if (kind == QLatin1String("account_removed")) {
+            for (qsizetype i = accounts_.size(); i-- > 0;)
+                if (accounts_[i].toObject()["id"] == event["account"])
+                    accounts_.removeAt(i);
+            Q_EMIT removed(event["account"].toString());
+            refresh();
+        }
+    });
+    refresh();
+}
+
+QJsonObject Accounts::find(const QString &id) const
+{
+    for (const QJsonValue &a : accounts_)
+        if (a["id"].toString() == id)
+            return a.toObject();
+    return {};
+}
+
+QVariantList Accounts::list() const
+{
+    QVariantList out;
+    for (const QJsonValue &value : accounts_) {
+        const QJsonObject a = value.toObject();
+        const QString name = a["display_name"].toString(), label = a["label"].toString(), protocol = a["protocol"].toString();
+        out.append(QVariantMap{
+            {"id", a["id"].toString()},
+            {"name", name.isEmpty() ? label : name},
+            {"detail", QStringLiteral("%1 · %2 · %3").arg(networks::nameFor(protocol, {a}), label, stateText(a["state"].toObject()))},
+            {"icon", networks::icon(protocol)},
+            {"locked", a["needs_verification"].toBool()},
+        });
+    }
+    return out;
+}
+
+void Accounts::replace(const QJsonArray &accounts)
+{
+    accounts_ = accounts;
+    refresh();
+}
+
+void Accounts::refresh()
+{
+    notice_.clear();
+    noticeAction_.clear();
+    noticeLocked_.clear();
+    QString relink, locked, error;
+    for (const QJsonValue &a : std::as_const(accounts_)) {
+        const QJsonObject state = a["state"].toObject();
+        if (relink.isEmpty() && state["state"].toString() == QLatin1String("needs_login"))
+            relink = a["label"].toString();
+        if (locked.isEmpty() && a["needs_verification"].toBool())
+            locked = a["id"].toString();
+        if (error.isEmpty() && state["state"].toString() == QLatin1String("error"))
+            error = stateText(state);
+    }
+    if (!link_->up()) {
+        notice_ = text("Background service not reachable");
+    } else if (!relink.isEmpty()) {
+        notice_ = relink + QStringLiteral(" · ") + text("Needs to be linked again");
+        noticeAction_ = text("Accounts");
+    } else if (!locked.isEmpty()) {
+        notice_ = text("Encrypted history is locked");
+        noticeAction_ = text("Unlock");
+        noticeLocked_ = locked;
+    } else if (!error.isEmpty()) {
+        notice_ = error;
+        noticeAction_ = text("Accounts");
+    }
+    Q_EMIT changed();
+}
+
+void Accounts::act(const QJsonObject &request)
+{
+    link_->request(request, this, [this](const QJsonObject &, const QString &error) {
+        if (!error.isEmpty())
+            Q_EMIT complaint(daemonText(error));
+    });
+}
+
+void Accounts::remove(const QString &id)
+{
+    act({{"method", "remove_account"}, {"account", id}});
+}
+
+void Accounts::unlock(const QString &id, const QString &recoveryKey)
+{
+    if (const QString key = recoveryKey.trimmed(); !key.isEmpty())
+        act({{"method", "verify"}, {"account", id}, {"recovery_key", key}});
+}

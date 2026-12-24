@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
+#pragma once
+#include "ChatList.h"
+
+#include <QObject>
+#include <QQuickWindow>
+#include <QUrl>
+
+class Accounts;
+class Calls;
+class Conversation;
+class Link;
+
+// `App` in QML: what is not a screen's own. It keeps the bridges in step with
+// the daemon, tells it which chat is being read, and opens things outside.
+class Shell : public QObject
+{
+    Q_OBJECT
+    Q_PROPERTY(QString version READ version CONSTANT)
+    // Whether the window can be seen; animations and players rest otherwise.
+    Q_PROPERTY(bool visible READ visible NOTIFY visibleChanged)
+    // Whether the conversation is on screen: always with two columns.
+    Q_PROPERTY(bool chatShown MEMBER chatShown_ WRITE setChatShown NOTIFY chatShownChanged)
+
+public:
+    Shell(Link *link, Accounts *accounts, ChatList *chats, Conversation *chat, Calls *calls, QObject *parent = nullptr);
+
+    QString version() const { return QStringLiteral(CONFLUENCE_VERSION); }
+    bool visible() const;
+    void setWindow(QQuickWindow *window);
+    void setChatShown(bool shown);
+    // For tests: nothing is opened outside the program.
+    void setSealed() { sealed_ = true; }
+    void present();
+
+    // Shows a chat, or remembers it until the list has arrived.
+    Q_INVOKABLE void openChat(const QString &account, const QString &chat);
+    Q_INVOKABLE void closeChat();
+    Q_INVOKABLE void openFile(const QString &path);
+    Q_INVOKABLE void openAddress(const QString &address);
+    Q_INVOKABLE void copy(const QString &text);
+    Q_INVOKABLE QString picture(const QString &path, int radius) const;
+    Q_INVOKABLE QString fileUrl(const QString &path) const { return QUrl::fromLocalFile(path).toString(QUrl::FullyEncoded); }
+    Q_INVOKABLE QString fileName(const QString &path) const { return path.section(QLatin1Char('/'), -1); }
+    Q_INVOKABLE QString localPath(const QUrl &url) const { return url.toLocalFile(); }
+    Q_INVOKABLE QString clock(qint64 ms) const;
+
+public Q_SLOTS:
+    // One of the entries of the main menu, by its name in the GTK interface.
+    void act(const QString &name);
+
+Q_SIGNALS:
+    void visibleChanged();
+    void chatShownChanged();
+    void toast(const QString &text);
+    // `add-account`, `accounts`, `stickers`, `appearance` or `about`.
+    void wanted(const QString &screen);
+    // The window should show the conversation.
+    void chatWanted();
+    void quitWanted();
+
+private:
+    void reportFocus();
+    void refresh();
+
+    Link *link_;
+    Accounts *accounts_;
+    ChatList *chats_;
+    Conversation *chat_;
+    Calls *calls_;
+    QQuickWindow *window_ = nullptr;
+    ChatKey pending_;
+    bool chatShown_ = false, sealed_ = false;
+};

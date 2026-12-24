@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
+#pragma once
+#include <QColor>
+#include <QFileSystemWatcher>
+#include <QJsonObject>
+#include <QObject>
+#include <QVariantList>
+
+// `Theme` in QML: the look the user chose, kept in the file the GTK interface
+// uses too, over the colours of the desktop.
+class Theme : public QObject
+{
+    Q_OBJECT
+    Q_PROPERTY(bool dark MEMBER dark_ NOTIFY changed)
+    Q_PROPERTY(QColor window MEMBER window_ NOTIFY changed)
+    Q_PROPERTY(QColor card MEMBER card_ NOTIFY changed)
+    Q_PROPERTY(QColor text MEMBER text_ NOTIFY changed)
+    Q_PROPERTY(QColor dim MEMBER dim_ NOTIFY changed)
+    Q_PROPERTY(QColor line MEMBER line_ NOTIFY changed)
+    Q_PROPERTY(QColor hover MEMBER hover_ NOTIFY changed)
+    Q_PROPERTY(QColor press MEMBER press_ NOTIFY changed)
+    Q_PROPERTY(QColor accent MEMBER accent_ NOTIFY changed)
+    Q_PROPERTY(QColor onAccent MEMBER onAccent_ NOTIFY changed)
+    // The accent as text: lighter on dark, darker on light.
+    Q_PROPERTY(QColor accentText MEMBER accentText_ NOTIFY changed)
+    Q_PROPERTY(QColor mine MEMBER mine_ NOTIFY changed)
+    Q_PROPERTY(QColor onMine MEMBER onMine_ NOTIFY changed)
+    Q_PROPERTY(QColor theirs MEMBER theirs_ NOTIFY changed)
+    Q_PROPERTY(QColor onTheirs MEMBER onTheirs_ NOTIFY changed)
+    Q_PROPERTY(QColor background MEMBER background_ NOTIFY changed)
+    // What is written straight on the background.
+    Q_PROPERTY(QColor onBackground MEMBER onBackground_ NOTIFY changed)
+    Q_PROPERTY(QColor error MEMBER error_ NOTIFY changed)
+    Q_PROPERTY(QColor success MEMBER success_ NOTIFY changed)
+    Q_PROPERTY(QString wallpaper READ wallpaper NOTIFY changed)
+    // Factor of the text of messages.
+    Q_PROPERTY(qreal messageScale READ messageScale NOTIFY changed)
+    Q_PROPERTY(int radius READ radius NOTIFY changed)
+    // The corner a bubble has at the side of who speaks.
+    Q_PROPERTY(int tail READ tail NOTIFY changed)
+    // Sizes of text, in pixels, from the font of the desktop.
+    Q_PROPERTY(int fontSize MEMBER fontSize_ NOTIFY changed)
+    Q_PROPERTY(int small MEMBER small_ NOTIFY changed)
+    // The settings themselves, by the names of the file; unset ones are
+    // missing.
+    Q_PROPERTY(QVariantMap look READ look NOTIFY changed)
+    // [{name, title, accent}]
+    Q_PROPERTY(QVariantList presets READ presets CONSTANT)
+
+public:
+    explicit Theme(QObject *parent = nullptr);
+
+    QString wallpaper() const { return look_["wallpaper"].toString(); }
+    qreal messageScale() const;
+    int radius() const;
+    int tail() const { return look_["radius"].isDouble() ? radius() : 4; }
+    QVariantMap look() const;
+    QVariantList presets() const;
+
+    // Changes a setting and saves; `undefined` or null goes back to the
+    // default.
+    Q_INVOKABLE void set(const QString &key, const QVariant &value);
+    Q_INVOKABLE void applyPreset(const QString &name);
+
+Q_SIGNALS:
+    void changed();
+
+protected:
+    bool eventFilter(QObject *object, QEvent *event) override;
+
+private:
+    void load();
+    void save();
+    void apply();
+
+    QFileSystemWatcher watcher_;
+    QJsonObject look_;
+    bool dark_ = false, applying_ = false;
+    QColor window_, card_, text_, dim_, line_, hover_, press_, accent_, onAccent_, accentText_, mine_, onMine_, theirs_, onTheirs_, background_, onBackground_, error_, success_;
+    int fontSize_ = 15, small_ = 13;
+};

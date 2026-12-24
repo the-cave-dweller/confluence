@@ -1,0 +1,1014 @@
+//! Side store: the session itself and what the protocol needs to remember
+//! about chats, messages and stickers that the daemon's archive has no place
+//! for.
+//!
+//! The file holds the account's authorization key, so only its owner may read
+//! it.
+
+use std::collections::HashMap;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+
+use anyhow::{Context, Result};
+use grammers_session::SessionData;
+use grammers_session::types::{DcOption, UpdatesState};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use confluence_core::model::Timestamp;
+
+use crate::peers::{Kind, Peer};
+use crate::stickers::Record;
+
+/// A message as the side store keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Entry {
+    pub chat: i64,
+    pub id: i32,
+    pub out: bool,
+    /// Encoded media with what a download needs, for media messages only.
+    pub media: Option<Vec<u8>>,
+}
+
+/// What the server says about a chat, besides what the daemon shows.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ChatState {
+    /// Newest message read here and by the others.
+    pub read_in: i32,
+    pub read_out: i32,
+    /// Newest message already part of the unread count the server gave.
+    pub counted: i32,
+    /// Messages after this one were missed and are still to be fetched.
+    pub gap_from: Option<i32>,
+    /// Profile picture on disk.
+    pub avatar: Option<i64>,
+    /// Whether the first page of history was fetched.
+    pub filled: bool,
+}
+
+/// An installed sticker set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pack {
+    pub id: i64,
+    pub access_hash: i64,
+    pub title: String,
+    /// Changes whenever the set does.
+    pub version: i32,
+}
+
+/// A sticker set the account made for the library.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnSet {
+    pub id: i64,
+    pub access_hash: i64,
+    /// Which one it is: "Confluence", "Confluence 2"…
+    pub number: i32,
+    pub count: i32,
+}
+
+pub struct SideStore {
+    db: Mutex<Connection>,
+    /// Read for every request.
+    home_dc: Mutex<i32>,
+    dcs: Mutex<HashMap<i32, DcOption>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS dcs(id INTEGER PRIMARY KEY, ipv4 TEXT NOT NULL, ipv6 TEXT NOT NULL, auth_key BLOB);
+CREATE TABLE IF NOT EXISTS peers(
+    id INTEGER PRIMARY KEY, kind INTEGER NOT NULL, hash INTEGER, name TEXT NOT NULL DEFAULT '',
+    username TEXT, phone TEXT, photo INTEGER,
+    bot INTEGER NOT NULL DEFAULT 0, me INTEGER NOT NULL DEFAULT 0, gone INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS chats(
+    id INTEGER PRIMARY KEY, read_in INTEGER NOT NULL DEFAULT 0, read_out INTEGER NOT NULL DEFAULT 0,
+    counted INTEGER NOT NULL DEFAULT 0, gap_from INTEGER, avatar INTEGER,
+    filled INTEGER NOT NULL DEFAULT 0, unsent_read INTEGER, marked INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS msgs(
+    chat INTEGER NOT NULL, id INTEGER NOT NULL, out INTEGER NOT NULL, media BLOB,
+    PRIMARY KEY(chat, id));
+CREATE INDEX IF NOT EXISTS msgs_id ON msgs(id);
+CREATE TABLE IF NOT EXISTS packs(
+    id INTEGER PRIMARY KEY, access_hash INTEGER NOT NULL, title TEXT NOT NULL,
+    version INTEGER NOT NULL, synced INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS stickers(
+    doc INTEGER PRIMARY KEY, access_hash INTEGER NOT NULL, reference BLOB NOT NULL,
+    dc INTEGER NOT NULL, size INTEGER NOT NULL, mime TEXT NOT NULL, set_id INTEGER, set_hash INTEGER,
+    favorite INTEGER NOT NULL DEFAULT 0, used_ts INTEGER NOT NULL DEFAULT 0, pack TEXT,
+    keywords TEXT NOT NULL DEFAULT '',
+    hash TEXT, path TEXT, tries INTEGER NOT NULL DEFAULT 0, unsent INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS stickers_hash ON stickers(hash);
+CREATE TABLE IF NOT EXISTS own_sets(
+    id INTEGER PRIMARY KEY, access_hash INTEGER NOT NULL, number INTEGER NOT NULL, count INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS set_names(number INTEGER PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS mirrored(hash TEXT PRIMARY KEY, doc INTEGER NOT NULL, set_id INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS uploads(hash TEXT PRIMARY KEY, path TEXT NOT NULL);
+";
+
+/// Downloads of a sticker before giving up on it.
+const STICKER_TRIES: i64 = 5;
+/// Hexadecimal digits of a file's hash that tell it from all others. A copy in
+/// one of the account's own sets carries them as a keyword, and Telegram takes
+/// 64 characters of keywords for a sticker.
+pub const MARK: usize = 32;
+
+/// The start of a file's hash, by which its copy on the account is known.
+pub fn mark(hash: &str) -> &str {
+    hash.get(..MARK).unwrap_or(hash)
+}
+const PEER: &str = "id, kind, hash, name, username, phone, photo, bot, me, gone";
+const STICKER: &str = "doc, access_hash, reference, dc, size, set_id, set_hash, favorite, used_ts, pack, keywords, hash, path, mime";
+
+fn read_peer(r: &Row) -> rusqlite::Result<Peer> {
+    Ok(Peer {
+        id: r.get(0)?,
+        kind: Kind::from_code(r.get(1)?),
+        hash: r.get(2)?,
+        name: r.get(3)?,
+        username: r.get(4)?,
+        phone: r.get(5)?,
+        photo: r.get(6)?,
+        bot: r.get(7)?,
+        me: r.get(8)?,
+        gone: r.get(9)?,
+        partial: false,
+    })
+}
+
+fn read_sticker(r: &Row) -> rusqlite::Result<Record> {
+    Ok(Record {
+        doc: r.get(0)?,
+        access_hash: r.get(1)?,
+        reference: r.get(2)?,
+        dc: r.get(3)?,
+        size: r.get(4)?,
+        set: match (r.get(5)?, r.get(6)?) {
+            (Some(id), Some(hash)) => Some((id, hash)),
+            _ => None,
+        },
+        favorite: r.get(7)?,
+        used_ts: r.get(8)?,
+        pack: r.get(9)?,
+        keywords: r.get::<_, String>(10)?.lines().map(str::to_string).collect(),
+        hash: r.get(11)?,
+        path: r.get(12)?,
+        mime: r.get(13)?,
+    })
+}
+
+impl SideStore {
+    pub fn open(path: &Path) -> Result<Self> {
+        // Created first: SQLite gives its companion files the same mode.
+        std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        let db = Connection::open(path)?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "NORMAL")?;
+        Self::with(db)
+    }
+
+    #[cfg(test)]
+    pub fn in_memory() -> Self {
+        Self::with(Connection::open_in_memory().unwrap()).unwrap()
+    }
+
+    fn with(db: Connection) -> Result<Self> {
+        db.execute_batch(SCHEMA)?;
+        let version = env!("CARGO_PKG_VERSION");
+        if db.execute(
+            "INSERT INTO state(key, value) VALUES('version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = ?1 WHERE value != ?1",
+            [version],
+        )? > 0
+        {
+            db.execute("UPDATE stickers SET tries = 0 WHERE path IS NULL", [])?;
+        }
+        // Written with the whole hash by earlier versions.
+        db.execute("UPDATE OR REPLACE mirrored SET hash = substr(hash, 1, ?1) WHERE length(hash) > ?1", [MARK as i64])?;
+        let known = SessionData::default();
+        let mut dcs = known.dc_options;
+        let stored = db
+            .prepare("SELECT id, ipv4, ipv6, auth_key FROM dcs")?
+            .query_map([], |r| {
+                Ok((r.get::<_, i32>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<Vec<u8>>>(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, ipv4, ipv6, key) in stored {
+            let option = DcOption {
+                id,
+                ipv4: ipv4.parse().context("stored server address")?,
+                ipv6: ipv6.parse().context("stored server address")?,
+                auth_key: key.and_then(|k| k.try_into().ok()),
+            };
+            dcs.insert(id, option);
+        }
+        let store = SideStore { db: Mutex::new(db), home_dc: Mutex::new(known.home_dc), dcs: Mutex::new(dcs) };
+        if let Some(dc) = store.number("home_dc")? {
+            *lock(&store.home_dc) = dc as i32;
+        }
+        Ok(store)
+    }
+
+    // Loose values
+
+    pub fn number(&self, key: &str) -> Result<Option<i64>> {
+        let text: Option<String> =
+            lock(&self.db).query_row("SELECT value FROM state WHERE key = ?1", [key], |r| r.get(0)).optional()?;
+        Ok(text.and_then(|t| t.parse().ok()))
+    }
+
+    pub fn set_number(&self, key: &str, value: i64) -> Result<()> {
+        lock(&self.db)
+            .execute("INSERT OR REPLACE INTO state(key, value) VALUES(?1, ?2)", params![key, value.to_string()])?;
+        Ok(())
+    }
+
+    // Session
+
+    pub fn home_dc(&self) -> i32 {
+        *lock(&self.home_dc)
+    }
+
+    pub fn set_home_dc(&self, dc: i32) -> Result<()> {
+        *lock(&self.home_dc) = dc;
+        self.set_number("home_dc", dc.into())
+    }
+
+    pub fn dc(&self, id: i32) -> Option<DcOption> {
+        lock(&self.dcs).get(&id).cloned()
+    }
+
+    pub fn set_dc(&self, dc: &DcOption) -> Result<()> {
+        if lock(&self.dcs).insert(dc.id, dc.clone()).as_ref() == Some(dc) {
+            return Ok(());
+        }
+        lock(&self.db).execute(
+            "INSERT OR REPLACE INTO dcs(id, ipv4, ipv6, auth_key) VALUES(?1, ?2, ?3, ?4)",
+            params![dc.id, dc.ipv4.to_string(), dc.ipv6.to_string(), dc.auth_key.as_ref().map(|k| k.as_slice())],
+        )?;
+        Ok(())
+    }
+
+    pub fn updates_state(&self) -> Result<UpdatesState> {
+        let get = |key| Ok::<_, anyhow::Error>(self.number(key)?.unwrap_or(0) as i32);
+        Ok(UpdatesState {
+            pts: get("pts")?,
+            qts: get("qts")?,
+            date: get("date")?,
+            seq: get("seq")?,
+            // What channels missed is found by comparing the chat list, which
+            // costs one request instead of one for every channel.
+            channels: Vec::new(),
+        })
+    }
+
+    pub fn set_updates_state(&self, state: &UpdatesState) -> Result<()> {
+        let mut db = lock(&self.db);
+        let tx = db.transaction()?;
+        for (key, value) in [("pts", state.pts), ("qts", state.qts), ("date", state.date), ("seq", state.seq)] {
+            tx.execute("INSERT OR REPLACE INTO state(key, value) VALUES(?1, ?2)", params![key, value.to_string()])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether a user is signed in, as far as known here.
+    pub fn signed_in(&self) -> Result<bool> {
+        Ok(self.me()?.is_some() && self.dc(self.home_dc()).is_some_and(|dc| dc.auth_key.is_some()))
+    }
+
+    /// Drops the keys of a session the server no longer accepts.
+    pub fn forget_session(&self) -> Result<()> {
+        for dc in lock(&self.dcs).values_mut() {
+            dc.auth_key = None;
+        }
+        lock(&self.db).execute_batch(
+            "DELETE FROM dcs; UPDATE peers SET me = 0;
+             DELETE FROM state WHERE key IN ('pts', 'qts', 'date', 'seq');",
+        )?;
+        Ok(())
+    }
+
+    // Peers
+
+    pub fn peer(&self, id: i64) -> Result<Option<Peer>> {
+        Ok(lock(&self.db)
+            .prepare_cached(&format!("SELECT {PEER} FROM peers WHERE id = ?1"))?
+            .query_row([id], read_peer)
+            .optional()?)
+    }
+
+    pub fn me(&self) -> Result<Option<Peer>> {
+        Ok(lock(&self.db).query_row(&format!("SELECT {PEER} FROM peers WHERE me"), [], read_peer).optional()?)
+    }
+
+    /// Merges what an answer said about a peer. Returns what was known before
+    /// and what is now, or `None` when nothing changed.
+    pub fn learn(&self, new: &Peer) -> Result<Option<(Option<Peer>, Peer)>> {
+        let old = self.peer(new.id)?;
+        let mut next = Peer { partial: false, ..new.clone() };
+        if let Some(old) = &old {
+            next.hash = new.hash.or(old.hash);
+            next.me |= old.me;
+            if new.partial {
+                next = Peer { hash: next.hash, ..old.clone() };
+                if old.name.is_empty() {
+                    next.name = new.name.clone();
+                }
+            }
+            if next == *old {
+                return Ok(None);
+            }
+        }
+        let p = &next;
+        lock(&self.db)
+            .prepare_cached(&format!("INSERT OR REPLACE INTO peers({PEER}) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"))?
+            .execute(params![p.id, p.kind.code(), p.hash, p.name, p.username, p.phone, p.photo, p.bot, p.me, p.gone])?;
+        Ok(Some((old, next)))
+    }
+
+    // Chats
+
+    pub fn chat(&self, id: i64) -> Result<ChatState> {
+        Ok(lock(&self.db)
+            .prepare_cached("SELECT read_in, read_out, counted, gap_from, avatar, filled FROM chats WHERE id = ?1")?
+            .query_row([id], |r| {
+                Ok(ChatState {
+                    read_in: r.get(0)?,
+                    read_out: r.get(1)?,
+                    counted: r.get(2)?,
+                    gap_from: r.get(3)?,
+                    avatar: r.get(4)?,
+                    filled: r.get(5)?,
+                })
+            })
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// Sets one column of a chat, creating its row when missing.
+    fn set_chat(&self, id: i64, column: &str, value: impl rusqlite::ToSql) -> Result<()> {
+        lock(&self.db).execute(
+            &format!("INSERT INTO chats(id, {column}) VALUES(?1, ?2) ON CONFLICT(id) DO UPDATE SET {column} = ?2"),
+            params![id, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_counted(&self, id: i64, counted: i32) -> Result<()> {
+        self.set_chat(id, "counted", counted)
+    }
+
+    pub fn set_avatar(&self, id: i64, photo: Option<i64>) -> Result<()> {
+        self.set_chat(id, "avatar", photo)
+    }
+
+    pub fn set_filled(&self, id: i64) -> Result<()> {
+        self.set_chat(id, "filled", true)
+    }
+
+    /// Whether the user marked the chat as unread by hand.
+    pub fn marked(&self, id: i64) -> Result<bool> {
+        Ok(lock(&self.db)
+            .query_row("SELECT marked FROM chats WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    pub fn set_marked(&self, id: i64, marked: bool) -> Result<()> {
+        self.set_chat(id, "marked", marked)
+    }
+
+    /// Remembers where a gap starts; an older one still open wins.
+    pub fn open_gap(&self, id: i64, from: i32) -> Result<()> {
+        lock(&self.db).execute(
+            "INSERT INTO chats(id, gap_from) VALUES(?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET gap_from = coalesce(gap_from, ?2)",
+            params![id, from],
+        )?;
+        Ok(())
+    }
+
+    pub fn close_gap(&self, id: i64) -> Result<()> {
+        self.set_chat(id, "gap_from", None::<i32>)
+    }
+
+    pub fn gaps(&self) -> Result<Vec<i64>> {
+        self.ids("SELECT id FROM chats WHERE gap_from IS NOT NULL")
+    }
+
+    fn ids(&self, sql: &str) -> Result<Vec<i64>> {
+        Ok(lock(&self.db).prepare(sql)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Moves the point up to which the chat was read here; never backwards.
+    pub fn read_in(&self, id: i64, until: i32) -> Result<()> {
+        lock(&self.db).execute(
+            "INSERT INTO chats(id, read_in) VALUES(?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET read_in = max(read_in, ?2)",
+            params![id, until],
+        )?;
+        Ok(())
+    }
+
+    /// Same for what the others read. Returns the own messages that became
+    /// read with it.
+    pub fn read_out(&self, id: i64, until: i32) -> Result<Vec<i32>> {
+        let before = self.chat(id)?.read_out;
+        if until <= before {
+            return Ok(Vec::new());
+        }
+        self.set_chat(id, "read_out", until)?;
+        Ok(lock(&self.db)
+            .prepare("SELECT id FROM msgs WHERE chat = ?1 AND out AND id > ?2 AND id <= ?3")?
+            .query_map(params![id, before, until], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Marks everything known in the chat as read, to be told to the server.
+    pub fn owe_read(&self, id: i64) -> Result<()> {
+        let newest = self.newest(id)?.unwrap_or(0).max(self.chat(id)?.counted);
+        if newest > 0 {
+            self.read_in(id, newest)?;
+            self.set_chat(id, "unsent_read", newest)?;
+        }
+        Ok(())
+    }
+
+    pub fn owed_reads(&self) -> Result<Vec<(i64, i32)>> {
+        Ok(lock(&self.db)
+            .prepare("SELECT id, unsent_read FROM chats WHERE unsent_read IS NOT NULL")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn read_sent(&self, id: i64, until: i32) -> Result<()> {
+        lock(&self.db)
+            .execute("UPDATE chats SET unsent_read = NULL WHERE id = ?1 AND unsent_read <= ?2", params![id, until])?;
+        Ok(())
+    }
+
+    pub fn delete_chat(&self, id: i64) -> Result<()> {
+        let db = lock(&self.db);
+        db.execute("DELETE FROM msgs WHERE chat = ?1", [id])?;
+        db.execute("DELETE FROM chats WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    // Messages
+
+    /// Records messages, bringing the media of known ones up to date, and
+    /// returns whether each one is new.
+    pub fn add(&self, entries: &[Entry]) -> Result<Vec<bool>> {
+        let mut db = lock(&self.db);
+        let tx = db.transaction()?;
+        let mut fresh = Vec::with_capacity(entries.len());
+        for e in entries {
+            let n = tx
+                .prepare_cached("INSERT OR IGNORE INTO msgs(chat, id, out, media) VALUES(?1, ?2, ?3, ?4)")?
+                .execute(params![e.chat, e.id, e.out, e.media])?;
+            if n == 0 {
+                tx.prepare_cached("UPDATE msgs SET media = ?3 WHERE chat = ?1 AND id = ?2")?
+                    .execute(params![e.chat, e.id, e.media])?;
+            }
+            fresh.push(n > 0);
+        }
+        tx.commit()?;
+        Ok(fresh)
+    }
+
+    pub fn has(&self, chat: i64, id: i32) -> Result<bool> {
+        Ok(lock(&self.db)
+            .query_row("SELECT 1 FROM msgs WHERE chat = ?1 AND id = ?2", params![chat, id], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    pub fn media(&self, chat: i64, id: i32) -> Result<Option<Vec<u8>>> {
+        Ok(lock(&self.db)
+            .query_row("SELECT media FROM msgs WHERE chat = ?1 AND id = ?2", params![chat, id], |r| r.get(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn oldest(&self, chat: i64) -> Result<Option<i32>> {
+        Ok(lock(&self.db).query_row("SELECT min(id) FROM msgs WHERE chat = ?1", [chat], |r| r.get(0))?)
+    }
+
+    pub fn newest(&self, chat: i64) -> Result<Option<i32>> {
+        Ok(lock(&self.db).query_row("SELECT max(id) FROM msgs WHERE chat = ?1", [chat], |r| r.get(0))?)
+    }
+
+    /// The chat of a message known by its number only. Users and basic groups
+    /// share one numbering; channels have their own.
+    pub fn chat_of(&self, id: i32) -> Result<Option<i64>> {
+        Ok(lock(&self.db)
+            .query_row("SELECT chat FROM msgs WHERE id = ?1 AND chat > -1000000000000", [id], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn delete_message(&self, chat: i64, id: i32) -> Result<()> {
+        lock(&self.db).execute("DELETE FROM msgs WHERE chat = ?1 AND id = ?2", params![chat, id])?;
+        Ok(())
+    }
+
+    // Stickers
+
+    /// Adds what a record says to what is known: stars are only set, the last
+    /// use only moves forward, keywords add up and the newest reference wins.
+    /// Returns whether the sticker got a star, a later use, a pack or a
+    /// keyword.
+    pub fn note_sticker(&self, r: &Record) -> Result<bool> {
+        let known = self.sticker(r.doc)?.unwrap_or_default();
+        let (set_id, set_hash) = r.set.unzip();
+        let mut keywords = known.keywords.clone();
+        for word in r.keywords.iter().filter(|w| !w.is_empty() && !w.contains('\n')) {
+            if !keywords.contains(word) {
+                keywords.push(word.clone());
+            }
+        }
+        lock(&self.db).prepare_cached(&format!(
+            "INSERT INTO stickers({STICKER}) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(doc) DO UPDATE SET
+                 access_hash = excluded.access_hash, reference = excluded.reference,
+                 dc = excluded.dc, size = excluded.size, mime = excluded.mime,
+                 set_id = coalesce(excluded.set_id, set_id), set_hash = coalesce(excluded.set_hash, set_hash),
+                 favorite = max(favorite, excluded.favorite), used_ts = max(used_ts, excluded.used_ts),
+                 pack = coalesce(excluded.pack, pack), keywords = excluded.keywords,
+                 hash = coalesce(excluded.hash, hash), path = coalesce(excluded.path, path)"
+        ))?
+        .execute(params![
+            r.doc,
+            r.access_hash,
+            r.reference,
+            r.dc,
+            r.size,
+            set_id,
+            set_hash,
+            r.favorite,
+            r.used_ts,
+            r.pack,
+            keywords.join("\n"),
+            r.hash,
+            r.path,
+            r.mime
+        ])?;
+        Ok((r.favorite && !known.favorite)
+            || r.used_ts > known.used_ts
+            || (r.pack.is_some() && r.pack != known.pack)
+            || keywords != known.keywords)
+    }
+
+    pub fn sticker(&self, doc: i64) -> Result<Option<Record>> {
+        Ok(lock(&self.db)
+            .prepare_cached(&format!("SELECT {STICKER} FROM stickers WHERE doc = ?1"))?
+            .query_row([doc], read_sticker)
+            .optional()?)
+    }
+
+    /// Stickers whose file has this SHA-256, in hexadecimal.
+    pub fn stickers_with(&self, hash: &str) -> Result<Vec<Record>> {
+        Ok(lock(&self.db)
+            .prepare(&format!("SELECT {STICKER} FROM stickers WHERE hash = ?1 ORDER BY favorite DESC, used_ts DESC"))?
+            .query_map([hash], read_sticker)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn favorite_stickers(&self) -> Result<Vec<Record>> {
+        Ok(lock(&self.db)
+            .prepare(&format!("SELECT {STICKER} FROM stickers WHERE favorite"))?
+            .query_map([], read_sticker)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_sticker_file(&self, doc: i64, hash: &str, path: &str) -> Result<()> {
+        lock(&self.db)
+            .execute("UPDATE stickers SET hash = ?2, path = ?3, tries = 0 WHERE doc = ?1", params![doc, hash, path])?;
+        Ok(())
+    }
+
+    /// Counts an attempt to download a sticker, or takes it back when the
+    /// network was to blame.
+    pub fn sticker_tried(&self, doc: i64, failed: bool) -> Result<()> {
+        let change = if failed { 1 } else { -1 };
+        lock(&self.db).execute("UPDATE stickers SET tries = max(0, tries + ?2) WHERE doc = ?1", params![doc, change])?;
+        Ok(())
+    }
+
+    /// Leaves a sticker alone until there is a new version of the program,
+    /// which may know better.
+    pub fn give_up_sticker(&self, doc: i64) -> Result<()> {
+        lock(&self.db).execute("UPDATE stickers SET tries = ?2 WHERE doc = ?1", params![doc, STICKER_TRIES])?;
+        Ok(())
+    }
+
+    /// The library's next sticker to download: favourites, then recents, then
+    /// the packs.
+    pub fn next_sticker(&self) -> Result<Option<i64>> {
+        Ok(lock(&self.db)
+            .query_row(
+                "SELECT doc FROM stickers
+                 WHERE path IS NULL AND (favorite OR used_ts > 0 OR pack IS NOT NULL) AND tries < ?1
+                 ORDER BY tries, favorite DESC, used_ts DESC, pack LIMIT 1",
+                [STICKER_TRIES],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Stars or unstars a sticker, with `unsent` when the server has yet to be
+    /// told.
+    pub fn star_sticker(&self, doc: i64, favorite: bool, unsent: bool) -> Result<()> {
+        lock(&self.db).execute(
+            "UPDATE stickers SET favorite = ?2, unsent = ?3 WHERE doc = ?1",
+            params![doc, favorite, unsent],
+        )?;
+        Ok(())
+    }
+
+    pub fn star_unsent(&self, doc: i64) -> Result<bool> {
+        Ok(lock(&self.db)
+            .query_row("SELECT unsent FROM stickers WHERE doc = ?1", [doc], |r| r.get(0))
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    /// Records that the server knows about this state of the star.
+    pub fn star_sent(&self, doc: i64, favorite: bool) -> Result<()> {
+        lock(&self.db)
+            .execute("UPDATE stickers SET unsent = 0 WHERE doc = ?1 AND favorite = ?2", params![doc, favorite])?;
+        Ok(())
+    }
+
+    pub fn unsent_stars(&self) -> Result<Vec<i64>> {
+        self.ids("SELECT doc FROM stickers WHERE unsent")
+    }
+
+    /// Keeps a favourite Telegram has never seen until it is uploaded, or
+    /// drops it with no path.
+    pub fn owe_upload(&self, hash: &str, path: Option<&str>) -> Result<()> {
+        let db = lock(&self.db);
+        match path {
+            Some(path) => db.execute("INSERT OR REPLACE INTO uploads(hash, path) VALUES(?1, ?2)", params![hash, path])?,
+            None => db.execute("DELETE FROM uploads WHERE hash = ?1", [hash])?,
+        };
+        Ok(())
+    }
+
+    pub fn owed_uploads(&self) -> Result<Vec<(String, String)>> {
+        Ok(lock(&self.db)
+            .prepare("SELECT hash, path FROM uploads")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    // The account's own sets, which hold what came from other networks
+
+    pub fn own_sets(&self) -> Result<Vec<OwnSet>> {
+        Ok(lock(&self.db)
+            .prepare("SELECT id, access_hash, number, count FROM own_sets ORDER BY number")?
+            .query_map([], |r| Ok(OwnSet { id: r.get(0)?, access_hash: r.get(1)?, number: r.get(2)?, count: r.get(3)? }))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn save_own_set(&self, s: &OwnSet) -> Result<()> {
+        lock(&self.db).execute(
+            "INSERT OR REPLACE INTO own_sets(id, access_hash, number, count) VALUES(?1, ?2, ?3, ?4)",
+            params![s.id, s.access_hash, s.number, s.count],
+        )?;
+        Ok(())
+    }
+
+    /// The address chosen for an own set, kept from before asking for it so
+    /// that a set whose creation was never confirmed can be found.
+    pub fn set_name(&self, number: i32) -> Result<Option<String>> {
+        Ok(lock(&self.db)
+            .query_row("SELECT name FROM set_names WHERE number = ?1", [number], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn save_set_name(&self, number: i32, name: &str) -> Result<()> {
+        lock(&self.db)
+            .execute("INSERT OR REPLACE INTO set_names(number, name) VALUES(?1, ?2)", params![number, name])?;
+        Ok(())
+    }
+
+    /// Forgets a set that is gone, with everything that was in it.
+    pub fn drop_own_set(&self, id: i64) -> Result<()> {
+        let db = lock(&self.db);
+        db.execute("DELETE FROM mirrored WHERE set_id = ?1", [id])?;
+        db.execute("DELETE FROM set_names WHERE number IN (SELECT number FROM own_sets WHERE id = ?1)", [id])?;
+        db.execute("DELETE FROM own_sets WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Remembers which document of which own set stands for a library file.
+    pub fn set_mirrored(&self, hash: &str, doc: i64, set: i64) -> Result<()> {
+        lock(&self.db).execute(
+            "INSERT OR REPLACE INTO mirrored(hash, doc, set_id) VALUES(?1, ?2, ?3)",
+            params![mark(hash), doc, set],
+        )?;
+        Ok(())
+    }
+
+    /// Brings what is known of an own set in line with what it holds now: the
+    /// documents that left it are forgotten and those that tell their file,
+    /// given with its hash or the start of it, are learned. What was recorded
+    /// here about the others stays.
+    pub fn set_mirrors(&self, set: i64, documents: &[i64], marked: &[(String, i64)]) -> Result<()> {
+        let mut db = lock(&self.db);
+        let tx = db.transaction()?;
+        let known: Vec<i64> = tx
+            .prepare("SELECT doc FROM mirrored WHERE set_id = ?1")?
+            .query_map([set], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for doc in known.iter().filter(|doc| !documents.contains(doc)) {
+            tx.execute("DELETE FROM mirrored WHERE set_id = ?1 AND doc = ?2", params![set, doc])?;
+        }
+        for (hash, doc) in marked.iter().filter(|(_, doc)| documents.contains(doc)) {
+            tx.execute(
+                "INSERT OR IGNORE INTO mirrored(hash, doc, set_id) VALUES(?1, ?2, ?3)",
+                params![mark(hash), doc, set],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether an own set holds documents nobody here can tell the file of.
+    pub fn has_untraced_copies(&self) -> Result<bool> {
+        Ok(lock(&self.db).query_row(
+            "SELECT EXISTS(SELECT 1 FROM own_sets s
+                           WHERE s.count > (SELECT count(DISTINCT doc) FROM mirrored m WHERE m.set_id = s.id))",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The still stickers of this size that were seen in an own set without
+    /// anything here telling which file they are.
+    pub fn untraced_copies(&self, size: i64) -> Result<Vec<Record>> {
+        Ok(lock(&self.db)
+            .prepare(&format!(
+                "SELECT {STICKER} FROM stickers
+                 WHERE size = ?1 AND mime = 'image/webp' AND set_id IN (SELECT id FROM own_sets)
+                   AND doc NOT IN (SELECT doc FROM mirrored)"
+            ))?
+            .query_map([size], read_sticker)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Document and set of a mirrored file.
+    pub fn mirrored(&self, hash: &str) -> Result<Option<(i64, i64)>> {
+        Ok(lock(&self.db)
+            .query_row("SELECT doc, set_id FROM mirrored WHERE hash = ?1", [mark(hash)], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?)
+    }
+
+    pub fn is_mirror(&self, doc: i64) -> Result<bool> {
+        Ok(lock(&self.db)
+            .query_row("SELECT 1 FROM mirrored WHERE doc = ?1", [doc], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    pub fn drop_mirrored(&self, hash: &str) -> Result<()> {
+        lock(&self.db).execute("DELETE FROM mirrored WHERE hash = ?1", [mark(hash)])?;
+        Ok(())
+    }
+
+    /// Records an installed set; one that is new or has changed is to be read.
+    pub fn note_pack(&self, p: &Pack) -> Result<()> {
+        lock(&self.db).execute(
+            "INSERT INTO packs(id, access_hash, title, version) VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+                 synced = synced AND version = excluded.version, access_hash = excluded.access_hash,
+                 title = excluded.title, version = excluded.version",
+            params![p.id, p.access_hash, p.title, p.version],
+        )?;
+        Ok(())
+    }
+
+    pub fn pack(&self, id: i64) -> Result<Option<Pack>> {
+        Ok(lock(&self.db)
+            .query_row("SELECT id, access_hash, title, version FROM packs WHERE id = ?1", [id], |r| {
+                Ok(Pack { id: r.get(0)?, access_hash: r.get(1)?, title: r.get(2)?, version: r.get(3)? })
+            })
+            .optional()?)
+    }
+
+    pub fn pack_synced(&self, id: i64) -> Result<()> {
+        lock(&self.db).execute("UPDATE packs SET synced = 1 WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn unread_packs(&self) -> Result<Vec<i64>> {
+        self.ids("SELECT id FROM packs WHERE NOT synced ORDER BY rowid")
+    }
+
+    /// Records a use from here, so that hearing of it from the server later is
+    /// no news.
+    pub fn sticker_used(&self, doc: i64, now: Timestamp) -> Result<()> {
+        lock(&self.db).execute("UPDATE stickers SET used_ts = max(used_ts, ?2) WHERE doc = ?1", params![doc, now])?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::scratch;
+
+    #[test]
+    fn the_session_survives_and_is_private() {
+        let dir = scratch("store");
+        let path = dir.path().join("telegram.db");
+        let store = SideStore::open(&path).unwrap();
+        assert!(!store.signed_in().unwrap());
+        store.set_home_dc(4).unwrap();
+        let dc = DcOption { auth_key: Some([9; 256]), ..store.dc(4).unwrap() };
+        store.set_dc(&dc).unwrap();
+        store.learn(&Peer { id: 1, me: true, hash: Some(5), ..Peer::default() }).unwrap();
+        let state = UpdatesState { pts: 10, qts: 2, date: 3, seq: 4, channels: Vec::new() };
+        store.set_updates_state(&state).unwrap();
+        for file in std::fs::read_dir(dir.path()).unwrap() {
+            let mode = file.as_ref().unwrap().metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{:?}", file.unwrap().path());
+        }
+        drop(store);
+
+        let store = SideStore::open(&path).unwrap();
+        assert_eq!((store.home_dc(), store.dc(4), store.updates_state().unwrap()), (4, Some(dc), state));
+        assert!(store.signed_in().unwrap());
+        store.forget_session().unwrap();
+        assert!(!store.signed_in().unwrap());
+        assert_eq!(store.dc(4).unwrap().auth_key, None);
+    }
+
+    #[test]
+    fn partial_peers_do_not_spoil_full_ones() {
+        let s = SideStore::in_memory();
+        let ana = Peer { id: 1, name: "Ana".into(), hash: Some(5), photo: Some(8), ..Peer::default() };
+        assert!(s.learn(&ana).unwrap().is_some());
+        assert!(s.learn(&ana).unwrap().is_none());
+        assert!(s.learn(&Peer { id: 1, name: "A".into(), partial: true, ..Peer::default() }).unwrap().is_none());
+        // The other way around the full one completes it.
+        s.learn(&Peer { id: 2, name: "B".into(), partial: true, ..Peer::default() }).unwrap();
+        let (old, new) = s.learn(&Peer { id: 2, name: "Bea".into(), hash: Some(3), ..Peer::default() }).unwrap().unwrap();
+        assert_eq!((old.unwrap().hash, new.hash, new.name.as_str()), (None, Some(3), "Bea"));
+    }
+
+    #[test]
+    fn reading_moves_forward_only() {
+        let s = SideStore::in_memory();
+        let e = |id, out| Entry { chat: 1, id, out, media: None };
+        assert_eq!(s.add(&[e(1, true), e(2, false), e(3, true), e(4, true)]).unwrap(), [true; 4]);
+        assert_eq!(s.add(&[e(4, true)]).unwrap(), [false]);
+        assert_eq!(s.read_out(1, 3).unwrap(), [1, 3]);
+        assert!(s.read_out(1, 2).unwrap().is_empty());
+        assert_eq!(s.read_out(1, 9).unwrap(), [4]);
+
+        s.owe_read(1).unwrap();
+        assert_eq!((s.chat(1).unwrap().read_in, s.owed_reads().unwrap()), (4, vec![(1, 4)]));
+        s.add(&[e(5, false)]).unwrap();
+        s.owe_read(1).unwrap();
+        s.read_sent(1, 4).unwrap();
+        assert_eq!(s.owed_reads().unwrap(), [(1, 5)]);
+        s.read_sent(1, 5).unwrap();
+        assert!(s.owed_reads().unwrap().is_empty());
+    }
+
+    #[test]
+    fn deletions_find_their_chat() {
+        let s = SideStore::in_memory();
+        let e = |chat| Entry { chat, id: 7, ..Entry::default() };
+        s.add(&[e(crate::peers::channel(5))]).unwrap();
+        assert_eq!(s.chat_of(7).unwrap(), None);
+        s.add(&[e(-20)]).unwrap();
+        assert_eq!(s.chat_of(7).unwrap(), Some(-20));
+    }
+
+    #[test]
+    fn the_oldest_gap_is_the_one_to_fill() {
+        let s = SideStore::in_memory();
+        s.open_gap(1, 10).unwrap();
+        s.open_gap(1, 20).unwrap();
+        assert_eq!((s.chat(1).unwrap().gap_from, s.gaps().unwrap()), (Some(10), vec![1]));
+        s.close_gap(1).unwrap();
+        assert!(s.gaps().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_news_about_a_sticker_count() {
+        let s = SideStore::in_memory();
+        let r = |favorite, used_ts, pack: Option<&str>| Record {
+            doc: 1,
+            favorite,
+            used_ts,
+            pack: pack.map(str::to_string),
+            ..Record::default()
+        };
+        assert!(!s.note_sticker(&r(false, 0, None)).unwrap());
+        assert!(s.note_sticker(&r(true, 0, None)).unwrap());
+        assert!(!s.note_sticker(&r(true, 0, None)).unwrap());
+        assert!(s.note_sticker(&r(false, 5, None)).unwrap());
+        assert!(!s.note_sticker(&r(true, 4, None)).unwrap());
+        assert!(s.note_sticker(&r(false, 0, Some("Cats"))).unwrap());
+        assert!(!s.note_sticker(&r(false, 0, Some("Cats"))).unwrap());
+        let words = |k: &[&str]| Record { keywords: k.iter().map(|k| k.to_string()).collect(), ..r(false, 0, None) };
+        assert!(s.note_sticker(&words(&["😺"])).unwrap());
+        assert!(!s.note_sticker(&words(&["😺", ""])).unwrap());
+        assert!(s.note_sticker(&words(&["😺", "🎉"])).unwrap());
+        let known = s.sticker(1).unwrap().unwrap();
+        assert_eq!((known.favorite, known.used_ts, known.pack.as_deref()), (true, 5, Some("Cats")));
+        assert_eq!(known.keywords, ["😺", "🎉"]);
+    }
+
+    #[test]
+    fn downloads_go_favourites_first_and_give_up() {
+        let s = SideStore::in_memory();
+        s.note_sticker(&Record { doc: 1, pack: Some("Cats".into()), ..Record::default() }).unwrap();
+        s.note_sticker(&Record { doc: 2, used_ts: 9, ..Record::default() }).unwrap();
+        s.note_sticker(&Record { doc: 3, favorite: true, ..Record::default() }).unwrap();
+        s.note_sticker(&Record { doc: 4, ..Record::default() }).unwrap();
+        assert_eq!(s.next_sticker().unwrap(), Some(3));
+        s.set_sticker_file(3, "aa", "/x").unwrap();
+        assert_eq!(s.next_sticker().unwrap(), Some(2));
+        s.sticker_tried(2, true).unwrap();
+        assert_eq!(s.next_sticker().unwrap(), Some(1));
+        s.sticker_tried(2, false).unwrap();
+        assert_eq!(s.next_sticker().unwrap(), Some(2));
+        for doc in [1, 2] {
+            (0..STICKER_TRIES).for_each(|_| s.sticker_tried(doc, true).unwrap());
+        }
+        s.note_sticker(&Record { doc: 5, favorite: true, ..Record::default() }).unwrap();
+        s.give_up_sticker(5).unwrap();
+        assert_eq!(s.next_sticker().unwrap(), None);
+    }
+
+    #[test]
+    fn copies_are_known_by_the_start_of_their_files_hash() {
+        let dir = scratch("marks");
+        let path = dir.path().join("telegram.db");
+        let hash = "0123456789abcdef".repeat(4);
+        let store = SideStore::open(&path).unwrap();
+        // As earlier versions wrote it.
+        lock(&store.db).execute("INSERT INTO mirrored(hash, doc, set_id) VALUES(?1, 8, 77)", [&hash]).unwrap();
+        assert_eq!(store.mirrored(&hash).unwrap(), None);
+        drop(store);
+        let store = SideStore::open(&path).unwrap();
+        assert_eq!(store.mirrored(&hash).unwrap(), Some((8, 77)));
+        assert_eq!(store.mirrored(mark(&hash)).unwrap(), Some((8, 77)));
+        assert_eq!(mark(&hash).len(), 32);
+
+        // The set as it is now: 8 left it, 9 says which file it is, and
+        // nothing is said about 10, which was put there from here.
+        let other = "f".repeat(64);
+        store.set_mirrored(&other, 10, 77).unwrap();
+        store.save_own_set(&OwnSet { id: 77, access_hash: 1, number: 1, count: 2 }).unwrap();
+        store.set_mirrors(77, &[9, 10], &[("aa".repeat(16), 9), ("bb".repeat(16), 11)]).unwrap();
+        assert_eq!(store.mirrored(&hash).unwrap(), None);
+        assert_eq!(store.mirrored(&"aa".repeat(32)).unwrap(), Some((9, 77)));
+        assert_eq!(store.mirrored(&other).unwrap(), Some((10, 77)));
+        assert!(!store.is_mirror(11).unwrap() && !store.has_untraced_copies().unwrap());
+        // A second copy of a file known already changes nothing.
+        store.set_mirrors(77, &[9, 10, 12], &[("aa".repeat(16), 12)]).unwrap();
+        assert_eq!(store.mirrored(&"aa".repeat(32)).unwrap(), Some((9, 77)));
+        store.save_own_set(&OwnSet { id: 77, access_hash: 1, number: 1, count: 3 }).unwrap();
+        assert!(store.has_untraced_copies().unwrap());
+        store.drop_mirrored(&other).unwrap();
+        assert_eq!(store.mirrored(&other).unwrap(), None);
+
+        // Only a still one of the very size can be the file looked for.
+        let copy = |doc, size, mime: &str, set| {
+            let (mime, set) = (mime.to_string(), Some((set, 1)));
+            Record { doc, size, mime, set, ..Record::default() }
+        };
+        for r in [copy(9, 500, "image/webp", 77), copy(10, 500, "image/webp", 77), copy(12, 500, "video/webm", 77)] {
+            store.note_sticker(&r).unwrap();
+        }
+        store.note_sticker(&copy(13, 500, "image/webp", 5)).unwrap();
+        store.note_sticker(&copy(14, 501, "image/webp", 77)).unwrap();
+        let found = |size| store.untraced_copies(size).unwrap().iter().map(|r| r.doc).collect::<Vec<_>>();
+        assert_eq!(found(500), [10]);
+        assert_eq!(found(7), [0i64; 0]);
+    }
+
+    #[test]
+    fn packs_are_read_once_per_version() {
+        let s = SideStore::in_memory();
+        let mut p = Pack { id: 1, access_hash: 2, title: "Cats".into(), version: 3 };
+        s.note_pack(&p).unwrap();
+        assert_eq!(s.unread_packs().unwrap(), [1]);
+        s.pack_synced(1).unwrap();
+        s.note_pack(&p).unwrap();
+        assert!(s.unread_packs().unwrap().is_empty());
+        p.version = 4;
+        s.note_pack(&p).unwrap();
+        assert_eq!(s.unread_packs().unwrap(), [1]);
+        assert_eq!(s.pack(1).unwrap(), Some(p));
+    }
+}

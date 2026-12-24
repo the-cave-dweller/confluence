@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <clipPath id="plate">
+      <path d="M64 10A50 50 0 1 1 40 104L14 114L18 80A50 50 0 0 1 64 10z"/>
+    </clipPath>
+  </defs>
+  <!-- Front profile -->
+  <path transform="translate(0 4)" d="M64 10A50 50 0 1 1 40 104L14 114L18 80A50 50 0 0 1 64 10z" fill="#3d1f57"/>
+  <!-- One bubble -->
+  <path d="M64 10A50 50 0 1 1 40 104L14 114L18 80A50 50 0 0 1 64 10z" fill="#613583"/>
+  <!-- Three lines that meet at one station -->
+  <g clip-path="url(#plate)" fill="none" stroke-width="14">
+    <path d="M30 0V38C30 60 64 54 64 76" stroke="#ffa348"/>
+    <path d="M98 0V38C98 60 64 54 64 76" stroke="#62a0ea"/>
+    <path d="M64 0V76" stroke="#57e389"/>
+  </g>
+  <circle cx="64" cy="78" r="17" fill="#ffffff"/>
+  <circle cx="64" cy="78" r="8" fill="#613583"/>
+</svg>

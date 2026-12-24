@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
+import QtQuick
+import Confluence
+
+// One message: the day it starts, if it does, and its bubble or line.
+Item {
+    id: row
+    required property string message
+    required property string kind
+    required property bool outgoing
+    required property string body
+    required property string sender
+    required property string time
+    required property string day
+    required property string status
+    required property bool edited
+    required property var reactions
+    required property bool quoted
+    required property string quoteWho
+    required property string quoteWhat
+    required property string path
+    required property bool animated
+    required property int pictureWidth
+    required property int pictureHeight
+    required property string file
+    required property string fetchText
+    required property bool fetching
+    required property real length
+    required property var waveform
+    required property bool hasMenu
+    property int most: 760
+
+    readonly property bool service: kind === "service"
+    readonly property int side: Math.max(8, (width - most) / 2)
+    height: (heading.visible ? heading.height + 10 : 0) + (service ? line.height + 6 : bubble.height)
+
+    component ServiceLine: Rectangle {
+        property alias text: words.text
+        anchors.horizontalCenter: parent.horizontalCenter
+        width: words.width + 22
+        height: words.height + 8
+        radius: Math.min(12, height / 2)
+        color: Qt.alpha(Theme.card, 0.92)
+        border.width: 1
+        border.color: Theme.line
+        Txt {
+            id: words
+            anchors.centerIn: parent
+            width: Math.min(implicitWidth, row.width - 60)
+            font.pixelSize: Theme.small
+            horizontalAlignment: Text.AlignHCenter
+        }
+    }
+
+    ServiceLine { id: heading; visible: row.day !== ""; y: 4; text: row.day }
+    ServiceLine {
+        id: line
+        visible: row.service
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 3
+        text: row.service ? row.body + " · " + row.time : ""
+    }
+    Bubble {
+        id: bubble
+        visible: !row.service
+        anchors.bottom: parent.bottom
+        x: row.outgoing ? row.width - row.side - width : row.side
+        message: row
+        most: Math.min(520, row.width - 2 * row.side - 44)
+    }
+}

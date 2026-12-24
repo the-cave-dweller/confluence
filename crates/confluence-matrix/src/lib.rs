@@ -1,0 +1,31 @@
+//! Matrix backend (matrix-rust-sdk), including Beeper's login.
+
+mod auth;
+mod backend;
+mod beeper;
+mod links;
+mod mapping;
+mod media;
+mod packs;
+mod rooms;
+mod sync;
+mod timeline;
+
+#[cfg(test)]
+mod server_test;
+
+use anyhow::Result;
+use confluence_core::backend::{BackendRef, HostRef, LoginContext};
+use confluence_core::model::LoginStart;
+
+/// Runs a login flow to completion and returns the logged-in backend. The
+/// caller starts the sync with `Backend::connect`.
+pub async fn login(ctx: LoginContext, start: LoginStart) -> Result<BackendRef> {
+    auth::login(ctx, start).await
+}
+
+/// Builds the backend of an account linked earlier, from its stored session.
+/// Works without network.
+pub async fn restore(host: HostRef, account: &str) -> Result<BackendRef> {
+    auth::restore(host, account).await
+}

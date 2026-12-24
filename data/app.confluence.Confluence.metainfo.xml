@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>app.confluence.Confluence</id>
+  <name>Confluence</name>
+  <summary>Messaging for Matrix, WhatsApp and Telegram</summary>
+  <summary xml:lang="es">Mensajería para Matrix, WhatsApp y Telegram</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary=https://github.com/the-cave-dweller/confluence/blob/main/LICENSE</project_license>
+  <description>
+    <p>Confluence is a chat app made for phones running Phosh that also works on the desktop. Each account is a Matrix account (Beeper included), WhatsApp linked directly as a companion device, or Telegram. A background service keeps the accounts connected and notifies of new messages while the window is closed. One sticker library is shared by all accounts, and colours, chat bubbles and the chat background can be changed.</p>
+    <p xml:lang="es">Confluence es una app de chat hecha para teléfonos con Phosh que también sirve en el escritorio. Cada cuenta es de Matrix (Beeper incluido), un WhatsApp vinculado directamente como dispositivo, o Telegram. Un servicio de fondo mantiene las cuentas conectadas y avisa de los mensajes nuevos con la ventana cerrada. Una sola biblioteca de stickers sirve a todas las cuentas, y se pueden cambiar los colores, las burbujas y el fondo del chat.</p>
+  </description>
+  <launchable type="desktop-id">app.confluence.Confluence.desktop</launchable>
+  <content_rating type="oars-1.1">
+    <content_attribute id="social-chat">intense</content_attribute>
+  </content_rating>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <supports>
+    <control>touch</control>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </supports>
+</component>

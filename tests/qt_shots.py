@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Runs the Qt interface off screen against a throwaway daemon, drives it from
+the inside (tests/qt_tour.qml) and saves screenshots.
+
+Nothing touches the real desktop, session bus, home directory or accounts:
+there is no display, the bus address leads nowhere and HOME is a new folder.
+
+    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene demo|full|looks]...
+                              [--scheme dark|light] [--lang es_MX.UTF-8] [--app BINARY]
+
+Scenes: `demo` uses the real daemon with its demo account; `full` and `looks`
+use tests/qt_fake_daemon.py, which has more networks and contacts nothing.
+Needs python-pillow and gst-launch-1.0.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+
+
+def environment(home, lang):
+    env = {
+        "HOME": home,
+        "XDG_RUNTIME_DIR": os.path.join(home, "run"),
+        "XDG_DATA_HOME": os.path.join(home, "data"),
+        "XDG_CACHE_HOME": os.path.join(home, "cache"),
+        "XDG_CONFIG_HOME": os.path.join(home, "config"),
+        "TMPDIR": os.path.join(home, "tmp"),
+        "PATH": os.environ["PATH"],
+        "LANG": lang,
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent",
+        "QT_QPA_PLATFORM": "offscreen",
+        "QT_QUICK_BACKEND": "software",
+        "QT_QPA_PLATFORMTHEME": "",
+        "QT_FORCE_STDERR_LOGGING": "1",
+        "CONFLUENCE_DEMO": "1",
+        "CONFLUENCE_LOG": "info",
+        # No real microphone or camera.
+        "CONFLUENCE_MICROPHONE": "audiotestsrc is-live=true wave=pink-noise volume=0.3",
+        "CONFLUENCE_CAMERA": "videotestsrc is-live=true pattern=ball",
+    }
+    for name in ("run", "tmp"):
+        os.makedirs(os.path.join(home, name), mode=0o700)
+    return env
+
+
+def leftovers(home):
+    """Processes whose environment names this throwaway home."""
+    mark = ("HOME=" + home).encode()
+    found = []
+    for pid in [int(name) for name in os.listdir("/proc") if name.isdigit()]:
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                if mark in f.read().split(b"\0"):
+                    found.append(pid)
+        except OSError:
+            pass
+    return found
+
+
+def stop(process):
+    if process.poll() is None:
+        process.send_signal(signal.SIGTERM)
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def fill_library(socket_path, home):
+    """Once the tour links the demo account, gives it a few stickers."""
+    from daemon_smoke import Client, write_png
+
+    client = Client(socket_path)
+    client.wait_event(lambda e: e["event"] == "account" and e["account"]["state"]["state"] == "online", timeout=60)
+    account = client.call("list_accounts")["accounts"][0]["id"]
+    time.sleep(1)
+    client.call("save_sticker", account=account, chat="family", message="demo-sticker")
+    pack = os.path.join(home, "Colours")
+    os.makedirs(pack)
+    colours = [(220, 60, 60), (60, 160, 60), (60, 90, 220), (230, 180, 40), (150, 70, 200), (40, 180, 190)]
+    for i, (r, g, b) in enumerate(colours):
+        write_png(os.path.join(pack, f"{i}.png"), 96 + 16 * i, 96, (r, g, b, 255))
+    assert client.call("import_stickers", path=pack)["count"] == len(colours)
+
+
+def run(options, scene, size):
+    out = os.path.join(os.path.abspath(options.out), f"{scene}-{size}-{options.scheme}")
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out)
+    width, height = size.split("x")
+    home = tempfile.mkdtemp(prefix="confluence-qt-", dir="/var/tmp")
+    processes = []
+    code = 1
+    try:
+        env = environment(home, options.lang)
+        # A new home has no list of GStreamer's plugins; making it takes a while.
+        subprocess.run(["gst-inspect-1.0", "opusenc"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        socket_path = os.path.join(env["XDG_RUNTIME_DIR"], "confluence", "daemon.sock")
+        data = os.path.join(home, "made-up")
+        command = [options.daemon] if scene == "demo" else [sys.executable, os.path.join(ROOT, "tests", "qt_fake_daemon.py"), socket_path, data]
+        with open(os.path.join(out, "daemon.log"), "w") as log:
+            processes.append(subprocess.Popen(command, env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL))
+        deadline = time.time() + 60
+        while not os.path.exists(socket_path):
+            if processes[0].poll() is not None or time.time() > deadline:
+                raise RuntimeError("the daemon did not start, see " + out + "/daemon.log")
+            time.sleep(0.1)
+        if scene == "demo":
+            threading.Thread(target=fill_library, args=(socket_path, home), daemon=True).start()
+
+        # As in Plasma: the accent of its colour scheme is the default one.
+        os.makedirs(os.path.join(env["XDG_CONFIG_HOME"], "confluence"), exist_ok=True)
+        look = os.path.join(env["XDG_CONFIG_HOME"], "confluence", "appearance.json")
+        if scene == "looks":
+            env["XDG_CURRENT_DESKTOP"] = "KDE"
+            with open(os.path.join(env["XDG_CONFIG_HOME"], "kdeglobals"), "w") as f:
+                f.write("[Colors:Selection]\nBackgroundNormal=200,60,140\n")
+        app_env = {
+            **env,
+            "CONFLUENCE_QT_TOUR": os.path.join(ROOT, "tests", "qt_tour.qml"),
+            "CONFLUENCE_QT_TOUR_OUT": out,
+            "CONFLUENCE_QT_TOUR_SCENE": scene,
+            "CONFLUENCE_QT_TOUR_SCHEME": options.scheme,
+            "CONFLUENCE_QT_TOUR_WIDTH": width,
+            "CONFLUENCE_QT_TOUR_HEIGHT": height,
+            "CONFLUENCE_QT_TOUR_NARROW": "1" if int(width) < 700 else "0",
+            "CONFLUENCE_QT_TOUR_LOOK": look,
+            "CONFLUENCE_QT_TOUR_PHOTO": os.path.join(data, "photo.jpg"),
+        }
+        with open(os.path.join(out, "app.log"), "w") as log:
+            app = subprocess.Popen([options.app], env=app_env, stdout=log, stderr=log, stdin=subprocess.DEVNULL)
+        processes.append(app)
+        code = app.wait(timeout=180)
+        if scene == "looks":
+            with open(look) as f:
+                saved = json.load(f)
+            wanted = {"scheme": "dark", "accent": "#123456", "text_percent": 130, "radius": 4, "bubble_mine": None, "other": "kept"}
+            if any(saved.get(key, "missing") != value for key, value in wanted.items()):
+                print("the appearance file is not as expected:", saved)
+                code = 1
+    finally:
+        for process in reversed(processes):
+            stop(process)
+        for pid in leftovers(home):
+            print(f"qt shots: ending leftover process {pid}")
+            code = code or 2
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        shutil.rmtree(home, ignore_errors=True)
+    with open(os.path.join(out, "app.log")) as f:
+        log = f.read()
+    print(f"{scene} {size} {options.scheme}: exit {code}, {len([n for n in os.listdir(out) if n.endswith('.png')])} screenshots in {out}")
+    if log:
+        print(log.rstrip())
+    return code
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("out")
+    parser.add_argument("--size", action="append")
+    parser.add_argument("--scene", action="append", choices=["demo", "full", "looks"])
+    parser.add_argument("--scheme", default="dark", choices=["dark", "light"])
+    parser.add_argument("--lang", default="es_MX.UTF-8")
+    parser.add_argument("--app", default=os.path.join(ROOT, "qt", "build", "confluence-qt"))
+    parser.add_argument("--daemon", default=os.path.join(ROOT, "target", "debug", "confluenced"))
+    options = parser.parse_args()
+    codes = [run(options, scene, size) for scene in options.scene or ["demo", "full", "looks"] for size in options.size or ["400x760", "1100x720"]]
+    return max(codes)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

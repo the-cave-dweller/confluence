@@ -1,0 +1,17 @@
+[package]
+name = "confluence-convert"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+# Lottie parser and CPU rasteriser, pure Rust. Text, images and GIF output
+# are off: Telegram's stickers may not contain them.
+rasterlottie = { version = "0.3", default-features = false }
+flate2 = "1"
+# Compiles its own copy of libwebp with `cc` and links it statically.
+libwebp-sys = "0.14"
+serde_json.workspace = true
+tempfile = "3"

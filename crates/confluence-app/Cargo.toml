@@ -1,0 +1,26 @@
+[package]
+name = "confluence-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "confluence"
+path = "src/main.rs"
+
+[dependencies]
+confluence-core.workspace = true
+anyhow.workspace = true
+async-channel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
+# 1.5 is what Debian 13 based phones ship; nothing newer is used.
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+gst = { package = "gstreamer", version = "0.25" }
+gst-app = { package = "gstreamer-app", version = "0.25" }
+qrcode = { version = "0.15", default-features = false }
+gst-video = { package = "gstreamer-video", version = "0.25" }
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+image = { version = "0.25.10", default-features = false, features = ["webp"] }

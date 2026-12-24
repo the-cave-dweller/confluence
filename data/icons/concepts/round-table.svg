@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Front profile -->
+  <g transform="translate(0 4)">
+    <path transform="rotate(0 64 65)" d="M64 58C51 55 45 42 45 27A19 19 0 1 1 71 44.7C66 47 63 52 64 58z" fill="#1a5fb4"/>
+    <path transform="rotate(72 64 65)" d="M64 58C51 55 45 42 45 27A19 19 0 1 1 71 44.7C66 47 63 52 64 58z" fill="#613583"/>
+    <path transform="rotate(144 64 65)" d="M64 58C51 55 45 42 45 27A19 19 0 1 1 71 44.7C66 47 63 52 64 58z" fill="#a51d2d"/>
+    <path transform="rotate(216 64 65)" d="M64 58C51 55 45 42 45 27A19 19 0 1 1 71 44.7C66 47 63 52 64 58z" fill="#c64600"/>
+    <path transform="rotate(288 64 65)" d="M64 58C51 55 45 42 45 27A19 19 0 1 1 71 44.7C66 47 63 52 64 58z" fill="#26a269"/>
+  </g>
+  <!-- Five voices around one table -->
+  <path transform="rotate(0 64 65)" d="M64 58C51 55 45 42 45 27A19 19 0 1 1 71 44.7C66 47 63 52 64 58z" fill="#3584e4"/>
+  <path transform="rotate(72 64 65)" d="M64 58C51 55 45 42 45 27A19 19 0 1 1 71 44.7C66 47 63 52 64 58z" fill="#9141ac"/>
+  <path transform="rotate(144 64 65)" d="M64 58C51 55 45 42 45 27A19 19 0 1 1 71 44.7C66 47 63 52 64 58z" fill="#ed333b"/>
+  <path transform="rotate(216 64 65)" d="M64 58C51 55 45 42 45 27A19 19 0 1 1 71 44.7C66 47 63 52 64 58z" fill="#ffa348"/>
+  <path transform="rotate(288 64 65)" d="M64 58C51 55 45 42 45 27A19 19 0 1 1 71 44.7C66 47 63 52 64 58z" fill="#33d17a"/>
+</svg>

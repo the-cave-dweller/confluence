@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="curl" gradientUnits="userSpaceOnUse" x1="62" y1="58" x2="84" y2="80">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.6" stop-color="#deddda"/>
+      <stop offset="1" stop-color="#9a9996"/>
+    </linearGradient>
+    <clipPath id="face">
+      <path d="M106 45A42 42 0 1 0 26 78L24 105L46 98A42 42 0 0 0 50 100z"/>
+    </clipPath>
+  </defs>
+  <!-- Front profile -->
+  <path d="M113 54.5A50 50 0 1 0 17 81L14 118L40 108A50 50 0 0 0 54.5 113z" fill="#8b8986"/>
+  <!-- Die-cut border -->
+  <path d="M113 50.5A50 50 0 1 0 17 77L14 114L40 104A50 50 0 0 0 54.5 109z" fill="#d6d3ce"/>
+  <!-- Printed face -->
+  <g clip-path="url(#face)">
+    <path d="M0 0H128V128H0z" fill="#813d9c"/>
+    <path d="M0 0H128V20C84 24 44 50 28 128H0z" fill="#e0439a"/>
+    <path d="M0 0H92C56 14 24 44 14 100H0z" fill="#ffa348"/>
+  </g>
+  <!-- Lifted edge -->
+  <path d="M113 50.5A50 50 0 0 0 54.5 109z" fill="url(#curl)"/>
+</svg>

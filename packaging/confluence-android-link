@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Types a WhatsApp pairing code into the WhatsApp for Android that runs in
+Waydroid or Andromeda on this same device.
+
+A phone cannot scan a QR code shown on its own screen, so linking Confluence to
+the WhatsApp installed in the Android container goes through the eight
+character code. This helper walks the Android app to "Linked devices > Link a
+device > Link with phone number" and types the code there.
+
+    confluence-android-link status
+    confluence-android-link launch
+    confluence-android-link type CODE      (needs root: run through pkexec)
+
+`status` prints one line of JSON: which container tool exists, whether its
+session runs and whether WhatsApp is installed. `launch` opens WhatsApp.
+`type` drives the app; it exits 0 when the code was typed, and with a message
+naming the step it could not find otherwise, so the caller can fall back to
+asking the user to type the code by hand.
+
+The walk reads the screen with `uiautomator dump` and matches button labels,
+so it depends on the WhatsApp version and language. Labels for English and
+Spanish are built in; /etc/confluence/android-labels.json can hold more (same
+shape as LABELS below). CONFLUENCE_ANDROID_LABELS names another file, but only
+when it is set on the root side: pkexec does not pass the caller's
+environment on.
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+
+PACKAGES = ["com.whatsapp", "com.whatsapp.w4b"]
+
+# Each step: any node whose text or description contains one of these.
+LABELS = {
+    "more_options": ["More options", "Más opciones"],
+    "linked_devices": ["Linked devices", "Dispositivos vinculados"],
+    "link_device": ["Link a device", "Vincular un dispositivo", "Vincular dispositivo"],
+    "with_number": [
+        "Link with phone number instead",
+        "Link with phone number",
+        "Vincular con el número de teléfono",
+        "Vincular con número de teléfono",
+    ],
+    "ok": ["OK", "Aceptar", "Continue", "Continuar"],
+}
+
+# Labels for other languages. `type` runs as root through pkexec, which drops
+# the caller's environment, so the file has a fixed place.
+LABELS_FILE = "/etc/confluence/android-labels.json"
+
+STEP_TIMEOUT = 12
+
+# The screen dump lists everything WhatsApp shows, chats included. It stays
+# out of the storage Android apps share and is removed as soon as it is read.
+DUMP = "/data/local/tmp/confluence-ui.xml"
+# Where earlier versions left it.
+OLD_DUMP = "/sdcard/confluence-ui.xml"
+
+
+def tool():
+    """The container command of this system: Andromeda first, then Waydroid."""
+    for name in ("andromeda", "waydroid"):
+        if shutil.which(name):
+            return name
+    return None
+
+
+def run(args, timeout=30):
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+
+
+def shell(cmd, timeout=30):
+    """Runs a command inside the Android container. Needs root on the host."""
+    return run([tool(), "shell", "--", "sh", "-c", cmd], timeout=timeout)
+
+
+def running(name):
+    """Whether the Android session is up. The answer comes over the system
+    bus, so it is the same for root and for the user."""
+    return bool(re.search(r"Session:\s*RUNNING", run([name, "status"]).stdout))
+
+
+def status():
+    name = tool()
+    info = {"tool": name, "running": False, "package": None}
+    if name:
+        info["running"] = running(name)
+        if info["running"]:
+            apps = run([name, "app", "list"]).stdout
+            info["package"] = next((p for p in PACKAGES if re.search(rf"packageName:\s*{re.escape(p)}\s*$", apps, re.M)), None)
+    return info
+
+
+def installed():
+    """The WhatsApp package, asked inside the container. Root cannot use
+    `app list`: that goes through the session bus of the user."""
+    packages = shell("pm list packages").stdout
+    return next((p for p in PACKAGES if re.search(rf"^package:{re.escape(p)}\s*$", packages, re.M)), None)
+
+
+def launch(package):
+    return run([tool(), "app", "launch", package]).returncode == 0
+
+
+def dump():
+    """The current screen as a list of (label, centre x, centre y, class)."""
+    xml = shell(f"umask 077; uiautomator dump {DUMP} >/dev/null 2>&1; cat {DUMP}; rm -f {DUMP}").stdout
+    nodes = []
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return nodes
+    for node in root.iter("node"):
+        bounds = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
+        if not bounds:
+            continue
+        x1, y1, x2, y2 = map(int, bounds.groups())
+        label = node.get("text") or node.get("content-desc") or ""
+        nodes.append((label, (x1 + x2) // 2, (y1 + y2) // 2, node.get("class", "")))
+    return nodes
+
+
+def find(nodes, labels):
+    for wanted in labels:
+        for label, x, y, _ in nodes:
+            if wanted.lower() in label.lower():
+                return x, y
+    return None
+
+
+def tap(x, y):
+    shell(f"input tap {x} {y}")
+    time.sleep(0.8)
+
+
+def step(name, labels, optional=False):
+    """Waits for a control named by `labels` and taps it."""
+    deadline = time.time() + (3 if optional else STEP_TIMEOUT)
+    while time.time() < deadline:
+        target = find(dump(), labels[name])
+        if target:
+            tap(*target)
+            return True
+        time.sleep(0.5)
+    if optional:
+        return False
+    sys.exit(f"could not find the '{name}' control in WhatsApp")
+
+
+def load_labels():
+    """The built-in labels, after those of the labels file if there is one."""
+    labels = dict(LABELS)
+    path = os.environ.get("CONFLUENCE_ANDROID_LABELS") or LABELS_FILE
+    try:
+        with open(path) as f:
+            extra = json.load(f)
+    except (OSError, ValueError) as e:
+        if path != LABELS_FILE or not isinstance(e, FileNotFoundError):
+            print(f"ignoring {path}: {e}", file=sys.stderr)
+        return labels
+    # Read as root, and an empty label would match any control on the screen.
+    if not isinstance(extra, dict) or not all(
+        isinstance(values, list) and all(isinstance(v, str) and v.strip() for v in values)
+        for values in extra.values()
+    ):
+        print(f"ignoring {path}: not a JSON object of lists of labels", file=sys.stderr)
+        return labels
+    for key, values in extra.items():
+        labels[key] = values + labels.get(key, [])
+    return labels
+
+
+def type_code(code):
+    if os.geteuid() != 0:
+        sys.exit("typing into the Android container needs root: run through pkexec")
+    if not re.fullmatch(r"[A-Za-z0-9]{8}", code):
+        sys.exit("the pairing code is eight letters and digits")
+    name = tool()
+    package = installed() if name and running(name) else None
+    if not package:
+        sys.exit("the Android session is not running or WhatsApp is not installed in it")
+    labels = load_labels()
+
+    try:
+        # Start from WhatsApp's main screen, whatever was open before.
+        shell(f"am force-stop {package}")
+        shell(f"monkey -p {package} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
+        time.sleep(2)
+        step("more_options", labels)
+        step("linked_devices", labels)
+        step("link_device", labels)
+        # Some versions explain the feature first.
+        step("ok", labels, optional=True)
+        step("with_number", labels)
+        time.sleep(1)
+        # The code screen focuses its first box; the boxes advance by themselves.
+        fields = [n for n in dump() if n[3].endswith("EditText")]
+        if fields:
+            tap(fields[0][1], fields[0][2])
+        shell(f"input text {code.upper()}")
+    finally:
+        # Also when a step was not found or a command hung half way.
+        shell(f"rm -f {DUMP} {OLD_DUMP}")
+    print("typed")
+
+
+def main():
+    command = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if command == "status":
+        print(json.dumps(status()))
+    elif command == "launch":
+        info = status()
+        if not info["package"] or not launch(info["package"]):
+            sys.exit("WhatsApp for Android could not be opened")
+    elif command == "type" and len(sys.argv) == 3:
+        type_code(sys.argv[2])
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

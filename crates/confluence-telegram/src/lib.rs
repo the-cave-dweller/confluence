@@ -1,0 +1,46 @@
+//! Telegram backend (MTProto through grammers).
+//!
+//! `session` keeps the connection up, `updates` turns what arrives into chats
+//! and messages, `dialogs` fills in what was missed or is older, `backend`
+//! carries out what the UI asks for and `stickers` keeps the user's library in
+//! step with Telegram's.
+
+mod api;
+mod backend;
+mod background;
+mod convert;
+mod dialogs;
+mod link;
+mod login;
+mod media;
+mod mirror;
+mod peers;
+mod session;
+mod shared;
+mod stickers;
+mod store;
+#[cfg(test)]
+mod tests;
+mod updates;
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use confluence_core::backend::{BackendRef, HostRef, LoginContext};
+use confluence_core::model::LoginStart;
+
+/// Runs a login flow to completion and returns the backend, ready to connect.
+/// Whether a login can start without the user typing API credentials: a
+/// pair is built in or was remembered from an earlier login.
+pub fn has_api_credentials() -> bool {
+    api::resolve(None, None).is_ok()
+}
+
+pub async fn login(ctx: LoginContext, start: LoginStart) -> Result<BackendRef> {
+    login::run(ctx, start).await
+}
+
+/// Builds the backend of an account linked earlier, from its stored session.
+pub async fn restore(host: HostRef, account: &str) -> Result<BackendRef> {
+    Ok(Arc::new(backend::Telegram::new(host, account)?))
+}
