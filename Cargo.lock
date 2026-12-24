@@ -894,6 +894,7 @@ dependencies = [
  "env_logger",
  "futures-util",
  "image",
+ "libc",
  "log",
  "rusqlite",
  "serde",
@@ -958,7 +959,10 @@ dependencies = [
  "async-channel",
  "async-trait",
  "base64 0.23.1",
+ "bytes",
  "confluence-core",
+ "gstreamer",
+ "gstreamer-app",
  "image",
  "libc",
  "log",
@@ -4844,8 +4848,6 @@ dependencies = [
 [[package]]
 name = "rasterlottie"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dec0be5cbb669d6a8685a7175f7c45b0beb9d704c6ac9b0c2322ea5cc64c28da"
 dependencies = [
  "rustc-hash",
  "serde",
@@ -7009,6 +7011,7 @@ dependencies = [
  "tokio",
  "wacore",
  "wacore-binary",
+ "wacore-noise",
  "waproto",
  "whatsapp-rust-sqlite-storage",
  "whatsapp-rust-tokio-transport",
