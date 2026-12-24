@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use matrix_sdk::attachment::{AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo, BaseVideoInfo};
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
 use matrix_sdk::ruma::UInt;
@@ -14,7 +14,11 @@ use matrix_sdk::ruma::events::room::{ImageInfo, MediaSource};
 use matrix_sdk::ruma::events::sticker::StickerEventContent;
 use matrix_sdk::{Client, Subscriber, TransmissionProgress};
 use mime::Mime;
-use confluence_core::model::{MediaKind, OutgoingMedia};
+use confluence_core::model::{MediaKind, OutgoingMedia, fail};
+
+use crate::caps::{self, RoomFeatures};
+use crate::errors::not_sent;
+use crate::say;
 
 /// The SDK downloads without a time limit, which would leave a request hanging
 /// when the phone changes networks.
@@ -124,8 +128,8 @@ pub async fn download(
     let progress = content.subscribe_to_recv_progress();
     let data = tokio::time::timeout(DOWNLOAD_LIMIT, watched(content, progress, None, report))
         .await
-        .context("the download took too long")?
-        .context("could not download the file")?;
+        .context(say::DOWNLOAD_SLOW)?
+        .context(say::NOT_DOWNLOADED)?;
     let to = to.to_path_buf();
     // On a thread of its own it ends even if nobody waits any more, and leaves
     // no half-written file.
@@ -165,12 +169,60 @@ pub struct Upload {
     pub info: AttachmentInfo,
 }
 
+/// Whether a file fits what a chat takes, before it is read.
+pub fn fits(features: Option<&RoomFeatures>, limit: Option<u64>, media: &OutgoingMedia, size: u64) -> Result<()> {
+    let kind = features.map(|features| features.file.get(kind_name(media.kind)));
+    let Some(kind) = kind.map(|kind| kind.ok_or_else(|| not_sent(fail::KIND_NOT_ALLOWED, None))).transpose()? else {
+        return match limit.filter(|limit| size > *limit) {
+            Some(limit) => Err(not_sent(fail::TOO_LARGE, Some(limit.to_string()))),
+            None => Ok(()),
+        };
+    };
+    let largest = Some(kind.max_size).filter(|size| *size > 0).into_iter().chain(limit).min();
+    if let Some(limit) = largest.filter(|limit| size > *limit) {
+        return Err(not_sent(fail::TOO_LARGE, Some(limit.to_string())));
+    }
+    let longest = kind.max_duration.map(|seconds| u64::from(seconds) * 1000);
+    if let Some(limit) = longest.filter(|limit| media.duration_ms.is_some_and(|length| length > *limit)) {
+        return Err(not_sent(fail::BAD_MEDIA, Some(format!("longer than {} s", limit / 1000))));
+    }
+    Ok(())
+}
+
+/// Whether the network behind a chat takes files of a type as what they are
+/// sent as.
+pub fn accepted(features: Option<&RoomFeatures>, kind: MediaKind, mime: &Mime) -> Result<()> {
+    let Some(kinds) = features.map(|features| features.file.get(kind_name(kind))) else { return Ok(()) };
+    let Some(file) = kinds else { return Err(not_sent(fail::KIND_NOT_ALLOWED, None)) };
+    let mut level = file.mime_level(mime.as_ref());
+    if kind == MediaKind::Voice {
+        level = level.max(file.recording_level());
+    }
+    match level {
+        1.. => Ok(()),
+        ..=-2 => Err(not_sent(fail::BAD_MEDIA, Some(mime.to_string()))),
+        _ => Err(not_sent(fail::KIND_NOT_ALLOWED, None)),
+    }
+}
+
+/// How a bridge names a kind of file.
+fn kind_name(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::Image => caps::IMAGE,
+        MediaKind::Video => caps::VIDEO,
+        MediaKind::Audio => caps::AUDIO,
+        MediaKind::Voice => caps::VOICE,
+        MediaKind::Sticker => caps::STICKER,
+        MediaKind::File => caps::FILE,
+    }
+}
+
 /// `network` is the one the chat is bridged to.
 pub async fn prepare(media: &OutgoingMedia, network: Option<&str>) -> Result<Upload> {
     let path = Path::new(&media.path);
-    let data = tokio::fs::read(path).await.with_context(|| format!("could not read {}", media.path))?;
+    let data = tokio::fs::read(path).await.map_err(|_| not_sent(fail::FILE_MISSING, None))?;
     if data.is_empty() {
-        bail!("the file is empty");
+        return Err(not_sent(fail::BAD_MEDIA, Some(say::EMPTY_FILE.into())));
     }
     let mut file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
     if media.kind == MediaKind::Voice && !file_name.ends_with(".ogg") {
@@ -180,7 +232,7 @@ pub async fn prepare(media: &OutgoingMedia, network: Option<&str>) -> Result<Upl
     let mime = shown.unwrap_or_else(|| outgoing_mime(media, network));
     let info = attachment_info(media, network, &mime, &data);
     if media.kind == MediaKind::Sticker && !matches!(&info, AttachmentInfo::Image(image) if image.width.is_some()) {
-        bail!("the sticker is not a valid image");
+        return Err(not_sent(fail::BAD_MEDIA, Some(say::BAD_STICKER.into())));
     }
     Ok(Upload { file_name, mime, data, info })
 }

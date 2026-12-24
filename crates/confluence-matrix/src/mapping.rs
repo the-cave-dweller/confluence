@@ -5,15 +5,17 @@
 //! message contents go through the typed SDK structures.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::room::message::MessageType;
 use matrix_sdk::ruma::events::sticker::StickerEventContent;
 use serde_json::Value;
-use confluence_core::model::{Content, Delivery, Media, MediaKind, Message, Timestamp};
+use confluence_core::model::{Content, Delivery, Media, MediaKind, Message, Timestamp, fail};
 use confluence_core::network;
 
+use crate::caps::RoomFeatures;
 use crate::links::{Edit, ReactionRow};
 
 /// What the conversion needs to know about the room.
@@ -41,18 +43,42 @@ pub enum Mapped {
         message: Box<Message>,
         /// Newest edit, when the server attached it to the original.
         edit: Option<Edit>,
+        /// The message of the account that this one was sent instead of, after
+        /// its bridge had failed with it.
+        again: Option<String>,
     },
     Edit(Edit),
     Reaction(ReactionRow),
     Redaction {
         target: String,
+        /// Id of the redaction itself, when the account made it: a bridge may
+        /// say later that it failed.
+        own: Option<String>,
     },
-    /// Delivery report of a Beeper bridge.
-    Status {
-        target: String,
-        status: Delivery,
-    },
+    Status(Report),
     Ignored,
+}
+
+/// What a bridge says became of an event of the account.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Report {
+    pub target: String,
+    /// Transaction id of the target, when the bridge knows it.
+    pub token: Option<String>,
+    pub status: Option<Delivery>,
+    pub outcome: Option<Outcome>,
+    /// When the message disappears.
+    pub expires: Option<Timestamp>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Accepted,
+    /// `code` is one of `model::fail`, and `detail` the bridge's own words.
+    Failed { code: &'static str, detail: Option<String> },
+    /// A failure that the bridge has no name for. Whether something reached
+    /// the other network depends on whether it is connected.
+    Unnamed { detail: Option<String> },
 }
 
 pub fn localpart(user: &str) -> &str {
@@ -83,21 +109,23 @@ pub fn map_event(ctx: &RoomContext, event: &Value, undecryptable: bool) -> Mappe
 
     if event.get("state_key").is_some() {
         return match state_notice(ctx, event, kind, sender, content) {
-            Some(body) => message(ctx, id, sender, ts, Content::Notice { body }, None),
+            Some(body) => message(ctx, event, id, sender, ts, Content::Notice { body }, None),
             None => Mapped::Ignored,
         };
     }
     if kind == "m.room.redaction" {
         // Moved into the content in room version 11.
         return match text(event, "redacts").or_else(|| text(content, "redacts")) {
-            Some(target) => Mapped::Redaction { target: target.to_string() },
+            Some(target) => {
+                Mapped::Redaction { target: target.to_string(), own: (sender == ctx.me).then(|| id.to_string()) }
+            }
             None => Mapped::Ignored,
         };
     }
 
     let shown = matches!(kind, "m.room.message" | "m.room.encrypted" | "m.sticker");
     if event.pointer("/unsigned/redacted_because").is_some() {
-        return if shown { message(ctx, id, sender, ts, Content::Deleted, None) } else { Mapped::Ignored };
+        return if shown { message(ctx, event, id, sender, ts, Content::Deleted, None) } else { Mapped::Ignored };
     }
     if undecryptable || kind == "m.room.encrypted" {
         // Relations stay readable: an encrypted edit is not a message.
@@ -105,7 +133,7 @@ pub fn map_event(ctx: &RoomContext, event: &Value, undecryptable: bool) -> Mappe
             return Mapped::Ignored;
         }
         let content = Content::Unsupported { description: "Encrypted message, waiting for its key".into() };
-        return message(ctx, id, sender, ts, content, reply_target(relation));
+        return message(ctx, event, id, sender, ts, content, reply_target(relation));
     }
 
     match kind {
@@ -121,9 +149,9 @@ pub fn map_event(ctx: &RoomContext, event: &Value, undecryptable: bool) -> Mappe
         // Any member of a room can send this event; only its bridge knows what
         // became of a message.
         "com.beeper.message_send_status" if ctx.bot != Some(sender) => Mapped::Ignored,
-        "com.beeper.message_send_status" => match (relation_target, bridge_status(content)) {
-            (Some(target), Some(status)) => Mapped::Status { target: target.to_string(), status },
-            _ => Mapped::Ignored,
+        "com.beeper.message_send_status" => match relation_target {
+            Some(target) => Mapped::Status(report(target, content, ts)),
+            None => Mapped::Ignored,
         },
         _ => {
             if text(relation, "rel_type") == Some("m.replace") {
@@ -133,21 +161,66 @@ pub fn map_event(ctx: &RoomContext, event: &Value, undecryptable: bool) -> Mappe
             let Some(converted) = message_content(ctx, kind, sender, content, reply_to.is_some()) else {
                 return Mapped::Ignored;
             };
-            let Mapped::Message { mut message, .. } = message(ctx, id, sender, ts, converted, reply_to) else {
+            let Mapped::Message { mut message, .. } = message(ctx, event, id, sender, ts, converted, reply_to) else {
                 return Mapped::Ignored;
             };
             message.mention = !message.outgoing && names_user(content, ctx.me);
+            // From anybody else it would hide a message of the account.
+            let again = content.pointer("/com.beeper.message_send_retry/original_event_id").and_then(Value::as_str);
+            let again = again.filter(|_| message.outgoing).map(str::to_string);
             let edit = event
                 .pointer("/unsigned/m.relations/m.replace")
                 .and_then(|replacement| edit(ctx, replacement))
                 .filter(|edit| edit.target == id && edit.sender == sender);
-            Mapped::Message { message, edit }
+            Mapped::Message { message, edit, again }
         }
     }
 }
 
+/// Place of an event in the order of a Beeper server, which is the one its
+/// programs compare: bridged messages have the time of the other network.
+pub fn server_order(event: &Value) -> Option<i64> {
+    event.pointer("/unsigned/com.beeper.hs.order").and_then(Value::as_i64)
+}
+
+/// The id a message had here before the server gave it one. Only the device
+/// that sent it is told. What follows a `~` counts the times it was sent again.
+fn token(event: &Value) -> Option<String> {
+    let token = event.pointer("/unsigned/transaction_id").and_then(Value::as_str)?;
+    Some(token.split('~').next().unwrap_or(token).to_string())
+}
+
+/// Whether an event is a message of its chat, as opposed to a change of one or
+/// of the room.
+pub fn makes_a_message(event: &Value) -> bool {
+    let shown = matches!(
+        text(event, "type"),
+        Some(
+            "m.room.message"
+                | "m.room.encrypted"
+                | "m.sticker"
+                | "m.poll.start"
+                | "org.matrix.msc3381.poll.start"
+                | "m.call.invite"
+        )
+    );
+    let edit = event.pointer("/content/m.relates_to/rel_type").and_then(Value::as_str) == Some("m.replace");
+    shown && !edit && event.get("state_key").is_none()
+}
+
+/// Whether a message makes its chat news again for Beeper's programs: one that
+/// somebody else wrote.
+pub fn counts(event: &Value, me: &str) -> bool {
+    let content = event.get("content").unwrap_or(&Value::Null);
+    let line = text(content, "msgtype") == Some("m.notice") && content.get("com.beeper.action_message").is_some();
+    let hidden = content.get("com.beeper.exclude_from_timeline").and_then(Value::as_bool) == Some(true);
+    let call = text(event, "type") == Some("m.call.invite");
+    makes_a_message(event) && !call && !line && !hidden && text(event, "sender") != Some(me)
+}
+
 fn message(
     ctx: &RoomContext,
+    event: &Value,
     id: &str,
     sender: &str,
     ts: Timestamp,
@@ -171,11 +244,12 @@ fn message(
             played: false,
             error: None,
             mention: false,
-            order: 0,
-            replaces: None,
+            order: server_order(event).unwrap_or(0),
+            replaces: token(event).filter(|_| sender == ctx.me),
             ..Default::default()
         }),
         edit: None,
+        again: None,
     }
 }
 
@@ -208,17 +282,49 @@ fn edit(ctx: &RoomContext, event: &Value) -> Option<Edit> {
     })
 }
 
-fn bridge_status(content: &Value) -> Option<Delivery> {
-    match text(content, "status")? {
-        // Without recipients it only says that the bridge accepted the message.
-        "SUCCESS" => content
-            .get("delivered_to_users")
-            .and_then(Value::as_array)
-            .filter(|users| !users.is_empty())
-            .map(|_| Delivery::Delivered),
-        "FAIL_PERMANENT" | "FAIL_RETRIABLE" => Some(Delivery::Failed),
-        _ => None,
+fn report(target: &str, content: &Value, ts: Timestamp) -> Report {
+    let mut report = Report {
+        target: target.to_string(),
+        token: text(content, "relates_to_txn_id").map(str::to_string),
+        ..Default::default()
+    };
+    match text(content, "status") {
+        Some("SUCCESS") => {
+            // Without recipients it only says that the bridge passed it on.
+            let reached = content.get("delivered_to_users").and_then(Value::as_array);
+            report.status = reached.filter(|users| !users.is_empty()).map(|_| Delivery::Delivered);
+            report.outcome = Some(Outcome::Accepted);
+            // The other kinds of timer start when the message is read.
+            let timer = content.get("disappearing_timer").filter(|timer| text(timer, "type") == Some("after_send"));
+            let length = timer.and_then(|timer| timer.get("timer")).and_then(Value::as_i64).filter(|ms| *ms > 0);
+            report.expires = length.and_then(|length| ts.checked_add(length));
+        }
+        Some(status @ ("FAIL_PERMANENT" | "FAIL_RETRIABLE")) => {
+            report.status = Some(Delivery::Failed);
+            report.outcome = Some(failure(status == "FAIL_RETRIABLE", content));
+        }
+        _ => {}
     }
+    report
+}
+
+/// Why a bridge did not pass something on. `again`: it says that another try
+/// may help, which does not mean that nothing has reached the other network.
+fn failure(again: bool, content: &Value) -> Outcome {
+    let words = ["message", "error"].iter().filter_map(|key| text(content, key)).find(|words| !words.trim().is_empty());
+    let detail = words.map(str::to_string);
+    let code = match (text(content, "reason").unwrap_or_default(), again) {
+        ("m.event_too_old", _) => fail::EXPIRED,
+        // The other network answered, and said no.
+        ("m.foreign_network_error", _) => fail::BRIDGE_REFUSED,
+        ("com.beeper.undecryptable_event", true) => fail::ENCRYPTION,
+        ("m.bridge_unavailable", true) => fail::BRIDGE_DOWN,
+        ("m.event_not_handled" | "", true) => return Outcome::Unnamed { detail },
+        ("m.no_permission", false) => fail::NOT_ALLOWED,
+        ("com.beeper.unsupported_event", false) => fail::KIND_NOT_ALLOWED,
+        _ => fail::BRIDGE_REFUSED,
+    };
+    Outcome::Failed { code, detail }
 }
 
 fn message_content(ctx: &RoomContext, kind: &str, sender: &str, content: &Value, reply: bool) -> Option<Content> {
@@ -485,6 +591,24 @@ pub struct Bridge {
     pub bot: Option<String>,
     /// Whether the remote chat is one-to-one, when the bridge says so.
     pub direct: Option<bool>,
+    /// What the bridge calls this kind of chat, when it says.
+    pub kind: Option<String>,
+    /// Address of the chat in its network.
+    pub remote: Option<String>,
+    /// The account has blocked the other side there.
+    pub blocked: bool,
+    /// Somebody unknown wrote, and the network waits for the account to accept.
+    pub request: bool,
+    /// The room is the one for talking to the bridge itself.
+    pub service: bool,
+    /// What the network takes, as far as the bridge says or it is known.
+    pub features: Option<Arc<RoomFeatures>>,
+    /// The room is where the account keeps notes for itself.
+    pub notes: bool,
+    /// The chat is the one the account has with itself in that network.
+    pub own: bool,
+    /// Seconds after which messages disappear.
+    pub timer: Option<u32>,
 }
 
 pub fn bridge(content: &Value) -> Option<Bridge> {
@@ -493,11 +617,31 @@ pub fn bridge(content: &Value) -> Option<Bridge> {
         return None;
     }
     let room_type = text(content, "com.beeper.room_type.v2").or_else(|| text(content, "com.beeper.room_type"));
+    let room_type = room_type.filter(|kind| !kind.is_empty());
+    let channel = content.get("channel").unwrap_or(&Value::Null);
+    let marked = |section: &Value, key: &str| section.get(key).and_then(Value::as_bool) == Some(true);
+    let remote = text(channel, "id").filter(|id| !id.is_empty());
+    // The account there that the chat belongs to.
+    let login = text(channel, "fi.mau.receiver").filter(|id| !id.is_empty());
     Some(Bridge {
         network: Some(network),
         bot: text(content, "bridgebot").map(str::to_string),
-        direct: room_type.filter(|kind| !kind.is_empty()).map(|kind| kind == "dm"),
+        direct: room_type.map(|kind| kind == "dm"),
+        kind: room_type.map(str::to_string),
+        remote: remote.map(str::to_string),
+        own: remote.zip(login).is_some_and(|(remote, login)| is_user(remote, login)),
+        blocked: marked(channel, "com.beeper.user_blocked"),
+        request: marked(channel, "com.beeper.message_request"),
+        service: marked(content, "com.beeper.is_bridge_bot_room"),
+        ..Default::default()
     })
+}
+
+/// Whether the address of a chat is that of a user: some networks write the id
+/// alone, others with their server after it or the kind of chat before it.
+fn is_user(remote: &str, user: &str) -> bool {
+    let id = remote.strip_prefix("user:").unwrap_or(remote);
+    id == user || id.split_once('@').is_some_and(|(id, _)| id == user)
 }
 
 /// Server name of the bridges of a Beeper account.
@@ -539,14 +683,21 @@ pub fn bridge_of_members<'a>(others: impl Iterator<Item = &'a str> + Clone) -> B
     let network = bot.into_iter().chain(others.clone()).find_map(network_of_user);
     // Alone with the user, the bot is the other side of the conversation.
     let alone = others.count() == 1;
-    Bridge { bot: bot.filter(|_| network.is_some() && !alone).map(str::to_string), network, direct: None }
+    let bot = bot.filter(|_| network.is_some() && !alone).map(str::to_string);
+    Bridge { bot, network, ..Default::default() }
 }
 
-/// Whether Beeper's `com.beeper.mute` room data mutes the chat at a time.
-/// Negative means forever.
-pub fn beeper_muted(content: &Value, now: Timestamp) -> bool {
-    let until = content.get("muted_until").and_then(Value::as_i64).unwrap_or(0);
-    until < 0 || until > now
+/// Whether a chat is muted, and until when if that ends. `data` is Beeper's
+/// `com.beeper.mute` of the room, and `rule` whether a push rule silences it.
+pub fn mute(data: Option<&Value>, rule: bool, now: Timestamp) -> (bool, Option<Timestamp>) {
+    match data.and_then(|content| content.get("muted_until")).and_then(Value::as_i64).unwrap_or(0) {
+        ..0 => (true, None),
+        // It says nothing, or the chat was unmuted where only this is known.
+        0 => (rule, None),
+        until if until > now => (true, Some(until)),
+        // A rule cannot end, so the one written with this mute is still there.
+        _ => (false, None),
+    }
 }
 
 #[cfg(test)]
@@ -733,11 +884,14 @@ mod tests {
 
     #[test]
     fn redactions_in_both_shapes() {
-        let expected = Mapped::Redaction { target: "$0".into() };
+        let expected = Mapped::Redaction { target: "$0".into(), own: None };
         let mut old = event("m.room.redaction", "@ana:x", json!({}));
         old["redacts"] = json!("$0");
         assert_eq!(map_in(false, old, false), expected);
         assert_eq!(map_in(false, event("m.room.redaction", "@ana:x", json!({"redacts": "$0"})), false), expected);
+        // One of the account can be told apart when its bridge fails with it.
+        let own = Mapped::Redaction { target: "$0".into(), own: Some("$1".into()) };
+        assert_eq!(map_in(false, event("m.room.redaction", "@me:x", json!({"redacts": "$0"})), false), own);
     }
 
     #[test]
@@ -774,23 +928,142 @@ mod tests {
         assert_eq!(map_in(false, event("m.room.encrypted", "@ana:x", content), true), Mapped::Ignored);
     }
 
+    fn status_from(bot: Option<&str>, sender: &str, mut content: Value) -> Mapped {
+        content["m.relates_to"] = json!({"rel_type": "m.reference", "event_id": "$0"});
+        map_with(bot, false, event("com.beeper.message_send_status", sender, content), false)
+    }
+
+    fn bridge_says(content: Value) -> Report {
+        match status_from(Some("@bot:x"), "@bot:x", content) {
+            Mapped::Status(report) => report,
+            other => panic!("no report: {other:?}"),
+        }
+    }
+
+    fn why(status: &str, reason: &str) -> &'static str {
+        match bridge_says(json!({"status": status, "reason": reason})).outcome {
+            Some(Outcome::Failed { code, .. }) => code,
+            other => panic!("no reason: {other:?}"),
+        }
+    }
+
     #[test]
     fn bridge_delivery_reports() {
-        let from = |bot: Option<&str>, sender: &str, status: &str, users: Value| {
-            let content = json!({"status": status, "delivered_to_users": users,
-                "m.relates_to": {"rel_type": "m.reference", "event_id": "$0"}});
-            map_with(bot, false, event("com.beeper.message_send_status", sender, content), false)
-        };
-        let report = |status: &str, users: Value| from(Some("@bot:x"), "@bot:x", status, users);
-        let expected = |status| Mapped::Status { target: "$0".into(), status };
-        assert_eq!(report("SUCCESS", json!(["@ana:x"])), expected(Delivery::Delivered));
-        assert_eq!(report("SUCCESS", json!(null)), Mapped::Ignored);
-        assert_eq!(report("FAIL_PERMANENT", json!(null)), expected(Delivery::Failed));
+        let report = bridge_says(json!({"status": "SUCCESS", "delivered_to_users": ["@ana:x"]}));
+        assert_eq!((report.target.as_str(), report.status), ("$0", Some(Delivery::Delivered)));
+        let report = bridge_says(json!({"status": "PENDING", "relates_to_txn_id": "local-1"}));
+        assert_eq!((report.token.as_deref(), report.status, report.outcome), (Some("local-1"), None, None));
+        let refused = json!({"status": "FAIL_PERMANENT", "message": " ", "error": "no such chat", "reason": "x"});
+        let detail = Some("no such chat".to_string());
+        let report = bridge_says(refused);
+        assert_eq!(report.outcome, Some(Outcome::Failed { code: fail::BRIDGE_REFUSED, detail }));
+        assert_eq!(report.status, Some(Delivery::Failed));
+    }
 
+    #[test]
+    fn success_without_receivers_is_accepted() {
+        for users in [json!(null), json!([])] {
+            let report = bridge_says(json!({"status": "SUCCESS", "delivered_to_users": users}));
+            assert_eq!((report.status, report.outcome), (None, Some(Outcome::Accepted)));
+        }
+        let timer = |kind: &str| json!({"status": "SUCCESS", "disappearing_timer": {"type": kind, "timer": 5000}});
+        let sent = event("x", "x", json!({}))["origin_server_ts"].as_i64().unwrap();
+        assert_eq!(bridge_says(timer("after_send")).expires, Some(sent + 5000));
+        assert_eq!(bridge_says(timer("after_read")).expires, None);
+        let endless = json!({"status": "SUCCESS", "disappearing_timer": {"type": "after_send", "timer": i64::MAX}});
+        assert_eq!(bridge_says(endless).expires, None);
+    }
+
+    #[test]
+    fn an_unavailable_bridge_is_bridge_down() {
+        assert_eq!(why("FAIL_RETRIABLE", "m.bridge_unavailable"), fail::BRIDGE_DOWN);
+        assert_eq!(why("FAIL_RETRIABLE", "com.beeper.undecryptable_event"), fail::ENCRYPTION);
+        // Which it is depends on the network, that only the session knows.
+        for content in [
+            json!({"status": "FAIL_RETRIABLE", "reason": "m.event_not_handled", "message": "oops"}),
+            json!({"status": "FAIL_RETRIABLE", "message": "oops"}),
+        ] {
+            assert_eq!(bridge_says(content).outcome, Some(Outcome::Unnamed { detail: Some("oops".into()) }));
+        }
+    }
+
+    #[test]
+    fn an_answer_of_the_other_network_is_final() {
+        for status in ["FAIL_RETRIABLE", "FAIL_PERMANENT"] {
+            assert_eq!(why(status, "m.foreign_network_error"), fail::BRIDGE_REFUSED);
+            assert_eq!(why(status, "m.event_too_old"), fail::EXPIRED);
+            assert_eq!(why(status, "org.example.other"), fail::BRIDGE_REFUSED);
+        }
+    }
+
+    #[test]
+    fn no_permission_is_not_allowed() {
+        assert_eq!(why("FAIL_PERMANENT", "m.no_permission"), fail::NOT_ALLOWED);
+        assert_eq!(why("FAIL_PERMANENT", "com.beeper.unsupported_event"), fail::KIND_NOT_ALLOWED);
+        assert_eq!(why("FAIL_RETRIABLE", "m.no_permission"), fail::BRIDGE_REFUSED);
+    }
+
+    #[test]
+    fn a_status_from_a_member_is_ignored() {
         // Only the bridge of the room is believed, and a room without one has none.
-        assert_eq!(from(Some("@bot:x"), "@ana:x", "FAIL_PERMANENT", json!(null)), Mapped::Ignored);
-        assert_eq!(from(Some("@bot:x"), "@ana:x", "SUCCESS", json!(["@ana:x"])), Mapped::Ignored);
-        assert_eq!(from(None, "@bot:x", "FAIL_PERMANENT", json!(null)), Mapped::Ignored);
+        for (bot, sender) in [(Some("@bot:x"), "@ana:x"), (Some("@bot:x"), "@me:x"), (None, "@bot:x")] {
+            for content in [json!({"status": "FAIL_PERMANENT"}), json!({"status": "SUCCESS"})] {
+                assert_eq!(status_from(bot, sender, content), Mapped::Ignored);
+            }
+        }
+    }
+
+    #[test]
+    fn the_echo_of_a_retry_replaces_the_local_id() {
+        let echo = |sender: &str, token: &str| {
+            let mut event = event("m.room.message", sender, json!({"msgtype": "m.text", "body": "hi",
+                "com.beeper.message_send_retry": {"original_event_id": "$0", "retry_count": 1}}));
+            event["unsigned"] = json!({"transaction_id": token});
+            match map_in(false, event, false) {
+                Mapped::Message { message, again, .. } => (message.replaces, again),
+                other => panic!("not a message: {other:?}"),
+            }
+        };
+        let original = Some("$0".to_string());
+        assert_eq!(echo("@me:x", "local-7"), (Some("local-7".into()), original.clone()));
+        assert_eq!(echo("@me:x", "local-7~2"), (Some("local-7".into()), original));
+        // Nobody else can take a message of the account away.
+        assert_eq!(echo("@ana:x", "local-7~2"), (None, None));
+    }
+
+    #[test]
+    fn places_are_read_whole() {
+        let mut event = event("m.room.message", "@ana:x", json!({"msgtype": "m.text", "body": "hi"}));
+        assert_eq!((server_order(&event), mapped(event.clone()).order), (None, 0));
+        // More than a number with a fraction can hold.
+        event["unsigned"] = json!({"com.beeper.hs.order": 9_007_199_254_740_993i64});
+        assert_eq!(server_order(&event), Some(9_007_199_254_740_993));
+        assert_eq!(mapped(event).order, 9_007_199_254_740_993);
+    }
+
+    #[test]
+    fn only_messages_of_others_count() {
+        let of = |kind: &str, sender: &str, content: Value| {
+            let event = event(kind, sender, content);
+            (makes_a_message(&event), counts(&event, "@me:x"))
+        };
+        let text = json!({"msgtype": "m.text", "body": "hi"});
+        assert_eq!(of("m.room.message", "@ana:x", text.clone()), (true, true));
+        assert_eq!(of("m.room.message", "@me:x", text), (true, false));
+        assert_eq!(of("m.room.encrypted", "@ana:x", json!({})), (true, true));
+        assert_eq!(of("m.sticker", "@ana:x", json!({})), (true, true));
+        assert_eq!(of("m.poll.start", "@ana:x", json!({})), (true, true));
+        let line = json!({"msgtype": "m.notice", "body": "x", "com.beeper.action_message": {"type": "call"}});
+        assert_eq!(of("m.room.message", "@ana:x", line), (true, false));
+        let hidden = json!({"msgtype": "m.text", "body": "x", "com.beeper.exclude_from_timeline": true});
+        assert_eq!(of("m.room.message", "@ana:x", hidden), (true, false));
+        for kind in ["m.reaction", "com.beeper.message_send_status", "m.room.redaction"] {
+            assert_eq!(of(kind, "@ana:x", json!({})), (false, false), "{kind}");
+        }
+        assert!(!makes_a_message(&edit_event("$1")));
+        let mut name = event("m.room.name", "@ana:x", json!({"name": "Trip"}));
+        name["state_key"] = json!("");
+        assert!(!makes_a_message(&name));
     }
 
     fn member(sender: &str, target: &str, content: Value, previous: Value) -> Value {
@@ -841,10 +1114,19 @@ mod tests {
 
     #[test]
     fn beeper_room_data() {
-        assert!(beeper_muted(&json!({"muted_until": -1}), 100));
-        assert!(beeper_muted(&json!({"muted_until": 101}), 100));
-        assert!(!beeper_muted(&json!({"muted_until": 99}), 100));
-        assert!(!beeper_muted(&json!({}), 100));
+        let mute = |data: Option<i64>, rule| {
+            let data = data.map(|until| json!({"muted_until": until}));
+            mute(data.as_ref(), rule, 100)
+        };
+        assert_eq!(mute(Some(-1), false), (true, None));
+        assert_eq!(mute(Some(101), false), (true, Some(101)));
+        assert_eq!(mute(Some(0), false), (false, None));
+        assert_eq!(mute(None, false), (false, None));
+        // Either place is enough, but the end of a mute is known only in one.
+        assert_eq!(mute(None, true), (true, None));
+        assert_eq!(mute(Some(0), true), (true, None));
+        assert_eq!(mute(Some(101), true), (true, Some(101)));
+        assert_eq!(mute(Some(99), true), (false, None));
         let hidden = json!({"membership": "join", "com.beeper.exclude_from_timeline": true});
         assert_eq!(map_in(false, member("@ana:x", "@ana:x", hidden, json!({})), false), Mapped::Ignored);
     }
@@ -852,10 +1134,14 @@ mod tests {
     #[test]
     fn bridge_info() {
         let content = json!({"bridgebot": "@bot:x", "protocol": {"id": "whatsapp"}, "com.beeper.room_type": "dm"});
-        assert_eq!(
-            bridge(&content),
-            Some(Bridge { network: Some("whatsapp".into()), bot: Some("@bot:x".into()), direct: Some(true) })
-        );
+        let expected = Bridge {
+            network: Some("whatsapp".into()),
+            bot: Some("@bot:x".into()),
+            direct: Some(true),
+            kind: Some("dm".into()),
+            ..Default::default()
+        };
+        assert_eq!(bridge(&content), Some(expected));
         assert_eq!(bridge(&json!({"protocol": {"id": "telegram"}})).unwrap().direct, None);
         // A group of direct messages carries both types; the newer one is exact.
         let content = json!({"protocol": {"id": "instagramgo"}, "com.beeper.room_type": "dm",
@@ -867,6 +1153,30 @@ mod tests {
         // One that has no name here keeps its own.
         let other = bridge(&json!({"protocol": {"id": "sh-Carrier-Pigeon"}})).unwrap();
         assert_eq!(other.network.as_deref(), Some("carrier-pigeon"));
+    }
+
+    #[test]
+    fn the_bridge_gives_the_remote_address() {
+        let content = |channel: Value| bridge(&json!({"protocol": {"id": "whatsapp"}, "channel": channel})).unwrap();
+        let plain = content(json!({"id": "5215500000000@s.whatsapp.net", "displayname": "Ana"}));
+        assert_eq!(plain.remote.as_deref(), Some("5215500000000@s.whatsapp.net"));
+        assert!(!plain.blocked && !plain.request && !plain.service);
+        assert_eq!(content(json!({"id": ""})).remote, None);
+        let marked = content(json!({"com.beeper.user_blocked": true, "com.beeper.message_request": true}));
+        assert!(marked.blocked && marked.request);
+    }
+
+    #[test]
+    fn the_chat_with_oneself_there_is_known() {
+        let own = |id: &str, login: &str| {
+            let channel = json!({"id": id, "fi.mau.receiver": login});
+            bridge(&json!({"protocol": {"id": "whatsapp"}, "channel": channel})).unwrap().own
+        };
+        assert!(own("5215500000000@s.whatsapp.net", "5215500000000"));
+        assert!(own("user:1000", "1000") && own("0a-1b", "0a-1b"));
+        assert!(!own("5215500000001@s.whatsapp.net", "5215500000000"));
+        assert!(!own("5215500000000-1500000000@g.us", "5215500000000"));
+        assert!(!own("channel:1000", "1000") && !own("", "") && !own("1000", ""));
     }
 
     #[test]

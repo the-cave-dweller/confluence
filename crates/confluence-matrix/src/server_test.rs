@@ -1,11 +1,11 @@
 //! Runs the backend against a scripted homeserver on the loopback interface.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use confluence_core::backend::{BackendRef, Host, LoginContext, MediaGone, Refused, RetryAfter};
+use confluence_core::backend::{BackendRef, Host, LoginContext, MediaGone, Refused, RetryAfter, SendFailed};
 use confluence_core::model::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -57,6 +57,31 @@ struct Script {
     asked: Mutex<Vec<String>>,
     /// Answer to a mark of what was read, instead of taking it.
     unread: Mutex<Option<(u16, Value)>>,
+    /// Data of the rooms by room and type, tags included.
+    room_data: Mutex<BTreeMap<String, BTreeMap<String, Value>>>,
+    /// Rooms whose data the waiting sync is to deliver.
+    room_changes: Mutex<BTreeSet<String>>,
+    /// Rooms the account left, for the first sync.
+    left_rooms: Vec<(&'static str, Value)>,
+    /// The server has Beeper's address for the inbox.
+    inbox: bool,
+    /// How many of the next events are taken without an answer.
+    unanswered: Mutex<usize>,
+    /// Answer to an event, instead of taking it.
+    refusal: Mutex<Option<(u16, Value)>>,
+    /// Ids for the next events. The others are all `$sent:test`.
+    event_ids: Mutex<VecDeque<&'static str>>,
+    /// Holds back the answers to the events, which are taken.
+    held: Mutex<bool>,
+    /// Holds back the answer about the largest file, whatever happens.
+    limits_held: Mutex<bool>,
+}
+
+/// The path of a request with its ids as they are written elsewhere.
+fn plain(target: &str) -> String {
+    [("%21", "!"), ("%24", "$"), ("%40", "@"), ("%3A", ":"), ("%7E", "~")]
+        .iter()
+        .fold(target.to_string(), |target, (code, character)| target.replace(code, character))
 }
 
 fn message(id: &str, sender: &str, ts: i64, body: &str) -> Value {
@@ -162,6 +187,13 @@ impl Script {
             for (id, room) in &self.more_rooms {
                 response["rooms"]["join"][*id] = room.clone();
             }
+            for (id, room) in &self.left_rooms {
+                response["rooms"]["leave"][*id] = room.clone();
+            }
+            let with_data: Vec<String> = self.room_data.lock().unwrap().keys().cloned().collect();
+            for id in with_data {
+                response["rooms"]["join"][&id]["account_data"] = self.room_data_events(&id);
+            }
             response["account_data"] = self.account_data_events();
         }
         (200, response)
@@ -171,6 +203,32 @@ impl Script {
         let data = self.account_data.lock().unwrap();
         let events: Vec<Value> = data.iter().map(|(kind, content)| json!({"type": kind, "content": content})).collect();
         json!({"events": events})
+    }
+
+    fn room_data_events(&self, room: &str) -> Value {
+        let data = self.room_data.lock().unwrap();
+        let events: Vec<Value> =
+            data[room].iter().map(|(kind, content)| json!({"type": kind, "content": content})).collect();
+        json!({"events": events})
+    }
+
+    fn set_room_data(&self, room: &str, kind: &str, content: Value) {
+        self.room_data.lock().unwrap().entry(room.into()).or_default().insert(kind.into(), content);
+        self.room_changes.lock().unwrap().insert(room.into());
+    }
+
+    /// The data of a room changed by a request: a tag, or a whole object.
+    fn change_room(&self, method: &str, path: &str, body: &str) {
+        let (room, rest) = path.split_once("/rooms/").and_then(|(_, rest)| rest.split_once('/')).unwrap();
+        let content = serde_json::from_str(body).unwrap_or_default();
+        let Some(tag) = rest.strip_prefix("tags/") else {
+            return self.set_room_data(room, rest.trim_start_matches("account_data/"), content);
+        };
+        let mut tags = self.room_data.lock().unwrap().get(room).and_then(|data| data.get("m.tag").cloned());
+        let tags = tags.get_or_insert_with(|| json!({"tags": {}}));
+        let all = tags["tags"].as_object_mut().unwrap();
+        if method == "PUT" { all.insert(tag.into(), content) } else { all.remove(tag) };
+        self.set_room_data(room, "m.tag", tags.take());
     }
 
     fn set_account_data(&self, kind: &str, content: Value) {
@@ -213,6 +271,15 @@ impl Script {
                     if std::mem::take(&mut *self.changed.lock().unwrap()) {
                         return (200, json!({"next_batch": next, "account_data": self.account_data_events()}));
                     }
+                    let changed = std::mem::take(&mut *self.room_changes.lock().unwrap());
+                    if !changed.is_empty() {
+                        let rooms = changed.into_iter().map(|room| {
+                            let events = self.room_data_events(&room);
+                            (room, json!({"account_data": events}))
+                        });
+                        let rooms: serde_json::Map<String, Value> = rooms.collect();
+                        return (200, json!({"next_batch": next, "rooms": {"join": rooms}}));
+                    }
                     let update = self.updates.lock().unwrap().pop();
                     if let Some(rooms) = update {
                         return (200, json!({"next_batch": next, "rooms": {"join": rooms}}));
@@ -237,6 +304,27 @@ impl Script {
                 events.retain(|event| event["type"] == "m.room.member");
                 events.iter_mut().for_each(|event| event["room_id"] = json!(ROOM));
                 (200, json!({"chunk": events}))
+            }
+            ("PUT" | "DELETE", path)
+                if path.contains("/rooms/") && ["/tags/", "/account_data/"].iter().any(|kind| path.contains(kind)) =>
+            {
+                self.log.lock().unwrap().push(format!("{method} {path} {body}"));
+                self.change_room(method, path, body);
+                (200, json!({}))
+            }
+            ("PUT", path) if path.contains("/com.beeper.inbox/") => {
+                self.log.lock().unwrap().push(format!("{method} {path} {body}"));
+                if self.inbox { (200, json!({})) } else { (404, json!({"errcode": "M_UNRECOGNIZED", "error": "no"})) }
+            }
+            ("PUT", path) if path.contains("/pushrules/") => {
+                self.log.lock().unwrap().push(format!("{method} {path} {body}"));
+                (200, json!({}))
+            }
+            ("DELETE", path) if path.contains("/pushrules/") => {
+                let mut log = self.log.lock().unwrap();
+                let there = log.iter().any(|line| line.starts_with(&format!("PUT {path} ")));
+                log.push(format!("{method} {path} {body}"));
+                if there { (200, json!({})) } else { not_found }
             }
             (_, path) if path.contains("/account_data/") => {
                 let kind = path.rsplit('/').next().unwrap_or_default();
@@ -271,9 +359,14 @@ impl Script {
             ("POST", path) if path.ends_with("/read_markers") && self.unread.lock().unwrap().is_some() => {
                 self.unread.lock().unwrap().clone().unwrap_or(not_found)
             }
+            ("PUT", path) if path.contains("/send/") && self.refusal.lock().unwrap().is_some() => {
+                self.log.lock().unwrap().push(format!("{method} {path} {body}"));
+                self.refusal.lock().unwrap().clone().unwrap_or(not_found)
+            }
             ("POST" | "PUT", path) if path.contains("/rooms/") || path.contains("/upload") => {
                 self.log.lock().unwrap().push(format!("{method} {path} {body}"));
-                (200, json!({"event_id": "$sent:test", "content_uri": "mxc://test/file"}))
+                let id = if path.contains("/send/") { self.event_ids.lock().unwrap().pop_front() } else { None };
+                (200, json!({"event_id": id.unwrap_or("$sent:test"), "content_uri": "mxc://test/file"}))
             }
             _ => {
                 eprintln!("no answer for {method} {target}");
@@ -306,7 +399,8 @@ impl Script {
             data.extend_from_slice(&chunk[..read]);
         }
         let mut request = header.split(' ');
-        let (method, target) = (request.next().unwrap_or_default(), request.next().unwrap_or_default());
+        let (method, target) = (request.next().unwrap_or_default(), plain(request.next().unwrap_or_default()));
+        let target = target.as_str();
         let body = String::from_utf8_lossy(&data[head..head + length]).to_string();
         if target == "/whoami" {
             self.asked.lock().unwrap().push(field("authorization").unwrap_or_default().to_string());
@@ -317,6 +411,18 @@ impl Script {
             return stream.write_all(&file).await;
         }
         let (status, reply) = self.answer(method, target, &body).await;
+        for (path, held) in [("/send/", &self.held), ("/media/config", &self.limits_held)] {
+            while target.contains(path) && *held.lock().unwrap() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        if target.contains("/send/") {
+            let mut unanswered = self.unanswered.lock().unwrap();
+            if *unanswered > 0 {
+                *unanswered -= 1;
+                return Ok(());
+            }
+        }
         let reply = reply.to_string();
         let response = format!(
             "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
@@ -1431,5 +1537,964 @@ async fn stickers_reach_a_bridge_as_they_are() {
         assert!(log.iter().any(|line| line.contains("/send/m.sticker/")), "{log:?}");
         assert!(log.iter().any(|line| line.contains("/upload") && line.contains(&*String::from_utf8_lossy(&data))));
     }
+    session.backend.disconnect().await;
+}
+
+const CHAT: &str = "!chat:beeper.local";
+const ANA: &str = "@whatsapp_5215500000000:beeper.local";
+const BRIDGE: &str = "@whatsappbot:beeper.local";
+const MINE: &str = "@me:beeper.com";
+
+/// An event with its number on Beeper's server.
+fn placed(mut event: Value, order: i64) -> Value {
+    event["unsigned"]["com.beeper.hs.order"] = json!(order);
+    event
+}
+
+/// A bridged one-to-one chat of a Beeper account.
+fn beeper_room(state_events: &[Value], events: &[Value]) -> Value {
+    let mut bridge = bridge_event("m.bridge", BRIDGE, "whatsapp");
+    bridge["content"]["com.beeper.room_type"] = json!("dm");
+    let mut all = vec![bridge];
+    all.extend_from_slice(state_events);
+    let mut room = room_with(&[(ANA, "Ana"), (BRIDGE, "WhatsApp bridge bot")], &all);
+    room["timeline"]["events"] = json!(events);
+    room
+}
+
+/// Hers, with the number 7, and an answer of the account, with 9.
+fn talk() -> Vec<Value> {
+    vec![
+        placed(message("$hers:test", ANA, 5000, "hello"), 7),
+        placed(message("$mine2:test", MINE, 6000, "hi"), 9),
+    ]
+}
+
+fn beeper_script(state_events: &[Value]) -> Script {
+    Script { beeper: true, more_rooms: vec![(CHAT, beeper_room(state_events, &talk()))], ..Default::default() }
+}
+
+impl Session {
+    async fn ready(script: Script) -> Self {
+        let session = start_session(script).await;
+        wait_for("the live message", || stored(&session.host, "$new:test").is_some()).await;
+        session.script.log.lock().unwrap().clear();
+        session
+    }
+
+    /// Method, path and content of the requests to an address, in order.
+    fn requests(&self, what: &str) -> Vec<(String, String, Value)> {
+        let log = self.script.log.lock().unwrap();
+        let requests = log.iter().map(|line| {
+            let mut parts = line.splitn(3, ' ');
+            let mut next = || parts.next().unwrap_or_default().to_string();
+            (next(), next(), serde_json::from_str(&next()).unwrap_or_default())
+        });
+        requests.filter(|(_, path, _)| path.contains(what)).collect()
+    }
+
+    fn bodies(&self, what: &str) -> Vec<Value> {
+        self.requests(what).into_iter().map(|(_, _, body)| body).collect()
+    }
+
+    /// Waits for the server to tell the program what it was told by it.
+    async fn settled(&self) {
+        let settled = || {
+            let script = &self.script;
+            script.room_changes.lock().unwrap().is_empty()
+                && !*script.changed.lock().unwrap()
+                && script.updates.lock().unwrap().is_empty()
+        };
+        wait_for("the server's own copy", settled).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    }
+
+    async fn text(&self, chat: &str, body: &str, local: &str) -> anyhow::Result<String> {
+        let options = SendOptions { local_id: Some(local.into()), ..Default::default() };
+        self.backend.send(chat, &Outgoing::Text { body: body.into(), entities: Vec::new() }, &options).await
+    }
+
+    fn update(&self, room: &str, events: Value) {
+        let rooms = json!({room: {"timeline": {"limited": false, "events": events}}});
+        self.script.updates.lock().unwrap().push(rooms);
+    }
+
+    fn has(&self, chat: &str, name: &str) -> bool {
+        self.chat(chat).and_then(|chat| chat.caps).is_some_and(|caps| caps.iter().any(|cap| cap == name))
+    }
+}
+
+fn failure(result: anyhow::Result<String>) -> SendFailed {
+    result.unwrap_err().downcast::<SendFailed>().expect("a typed failure")
+}
+
+/// What the server gives the device that sent an event.
+fn echo(id: &str, sender: &str, ts: i64, body: &str, token: &str) -> Value {
+    let mut event = message(id, sender, ts, body);
+    event["unsigned"]["transaction_id"] = json!(token);
+    event
+}
+
+fn bridge_status(id: &str, target: &str, content: Value) -> Value {
+    let mut event = json!({"type": "com.beeper.message_send_status", "event_id": id, "sender": "@bot:test",
+        "origin_server_ts": 9000, "content": content});
+    event["content"]["m.relates_to"] = json!({"rel_type": "m.reference", "event_id": target});
+    event
+}
+
+fn redaction(id: &str, target: &str) -> Value {
+    json!({"type": "m.room.redaction", "event_id": id, "sender": "@me:test", "origin_server_ts": 9500,
+        "redacts": target, "content": {"redacts": target, "reason": "retried"}})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn losing_a_right_removes_the_option() {
+    let levels = |id: &str, own: i64, needed: i64| {
+        let content = json!({"users": {"@bot:test": 100, "@me:test": own}, "events_default": needed});
+        let mut event = state("m.room.power_levels", "", content);
+        event["event_id"] = json!(id);
+        event
+    };
+    let people = [("@ana:test", "Ana"), ("@bob:test", "Bob"), ("@eva:test", "Eva")];
+    let group = room_with(&people, &[levels("$levels1:test", 50, 0)]);
+    let session = Session::ready(Script { more_rooms: vec![("!group:test", group)], ..Default::default() }).await;
+    let chat = || session.chat("!group:test").unwrap();
+    assert!(["send.text", "send.photo", "msg.react", "chat.archive"].iter().all(|name| session.has(&chat().id, name)));
+    assert_eq!((chat().kind, chat().closed), (ChatKind::Group, None));
+    // What this program cannot do yet is not offered, whatever the room says.
+    assert!(!session.has(&chat().id, "admin.name") && !session.has(&chat().id, "chat.leave"));
+
+    session.update("!group:test", json!([levels("$levels2:test", 0, 50)]));
+    wait_for("the change", || chat().closed.is_some()).await;
+    assert_eq!(chat().closed.map(|closed| (closed.reason, closed.remedy)), Some(("channel".into(), None)));
+    assert!(!session.has(&chat().id, "send.text") && session.has(&chat().id, "chat.archive"));
+    // The largest file is the server's.
+    wait_for("the limit", || chat().limits.is_some_and(|limits| limits.file == Some(1_000_000))).await;
+    assert_eq!(session.backend.limits().file, Some(1_000_000));
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resend_uses_the_same_transaction_id() {
+    let session = Session::ready(Script { unanswered: Mutex::new(1), ..Default::default() }).await;
+    assert_eq!(failure(session.text(ROOM, "hello", "local-1").await).code, fail::UNCONFIRMED);
+    assert_eq!(session.text(ROOM, "hello", "local-1").await.unwrap(), "$sent:test");
+    let paths: Vec<String> = session.requests("/send/").into_iter().map(|(_, path, _)| path).collect();
+    // Only the program asked twice: the library does not try by itself.
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    assert!(paths.iter().all(|path| path.ends_with("/send/m.room.message/local-1")), "{paths:?}");
+    let before = session.host.messages.lock().unwrap().len();
+    session.update(ROOM, json!([echo("$sent:test", "@me:test", 9000, "hello", "local-1")]));
+    wait_for("the message", || stored(&session.host, "$sent:test").is_some()).await;
+    assert_eq!(session.host.messages.lock().unwrap().len(), before + 1);
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_known_local_id_is_not_sent_twice() {
+    let session = Session::ready(Script::default()).await;
+    for _ in 0..2 {
+        assert_eq!(session.text(ROOM, "hello", "local-1").await.unwrap(), "$sent:test");
+    }
+    assert_eq!(session.requests("/send/").len(), 1);
+    // Nor after a start, or when only the server's copy told of the first one.
+    let Session { dir, host, script, backend } = session;
+    let backend = restart(&host, backend).await;
+    let session = Session { dir, host, script, backend };
+    assert_eq!(session.text(ROOM, "hello", "local-1").await.unwrap(), "$sent:test");
+    session.update(ROOM, json!([echo("$lost:test", "@me:test", 9000, "again", "local-2")]));
+    wait_for("the message", || stored(&session.host, "$lost:test").is_some()).await;
+    assert_eq!(session.text(ROOM, "again", "local-2").await.unwrap(), "$lost:test");
+    assert_eq!(session.requests("/send/").len(), 1);
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_echo_replaces_the_pending_row() {
+    let session = Session::ready(Script::default()).await;
+    let other = echo("$other:test", "@ana:test", 9001, "hers", "local-1");
+    session.update(ROOM, json!([echo("$sent:test", "@me:test", 9000, "hello", "local-1"), other]));
+    wait_for("the messages", || stored(&session.host, "$other:test").is_some()).await;
+    assert_eq!(stored(&session.host, "$sent:test").unwrap().replaces.as_deref(), Some("local-1"));
+    assert_eq!(stored(&session.host, "$other:test").unwrap().replaces, None);
+    session.backend.disconnect().await;
+}
+
+/// A bridged room of a plain server whose bridge says what it takes.
+fn careful_room() -> Value {
+    let features = json!({"max_text_length": 5, "file": {
+        "m.image": {"mime_types": {"image/png": 2, "image/bmp": -2}, "max_size": 100},
+        "m.video": {"mime_types": {"video/*": 2}, "max_duration": 10},
+    }});
+    let mut said = state("com.beeper.room_features", "", features);
+    said["sender"] = json!("@bot:test");
+    room_with(&[("@ana:test", "Ana"), ("@bot:test", "Bot")], &[bridge_event("m.bridge", "@bot:test", "whatsapp"), said])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn too_long_text_is_refused_before_sending() {
+    let script = Script { more_rooms: vec![("!careful:test", careful_room())], ..Default::default() };
+    let session = Session::ready(script).await;
+    let failed = failure(session.text("!careful:test", "ñandúes", "local-1").await);
+    assert_eq!((failed.code, failed.detail.as_deref()), (fail::TOO_LONG, Some("5")));
+    assert!(session.requests("/send/").is_empty());
+    // Characters count, not bytes.
+    session.text("!careful:test", "ñandú", "local-2").await.unwrap();
+    assert_eq!(session.chat("!careful:test").unwrap().limits.and_then(|limits| limits.text), Some(5));
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_over_the_bridge_limit_is_refused() {
+    let script = Script { more_rooms: vec![("!careful:test", careful_room())], ..Default::default() };
+    let session = Session::ready(script).await;
+    let path = session.dir.path().join("a.png");
+    let send = async |chat: &str, kind, data: &[u8], mime: &str, length| {
+        std::fs::write(&path, data).unwrap();
+        let path = path.to_str().unwrap().to_string();
+        let media = OutgoingMedia { kind, path, mime: Some(mime.into()), duration_ms: length, ..Default::default() };
+        let failed = session.backend.send(chat, &Outgoing::Media(media), &SendOptions::default()).await;
+        let failed = failure(failed);
+        (failed.code, failed.detail)
+    };
+    let (image, careful) = (MediaKind::Image, "!careful:test");
+    let limit = (fail::TOO_LARGE, Some("100".to_string()));
+    assert_eq!(send(careful, image, &[7; 101], "image/png", None).await, limit);
+    assert_eq!(send(careful, image, &[7; 9], "image/bmp", None).await, (fail::BAD_MEDIA, Some("image/bmp".into())));
+    assert_eq!(send(careful, MediaKind::File, &[7; 9], "a/b", None).await.0, fail::KIND_NOT_ALLOWED);
+    assert_eq!(send(careful, MediaKind::Video, &[7; 9], "video/mp4", Some(10_001)).await.0, fail::BAD_MEDIA);
+    // Everywhere, the limit of the server.
+    wait_for("the limit", || session.backend.limits().file.is_some()).await;
+    let limit = (fail::TOO_LARGE, Some("1000000".to_string()));
+    assert_eq!(send(ROOM, MediaKind::File, &vec![7; 1_000_001], "a/b", None).await, limit);
+    assert_eq!(send(ROOM, MediaKind::File, &[], "a/b", None).await.0, fail::BAD_MEDIA);
+    assert!(session.requests("/send/").is_empty() && session.requests("/upload").is_empty());
+
+    let media = OutgoingMedia { path: "/nowhere/a.png".into(), ..Default::default() };
+    let gone = session.backend.send(ROOM, &Outgoing::Media(media), &SendOptions::default()).await;
+    assert_eq!(failure(gone).code, fail::FILE_MISSING);
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_that_cannot_be_says_why() {
+    let left = json!({"timeline": {"limited": false, "events": []}, "state": {"events": [
+        state("m.room.create", "", json!({"creator": "@bot:test", "room_version": "10"})),
+        state("m.room.member", "@me:test", json!({"membership": "leave"})),
+    ]}});
+    let session = Session::ready(Script { left_rooms: vec![("!left:test", left)], ..Default::default() }).await;
+    let code = async |chat: &str| failure(session.text(chat, "hello", "local-1").await).code;
+    assert_eq!(code("!left:test").await, fail::NOT_MEMBER);
+    assert_eq!(code("!nowhere:test").await, fail::CHAT_GONE);
+    let poll = Outgoing::Dice { emoji: "🎲".into() };
+    let poll = session.backend.send(ROOM, &poll, &SendOptions::default()).await;
+    assert_eq!(failure(poll).code, fail::KIND_NOT_ALLOWED);
+    assert!(session.requests("/send/").is_empty());
+
+    let refuse = |status, code: &str| {
+        let answer = json!({"errcode": code, "error": "not today", "retry_after_ms": 60_000});
+        *session.script.refusal.lock().unwrap() = Some((status, answer));
+    };
+    refuse(403, "M_FORBIDDEN");
+    let failed = failure(session.text(ROOM, "hello", "local-1").await);
+    assert_eq!((failed.code, failed.detail.as_deref()), (fail::NOT_ALLOWED, Some("not today")));
+    refuse(429, "M_LIMIT_EXCEEDED");
+    let failed = failure(session.text(ROOM, "hello", "local-1").await);
+    let wait = failed.retry_at.unwrap() - crate::sync::now();
+    assert!(failed.code == fail::RATE && (50_000..=60_000).contains(&wait), "{failed:?}");
+    refuse(502, "M_UNKNOWN");
+    assert_eq!(code(ROOM).await, fail::UNCONFIRMED);
+    // One request for each: the daemon is the one that tries again.
+    assert_eq!(session.requests("/send/").len(), 3);
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_after_a_bridge_failure_is_a_new_event() {
+    let script = Script { event_ids: Mutex::new(["$one:test", "$two:test"].into()), ..Default::default() };
+    let session = Session::ready(script).await;
+    let host = &session.host;
+    assert_eq!(session.text(ROOM, "hello", "local-1").await.unwrap(), "$one:test");
+    let no = json!({"status": "FAIL_RETRIABLE", "reason": "m.foreign_network_error", "message": "no such number"});
+    let sent = echo("$one:test", "@me:test", 8000, "hello", "local-1");
+    session.update(ROOM, json!([sent, bridge_status("$no:test", "$one:test", no)]));
+    wait_for("the failure", || !host.outcomes.lock().unwrap().is_empty()).await;
+    let why = Some((fail::BRIDGE_REFUSED, Some("no such number".to_string())));
+    assert_eq!(*host.outcomes.lock().unwrap(), [("local-1".into(), Some("$one:test".into()), why)]);
+    assert_eq!(stored(host, "$one:test").unwrap().status, Delivery::Failed);
+
+    assert_eq!(session.text(ROOM, "hello", "local-1").await.unwrap(), "$two:test");
+    assert_eq!(*host.aliases.lock().unwrap(), [("$one:test".to_string(), "$two:test".to_string())]);
+    let sends = session.requests("/send/");
+    assert!(sends[0].1.ends_with("/local-1") && sends[0].2.get("com.beeper.message_send_retry").is_none());
+    assert!(sends[1].1.ends_with("/local-1~1"), "{sends:?}");
+    let mark = json!({"original_event_id": "$one:test", "retry_count": 1});
+    assert_eq!((&sends[1].2["com.beeper.message_send_retry"], &sends[1].2["body"]), (&mark, &json!("hello")));
+    wait_for("the redaction", || !session.requests("/redact/$one:test/").is_empty()).await;
+    assert_eq!(session.bodies("/redact/"), [json!({"reason": "retried"})]);
+    assert_eq!(links(host).superseded("$one:test").as_deref(), Some("$two:test"));
+    assert_eq!(links(host).sent("local-1").map(|sent| (sent.tries, sent.failed)), Some((1, false)));
+
+    // What the server says of both leaves one message, as it was sent.
+    let second = echo("$two:test", "@me:test", 8100, "hello", "local-1~1");
+    session.update(ROOM, json!([second, redaction("$gone:test", "$one:test"),
+        message("$last:test", "@ana:test", 9600, "got it")]));
+    wait_for("the answer", || stored(host, "$last:test").is_some()).await;
+    assert!(stored(host, "$one:test").is_none());
+    let shown = stored(host, "$two:test").unwrap();
+    assert_eq!(shown.content, Content::Text { body: "hello".into() });
+    assert_eq!((shown.status, shown.error, shown.replaces.as_deref()), (Delivery::Sent, None, Some("local-1")));
+    assert_eq!(host.outcomes.lock().unwrap().len(), 1);
+    // It went through, so it is not sent once more.
+    assert_eq!(session.text(ROOM, "hello", "local-1").await.unwrap(), "$two:test");
+    assert_eq!(session.requests("/send/").len(), 2);
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_file_is_not_uploaded_again() {
+    let script = Script { event_ids: Mutex::new(["$one:test", "$two:test"].into()), ..Default::default() };
+    let session = Session::ready(script).await;
+    let path = session.dir.path().join("a.png");
+    std::fs::write(&path, png(9)).unwrap();
+    let (path_text, caption) = (path.to_str().unwrap().to_string(), Some("look".to_string()));
+    let picture = Outgoing::Media(OutgoingMedia { path: path_text, caption, ..Default::default() });
+    let options = SendOptions { local_id: Some("local-1".into()), ..Default::default() };
+    let send = || session.backend.send(ROOM, &picture, &options);
+    assert_eq!(send().await.unwrap(), "$one:test");
+    let mut sent = echo("$one:test", "@me:test", 8000, "", "local-1");
+    sent["content"] = session.bodies("/send/").remove(0);
+    let no = json!({"status": "FAIL_RETRIABLE", "reason": "m.bridge_unavailable"});
+    session.update(ROOM, json!([sent.clone(), bridge_status("$no:test", "$one:test", no)]));
+    wait_for("the failure", || !session.host.outcomes.lock().unwrap().is_empty()).await;
+    assert_eq!(session.host.outcomes.lock().unwrap()[0].2, Some((fail::BRIDGE_DOWN, None)));
+
+    // Not even the file is needed.
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(send().await.unwrap(), "$two:test");
+    assert_eq!(session.requests("/upload").len(), 1);
+    let sends = session.requests("/send/");
+    assert!(sends[1].1.ends_with("/send/m.room.message/local-1~1"), "{sends:?}");
+    sent["content"]["com.beeper.message_send_retry"] = json!({"original_event_id": "$one:test", "retry_count": 1});
+    assert_eq!(sends[1].2, sent["content"]);
+    session.backend.disconnect().await;
+}
+
+/// The bridge may answer before the server does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_can_come_before_the_answer() {
+    let session = Session::ready(Script::default()).await;
+    let no = json!({"status": "FAIL_PERMANENT", "reason": "m.no_permission"});
+    session.update(ROOM, json!([bridge_status("$no:test", "$sent:test", no)]));
+    session.settled().await;
+    // It is the answer of the send, and not news that comes later.
+    assert_eq!(failure(session.text(ROOM, "hello", "local-1").await).code, fail::NOT_ALLOWED);
+    assert!(session.host.outcomes.lock().unwrap().is_empty());
+    session.update(ROOM, json!([echo("$sent:test", "@me:test", 9000, "hello", "local-1")]));
+    wait_for("the message", || stored(&session.host, "$sent:test").is_some()).await;
+    assert_eq!(stored(&session.host, "$sent:test").unwrap().status, Delivery::Failed);
+    session.backend.disconnect().await;
+}
+
+/// The message comes back and its bridge fails with it, all before the server
+/// has answered the send.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_failed_before_the_answer_can_be_sent_again() {
+    let script = Script { event_ids: Mutex::new(["$one:test", "$two:test"].into()), ..Default::default() };
+    let session = Session::ready(script).await;
+    *session.script.held.lock().unwrap() = true;
+    let no = json!({"status": "FAIL_RETRIABLE", "reason": "m.foreign_network_error", "message": "no such number"});
+    let meanwhile = async {
+        wait_for("the request", || !session.requests("/send/").is_empty()).await;
+        let echo = echo("$one:test", "@me:test", 8000, "hello", "local-1");
+        session.update(ROOM, json!([echo, bridge_status("$no:test", "$one:test", no)]));
+        let failed = || stored(&session.host, "$one:test").is_some_and(|message| message.status == Delivery::Failed);
+        wait_for("the failure", failed).await;
+        *session.script.held.lock().unwrap() = false;
+    };
+    let (sent, ()) = tokio::join!(session.text(ROOM, "hello", "local-1"), meanwhile);
+    let failed = failure(sent);
+    assert_eq!((failed.code, failed.detail.as_deref()), (fail::BRIDGE_REFUSED, Some("no such number")));
+    assert!(session.host.outcomes.lock().unwrap().is_empty());
+    assert!(links(&session.host).sent("local-1").unwrap().failed);
+
+    assert_eq!(session.text(ROOM, "hello", "local-1").await.unwrap(), "$two:test");
+    let tokens: Vec<String> = session.requests("/send/").into_iter().map(|(_, path, _)| path).collect();
+    assert_eq!(tokens.len(), 2);
+    assert!(tokens[0].ends_with("/local-1") && tokens[1].ends_with("/local-1~1"), "{tokens:?}");
+    session.backend.disconnect().await;
+}
+
+/// The size of the largest file may be known only after the session has ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ended_session_does_not_come_back_online() {
+    let session = start_session(Script { limits_held: Mutex::new(true), ..Default::default() }).await;
+    wait_for("the live message", || stored(&session.host, "$new:test").is_some()).await;
+    *session.script.revoked.lock().unwrap() = true;
+    let last = || session.host.states.lock().unwrap().last().cloned();
+    wait_for("the end of the session", || last() == Some(AccountState::NeedsLogin)).await;
+    let limit = || session.chat(ROOM).and_then(|chat| chat.limits).and_then(|limits| limits.file);
+    let before = limit();
+    *session.script.limits_held.lock().unwrap() = false;
+    // It is still taken in, for the chats.
+    wait_for("the largest file", || limit() != before).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(last(), Some(AccountState::NeedsLogin));
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reaction_the_network_refused_is_taken_back() {
+    let session = Session::ready(Script::default()).await;
+    session.backend.react(ROOM, "$new:test", "👍").await.unwrap();
+    assert_eq!(stored(&session.host, "$new:test").unwrap().reactions.len(), 1);
+    let no = json!({"status": "FAIL_PERMANENT", "reason": "com.beeper.unsupported_event"});
+    session.update(ROOM, json!([bridge_status("$no:test", "$sent:test", no)]));
+    wait_for("the end of the reaction", || stored(&session.host, "$new:test").unwrap().reactions.is_empty()).await;
+    wait_for("the redaction", || session.requests("/redact/$sent:test/").len() == 1).await;
+    session.backend.disconnect().await;
+}
+
+/// Three plain rooms besides the first one.
+const ROOMS: [&str; 3] = ["!a:test", "!b:test", "!c:test"];
+
+fn plain_script() -> Script {
+    let more_rooms = ROOMS.map(|id| (id, room_with(&[("@ana:test", "Ana")], &[]))).to_vec();
+    Script { more_rooms, ..Default::default() }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pin_made_elsewhere_arrives() {
+    let session = Session::ready(plain_script()).await;
+    let place = |id: &str| session.chat(id).map(|chat| (chat.pinned, chat.pin_order)).unwrap();
+    assert_eq!(place("!a:test"), (false, None));
+    let tag = |order: f64| json!({"tags": {"m.favourite": {"order": order}}});
+    session.script.set_room_data("!a:test", "m.tag", tag(0.5));
+    wait_for("the pin", || place("!a:test") == (true, Some(0))).await;
+    // One before it moves it, although nothing came for it.
+    session.script.set_room_data("!b:test", "m.tag", tag(0.2));
+    wait_for("the other pin", || place("!b:test") == (true, Some(0)) && place("!a:test") == (true, Some(1))).await;
+    session.script.set_room_data("!b:test", "m.tag", json!({"tags": {}}));
+    wait_for("the end of it", || place("!b:test") == (false, None) && place("!a:test") == (true, Some(0))).await;
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn marked_unread_is_its_own_field() {
+    let session = Session::ready(plain_script()).await;
+    let shown = || session.chat("!a:test").map(|chat| (chat.marked_unread, chat.unread)).unwrap();
+    session.script.set_room_data("!a:test", "m.marked_unread", json!({"unread": true}));
+    wait_for("the mark", || shown() == (true, 0)).await;
+    session.script.set_room_data("!a:test", "m.marked_unread", json!({"unread": false}));
+    wait_for("the end of it", || shown() == (false, 0)).await;
+    session.backend.disconnect().await;
+}
+
+/// The chat of a bridge that says this of its other side.
+async fn with_channel(channel: Value, more: &[Value]) -> Chat {
+    let mut room = beeper_room(more, &talk());
+    room["state"]["events"][3]["content"]["channel"] = channel;
+    let session = Session::ready(Script { beeper: true, more_rooms: vec![(CHAT, room)], ..Default::default() }).await;
+    session.backend.disconnect().await;
+    session.chat(CHAT).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_request_closes_the_composer() {
+    let channel = json!({"id": "5215500000000@s.whatsapp.net", "com.beeper.message_request": true});
+    let chat = with_channel(channel, &[]).await;
+    let closed = chat.closed.map(|closed| (closed.reason, closed.remedy));
+    assert_eq!(closed, Some(("request".into(), Some("accept".into()))));
+    let mirror = Mirror { network: "whatsapp".into(), remote: "5215500000000@s.whatsapp.net".into() };
+    assert_eq!((chat.mirror, chat.blocked), (Some(mirror), false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chat_with_oneself_in_a_bridged_network_is_the_saved_one() {
+    let channel = |login: &str| json!({"id": "5215500000000@s.whatsapp.net", "fi.mau.receiver": login});
+    assert_eq!(with_channel(channel("5215500000000"), &[]).await.shape, shape::SAVED);
+    assert_eq!(with_channel(channel("5215500000001"), &[]).await.shape, "");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_ghost_is_shown_as_blocked() {
+    let chat = with_channel(json!({"id": "1", "com.beeper.user_blocked": true}), &[]).await;
+    assert_eq!((chat.blocked, chat.closed.map(|closed| closed.reason)), (true, Some("blocked".into())));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn somebody_blocked_on_another_device_is_shown_so() {
+    let session = Session::ready(plain_script()).await;
+    let blocked = || session.chat("!a:test").map(|chat| (chat.blocked, chat.closed.is_some())).unwrap();
+    assert_eq!(blocked(), (false, false));
+    session.script.set_account_data("m.ignored_user_list", json!({"ignored_users": {"@ana:test": {}}}));
+    wait_for("the block", || blocked() == (true, true)).await;
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_disappearing_timer_is_read() {
+    let timer = json!({"type": "after_send", "timer": 604_800_000u64});
+    let mut event = state("com.beeper.disappearing_timer", "", timer);
+    event["sender"] = json!(BRIDGE);
+    assert_eq!(with_channel(json!({"id": "1"}), &[event]).await.disappearing, Some(604_800));
+}
+
+/// Labels, merged chats and what Beeper's programs keep in rooms are no chats.
+#[tokio::test(flavor = "multi_thread")]
+async fn rooms_that_are_no_chats_stay_out_of_the_list() {
+    let typed = |kind: &str| {
+        let mut room = room_with(&[("@ana:beeper.com", "Ana")], &[]);
+        room["state"]["events"][0]["content"]["type"] = json!(kind);
+        room
+    };
+    let more_rooms = vec![
+        ("!label:beeper.local", typed("com.beeper.label")),
+        ("!union:beeper.local", typed("com.beeper.union")),
+        ("!bookmarks:beeper.local", room_with(&[], &[])),
+        ("!notes:beeper.local", room_with(&[], &[state("com.beeper.rooms.note_to_self", "", json!({}))])),
+        (CHAT, beeper_room(&[], &talk())),
+    ];
+    let session = Session::ready(Script { beeper: true, more_rooms, ..Default::default() }).await;
+    let mut chats: Vec<String> = session.host.chats.lock().unwrap().keys().cloned().collect();
+    chats.sort();
+    assert_eq!(chats, [CHAT, "!notes:beeper.local", ROOM]);
+    assert_eq!(session.chat("!notes:beeper.local").unwrap().shape, shape::SAVED);
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archive_writes_the_order_of_the_last_event() {
+    let session = Session::ready(Script { inbox: true, ..beeper_script(&[]) }).await;
+    let archived = || session.chat(CHAT).unwrap().archived;
+    assert!(!archived());
+    session.backend.set_archived(CHAT, true).await.unwrap();
+    let [(method, path, body)] = &session.requests("inbox")[..] else { panic!("not one request") };
+    let place = format!("/_matrix/client/unstable/com.beeper.inbox/user/{MINE}/rooms/{CHAT}/inbox_state");
+    assert_eq!((method.as_str(), path), ("PUT", &place));
+    assert_eq!(*body, json!({"done": {"at_order": 9}, "marked_unread": false}));
+    assert!(archived() && session.requests("/tags/").is_empty() && session.requests("/read_markers").is_empty());
+
+    // The next message brings it back, and nobody writes anything.
+    session.script.set_room_data(CHAT, "com.beeper.inbox.done", json!({"at_order": 9}));
+    session.settled().await;
+    assert!(archived());
+    session.update(CHAT, json!([placed(message("$more:test", ANA, 7000, "and?"), 12)]));
+    wait_for("the chat", || !archived()).await;
+    assert_eq!(session.requests("/").len(), 1);
+
+    // An account that has it so reads what it archives.
+    session.script.set_account_data("com.beeper.mark_read_when_archive", json!({"enabled": true}));
+    session.settled().await;
+    session.backend.set_archived(CHAT, true).await.unwrap();
+    let markers = json!({"m.fully_read": "$more:test", "m.read": "$more:test", "org.matrix.msc2285.hidden": false});
+    assert_eq!(session.bodies("inbox")[1]["read_markers"], markers);
+    session.host.settings.lock().unwrap().privacy.read_receipts = false;
+    session.backend.set_archived(CHAT, true).await.unwrap();
+    assert_eq!(session.bodies("inbox")[2]["read_markers"], json!({"m.fully_read": "$more:test"}));
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unarchive_writes_an_empty_object() {
+    let script = Script { inbox: true, ..beeper_script(&[]) };
+    script.set_room_data(CHAT, "com.beeper.inbox.done", json!({"at_order": 9}));
+    script.room_changes.lock().unwrap().clear();
+    let session = Session::ready(script).await;
+    assert!(session.chat(CHAT).unwrap().archived);
+    session.backend.set_archived(CHAT, false).await.unwrap();
+    assert!(!session.chat(CHAT).unwrap().archived);
+    let [(method, path, body)] = &session.requests("/")[..] else { panic!("not one request") };
+    assert!(method == "PUT" && path.ends_with(&format!("/rooms/{CHAT}/account_data/com.beeper.inbox.done")), "{path}");
+    assert_eq!(*body, json!({}));
+    session.settled().await;
+    assert!(!session.chat(CHAT).unwrap().archived);
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archive_falls_back_to_account_data() {
+    let session = Session::ready(beeper_script(&[])).await;
+    session.backend.set_archived(CHAT, true).await.unwrap();
+    assert_eq!(session.requests("inbox_state").len(), 1);
+    assert_eq!(session.bodies("/account_data/com.beeper.inbox.done"), [json!({"at_order": 9})]);
+    assert!(session.chat(CHAT).unwrap().archived);
+    session.settled().await;
+    assert!(session.chat(CHAT).unwrap().archived);
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archived_elsewhere_arrives() {
+    let session = Session::ready(beeper_script(&[])).await;
+    let archived = || session.chat(CHAT).unwrap().archived;
+    for (done, expected) in [
+        (json!({"at_order": 7}), true),
+        (json!({}), false),
+        (json!({"updated_ts": 6000}), true),
+        // Before her last message.
+        (json!({"updated_ts": 4000}), false),
+    ] {
+        session.script.set_room_data(CHAT, "com.beeper.inbox.done", done.clone());
+        wait_for(&done.to_string(), || archived() == expected).await;
+    }
+    // The low-priority tag is another section there.
+    session.script.set_room_data(CHAT, "m.tag", json!({"tags": {"m.lowpriority": {}}}));
+    session.settled().await;
+    assert!(!archived() && session.requests("/").is_empty());
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_server_archives_with_a_tag() {
+    let session = Session::ready(plain_script()).await;
+    let shown = || session.chat("!a:test").map(|chat| (chat.archived, chat.pinned)).unwrap();
+    session.backend.set_archived("!a:test", true).await.unwrap();
+    let [(method, path, _)] = &session.requests("/")[..] else { panic!("not one request") };
+    assert!(method == "PUT" && path.ends_with("/rooms/!a:test/tags/m.lowpriority"), "{path}");
+    assert_eq!(shown(), (true, false));
+    session.settled().await;
+    // At the top it is not archived any more.
+    session.backend.set_pinned("!a:test", true).await.unwrap();
+    assert_eq!(shown(), (false, true));
+    session.settled().await;
+    assert_eq!(shown(), (false, true));
+    session.backend.set_archived("!a:test", true).await.unwrap();
+    session.backend.set_archived("!a:test", false).await.unwrap();
+    assert_eq!(shown(), (false, false));
+    session.settled().await;
+    assert_eq!(shown(), (false, false));
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pin_updates_the_order_list_and_keeps_other_keys() {
+    const ORDER: &str = "com.beeper.favourites_order";
+    let script = beeper_script(&[]);
+    script.set_account_data(ORDER, json!({"Inbox": ["!far:x"], "Work": [CHAT], "extra": {"a": 1}}));
+    *script.changed.lock().unwrap() = false;
+    let session = Session::ready(script).await;
+    session.backend.set_pinned(CHAT, true).await.unwrap();
+    assert_eq!(session.bodies("/tags/m.favourite"), [json!({"order": 1.0})]);
+    let list = || session.script.account_data.lock().unwrap()[ORDER].clone();
+    assert_eq!(list(), json!({"Inbox": [CHAT, "!far:x"], "Work": [CHAT], "extra": {"a": 1}}));
+    let shown = || session.chat(CHAT).map(|chat| (chat.pinned, chat.pin_order)).unwrap();
+    assert_eq!(shown(), (true, Some(0)));
+    session.settled().await;
+    assert_eq!(shown(), (true, Some(0)));
+    // It was not in front of everything: archiving it takes it down first.
+    session.backend.set_archived(CHAT, true).await.unwrap();
+    assert_eq!(list(), json!({"Inbox": ["!far:x"], "Work": [], "extra": {"a": 1}}));
+    assert_eq!((shown(), session.chat(CHAT).unwrap().archived), ((false, None), true));
+
+    // An encrypted list is not touched, and the chat is pinned all the same.
+    session.settled().await;
+    let locked = json!({"encrypted": {"key": "x"}});
+    session.script.set_account_data(ORDER, locked.clone());
+    session.settled().await;
+    session.backend.set_pinned(CHAT, true).await.unwrap();
+    assert_eq!((list(), shown()), (locked, (true, Some(0))));
+    assert!(session.backend.order_pinned(None, false, &[CHAT.into()]).await.is_err());
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_order_list_keeps_rooms_it_does_not_know() {
+    const ORDER: &str = "com.beeper.favourites_order";
+    let mut script = beeper_script(&[]);
+    script.more_rooms.push(("!other:beeper.local", beeper_room(&[], &[])));
+    script.set_account_data(ORDER, json!({"Inbox": [CHAT, "!far:x", "!other:beeper.local"], "Work": ["!w:x"]}));
+    *script.changed.lock().unwrap() = false;
+    for room in [CHAT, "!other:beeper.local"] {
+        script.set_room_data(room, "m.tag", json!({"tags": {"m.favourite": {"order": 1.0}}}));
+    }
+    script.room_changes.lock().unwrap().clear();
+    let session = Session::ready(script).await;
+    let places = || [CHAT, "!other:beeper.local"].map(|id| session.chat(id).unwrap().pin_order);
+    assert_eq!(places(), [Some(0), Some(1)]);
+    let order = ["!other:beeper.local".to_string(), CHAT.to_string()];
+    // Of folders and of the archive there is no order here.
+    session.backend.order_pinned(Some("folder"), false, &order).await.unwrap();
+    session.backend.order_pinned(None, true, &order).await.unwrap();
+    assert!(session.requests("/").is_empty());
+    session.backend.order_pinned(None, false, &order).await.unwrap();
+    let list = json!({"Inbox": ["!other:beeper.local", CHAT, "!far:x"], "Work": ["!w:x"]});
+    assert_eq!(session.bodies("/"), [list]);
+    assert_eq!(places(), [Some(1), Some(0)]);
+    session.settled().await;
+    assert_eq!(places(), [Some(1), Some(0)]);
+    session.backend.disconnect().await;
+}
+
+/// Plain rooms at the top, with these numbers.
+async fn pinned_rooms(orders: [Option<f64>; 3]) -> Session {
+    let script = plain_script();
+    for (room, order) in ROOMS.into_iter().zip(orders) {
+        let tag = order.map_or_else(|| json!({}), |order| json!({"order": order}));
+        script.set_room_data(room, "m.tag", json!({"tags": {"m.favourite": tag, "u.mine": {}}}));
+    }
+    script.room_changes.lock().unwrap().clear();
+    Session::ready(script).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn moving_one_pin_writes_one_tag() {
+    let session = pinned_rooms([Some(0.2), Some(0.4), Some(0.6)]).await;
+    let places = || ROOMS.map(|id| session.chat(id).unwrap().pin_order.unwrap());
+    assert_eq!(places(), [0, 1, 2]);
+    let order = ["!c:test", "!a:test", "!b:test"].map(str::to_string);
+    session.backend.order_pinned(None, false, &order).await.unwrap();
+    let [(method, path, body)] = &session.requests("/")[..] else { panic!("not one request") };
+    assert!(method == "PUT" && path.ends_with("/rooms/!c:test/tags/m.favourite"), "{path}");
+    assert_eq!(*body, json!({"order": 0.1}));
+    assert_eq!(places(), [1, 2, 0]);
+    session.settled().await;
+    assert_eq!(places(), [1, 2, 0]);
+    // A new one goes before the others.
+    session.backend.set_pinned(ROOM, true).await.unwrap();
+    assert_eq!(session.bodies("/rooms/!room:test/tags/m.favourite"), [json!({"order": 0.05})]);
+    assert_eq!((session.chat(ROOM).unwrap().pin_order, places()), (Some(0), [2, 3, 1]));
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pins_without_numbers_are_spread() {
+    let session = pinned_rooms([None, None, Some(0.5)]).await;
+    let order = ["!b:test", "!c:test", "!a:test"].map(str::to_string);
+    session.backend.order_pinned(None, false, &order).await.unwrap();
+    let written = session.requests("/tags/").into_iter().map(|(_, path, body)| (path, body));
+    let written: Vec<(String, Value)> = written.collect();
+    let tag = |room: &str| format!("/_matrix/client/v3/user/@me:test/rooms/{room}/tags/m.favourite");
+    let number = |order: f64| json!({"order": order});
+    let expected = [(tag("!b:test"), number(0.25)), (tag("!c:test"), number(0.5)), (tag("!a:test"), number(0.75))];
+    assert_eq!(written, expected);
+    assert_eq!(ROOMS.map(|id| session.chat(id).unwrap().pin_order.unwrap()), [2, 0, 1]);
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mute_writes_both_places() {
+    let session = Session::ready(beeper_script(&[])).await;
+    let muted = || session.chat(CHAT).map(|chat| (chat.muted, chat.muted_until)).unwrap();
+    session.backend.set_muted(CHAT, Some(0)).await.unwrap();
+    let rule = format!("/_matrix/client/v3/pushrules/global/room/{CHAT}");
+    let [(method, path, body), (_, place, data)] = &session.requests("/")[..] else { panic!("not two requests") };
+    assert_eq!((method.as_str(), path, &body["actions"]), ("PUT", &rule, &json!([])));
+    assert!(place.ends_with(&format!("/rooms/{CHAT}/account_data/com.beeper.mute")), "{place}");
+    assert_eq!(*data, json!({"muted_until": -1}));
+    assert_eq!(muted(), (true, None));
+    session.settled().await;
+    assert_eq!(muted(), (true, None));
+
+    session.backend.set_muted(CHAT, None).await.unwrap();
+    assert_eq!(muted(), (false, None));
+    let [_, _, (method, path, _), (_, _, data)] = &session.requests("/")[..] else { panic!("not two more") };
+    assert_eq!((method.as_str(), path, data), ("DELETE", &rule, &json!({"muted_until": 0})));
+    session.settled().await;
+    assert_eq!(muted(), (false, None));
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unmute_accepts_a_missing_rule() {
+    let script = beeper_script(&[]);
+    script.set_room_data(CHAT, "com.beeper.mute", json!({"muted_until": -1}));
+    script.room_changes.lock().unwrap().clear();
+    let session = Session::ready(script).await;
+    assert!(session.chat(CHAT).unwrap().muted);
+    // The server answers that there is no such rule.
+    session.backend.set_muted(CHAT, None).await.unwrap();
+    assert_eq!(session.requests("/pushrules/").len(), 1);
+    assert_eq!(session.bodies("/com.beeper.mute"), [json!({"muted_until": 0})]);
+    assert!(!session.chat(CHAT).unwrap().muted);
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timed_mute_keeps_its_end() {
+    let muted = |session: &Session, chat: &str| session.chat(chat).map(|chat| (chat.muted, chat.muted_until)).unwrap();
+    // A plain server has no place for the end: it is kept here.
+    let session = Session::ready(Script::default()).await;
+    let end = crate::sync::now() + 3_600_000;
+    session.backend.set_muted(ROOM, Some(end)).await.unwrap();
+    assert_eq!(muted(&session, ROOM), (true, Some(end)));
+    session.update(ROOM, json!([message("$more:test", "@ana:test", 9000, "and?")]));
+    session.settled().await;
+    assert_eq!(muted(&session, ROOM), (true, Some(end)));
+    // When the time comes the rule is taken away, or it would go on.
+    session.backend.set_muted(ROOM, Some(crate::sync::now() + 500)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let rules = || session.requests("/pushrules/").into_iter().filter(|(method, ..)| method == "DELETE").count();
+    let before = rules();
+    session.update(ROOM, json!([message("$more2:test", "@ana:test", 9001, "well?")]));
+    wait_for("the end of the mute", || muted(&session, ROOM) == (false, None)).await;
+    assert!(rules() > before);
+    session.backend.disconnect().await;
+
+    let session = Session::ready(beeper_script(&[])).await;
+    session.backend.set_muted(CHAT, Some(end)).await.unwrap();
+    assert_eq!(session.bodies("/com.beeper.mute"), [json!({"muted_until": end})]);
+    session.settled().await;
+    assert_eq!(muted(&session, CHAT), (true, Some(end)));
+    // One set on another device is ended here as well.
+    let end = crate::sync::now() + 1500;
+    session.script.set_room_data(CHAT, "com.beeper.mute", json!({"muted_until": end}));
+    wait_for("the other end", || muted(&session, CHAT) == (true, Some(end))).await;
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    session.update(CHAT, json!([placed(message("$more:test", ANA, 9000, "and?"), 30)]));
+    let lifted = || session.requests("/pushrules/").iter().any(|(method, ..)| method == "DELETE");
+    wait_for("the end of the mute", || lifted() && muted(&session, CHAT) == (false, None)).await;
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mute_in_either_place_counts() {
+    let mut script = beeper_script(&[]);
+    script.more_rooms.push(("!data:beeper.local", beeper_room(&[], &[])));
+    script.more_rooms.push(("!none:beeper.local", beeper_room(&[], &[])));
+    let rule = json!({"rule_id": CHAT, "default": false, "enabled": true, "actions": []});
+    script.set_account_data("m.push_rules", json!({"global": {"room": [rule]}}));
+    *script.changed.lock().unwrap() = false;
+    script.set_room_data("!data:beeper.local", "com.beeper.mute", json!({"muted_until": -1}));
+    script.room_changes.lock().unwrap().clear();
+    let session = Session::ready(script).await;
+    let muted = |id: &str| session.chat(id).unwrap().muted;
+    assert_eq!([CHAT, "!data:beeper.local", "!none:beeper.local"].map(muted), [true, true, false]);
+    // Lifted on another device.
+    session.script.set_account_data("m.push_rules", json!({"global": {"room": []}}));
+    session.script.set_room_data("!data:beeper.local", "com.beeper.mute", json!({"muted_until": 0}));
+    wait_for("the end of both", || !muted(CHAT) && !muted("!data:beeper.local")).await;
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unread_mark_has_a_time() {
+    let session = Session::ready(Script { inbox: true, ..beeper_script(&[]) }).await;
+    let marked = |session: &Session| session.chat(CHAT).map(|chat| (chat.marked_unread, chat.unread)).unwrap();
+    session.backend.set_unread(CHAT, true).await.unwrap();
+    assert_eq!(session.bodies("/"), [json!({"marked_unread": true})]);
+    assert_eq!(marked(&session), (true, 0));
+    session.backend.disconnect().await;
+
+    let session = Session::ready(beeper_script(&[])).await;
+    let before = crate::sync::now();
+    session.backend.set_unread(CHAT, true).await.unwrap();
+    let written = session.bodies("/account_data/m.marked_unread").remove(0);
+    assert!(written["unread"] == true && written["ts"].as_i64().unwrap() >= before, "{written}");
+    session.settled().await;
+    assert_eq!(marked(&session), (true, 0));
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_receipt_names_the_last_shown_message() {
+    // A bridge does not know its own reports, and passes no receipt on for them.
+    let session = Session::ready(Script::default()).await;
+    let mut reaction = json!({"type": "m.reaction", "event_id": "$r2:test", "sender": "@ana:test"});
+    reaction["origin_server_ts"] = json!(9002);
+    reaction["content"] = json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": "$last:test", "key": "👍"}});
+    session.update(ROOM, json!([
+        message("$last:test", "@ana:test", 9000, "well?"),
+        bridge_status("$yes:test", "$mine:test", json!({"status": "SUCCESS"})),
+        reaction,
+    ]));
+    wait_for("the reaction", || stored(&session.host, "$last:test").is_some_and(|m| !m.reactions.is_empty())).await;
+    session.backend.mark_read(ROOM).await.unwrap();
+    assert_eq!(session.bodies("/read_markers"), [json!({"m.fully_read": "$last:test", "m.read": "$last:test"})]);
+    session.backend.disconnect().await;
+
+    // Beeper's server says which one is the last.
+    let session = Session::ready(beeper_script(&[])).await;
+    session.update(CHAT, json!([
+        placed(message("$last:test", ANA, 7000, "well?"), 20),
+        placed(message("$late:test", ANA, 8000, "first"), 15),
+    ]));
+    wait_for("the messages", || stored(&session.host, "$late:test").is_some()).await;
+    session.backend.mark_read(CHAT).await.unwrap();
+    assert_eq!(session.bodies("/read_markers"), [json!({"m.fully_read": "$last:test", "m.read": "$last:test"})]);
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_clears_the_mark() {
+    for (inbox, script) in [(false, Script::default()), (true, beeper_script(&[])), (false, beeper_script(&[]))] {
+        let beeper = script.beeper;
+        let chat = if beeper { CHAT } else { ROOM };
+        script.set_room_data(chat, "m.marked_unread", json!({"unread": true}));
+        script.room_changes.lock().unwrap().clear();
+        let session = Session::ready(Script { inbox, ..script }).await;
+        let marked = || session.chat(chat).unwrap().marked_unread;
+        assert!(marked());
+        session.backend.mark_read(chat).await.unwrap();
+        assert!(!marked(), "{chat}");
+        assert_eq!(session.requests("/read_markers").len(), 1);
+        let (address, data) = (session.bodies("inbox_state"), session.bodies("/account_data/m.marked_unread"));
+        if beeper {
+            assert_eq!(address, [json!({"marked_unread": false})]);
+        }
+        if !inbox {
+            assert!(data.iter().all(|data| data["unread"] == false) && !data.is_empty(), "{data:?}");
+        }
+        assert!(beeper || data.len() == 1, "{data:?}");
+        // Read again there is nothing to clear.
+        session.settled().await;
+        let before = session.requests("unread").len() + session.requests("inbox_state").len();
+        session.backend.mark_read(chat).await.unwrap();
+        assert_eq!(session.requests("unread").len() + session.requests("inbox_state").len(), before);
+        session.backend.disconnect().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn receipts_are_compared_by_server_order() {
+    let session = Session::ready(beeper_script(&[])).await;
+    let mut rooms = json!({CHAT: {"timeline": {"limited": false, "events": [
+        // It came late, with the time it has on the other network.
+        placed(message("$late:test", ANA, 9000, "one"), 15),
+        placed(message("$last:test", ANA, 8000, "two"), 20),
+    ]}}});
+    rooms[CHAT]["ephemeral"]["events"] =
+        json!([{"type": "m.receipt", "content": {"$last:test": {"m.read": {MINE: {"ts": 9999}}}}}]);
+    session.script.updates.lock().unwrap().push(rooms);
+    wait_for("the messages", || stored(&session.host, "$last:test").is_some()).await;
+    assert_eq!(session.chat(CHAT).unwrap().unread, 0);
+    let notified = session.host.notified.lock().unwrap().clone();
+    assert!(!notified.iter().any(|id| id == "$late:test" || id == "$last:test"), "{notified:?}");
+    // They stand as the server has them.
+    let order = |id: &str| stored(&session.host, id).unwrap().order;
+    assert_eq!((order("$late:test"), order("$last:test")), (15, 20));
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_network_that_is_signed_out_closes_its_chats() {
+    let bridge = |state: &str| json!({"bridgeState": {"stateEvent": "RUNNING", "bridgeType": "whatsapp"},
+        "remoteState": {"1": {"state_event": state}}});
+    let whoami = |bridges: Value| json!({"user": {"bridges": bridges}, "userInfo": {}});
+    let script = beeper_script(&[]);
+    *script.whoami.lock().unwrap() = whoami(json!({"one": bridge("BAD_CREDENTIALS"), "two": bridge("CONNECTED")}));
+    let session = Session::ready(script).await;
+    let closed = || session.chat(CHAT).unwrap().closed.map(|closed| closed.reason);
+    let told = || session.host.bridges.lock().unwrap().last().map(Vec::len);
+    // One of the two ways there works.
+    wait_for("the networks", || told() == Some(2)).await;
+    assert_eq!(closed(), None);
+    *session.script.whoami.lock().unwrap() = whoami(json!({"one": bridge("BAD_CREDENTIALS")}));
+    wait_for("the end of the connection", || closed().as_deref() == Some("bridge")).await;
+
+    // What fails without a reason meanwhile never went out.
+    session.text(CHAT, "hello", "local-1").await.unwrap();
+    let mut no = bridge_status("$no:test", "$sent:test", json!({"status": "FAIL_RETRIABLE"}));
+    no["sender"] = json!(BRIDGE);
+    session.update(CHAT, json!([no]));
+    wait_for("the failure", || !session.host.outcomes.lock().unwrap().is_empty()).await;
+    assert_eq!(session.host.outcomes.lock().unwrap()[0].2, Some((fail::BRIDGE_DOWN, None)));
+
+    // Without an answer nothing changes.
+    *session.script.whoami.lock().unwrap() = Value::Null;
+    wait_for("nothing to show", || told() == Some(0)).await;
+    assert_eq!(closed().as_deref(), Some("bridge"));
+    *session.script.whoami.lock().unwrap() = whoami(json!({"one": bridge("CONNECTED")}));
+    wait_for("the connection", || closed().is_none()).await;
     session.backend.disconnect().await;
 }

@@ -30,10 +30,12 @@ use serde_json::Value;
 use confluence_core::model::{AccountState, ChatKind, Content, MediaKind, Timestamp};
 
 use crate::backend::Session;
+use crate::inbox;
 use crate::links::{Gap, Marks};
 use crate::mapping::{self, Mapped, RoomContext};
 use crate::media;
 use crate::packs;
+use crate::rooms::Counted;
 use crate::timeline::apply_marks;
 
 /// Set once the first sync has been stored.
@@ -114,7 +116,7 @@ fn settings(phase: Phase, failures: u32) -> SyncSettings {
         .set_presence(PresenceState::Offline)
 }
 
-fn json(event: &TimelineEvent) -> Value {
+pub fn json(event: &TimelineEvent) -> Value {
     let mut json: Value = event.raw().deserialize_as_unchecked().unwrap_or(Value::Null);
     // The SDK corrects times set in the future, which would pin a chat on top.
     if let (Some(ts), Some(event)) = (event.timestamp(), json.as_object_mut()) {
@@ -167,7 +169,20 @@ impl Session {
                     if phase != Phase::Live {
                         self.links.set_flag(SYNCED);
                         let session = self.clone();
-                        self.spawn(async move { session.refresh_profile().await });
+                        self.spawn(async move {
+                            session.refresh_profile().await;
+                            if session.ask_upload_limit().await {
+                                session.refresh_all().await;
+                                // The daemon asks for the limits again. By now
+                                // the server may have ended the session.
+                                if session.online.load(Ordering::Relaxed) {
+                                    session.host.account_state(&session.account, AccountState::Online);
+                                }
+                            }
+                        });
+                    }
+                    if self.mutes_ended() {
+                        self.spawn(self.clone().end_mutes());
                     }
                     failures = 0;
                     phase = Phase::Live;
@@ -204,7 +219,7 @@ impl Session {
         }
     }
 
-    async fn refresh_all(self: &Arc<Self>) {
+    pub async fn refresh_all(self: &Arc<Self>) {
         for room in self.client.joined_rooms() {
             self.refresh_chat(&room, 0, None).await;
         }
@@ -233,7 +248,7 @@ impl Session {
 
     /// The newest events the SDK stored of a room. Read from its store: the
     /// event cache would keep them in memory, and this is asked of every room.
-    async fn newest_stored(&self, room: &Room) -> anyhow::Result<Vec<TimelineEvent>> {
+    pub async fn newest_stored(&self, room: &Room) -> anyhow::Result<Vec<TimelineEvent>> {
         let store = self.client.event_cache_store().lock().await?;
         let (MappedCrossProcessLockState::Clean(store) | MappedCrossProcessLockState::Dirty(store)) = store;
         let (chunk, _) = store.load_last_chunk(LinkedChunkId::Room(room.room_id())).await?;
@@ -247,11 +262,12 @@ impl Session {
     /// does not have. It asks the server for nothing: what may be missing
     /// before them is left to the filling of holes.
     async fn recover_room(self: &Arc<Self>, room: &Room) -> anyhow::Result<()> {
-        if room.is_space() {
+        if self.hidden(room).await {
             return Ok(());
         }
         let chat = room.room_id().as_str();
         let events = self.newest_stored(room).await?;
+        self.note_order(chat, &events.iter().map(json).collect::<Vec<_>>());
         let stored = |event: &TimelineEvent| {
             event.event_id().is_some_and(|id| self.host.get_message(&self.account, chat, id.as_str()).is_some())
         };
@@ -276,10 +292,10 @@ impl Session {
         }
         // For a server that does not count the unread messages.
         let arrived = missed.iter().filter(|e| announced(e) && e.sender().is_some_and(|sender| sender != self.me));
-        let arrived = arrived.filter(|e| stored(e)).count() as u32;
-        if arrived > 0 {
-            let unread = before.as_ref().map_or(0, |chat| chat.unread) + arrived;
-            self.refresh_chat(room, newest, Some(unread)).await;
+        let arrived = count(arrived.filter(|e| stored(e)));
+        if arrived.unread > 0 {
+            let counted = arrived.after(before.as_ref());
+            self.refresh_chat(room, newest, Some(counted)).await;
         }
         // Nothing the daemon had is in sight: the response may reach further
         // back than these events, or have left a hole.
@@ -303,20 +319,31 @@ impl Session {
         for id in response.rooms.invited.keys() {
             log::info!("[matrix] invitation to {id} left pending");
         }
-        for (id, update) in response.rooms.joined {
-            if let Some(room) = self.client.get_room(&id) {
-                self.joined(&room, update, phase).await;
-            }
-        }
         let kinds: Vec<String> =
             response.account_data.iter().filter_map(|e| e.get_field("type").ok().flatten()).collect();
         let changed = |kind: &str| kinds.iter().any(|k| k == kind);
+        kinds.iter().for_each(|kind| self.heard(None, kind));
+        if changed(inbox::PUSH_RULES) {
+            self.heard_rules();
+        }
+        let mut pins = changed(inbox::TOP_ORDER);
+        for (id, update) in response.rooms.joined {
+            if let Some(room) = self.client.get_room(&id) {
+                pins |= self.joined(&room, update, phase).await;
+            }
+        }
         if kinds.iter().any(|kind| packs::is_pack_data(kind)) {
             self.pack_wake.notify_one();
         }
-        // These decide the kind and the muting of rooms without new events.
-        if phase != Phase::First && (changed("m.push_rules") || changed("m.direct")) {
+        if phase == Phase::First {
+            return;
+        }
+        // These decide the kind and the muting of rooms without new events, and
+        // who is blocked.
+        if [inbox::PUSH_RULES, "m.direct", "m.ignored_user_list"].into_iter().any(changed) {
             self.refresh_all().await;
+        } else if pins {
+            self.refresh_pinned().await;
         }
     }
 
@@ -328,8 +355,15 @@ impl Session {
         self.forget_bridge(id.as_str());
     }
 
-    async fn joined(self: &Arc<Self>, room: &Room, update: JoinedRoomUpdate, phase: Phase) {
+    /// Returns whether a chat came to the top of the list, left it or moved
+    /// there.
+    async fn joined(self: &Arc<Self>, room: &Room, update: JoinedRoomUpdate, phase: Phase) -> bool {
         let chat = room.room_id().as_str();
+        let mut pins = false;
+        for kind in update.account_data.iter().filter_map(|e| e.get_field::<String>("type").ok().flatten()) {
+            pins |= kind == inbox::TAGS;
+            self.heard(Some(chat), &kind);
+        }
         let state = match &update.state {
             State::Before(events) | State::After(events) => events,
         };
@@ -347,39 +381,46 @@ impl Session {
         let known = before.is_some();
         let events = &update.timeline.events;
         let newest = events.iter().filter_map(|e| e.timestamp()).map(|ts| ts.get().into()).max().unwrap_or(0);
+        // Whether the chat is archived depends on it.
+        if self.beeper {
+            self.note_order(chat, &events.iter().map(json).collect::<Vec<_>>());
+        }
         // Until where the account has read, here or on another device: the
         // newest of the events its receipts name.
-        let mut read_now: Option<Timestamp> = None;
+        let mut read_now: Option<Place> = None;
         for raw in &update.ephemeral {
             let Ok(event) = raw.deserialize_as_unchecked::<Value>() else { continue };
             for id in own_receipts(&event["content"], self.me.as_str()) {
-                let ts = match events.iter().find(|e| e.event_id() == Some(&*id)).and_then(|e| e.timestamp()) {
-                    Some(ts) => Some(ts.get().into()),
-                    None => self.event_time(room, &id).await,
+                let place = match events.iter().find(|e| e.event_id() == Some(&*id)) {
+                    Some(event) => Place::of(event),
+                    None => self.event_place(room, &id).await,
                 };
-                read_now = read_now.max(ts);
+                read_now = match (read_now, place) {
+                    (Some(old), Some(new)) if !new.after(&old) => Some(old),
+                    (old, new) => new.or(old),
+                };
             }
         }
-        let arrived = events
-            .iter()
-            .filter(|e| announces(e) && e.sender().is_some_and(|sender| sender != self.me))
-            .filter(|e| e.timestamp().is_some_and(|ts| Timestamp::from(ts.get()) > read_now.unwrap_or(0)))
-            .count() as u32;
-        let counted = match (phase, read_now) {
-            (Phase::First, None) => 0,
-            (_, Some(_)) => arrived,
-            _ => self.host.get_chat(&self.account, chat).map_or(0, |chat| chat.unread) + arrived,
+        let read = |event: &TimelineEvent| match (Place::of(event), &read_now) {
+            (Some(place), Some(read_now)) => !place.after(read_now),
+            _ => false,
         };
-        let Some(kind) = self.refresh_chat(room, newest, Some(counted)).await else { return };
+        let arrived = events.iter().filter(|e| announces(e) && e.sender().is_some_and(|sender| sender != self.me));
+        let arrived = count(arrived.filter(|e| e.timestamp().is_some() && !read(e)));
+        let counted = match (phase, &read_now) {
+            (Phase::First, None) => Counted::default(),
+            (_, Some(_)) => arrived,
+            _ => arrived.after(before.as_ref()),
+        };
+        let Some(kind) = self.refresh_chat(room, newest, Some(counted)).await else { return pins };
 
         let recent = now() - RECENT;
-        let notify = move |event: &TimelineEvent| {
+        let notify = |event: &TimelineEvent| {
             if !known && event.timestamp().is_none_or(|ts| Timestamp::from(ts.get()) < recent) {
                 return false;
             }
             // Skips what was already read on another device.
-            let read = event.timestamp().is_some_and(|ts| Timestamp::from(ts.get()) <= read_now.unwrap_or(0));
-            phase != Phase::First && !read && announces(event)
+            phase != Phase::First && !read(event) && announces(event)
         };
         self.ingest(room, kind == ChatKind::Direct, events, phase == Phase::First, notify).await;
         self.ephemeral(room, &update).await;
@@ -394,6 +435,7 @@ impl Session {
             self.links.open_gap(&Gap { chat: chat.to_string(), since: before.last_ts, head, opened: now() });
             self.gap_wake.notify_one();
         }
+        pins
     }
 
     /// Converts and stores events, given oldest first. Returns how many
@@ -411,6 +453,7 @@ impl Session {
         }
         let chat = room.room_id().as_str();
         let parsed: Vec<Value> = events.iter().map(json).collect();
+        self.note_order(chat, &parsed);
         let names = self.names(room, parsed.iter().flat_map(mapping::mentioned_users)).await;
         let bridge = self.bridge(room).await;
         let context = RoomContext {
@@ -437,6 +480,7 @@ impl Session {
             }
             batch.apply(mapped, session, notify(event));
         }
+        self.take_back(room, batch.take_unwanted());
         let added = batch.finish(history);
         // The first sync covers every room; previews can wait for a visit.
         if self.links.flag(SYNCED) {
@@ -530,6 +574,16 @@ impl Session {
             marks.delivered = marks.delivered.max(ts);
         }
         apply_marks(&*self.host, &self.links, &self.account, chat, marks);
+    }
+
+    async fn event_place(&self, room: &Room, id: &EventId) -> Option<Place> {
+        if self.beeper
+            && let Ok(cache) = self.event_cache(room).await
+            && let Ok(Some(event)) = cache.find_event(id).await
+        {
+            return Place::of(&event);
+        }
+        Some(Place { ts: self.event_time(room, id).await?, order: None })
     }
 
     async fn event_time(&self, room: &Room, id: &EventId) -> Option<Timestamp> {
@@ -644,7 +698,7 @@ impl Session {
     }
 
     async fn decrypted(self: &Arc<Self>, room: &Room, ids: Vec<OwnedEventId>) {
-        if room.state() != RoomState::Joined || room.is_space() {
+        if room.state() != RoomState::Joined || self.hidden(room).await {
             return;
         }
         let Ok(cache) = self.event_cache(room).await else { return };
@@ -709,6 +763,37 @@ impl Session {
             failures = if self.verification_changed().await { 0 } else { failures + 1 };
         }
     }
+}
+
+/// Where an event stands among the others of its chat.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Place {
+    ts: Timestamp,
+    /// Its number, on a server that gives them.
+    order: Option<i64>,
+}
+
+impl Place {
+    fn of(event: &TimelineEvent) -> Option<Self> {
+        let order = mapping::server_order(&json(event));
+        Some(Self { ts: event.timestamp()?.get().into(), order })
+    }
+
+    /// Bridged messages have the time of the other network, and may come late.
+    fn after(&self, other: &Self) -> bool {
+        match (self.order, other.order) {
+            (Some(own), Some(other)) => own > other,
+            _ => self.ts > other.ts,
+        }
+    }
+}
+
+/// How many messages there are, and how many of them stand out.
+fn count<'a>(events: impl Iterator<Item = &'a TimelineEvent>) -> Counted {
+    events.fold(Counted::default(), |counted, event| Counted {
+        unread: counted.unread + 1,
+        mentions: counted.mentions + u32::from(highlighted(event)),
+    })
 }
 
 /// Whether the push rules ask for a notification of a message.
@@ -801,5 +886,14 @@ mod tests {
             "$d": {"m.read": {"@ana:x": {"ts": 4}}},
         });
         assert_eq!(own_receipts(&content, "@me:x"), ["$a", "$c"]);
+    }
+
+    #[test]
+    fn the_order_of_the_server_goes_before_the_time() {
+        let place = |ts, order| Place { ts, order };
+        assert!(place(5, Some(9)).after(&place(8, Some(3))));
+        assert!(!place(8, Some(3)).after(&place(5, Some(9))));
+        assert!(place(8, None).after(&place(5, Some(9))) && place(8, Some(3)).after(&place(5, None)));
+        assert!(!place(5, Some(9)).after(&place(5, Some(9))));
     }
 }

@@ -5,6 +5,7 @@ mod backend;
 mod beeper;
 mod caps;
 mod errors;
+mod inbox;
 mod links;
 mod mapping;
 mod media;

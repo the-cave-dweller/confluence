@@ -7,18 +7,51 @@
 //! wait for their decryption key.
 //!
 //! It also remembers which stickers of the account's packs went to the
-//! library, so that one deleted there does not come back, and the holes that
-//! limited syncs left in the chats, until they are filled.
+//! library, so that one deleted there does not come back, the holes that
+//! limited syncs left in the chats, until they are filled, and which event each
+//! message sent from here became, so that none is sent twice.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
+use confluence_core::backend::SendFailed;
 use confluence_core::model::{Content, Reaction, Timestamp};
+
+use crate::mapping::Report;
+
+/// How long the word of a bridge waits for the event it speaks of.
+const EARLY: Duration = Duration::from_secs(30);
 
 pub struct Links {
     db: Mutex<Connection>,
+    early: Mutex<Vec<(Instant, Report)>>,
+    /// The messages being sent, by the id they have here, and why a bridge has
+    /// failed with one if it has.
+    sending: Mutex<HashMap<String, Option<SendFailed>>>,
+}
+
+/// A send that has not returned. What becomes of its message meanwhile is the
+/// answer of the send, and not news to tell apart.
+pub struct Sending<'a> {
+    links: &'a Links,
+    local_id: &'a str,
+}
+
+impl Sending<'_> {
+    /// Ends it. Returns why a bridge failed with its message, if one has.
+    pub fn end(self) -> Option<SendFailed> {
+        self.links.sending().remove(self.local_id).flatten()
+    }
+}
+
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        self.links.sending().remove(self.local_id);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -74,6 +107,30 @@ pub struct Gap {
     pub opened: Timestamp,
 }
 
+/// A message sent from this device.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sent {
+    /// The id it had before the server gave it one.
+    pub local_id: String,
+    pub chat: String,
+    pub event_id: String,
+    /// Its bridge said that it did not reach the other network.
+    pub failed: bool,
+    /// How many times it was sent again after that.
+    pub tries: u32,
+}
+
+/// The newest events of a chat by the order of a Beeper server.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Order {
+    /// Of those shown in the chat, and which one it is.
+    pub shown: Option<i64>,
+    pub shown_event: Option<String>,
+    /// Of those that bring an archived chat back.
+    pub counted: Option<i64>,
+    pub counted_ts: Option<Timestamp>,
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS reactions (
     id TEXT PRIMARY KEY, chat TEXT NOT NULL, target TEXT NOT NULL,
@@ -102,6 +159,16 @@ CREATE TABLE IF NOT EXISTS gaps (
 CREATE TABLE IF NOT EXISTS places (chat TEXT PRIMARY KEY, first INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS flags (name TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS notes (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sent (
+    local_id TEXT PRIMARY KEY, chat TEXT NOT NULL, event_id TEXT NOT NULL,
+    ts INTEGER NOT NULL, failed INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS sent_event ON sent (event_id);
+CREATE TABLE IF NOT EXISTS superseded (
+    event_id TEXT PRIMARY KEY, by_id TEXT NOT NULL, chat TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS redactions (
+    id TEXT PRIMARY KEY, chat TEXT NOT NULL, target TEXT NOT NULL, ts INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS orders (
+    chat TEXT PRIMARY KEY, shown INTEGER, shown_event TEXT, counted INTEGER, counted_ts INTEGER);
 ";
 
 impl Links {
@@ -119,7 +186,7 @@ impl Links {
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
         db.execute_batch(SCHEMA)?;
-        Ok(Self { db: Mutex::new(db) })
+        Ok(Self { db: Mutex::new(db), early: Mutex::default(), sending: Mutex::default() })
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
@@ -242,6 +309,16 @@ impl Links {
                 db.prepare_cached("SELECT id, key FROM reactions WHERE chat = ?1 AND target = ?2 AND sender = ?3")?;
             let rows = query.query_map(params![chat, target, sender], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect()
+        })
+    }
+
+    /// Who put a reaction, and where.
+    pub fn reaction(&self, id: &str) -> Option<ReactionRow> {
+        self.run(|db| {
+            db.query_row("SELECT id, target, sender, key FROM reactions WHERE id = ?1", [id], |r| {
+                Ok(ReactionRow { id: r.get(0)?, target: r.get(1)?, sender: r.get(2)?, key: r.get(3)? })
+            })
+            .optional()
         })
     }
 
@@ -428,8 +505,181 @@ impl Links {
         self.run(|db| db.execute("DELETE FROM pack_favorites WHERE mxc = ?1", [mxc]));
     }
 
+    /// Records which event a message became. Sent again, it is another one. The
+    /// same event keeps what a bridge has said of it.
+    pub fn save_sent(&self, local_id: &str, chat: &str, event_id: &str, ts: Timestamp, tries: u32) {
+        self.run(|db| {
+            db.execute(
+                "INSERT INTO sent (local_id, chat, event_id, ts, tries) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(local_id) DO UPDATE SET chat = excluded.chat, event_id = excluded.event_id,
+                 ts = excluded.ts, tries = excluded.tries, failed = failed AND event_id = excluded.event_id",
+                params![local_id, chat, event_id, ts, tries],
+            )
+        });
+    }
+
+    pub fn sent(&self, local_id: &str) -> Option<Sent> {
+        self.find_sent("local_id", local_id)
+    }
+
+    pub fn sent_by_event(&self, event_id: &str) -> Option<Sent> {
+        self.find_sent("event_id", event_id)
+    }
+
+    fn find_sent(&self, column: &str, id: &str) -> Option<Sent> {
+        let query = format!("SELECT local_id, chat, event_id, failed, tries FROM sent WHERE {column} = ?1");
+        self.run(|db| {
+            db.query_row(&query, [id], |r| {
+                Ok(Sent {
+                    local_id: r.get(0)?,
+                    chat: r.get(1)?,
+                    event_id: r.get(2)?,
+                    failed: r.get(3)?,
+                    tries: r.get(4)?,
+                })
+            })
+            .optional()
+        })
+    }
+
+    pub fn mark_sent_failed(&self, event_id: &str, failed: bool) {
+        self.run(|db| db.execute("UPDATE sent SET failed = ?2 WHERE event_id = ?1", params![event_id, failed]));
+    }
+
+    /// Keeps what a bridge said for a moment, since it can come before the
+    /// event it speaks of is known here.
+    pub fn keep_report(&self, report: Report) {
+        let mut early = self.early.lock().unwrap_or_else(PoisonError::into_inner);
+        early.retain(|(at, kept)| at.elapsed() < EARLY && kept.target != report.target);
+        early.push((Instant::now(), report));
+    }
+
+    /// What a bridge said of an event. `take`: nobody has to be told it again.
+    pub fn report(&self, target: &str, take: bool) -> Option<Report> {
+        let mut early = self.early.lock().unwrap_or_else(PoisonError::into_inner);
+        let i = early.iter().position(|(at, kept)| at.elapsed() < EARLY && kept.target == target)?;
+        Some(if take { early.remove(i).1 } else { early[i].1.clone() })
+    }
+
+    fn sending(&self) -> MutexGuard<'_, HashMap<String, Option<SendFailed>>> {
+        self.sending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn start_sending<'a>(&'a self, local_id: &'a str) -> Sending<'a> {
+        self.sending().insert(local_id.to_string(), None);
+        Sending { links: self, local_id }
+    }
+
+    /// Leaves what became of a message to the send that has not returned.
+    /// False when there is none.
+    pub fn answer_send(&self, local_id: &str, failed: Option<&SendFailed>) -> bool {
+        let mut sending = self.sending();
+        let Some(answer) = sending.get_mut(local_id) else { return false };
+        *answer = failed.cloned();
+        true
+    }
+
+    /// Forgets what was sent and deleted before a time, about which no bridge
+    /// has anything more to say.
+    pub fn forget_sent_before(&self, ts: Timestamp) {
+        for table in ["sent", "redactions"] {
+            self.run(|db| db.execute(&format!("DELETE FROM {table} WHERE ts < ?1"), [ts]));
+        }
+    }
+
+    /// Records that one event took the place of another, or of what had taken
+    /// it already, which is then returned. Nothing when it was known.
+    pub fn save_superseded(&self, chat: &str, old: &str, new: &str) -> Option<String> {
+        let last = self.latest(old);
+        if last == new || self.latest(new) != new {
+            return None;
+        }
+        self.run(|db| db.execute("INSERT OR REPLACE INTO superseded VALUES (?1, ?2, ?3)", [&last, new, chat]));
+        Some(last)
+    }
+
+    /// The event that took the place of this one.
+    pub fn superseded(&self, event_id: &str) -> Option<String> {
+        self.run(|db| {
+            db.query_row("SELECT by_id FROM superseded WHERE event_id = ?1", [event_id], |r| r.get(0)).optional()
+        })
+    }
+
+    /// The last of those that took the place of an event one after another; the
+    /// event itself when none did.
+    pub fn latest(&self, event_id: &str) -> String {
+        let mut last = event_id.to_string();
+        while let Some(next) = self.superseded(&last) {
+            last = next;
+        }
+        last
+    }
+
+    /// The first of the events that this one is another try of.
+    pub fn first_try(&self, event_id: &str) -> String {
+        let mut first = event_id.to_string();
+        while let Some(before) = self.run(|db| {
+            db.query_row("SELECT event_id FROM superseded WHERE by_id = ?1", [&first], |r| r.get(0)).optional()
+        }) {
+            first = before;
+        }
+        first
+    }
+
+    /// Records a redaction of the account, in case its bridge fails with it.
+    pub fn save_redaction(&self, chat: &str, id: &str, target: &str, ts: Timestamp) {
+        self.run(|db| {
+            db.execute("INSERT OR REPLACE INTO redactions VALUES (?1, ?2, ?3, ?4)", params![id, chat, target, ts])
+        });
+    }
+
+    /// The event that a redaction of the account took away.
+    pub fn redacted_by(&self, id: &str) -> Option<String> {
+        self.run(|db| db.query_row("SELECT target FROM redactions WHERE id = ?1", [id], |r| r.get(0)).optional())
+    }
+
+    pub fn order(&self, chat: &str) -> Order {
+        self.run(|db| {
+            let query = "SELECT shown, shown_event, counted, counted_ts FROM orders WHERE chat = ?1";
+            db.query_row(query, [chat], |r| {
+                Ok(Order { shown: r.get(0)?, shown_event: r.get(1)?, counted: r.get(2)?, counted_ts: r.get(3)? })
+            })
+            .optional()
+        })
+        .unwrap_or_default()
+    }
+
+    /// Moves the newest events of a chat forward, never back.
+    pub fn raise_order(&self, chat: &str, new: Order) {
+        let mut order = self.order(chat);
+        if new.shown > order.shown {
+            (order.shown, order.shown_event) = (new.shown, new.shown_event);
+        }
+        if new.counted > order.counted {
+            (order.counted, order.counted_ts) = (new.counted, new.counted_ts);
+        }
+        self.run(|db| {
+            db.execute(
+                "INSERT OR REPLACE INTO orders VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![chat, order.shown, order.shown_event, order.counted, order.counted_ts],
+            )
+        });
+    }
+
     pub fn forget_chat(&self, chat: &str) {
-        for table in ["reactions", "edits", "unread_own", "marks", "undecrypted", "gaps", "places"] {
+        for table in [
+            "reactions",
+            "edits",
+            "unread_own",
+            "marks",
+            "undecrypted",
+            "gaps",
+            "places",
+            "sent",
+            "superseded",
+            "redactions",
+            "orders",
+        ] {
             self.run(|db| db.execute(&format!("DELETE FROM {table} WHERE chat = ?1"), [chat]));
         }
     }
@@ -541,6 +791,83 @@ mod tests {
         assert_eq!(links.places_before("!other", 1), -1);
         links.forget_chat("!r");
         assert_eq!(links.places_before("!r", 1), -1);
+    }
+
+    #[test]
+    fn what_was_sent_is_known_by_both_ids() {
+        let links = Links::in_memory();
+        links.save_sent("local-1", "!r", "$1", 10, 0);
+        let sent = links.sent("local-1").unwrap();
+        assert_eq!((sent.event_id.as_str(), sent.failed, sent.tries), ("$1", false, 0));
+        links.mark_sent_failed("$1", true);
+        // The answer of the server may come after what the bridge says.
+        links.save_sent("local-1", "!r", "$1", 11, 0);
+        assert!(links.sent_by_event("$1").unwrap().failed);
+        // Sent again it is another event, which has not failed.
+        links.save_sent("local-1", "!r", "$2", 20, 1);
+        assert_eq!(links.sent_by_event("$1"), None);
+        let sent = links.sent("local-1").unwrap();
+        assert_eq!((sent.event_id.as_str(), sent.failed, sent.tries), ("$2", false, 1));
+
+        links.save_redaction("!r", "$x", "$2", 5);
+        assert_eq!(links.redacted_by("$x").as_deref(), Some("$2"));
+        links.forget_sent_before(20);
+        assert!(links.sent("local-1").is_some() && links.redacted_by("$x").is_none());
+        links.forget_sent_before(21);
+        assert_eq!(links.sent("local-1"), None);
+    }
+
+    #[test]
+    fn what_becomes_of_a_message_is_the_answer_of_its_send() {
+        let links = Links::in_memory();
+        let failed = SendFailed { code: "x", detail: None, retry_at: None };
+        assert!(!links.answer_send("local-1", Some(&failed)));
+        let sending = links.start_sending("local-1");
+        assert!(links.answer_send("local-1", Some(&failed)) && !links.answer_send("local-2", None));
+        assert_eq!(sending.end().map(|failed| failed.code), Some("x"));
+        // The last word counts, and a send that was given up is no longer there.
+        let sending = links.start_sending("local-1");
+        assert!(links.answer_send("local-1", Some(&failed)) && links.answer_send("local-1", None));
+        assert!(sending.end().is_none());
+        drop(links.start_sending("local-1"));
+        assert!(!links.answer_send("local-1", None));
+    }
+
+    #[test]
+    fn a_message_tried_often_leads_to_its_last_event() {
+        let links = Links::in_memory();
+        links.save_superseded("!r", "$1", "$2");
+        // The first one is named whatever came in between.
+        links.save_superseded("!r", "$1", "$3");
+        assert_eq!((links.latest("$1").as_str(), links.latest("$2").as_str()), ("$3", "$3"));
+        assert_eq!((links.first_try("$3").as_str(), links.latest("$4").as_str()), ("$1", "$4"));
+        // Seen again, neither leads back.
+        links.save_superseded("!r", "$1", "$2");
+        links.save_superseded("!r", "$1", "$3");
+        links.save_superseded("!r", "$3", "$1");
+        assert_eq!((links.latest("$1").as_str(), links.superseded("$3")), ("$3", None));
+        links.forget_chat("!r");
+        assert_eq!(links.superseded("$1"), None);
+    }
+
+    #[test]
+    fn the_newest_events_only_move_forward() {
+        let links = Links::in_memory();
+        let order = |shown, event: &str, counted| Order {
+            shown: Some(shown),
+            shown_event: Some(event.into()),
+            counted,
+            counted_ts: counted.map(|order| order * 10),
+        };
+        assert_eq!(links.order("!r"), Order::default());
+        links.raise_order("!r", order(-5, "$a", None));
+        links.raise_order("!r", order(7, "$b", Some(6)));
+        links.raise_order("!r", order(3, "$c", Some(3)));
+        assert_eq!(links.order("!r"), order(7, "$b", Some(6)));
+        links.raise_order("!r", order(8, "$d", None));
+        assert_eq!(links.order("!r"), order(8, "$d", Some(6)));
+        links.forget_chat("!r");
+        assert_eq!(links.order("!r"), Order::default());
     }
 
     #[test]

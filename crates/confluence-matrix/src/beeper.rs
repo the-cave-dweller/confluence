@@ -220,7 +220,10 @@ impl Session {
             if !self.online.load(Ordering::Relaxed) {
                 continue;
             }
-            let bridges = self.read_bridges().await.unwrap_or_else(|e| {
+            let bridges = self.read_bridges().await;
+            // Without an answer the chats stay as the last one left them.
+            let changed = bridges.as_ref().map(|bridges| self.note_networks(bridges)).unwrap_or_default();
+            let bridges = bridges.unwrap_or_else(|e| {
                 if !std::mem::replace(&mut failed, true) {
                     log::warn!("[matrix] the bridges of {} are not known: {e:#}", self.account);
                 }
@@ -230,6 +233,14 @@ impl Session {
                 self.note_network(&bridge.network);
             }
             self.host.account_bridges(&self.account, bridges);
+            if changed.is_empty() {
+                continue;
+            }
+            for room in self.client.joined_rooms() {
+                if self.bridge(&room).await.network.is_some_and(|network| changed.contains(&network)) {
+                    self.refresh_chat(&room, 0, None).await;
+                }
+            }
         }
     }
 }

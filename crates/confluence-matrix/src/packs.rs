@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState;
 use matrix_sdk::media::MediaFormat;
 use matrix_sdk::ruma::events::room::MediaSource;
@@ -28,7 +28,7 @@ use confluence_core::model::{MediaKind, OutgoingMedia, StickerInfo};
 
 use crate::backend::Session;
 use crate::links::{Favorite, FavoriteState};
-use crate::media;
+use crate::{errors, media, say};
 
 const USER_PACK: &str = "im.ponies.user_emotes";
 /// Stable and older names of the same events, the stable one first.
@@ -464,7 +464,8 @@ impl Session {
     /// empty one by mistake, which would then replace the real one.
     async fn fetch_own_pack(&self) -> Result<Value> {
         let kind = GlobalAccountDataEventType::from(USER_PACK);
-        let raw = self.client.account().fetch_account_data(kind).await.context("could not read the sticker pack")?;
+        let raw = self.client.account().fetch_account_data(kind).await;
+        let raw = raw.map_err(errors::refused).context("could not read the sticker pack")?;
         match raw {
             Some(raw) => raw.deserialize_as_unchecked().context("the sticker pack of the account is damaged"),
             None => Ok(json!({})),
@@ -474,7 +475,8 @@ impl Session {
     async fn save_own_pack(&self, content: &Value) -> Result<()> {
         let kind = GlobalAccountDataEventType::from(USER_PACK);
         let raw = Raw::new(content)?.cast_unchecked();
-        self.client.account().set_account_data_raw(kind, raw).await.context("could not save the sticker pack")?;
+        let saved = self.client.account().set_account_data_raw(kind, raw).await;
+        saved.map_err(errors::refused).context("could not save the sticker pack")?;
         Ok(())
     }
 
@@ -512,13 +514,14 @@ impl Session {
             return Ok(());
         }
         let path = file.to_str().context("the sticker has an unusable name")?.to_string();
-        let upload =
-            media::prepare(&OutgoingMedia { kind: MediaKind::Sticker, path, ..Default::default() }, None).await?;
+        let sticker = OutgoingMedia { kind: MediaKind::Sticker, path, ..Default::default() };
+        // It is not a message that fails here.
+        let upload = media::prepare(&sticker, None).await.map_err(|_| anyhow!(say::BAD_STICKER))?;
         let mxc = match known.into_iter().next() {
             Some(mxc) => OwnedMxcUri::from(mxc),
             None => {
                 let sent = self.client.media().upload(&upload.mime, upload.data.clone(), None).await;
-                let mxc = sent.context("could not upload the sticker")?.content_uri;
+                let mxc = sent.map_err(errors::refused).context("could not upload the sticker")?.content_uri;
                 self.links.set_pack_image(mxc.as_str(), Some(&hash));
                 mxc
             }

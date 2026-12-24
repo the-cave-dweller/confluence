@@ -37,3 +37,20 @@ Beeper did not return a login request	Beeper no devolvió una solicitud de inici
 Beeper did not return a login token	Beeper no devolvió una credencial de inicio de sesión
 The network refused it	La red lo rechazó
 could not mark the chat as read	no se pudo marcar el chat como leído
+could not find the message to reply to	no se encontró el mensaje al que respondes
+the file is empty	el archivo está vacío
+the sticker is not a valid image	el sticker no es una imagen válida
+Deleted here, but the network refused it	Se borró aquí, pero la red lo rechazó
+could not send the reaction	no se pudo enviar la reacción
+could not remove the reaction	no se pudo quitar la reacción
+could not find the message on the server	no se encontró el mensaje en el servidor
+The message has no file	El mensaje no tiene ningún archivo
+the file is encrypted and its key is missing	el archivo está cifrado y falta su clave
+could not download the file	no se pudo descargar el archivo
+the download took too long	la descarga tardó demasiado
+the account is not in this chat	la cuenta no está en este chat
+could not load older messages	no se pudieron cargar los mensajes anteriores
+could not change the chat	no se pudo cambiar el chat
+The server did not accept archiving this chat	El servidor no aceptó archivar este chat
+could not close the session on the server	no se pudo cerrar la sesión en el servidor
+could not unlock the encrypted history	no se pudo desbloquear el historial cifrado

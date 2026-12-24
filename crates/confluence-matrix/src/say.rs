@@ -53,10 +53,37 @@ sentences! {
     NO_LOGIN_REQUEST = "Beeper did not return a login request";
     NO_LOGIN_TOKEN = "Beeper did not return a login token";
 
+    // Messages
+
+    NO_REPLY_TARGET = "could not find the message to reply to";
+    EMPTY_FILE = "the file is empty";
+    BAD_STICKER = "the sticker is not a valid image";
+    NOT_OWN = "Only your own messages can be edited";
+    NOT_TEXT = "Only text messages can be edited";
+    NOT_EDITED = "could not edit the message";
+    NOT_DELETED = "could not delete the message";
+    DELETED_HERE = "Deleted here, but the network refused it";
+    NO_REACTION = "could not send the reaction";
+    REACTION_KEPT = "could not remove the reaction";
+    NOT_FOUND = "could not find the message on the server";
+    NO_FILE = "The message has no file";
+    FILE_LOCKED = "the file is encrypted and its key is missing";
+    NOT_DOWNLOADED = "could not download the file";
+    DOWNLOAD_SLOW = "the download took too long";
+
+    // Chats
+
+    NOT_IN_CHAT = "the account is not in this chat";
+    NO_OLDER = "could not load older messages";
+    NOT_MARKED_READ = "could not mark the chat as read";
+    NOT_CHANGED = "could not change the chat";
+    NOT_ARCHIVED = "The server did not accept archiving this chat";
+
     // Everything else
 
     REFUSED = "The network refused it";
-    NOT_MARKED_READ = "could not mark the chat as read";
+    NO_LOGOUT = "could not close the session on the server";
+    STILL_LOCKED = "could not unlock the encrypted history";
 }
 
 #[cfg(test)]

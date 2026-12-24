@@ -1,41 +1,98 @@
-//! Matrix rooms as chats: name, kind, counters, bridge and avatar.
+//! Matrix rooms as chats: name, kind, what they allow, counters, bridge and
+//! avatar.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState;
 use matrix_sdk::media::{MediaFormat, MediaThumbnailSettings};
 use matrix_sdk::notification_settings::RoomNotificationMode;
+use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::events::room::MediaSource;
-use matrix_sdk::ruma::events::{RoomAccountDataEventType, StateEventType};
+use matrix_sdk::ruma::room::JoinRule;
 use matrix_sdk::ruma::{MxcUri, OwnedMxcUri, OwnedUserId, UInt, UserId};
 use matrix_sdk::{Room, RoomDisplayName, RoomMemberships};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
-use confluence_core::model::{Chat, ChatKind};
+use confluence_core::model::{Chat, ChatKind, Closed, Membership, Mirror, Timestamp, shape};
 use confluence_core::network;
 
 use crate::backend::Session;
+use crate::caps::{self, Facts, Own, StateItem};
+use crate::inbox::MUTE;
 use crate::mapping::{self, Bridge, localpart};
 use crate::media;
 use crate::sync::now;
 
 const AVATAR_SIZE: u32 = 128;
+/// State of the room where a Beeper account keeps notes for itself.
+const NOTES: &str = "com.beeper.rooms.note_to_self";
+/// Rooms in which Beeper's programs keep data instead of messages.
+const HIDDEN: &[&str] = &[
+    "!transcriptions:beeper.local",
+    "!bookmarks:beeper.local",
+    "!blasts:beeper.local",
+    "!removed-messages:beeper.local",
+    "!reminders:beeper.local",
+];
 /// Up to here a room may be a bridged one-to-one chat: both people and the bot.
 const FEW_MEMBERS: u64 = 3;
 
 /// Set once the server has sent an unread count.
 const COUNTS: &str = "server-counts";
 
+/// Unread messages, and those of them that mention the account.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Counted {
+    pub unread: u32,
+    pub mentions: u32,
+}
+
+impl Counted {
+    /// These, after the ones a chat had.
+    pub fn after(self, chat: Option<&Chat>) -> Self {
+        let (unread, mentions) = chat.map_or((0, 0), |chat| (chat.unread, chat.mentions));
+        Self { unread: unread + self.unread, mentions: mentions + self.mentions }
+    }
+}
+
 /// Someone else in a room, as shown in its name.
 struct Person {
+    id: OwnedUserId,
     name: String,
     avatar: Option<OwnedMxcUri>,
 }
 
 impl Session {
-    /// Bridge data of a room, read from the store once. On a Beeper account
-    /// only the bridge's own bot is believed, and only in the event that all
-    /// of Beeper's bridges send; until it comes, the members tell the network.
+    /// The state events of one type, or nothing when the store fails.
+    async fn state(&self, room: &Room, kind: &str) -> Option<Vec<StateItem>> {
+        fn field<T: DeserializeOwned>(event: &RawAnySyncOrStrippedState, name: &str) -> Option<T> {
+            match event {
+                RawAnySyncOrStrippedState::Sync(raw) => raw.get_field(name),
+                RawAnySyncOrStrippedState::Stripped(raw) => raw.get_field(name),
+            }
+            .ok()
+            .flatten()
+        }
+        let events = room.get_state_events(StateEventType::from(kind)).await;
+        let events = events.inspect_err(|e| log::warn!("[matrix] {kind} of {}: {e}", room.room_id())).ok()?;
+        let item = |event| {
+            Some(StateItem {
+                key: field(event, "state_key").unwrap_or_default(),
+                sender: field(event, "sender")?,
+                ts: field(event, "origin_server_ts").unwrap_or_default(),
+                content: field(event, "content").unwrap_or_default(),
+            })
+        };
+        Some(events.iter().filter_map(item).collect())
+    }
+
+    /// Bridge data of a room and what else is read of its state, once. On a
+    /// Beeper account only the bridge's own bot is believed, and only in the
+    /// event that all of Beeper's bridges send; until it comes, the members
+    /// tell the network.
     pub async fn bridge(&self, room: &Room) -> Bridge {
         let id = room.room_id().as_str();
         if let Some(bridge) = self.bridges().get(id) {
@@ -44,30 +101,15 @@ impl Session {
         let kinds: &[&str] = if self.beeper { &["m.bridge"] } else { &["m.bridge", "uk.half-shot.bridge"] };
         let mut found = None;
         for kind in kinds.iter().copied() {
-            let events = match room.get_state_events(StateEventType::from(kind)).await {
-                Ok(events) => events,
-                Err(e) => {
-                    log::warn!("[matrix] bridge state of {id}: {e}");
-                    return Bridge::default();
-                }
-            };
-            found = events.iter().find_map(|event| {
-                use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState as State;
-                let (sender, content) = match event {
-                    State::Sync(raw) => (raw.get_field::<String>("sender"), raw.get_field::<Value>("content")),
-                    State::Stripped(raw) => (raw.get_field::<String>("sender"), raw.get_field::<Value>("content")),
-                };
-                if self.beeper && !mapping::is_bridge_bot(&sender.ok()??) {
-                    return None;
-                }
-                mapping::bridge(&content.ok()??)
-            });
+            let Some(events) = self.state(room, kind).await else { return Bridge::default() };
+            let mut told = events.into_iter().filter(|event| !self.beeper || mapping::is_bridge_bot(&event.sender));
+            found = told.find_map(|event| Some((mapping::bridge(&event.content)?, event.key)));
             if found.is_some() {
                 break;
             }
         }
-        let found = match found {
-            Some(bridge) => bridge,
+        let (mut found, key) = match found {
+            Some((bridge, key)) => (bridge, Some(key)),
             None if self.beeper => {
                 let mut others = self.other_ids(room).await;
                 // In a group with a name the server names nobody.
@@ -75,15 +117,36 @@ impl Session {
                 let stored = stored.unwrap_or_default().into_iter();
                 let more: Vec<_> = stored.filter(|id| *id != self.me && !others.contains(id)).collect();
                 others.extend(more);
-                mapping::bridge_of_members(others.iter().map(|user| user.as_str()))
+                (mapping::bridge_of_members(others.iter().map(|user| user.as_str())), None)
             }
-            None => Bridge::default(),
+            None => (Bridge::default(), None),
         };
         if let Some(network) = &found.network {
             self.note_network(network);
+            let events = self.state(room, caps::ROOM_FEATURES).await.unwrap_or_default();
+            let said = caps::declared(&events, key.as_deref(), self.beeper);
+            if let Some(said) = &said {
+                log::debug!("[matrix] a room of {} says: {said:?}", network.escape_debug());
+            }
+            found.features = said.or_else(|| caps::fallback(network)).map(Arc::new);
+        }
+        let timers = self.state(room, caps::TIMER).await.unwrap_or_default();
+        found.timer = timers.iter().find(|event| event.key.is_empty()).and_then(|event| timer(&event.content));
+        if self.beeper {
+            let notes = self.state(room, NOTES).await.unwrap_or_default();
+            found.notes = notes.iter().any(|event| event.content.is_object());
         }
         self.bridges().insert(id.to_string(), found.clone());
         found
+    }
+
+    /// Whether a room holds something else than a conversation: a space, a
+    /// label, a merged chat, a room of a program for its own data.
+    pub async fn hidden(&self, room: &Room) -> bool {
+        room.is_space()
+            || room.create_content().is_some_and(|create| create.room_type.is_some())
+            || self.beeper && HIDDEN.contains(&room.room_id().as_str())
+            || matches!(self.bridge(room).await.kind.as_deref(), Some("space" | "personal_filtering_space"))
     }
 
     /// Tells the log, once, of a network that has no name here.
@@ -99,13 +162,21 @@ impl Session {
 
     /// Creates or updates the chat of a joined room when something changed.
     /// `newest` orders a new chat until its first message is stored, and
-    /// `counted` replaces the unread count on servers that keep none.
-    pub async fn refresh_chat(self: &Arc<Self>, room: &Room, newest: i64, counted: Option<u32>) -> Option<ChatKind> {
-        if room.is_space() {
-            return None;
-        }
+    /// `counted` replaces the counts of servers that keep none.
+    pub async fn refresh_chat(
+        self: &Arc<Self>,
+        room: &Room,
+        newest: Timestamp,
+        counted: Option<Counted>,
+    ) -> Option<ChatKind> {
         let id = room.room_id().as_str();
         let stored = self.host.get_chat(&self.account, id);
+        if self.hidden(room).await {
+            if stored.is_some() {
+                self.host.remove_chat(&self.account, id);
+            }
+            return None;
+        }
         let bridge = self.bridge(room).await;
         let others = self.others(room, bridge.bot.as_deref()).await;
         let direct = match bridge.direct {
@@ -116,7 +187,48 @@ impl Session {
                     || room.name().is_none() && room.active_members_count().saturating_sub(bots) == 2
             }
         };
-        let kind = if direct { ChatKind::Direct } else { ChatKind::Group };
+        let levels = room.power_levels().await.ok();
+        // Until the server tells them, nothing is taken away.
+        let own = levels.as_ref().map_or_else(Own::default, |levels| Own::of(levels, &self.me));
+        let read_only = levels.is_some_and(|levels| levels.events_default > levels.users_default);
+        let bridged = bridge.network.is_some();
+        let kind = if direct {
+            ChatKind::Direct
+        } else if bridge.kind.as_deref().is_some_and(is_channel) || !bridged && read_only {
+            ChatKind::Channel
+        } else {
+            ChatKind::Group
+        };
+
+        let only_me = room.joined_members_count() == 1 && room.active_members_count() == 1;
+        let alone = !bridged && others.is_empty() && only_me;
+        let shape = if bridge.notes || alone || bridge.own && direct {
+            shape::SAVED
+        } else if bridge.service {
+            shape::SERVICE
+        } else {
+            ""
+        };
+        let other = others.first().filter(|_| direct && shape.is_empty());
+        let blocked = match other {
+            Some(other) => bridge.blocked || self.client.is_user_ignored(&other.id).await,
+            None => false,
+        };
+        let facts = Facts {
+            beeper: self.beeper,
+            bridged,
+            direct,
+            encrypted: room.encryption_state().is_encrypted(),
+            person: direct && shape.is_empty(),
+            knock_room: matches!(room.join_rule(), Some(JoinRule::Knock | JoinRule::KnockRestricted(_))),
+            features: bridge.features.as_deref(),
+            upload_limit: self.upload_limit(),
+            own,
+            ..Default::default()
+        };
+        let (caps, limits) = caps::offered(&facts);
+        let network_down = bridge.network.as_deref().is_some_and(|network| self.network_down(network));
+        let closed = closed(&bridge, &facts, blocked, room.is_tombstoned(), kind, network_down);
 
         let avatar =
             room.avatar_url().or_else(|| others.first().filter(|_| direct).and_then(|person| person.avatar.clone()));
@@ -129,15 +241,14 @@ impl Session {
             stored.as_ref().and_then(|chat| chat.avatar.clone())
         });
 
-        let muted = self.beeper_muted(room).await
-            || self.notification_settings().await.get_user_defined_room_notification_mode(room.room_id()).await
-                == Some(RoomNotificationMode::Mute);
-        let unread = self
-            .server_count(room.unread_notification_counts().notification_count)
-            .or(counted)
-            .or(stored.as_ref().map(|chat| chat.unread))
-            .unwrap_or(0)
-            .max(u32::from(room.is_marked_unread()));
+        let tags = self.tags(room).await;
+        let pinned = tags.favourite.is_some();
+        let (marked_unread, mark) = self.unread_mark(room).await;
+        let archived =
+            if self.beeper { self.is_archived(room, pinned, marked_unread, mark).await } else { tags.low_priority };
+        let (muted, muted_until) = self.mute(room, bridged, stored.as_ref()).await;
+        self.mute_ends(muted_until);
+        let counts = self.counts(room, counted, stored.as_ref());
 
         let chat = Chat {
             account: self.account.clone(),
@@ -145,13 +256,26 @@ impl Session {
             name: self.chat_name(room, &others).await,
             avatar,
             kind,
-            unread,
+            unread: counts.unread,
+            mentions: counts.mentions,
+            marked_unread,
             muted,
-            pinned: room.is_favourite(),
-            archived: stored.as_ref().is_some_and(|chat| chat.archived),
+            muted_until,
+            pinned,
+            pin_order: if pinned { self.pin_places().await.get(id).copied() } else { None },
+            archived,
             last_ts: stored.as_ref().map_or(newest, |chat| chat.last_ts),
             preview: stored.as_ref().map_or_else(String::new, |chat| chat.preview.clone()),
+            mirror: mirror(&bridge),
+            disappearing: bridge.timer,
             network: bridge.network,
+            caps: Some(caps),
+            limits: Some(limits),
+            shape: shape.to_string(),
+            membership: Membership::Member,
+            closed,
+            blocked,
+            verified: false,
             // The daemon fills in the rest.
             ..stored.clone().unwrap_or_default()
         };
@@ -159,6 +283,16 @@ impl Session {
             self.host.upsert_chat(chat);
         }
         Some(kind)
+    }
+
+    /// Looks again at the chats at the top of the list: when one comes, goes
+    /// or moves, so do the places of the others.
+    pub async fn refresh_pinned(self: &Arc<Self>) {
+        for room in self.client.joined_rooms() {
+            if self.tags(&room).await.favourite.is_some() {
+                self.refresh_chat(&room, 0, None).await;
+            }
+        }
     }
 
     /// The most relevant other members, the bridge bot included.
@@ -185,31 +319,53 @@ impl Session {
             people.push(Person {
                 name: name.to_string(),
                 avatar: member.as_ref().and_then(|member| member.avatar_url()).map(ToOwned::to_owned),
+                id,
             });
         }
         people
     }
 
-    async fn beeper_muted(&self, room: &Room) -> bool {
-        match room.account_data(RoomAccountDataEventType::from("com.beeper.mute")).await {
-            Ok(Some(raw)) => {
-                raw.get_field::<Value>("content").ok().flatten().is_some_and(|c| mapping::beeper_muted(&c, now()))
-            }
+    /// Whether a room is muted, and until when if that ends.
+    async fn mute(&self, room: &Room, bridged: bool, stored: Option<&Chat>) -> (bool, Option<Timestamp>) {
+        let data = if self.beeper { self.room_data(room, MUTE).await } else { None };
+        let (muted, until) = mapping::mute(data.as_ref(), self.silenced(room, bridged).await, now());
+        // A push rule has no end, so the one asked for here is kept beside it.
+        let kept = stored.filter(|chat| chat.muted && !self.beeper).and_then(|chat| chat.muted_until);
+        (muted, until.or(kept.filter(|_| muted)))
+    }
+
+    /// Whether a push rule silences a room.
+    pub async fn silenced(&self, room: &Room, bridged: bool) -> bool {
+        if let Some(rule) = self.written_rule(room.room_id().as_str()) {
+            return rule;
+        }
+        let settings = self.notification_settings().await;
+        match settings.get_user_defined_room_notification_mode(room.room_id()).await {
+            Some(RoomNotificationMode::Mute) => true,
+            // How bridges and Beeper mute a room. Elsewhere it stands for
+            // hearing of mentions only.
+            Some(RoomNotificationMode::MentionsAndKeywordsOnly) => self.beeper || bridged,
             _ => false,
         }
     }
 
-    /// The server's unread count, or nothing while the server has not shown
-    /// that it counts at all. Beeper serves bridged rooms with software of its
-    /// own, and its clients can count by themselves.
-    fn server_count(&self, count: u64) -> Option<u32> {
-        if self.links.flag(COUNTS) {
-            return Some(u32::try_from(count).unwrap_or(u32::MAX));
-        }
-        (count > 0).then(|| {
+    /// The unread messages of a room: as the server counts them, or while it
+    /// has not shown that it counts at all, as they were counted here. Beeper
+    /// serves bridged rooms with software of its own, and its clients can count
+    /// by themselves. What mentions the account is counted at both ends: the
+    /// server cannot read encrypted messages, and the library looks at the ones
+    /// of a sync after this.
+    fn counts(&self, room: &Room, counted: Option<Counted>, stored: Option<&Chat>) -> Counted {
+        let server = room.unread_notification_counts();
+        if server.notification_count > 0 && !self.links.flag(COUNTS) {
             self.links.set_flag(COUNTS);
-            u32::try_from(count).unwrap_or(u32::MAX)
-        })
+        }
+        let known = stored.map(|chat| Counted { unread: chat.unread, mentions: chat.mentions });
+        let here = counted.or(known).unwrap_or_default();
+        let number = |count: u64| u32::try_from(count).unwrap_or(u32::MAX);
+        let unread = if self.links.flag(COUNTS) { number(server.notification_count) } else { here.unread };
+        let mentions = number(server.highlight_count.max(room.num_unread_mentions())).max(here.mentions);
+        Counted { unread, mentions: mentions.min(unread) }
     }
 
     async fn chat_name(&self, room: &Room, others: &[Person]) -> String {
@@ -282,7 +438,129 @@ impl Session {
     }
 }
 
+/// Seconds of `com.beeper.disappearing_timer`, when it is on.
+fn timer(content: &Value) -> Option<u32> {
+    let ms = content.get("timer").and_then(Value::as_u64)?;
+    u32::try_from(ms / 1000).ok().filter(|seconds| *seconds > 0)
+}
+
+/// Whether the name a bridge has for a kind of chat is that of one that only
+/// some write in.
+fn is_channel(kind: &str) -> bool {
+    kind.contains("channel") || kind.contains("broadcast")
+}
+
+fn mirror(bridge: &Bridge) -> Option<Mirror> {
+    Some(Mirror { network: bridge.network.clone()?, remote: bridge.remote.clone()? })
+}
+
+/// Why nothing can be written in a chat, the reason that counts most first.
+fn closed(
+    bridge: &Bridge,
+    facts: &Facts,
+    blocked: bool,
+    tombstoned: bool,
+    kind: ChatKind,
+    network_down: bool,
+) -> Option<Closed> {
+    let because = |reason: &str, remedy: Option<&str>| {
+        Some(Closed { reason: reason.into(), until: None, remedy: remedy.map(str::to_string) })
+    };
+    let requests = bridge.features.as_ref().map(|features| features.message_request.as_ref());
+    let button = requests.flatten().is_none_or(|requests| requests.accept_with_button >= 1);
+    if blocked {
+        let kept = facts.features.is_some_and(|features| features.no_unblock);
+        because("blocked", (!kept).then_some("unblock"))
+    } else if bridge.request && button {
+        because("request", Some("accept"))
+    } else if tombstoned {
+        because("not_member", Some("join"))
+    } else if !facts.own.send_message {
+        because(if kind == ChatKind::Channel { "channel" } else { "admins_only" }, None)
+    } else if network_down {
+        because("bridge", None)
+    } else {
+        None
+    }
+}
+
+/// Places of the pinned rooms, given with the numbers of their tags, lowest
+/// first. `listed` are the ones whose order is kept in a list, which go before
+/// the others.
+pub fn pin_places(mut pinned: Vec<(String, Option<f64>)>, listed: &[String]) -> HashMap<String, u32> {
+    let place = |room: &str| listed.iter().position(|id| id == room).unwrap_or(usize::MAX);
+    let number = |order: Option<f64>| order.unwrap_or(f64::INFINITY);
+    pinned.sort_by(|(a, x), (b, y)| {
+        let listed = place(a).cmp(&place(b));
+        listed.then(number(*x).partial_cmp(&number(*y)).unwrap_or(Ordering::Equal)).then_with(|| a.cmp(b))
+    });
+    pinned.into_iter().zip(0..).map(|((room, _), place)| (room, place)).collect()
+}
+
 fn joined_names(people: &[Person]) -> Option<String> {
     let names: Vec<&str> = people.iter().map(|person| person.name.as_str()).collect();
     (!names.is_empty()).then(|| names.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Deserialize;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn pin_order_follows_the_tag_order() {
+        let pinned = || {
+            let rooms = [("!c", None), ("!b", Some(0.5)), ("!a", None), ("!d", Some(0.1)), ("!e", Some(0.5))];
+            rooms.map(|(room, order)| (room.to_string(), order)).to_vec()
+        };
+        let shown = |listed: &[&str]| {
+            let listed: Vec<String> = listed.iter().map(ToString::to_string).collect();
+            let mut places: Vec<_> = pin_places(pinned(), &listed).into_iter().collect();
+            places.sort_by_key(|(_, place)| *place);
+            assert!(places.iter().map(|(_, place)| *place).eq(0..5));
+            places.into_iter().map(|(room, _)| room).collect::<Vec<_>>()
+        };
+        // Those without a number last, by their id.
+        assert_eq!(shown(&[]), ["!d", "!b", "!e", "!a", "!c"]);
+        // The list of a Beeper account goes first, whatever else it names.
+        assert_eq!(shown(&["!a", "!z", "!b"]), ["!a", "!b", "!d", "!e", "!c"]);
+    }
+
+    #[test]
+    fn a_timer_is_read_in_seconds() {
+        assert_eq!(timer(&json!({"type": "after_send", "timer": 604_800_000u64})), Some(604_800));
+        for off in [json!({}), json!({"timer": 0}), json!({"timer": -5}), json!({"timer": null}), json!(null)] {
+            assert_eq!(timer(&off), None);
+        }
+    }
+
+    #[test]
+    fn the_reason_that_counts_most_closes_a_chat() {
+        let features = |value: Value| Some(Arc::new(caps::RoomFeatures::deserialize(value).unwrap()));
+        let why = |bridge: &Bridge, blocked, tombstoned, writes, down| {
+            let own = Own { send_message: writes, ..Default::default() };
+            let facts = Facts { own, features: bridge.features.as_deref(), ..Default::default() };
+            let closed = closed(bridge, &facts, blocked, tombstoned, ChatKind::Group, down);
+            closed.map(|closed| (closed.reason, closed.remedy))
+        };
+        let reason = |reason: &str, remedy: Option<&str>| Some((reason.to_string(), remedy.map(str::to_string)));
+        let plain = Bridge::default();
+        assert_eq!(why(&plain, false, false, true, false), None);
+        assert_eq!(why(&plain, true, true, false, true), reason("blocked", Some("unblock")));
+        assert_eq!(why(&plain, false, true, false, true), reason("not_member", Some("join")));
+        assert_eq!(why(&plain, false, false, false, true), reason("admins_only", None));
+        assert_eq!(why(&plain, false, false, true, true), reason("bridge", None));
+        let for_ever = Bridge { features: features(json!({"no_unblock": true})), ..Default::default() };
+        assert_eq!(why(&for_ever, true, false, true, false), reason("blocked", None));
+
+        let request = |said: Value| Bridge { request: true, features: features(said), ..Default::default() };
+        assert_eq!(why(&request(json!({})), false, true, false, true), reason("request", Some("accept")));
+        let button = json!({"message_request": {"accept_with_button": 1}});
+        assert_eq!(why(&request(button), false, false, true, false), reason("request", Some("accept")));
+        // An answer accepts it, so the chat is open to write one.
+        let answer = json!({"message_request": {"accept_with_message": 1}});
+        assert_eq!(why(&request(answer), false, false, true, false), None);
+    }
 }

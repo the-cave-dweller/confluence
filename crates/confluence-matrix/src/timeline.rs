@@ -5,11 +5,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use confluence_core::backend::Host;
-use confluence_core::model::{Content, Delivery, Media, MediaKind, Message, Timestamp};
+use confluence_core::backend::{Host, SendFailed};
+use confluence_core::model::{Content, Delivery, Media, MediaKind, Message, Timestamp, fail};
 
-use crate::links::{Edit, Links, Marks};
-use crate::mapping::Mapped;
+use crate::links::{Edit, Links, Marks, Sent};
+use crate::mapping::{Mapped, Outcome, Report};
+use crate::say;
 use crate::sync::now;
 
 /// Voice notes of the history older than this count as listened to. What came
@@ -36,6 +37,17 @@ pub struct Batch<'a> {
     /// How many of the `changed` ones come before a message stored before the
     /// hole, and so are not in it.
     before_hole: usize,
+    /// The network of the chat is known not to be connected.
+    down: bool,
+    /// Messages that gave way to another try, so what was changed in them here
+    /// is not to be stored.
+    gone: HashSet<String>,
+    /// What became of the messages sent from here: the id each had before, the
+    /// one the server gave it, and why it failed if it did.
+    outcomes: Vec<(String, String, Option<SendFailed>)>,
+    /// Reactions of the account that did not reach the other network, whose
+    /// copies are to be taken off the server.
+    unwanted: Vec<String>,
 }
 
 impl<'a> Batch<'a> {
@@ -53,7 +65,21 @@ impl<'a> Batch<'a> {
             added: HashSet::new(),
             hole: links.gap_start(chat),
             before_hole: 0,
+            down: false,
+            gone: HashSet::new(),
+            outcomes: Vec::new(),
+            unwanted: Vec::new(),
         }
+    }
+
+    /// Tells whether the network of the chat is known not to be connected.
+    pub fn network_down(mut self, down: bool) -> Self {
+        self.down = down;
+        self
+    }
+
+    pub fn take_unwanted(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.unwanted)
     }
 
     fn get(&self, id: &str) -> Option<Message> {
@@ -77,9 +103,9 @@ impl<'a> Batch<'a> {
     /// `notify` asks for a notification if it turns out to be a new message.
     pub fn apply(&mut self, mapped: Mapped, session: Option<&str>, notify: bool) {
         match mapped {
-            Mapped::Message { message, edit } => self.message(*message, edit, session, notify),
+            Mapped::Message { message, edit, again } => self.message(*message, edit, again, session, notify),
             Mapped::Edit(edit) => {
-                if !self.links.save_edit(self.chat, &edit) {
+                if self.links.superseded(&edit.target).is_some() || !self.links.save_edit(self.chat, &edit) {
                     return;
                 }
                 if let Some(mut message) = self.get(&edit.target)
@@ -90,24 +116,169 @@ impl<'a> Batch<'a> {
                     self.put(message);
                 }
             }
-            Mapped::Reaction(row) => {
+            Mapped::Reaction(mut row) => {
+                row.target = self.links.latest(&row.target);
                 self.links.add_reaction(self.chat, &row);
                 self.refresh_reactions(&row.target);
+                self.early(&row.id);
             }
-            Mapped::Redaction { target } => self.redact(&target),
-            Mapped::Status { target, status } => {
-                if let Some(mut message) = self.get(&target)
-                    && message.outgoing
-                    && raise(&mut message.status, status)
-                {
-                    self.put(message);
+            Mapped::Redaction { target, own } => {
+                // What is taken back is the copy that failed, not the message.
+                if self.links.superseded(&target).is_some() {
+                    return;
+                }
+                self.redact(&target);
+                if let Some(id) = own {
+                    self.links.save_redaction(self.chat, &id, &target, now());
+                    self.early(&id);
+                }
+            }
+            Mapped::Status(report) => {
+                // Kept first: a send may be storing its event at this moment,
+                // and looks for what was said of it after that.
+                self.links.keep_report(report.clone());
+                if self.known(&report.target) || self.sent(&report).is_some() {
+                    self.early(&report.target);
                 }
             }
             Mapped::Ignored => {}
         }
     }
 
-    fn message(&mut self, mut message: Message, edit: Option<Edit>, session: Option<&str>, notify: bool) {
+    /// The message sent from here that a report speaks of.
+    fn sent(&self, report: &Report) -> Option<Sent> {
+        let named = || self.links.sent(report.token.as_deref()?).filter(|sent| !sent.failed);
+        self.links.sent_by_event(&report.target).or_else(named).filter(|sent| sent.chat == self.chat)
+    }
+
+    /// Whether an event has come from the server, or what it did is stored.
+    fn known(&self, id: &str) -> bool {
+        self.get(id).is_some()
+            || self.links.superseded(id).is_some()
+            || self.links.reaction(id).is_some()
+            || self.links.redacted_by(id).is_some()
+    }
+
+    /// Applies what a bridge had already said of an event. A message sent from
+    /// here may be known by its id alone: the rest of it comes later, and has
+    /// to be told too.
+    pub fn early(&mut self, id: &str) {
+        if let Some(report) = self.links.report(id, self.known(id)) {
+            self.status(report);
+        }
+    }
+
+    fn status(&mut self, report: Report) {
+        let target = &report.target;
+        if self.links.superseded(target).is_some() {
+            return;
+        }
+        let failed = match &report.outcome {
+            Some(Outcome::Failed { code, detail }) => Some((*code, detail)),
+            // While the network is not connected nothing can have gone out.
+            // While it is, another try might be a second message there.
+            Some(Outcome::Unnamed { detail }) if self.down => Some((fail::BRIDGE_DOWN, detail)),
+            Some(Outcome::Unnamed { detail }) => Some((fail::BRIDGE_REFUSED, detail)),
+            _ => None,
+        };
+        let failed = failed.map(|(code, detail)| SendFailed { code, detail: detail.clone(), retry_at: None });
+        if failed.is_some() {
+            if let Some(row) = self.links.reaction(target) {
+                if row.sender == self.me {
+                    self.links.remove_reaction(target);
+                    self.refresh_reactions(&row.target);
+                    self.unwanted.push(row.id);
+                }
+                return;
+            }
+            // What was deleted is gone from the server, whatever the network
+            // behind the bridge says.
+            if let Some(deleted) = self.links.redacted_by(target) {
+                if let Some(mut message) = self.get(&deleted) {
+                    message.error = Some(say::DELETED_HERE.into());
+                    self.put(message);
+                }
+                return;
+            }
+        }
+
+        if let Some(mut message) = self.get(target).filter(|message| message.outgoing) {
+            let before = message.clone();
+            let raised = report.status.is_some_and(|status| raise(&mut message.status, status));
+            let unexplained = failed.is_some() && message.status == Delivery::Failed && message.error.is_none();
+            if raised || unexplained {
+                message.error = failed.as_ref().and_then(|failed| failed.detail.clone());
+            } else if report.outcome == Some(Outcome::Accepted) && message.status == Delivery::Failed {
+                // The bridge tried again by itself.
+                (message.status, message.error) = (Delivery::Sent, None);
+            }
+            message.expires = message.expires.or(report.expires);
+            // What reached somebody did not fail, whatever is said late.
+            if failed.is_some() && message.status != Delivery::Failed {
+                return;
+            }
+            if message != before {
+                self.put(message);
+            }
+        }
+        let Some(sent) = self.sent(&report) else { return };
+        // Told already, and read again.
+        if failed.is_some() && sent.failed || failed.is_none() && report.outcome != Some(Outcome::Accepted) {
+            return;
+        }
+        self.links.mark_sent_failed(&sent.event_id, failed.is_some());
+        if !self.links.answer_send(&sent.local_id, failed.as_ref()) {
+            self.outcomes.push((sent.local_id, report.target, failed));
+        }
+    }
+
+    /// Lets a message of the account take the place of the one that failed at
+    /// its bridge. False when a later try has taken it already.
+    pub fn supersede(&mut self, old: &str, new: &str, ts: Timestamp) -> bool {
+        let last = self.links.latest(old);
+        let later = last != new && self.get(&last).is_some_and(|message| last != old && message.ts > ts);
+        let (gone, stays) = if later { (new, last.as_str()) } else { (old, new) };
+        if let Some(gone) = self.links.save_superseded(self.chat, gone, stays) {
+            for id in HashSet::from([gone.as_str(), old]) {
+                self.host.alias_message(self.account, self.chat, id, stays);
+                self.gone.insert(id.to_string());
+            }
+            // The other try has not failed, or not yet.
+            if !later
+                && let Some(mut message) = self.get(stays).filter(|message| message.status == Delivery::Failed)
+            {
+                (message.status, message.error) = (Delivery::Sent, None);
+                self.put(message);
+            }
+        }
+        !later
+    }
+
+    fn message(
+        &mut self,
+        mut message: Message,
+        edit: Option<Edit>,
+        again: Option<String>,
+        session: Option<&str>,
+        notify: bool,
+    ) {
+        // A copy that failed and was sent again. Read again, it would come back.
+        if self.links.superseded(&message.id).is_some() {
+            return;
+        }
+        if let Some(failed) = again.filter(|failed| self.get(failed).is_none_or(|failed| failed.outgoing))
+            && !self.supersede(&failed, &message.id, message.ts)
+        {
+            return;
+        }
+        // The answer to the send may have been lost, or not have come yet.
+        if let Some(local) = &message.replaces {
+            let sent = self.links.sent(local);
+            if sent.as_ref().is_none_or(|sent| sent.failed && sent.event_id != message.id) {
+                let tries = sent.map_or(0, |sent| sent.tries + 1);
+                self.links.save_sent(local, self.chat, &message.id, message.ts, tries);
+            }
+        }
         let old = self.get(&message.id);
         if let Some(old) = &old
             && self.hole.is_some_and(|since| old.ts <= since)
@@ -142,14 +313,22 @@ impl<'a> Batch<'a> {
             }
             keep_local_files(&mut message.content, &old.content);
             message.played = old.played;
-            message.order = old.order;
+            // The place the server gives it, else the one it has here.
+            if message.order == 0 {
+                message.order = old.order;
+            }
+            message.expires = message.expires.or(old.expires);
             // Read again, an event may come without what the push rules say.
             message.mention |= old.mention && message.content != Content::Deleted;
-            if message.outgoing {
-                raise(&mut message.status, old.status);
+            if message.outgoing && raise(&mut message.status, old.status) {
+                message.error = old.error.clone();
             }
         }
         if message.outgoing {
+            // Its bridge had failed with it before it came.
+            if old.is_none() && self.links.sent_by_event(&message.id).is_some_and(|sent| sent.failed) {
+                raise(&mut message.status, Delivery::Failed);
+            }
             if message.ts <= self.marks.delivered {
                 raise(&mut message.status, Delivery::Delivered);
             }
@@ -169,7 +348,9 @@ impl<'a> Batch<'a> {
         if notify && announced && !message.outgoing && (old.is_none() || was_undecrypted) {
             self.notify.insert(message.id.clone());
         }
+        let id = message.id.clone();
         self.put(message);
+        self.early(&id);
     }
 
     /// Shows an edit the account made here. It is recorded when the server
@@ -212,6 +393,11 @@ impl<'a> Batch<'a> {
     pub fn finish(mut self, history: bool) -> usize {
         if history {
             self.place_history();
+        }
+        self.changed.retain(|message| !self.gone.contains(&message.id));
+        self.added.retain(|id| !self.gone.contains(id));
+        let added = self.added.len();
+        if history {
             if !self.changed.is_empty() {
                 self.host.upsert_messages(self.changed);
             }
@@ -221,7 +407,10 @@ impl<'a> Batch<'a> {
                 self.host.upsert_message(message, notify);
             }
         }
-        self.added.len()
+        for (local, id, failed) in self.outcomes {
+            self.host.send_outcome(self.account, self.chat, &local, Some(&id), failed);
+        }
+        added
     }
 
     /// Fills in what the history does not tell about the messages the daemon
@@ -244,7 +433,10 @@ impl<'a> Batch<'a> {
             let place = places.next().unwrap_or_default();
             let ts = Some(message.ts);
             let in_hole = i >= self.before_hole && ts == self.hole;
-            message.order = if in_hole || ts == passed { place + AFTER_STORED } else { place };
+            // Beeper's server gives each message a place of its own.
+            if message.order == 0 {
+                message.order = if in_hole || ts == passed { place + AFTER_STORED } else { place };
+            }
             // Matrix does not say what was listened to. A message that waits
             // for its key may turn out to be a voice note.
             let sound = match &message.content {
@@ -325,6 +517,11 @@ pub mod tests {
 
     use super::*;
     use crate::links::{Gap, ReactionRow};
+    use crate::mapping::Report;
+
+    /// The local id of a message sent from here, the one of the server, and the
+    /// code and the detail of the failure.
+    pub type Ended = (String, Option<String>, Option<(&'static str, Option<String>)>);
 
     /// In-memory stand-in for the daemon.
     #[derive(Default)]
@@ -344,7 +541,22 @@ pub mod tests {
         pub settings: Mutex<Settings>,
         /// What was reported about the bridges of the account.
         pub bridges: Mutex<Vec<Vec<BridgeState>>>,
+        /// What became of what was sent from here.
+        pub outcomes: Mutex<Vec<Ended>>,
+        /// `(alias, id)` of the messages with two ids.
+        pub aliases: Mutex<Vec<(String, String)>>,
         pub dir: PathBuf,
+    }
+
+    impl FakeHost {
+        fn resolved(&self, id: &str) -> String {
+            let aliases = self.aliases.lock().unwrap();
+            let mut id = id.to_string();
+            while let Some((_, next)) = aliases.iter().rev().find(|(alias, _)| *alias == id) {
+                id = next.clone();
+            }
+            id
+        }
     }
 
     impl Host for FakeHost {
@@ -364,7 +576,8 @@ pub mod tests {
         fn remove_chat(&self, _: &str, id: &str) {
             self.chats.lock().unwrap().remove(id);
         }
-        fn upsert_message(&self, message: Message, notify: bool) {
+        fn upsert_message(&self, mut message: Message, notify: bool) {
+            message.id = self.resolved(&message.id);
             if notify {
                 self.notified.lock().unwrap().push(message.id.clone());
             }
@@ -378,7 +591,19 @@ pub mod tests {
             messages.into_iter().for_each(|m| self.upsert_message(m, false));
         }
         fn get_message(&self, _: &str, _: &str, id: &str) -> Option<Message> {
-            self.messages.lock().unwrap().get(id).cloned()
+            self.messages.lock().unwrap().get(&self.resolved(id)).cloned()
+        }
+        fn send_outcome(&self, _: &str, _: &str, local: &str, id: Option<&str>, failed: Option<SendFailed>) {
+            let failed = failed.map(|failed| (failed.code, failed.detail));
+            self.outcomes.lock().unwrap().push((local.into(), id.map(str::to_string), failed));
+        }
+        fn alias_message(&self, _: &str, _: &str, alias: &str, id: &str) {
+            let old = self.messages.lock().unwrap().remove(alias);
+            self.aliases.lock().unwrap().push((alias.into(), id.into()));
+            let id = self.resolved(id);
+            if let Some(old) = old {
+                self.messages.lock().unwrap().entry(id.clone()).or_insert(Message { id, ..old });
+            }
         }
         fn remove_message(&self, _: &str, _: &str, _: &str) {}
         fn typing(&self, _: &str, _: &str, users: Vec<String>) {
@@ -445,7 +670,12 @@ pub mod tests {
                 ..Default::default()
             }),
             edit: None,
+            again: None,
         }
+    }
+
+    fn redaction(target: &str) -> Mapped {
+        Mapped::Redaction { target: target.into(), own: None }
     }
 
     fn edit(ts: Timestamp, body: &str) -> Mapped {
@@ -501,14 +731,14 @@ pub mod tests {
         run(&host, &links, true, vec![message("$1", "@ana:x", 1, text("hi")), reaction("$r2", ME)]);
         let expect = |count, mine| Reaction { emoji: "👍".into(), count, mine, ..Default::default() };
         assert_eq!(stored(&host, "$1").reactions, vec![expect(2, true)]);
-        run(&host, &links, false, vec![Mapped::Redaction { target: "$r2".into() }]);
+        run(&host, &links, false, vec![redaction("$r2")]);
         assert_eq!(stored(&host, "$1").reactions, vec![expect(1, false)]);
     }
 
     #[test]
     fn deleted_messages_stay_deleted() {
         let (host, links) = (FakeHost::default(), Links::in_memory());
-        let events = vec![message("$1", "@ana:x", 1, text("hi")), Mapped::Redaction { target: "$1".into() }];
+        let events = vec![message("$1", "@ana:x", 1, text("hi")), redaction("$1")];
         run(&host, &links, false, events);
         assert_eq!(stored(&host, "$1").content, Content::Deleted);
         assert!(host.notified.lock().unwrap().is_empty());
@@ -555,15 +785,242 @@ pub mod tests {
     fn a_mention_stays_until_the_message_is_deleted() {
         let (host, links) = (FakeHost::default(), Links::in_memory());
         let mentioning = |mention| {
-            let Mapped::Message { mut message, edit } = message("$1", "@ana:x", 1, text("hi")) else { panic!() };
+            let Mapped::Message { mut message, edit, again } = message("$1", "@ana:x", 1, text("hi")) else { panic!() };
             message.mention = mention;
-            vec![Mapped::Message { message, edit }]
+            vec![Mapped::Message { message, edit, again }]
         };
         run(&host, &links, false, mentioning(true));
         run(&host, &links, true, mentioning(false));
         assert!(stored(&host, "$1").mention);
-        run(&host, &links, false, vec![Mapped::Redaction { target: "$1".into() }]);
+        run(&host, &links, false, vec![redaction("$1")]);
         assert!(!stored(&host, "$1").mention);
+    }
+
+    /// What the bridge says of the message `$1`, or of another event.
+    fn says(target: &str, outcome: Outcome) -> Mapped {
+        let status = (outcome != Outcome::Accepted).then_some(Delivery::Failed);
+        Mapped::Status(Report { target: target.into(), status, outcome: Some(outcome), ..Default::default() })
+    }
+
+    fn refused(target: &str) -> Mapped {
+        says(target, Outcome::Failed { code: fail::BRIDGE_REFUSED, detail: Some("no such number".into()) })
+    }
+
+    /// A message of the account that was sent instead of another.
+    fn retry(id: &str, failed: &str, ts: Timestamp) -> Mapped {
+        let Mapped::Message { message, edit, .. } = message(id, ME, ts, text("hi")) else { panic!() };
+        Mapped::Message { message, edit, again: Some(failed.into()) }
+    }
+
+    #[test]
+    fn a_failure_of_an_own_send_reaches_the_queue() {
+        let (host, links) = (FakeHost::default(), Links::in_memory());
+        links.save_sent("local-1", "!r", "$1", 1, 0);
+        run(&host, &links, false, vec![message("$1", ME, 1, text("hi")), refused("$1")]);
+        let detail = || Some("no such number".to_string());
+        let ended = || ("local-1".into(), Some("$1".into()), Some((fail::BRIDGE_REFUSED, detail())));
+        assert_eq!(*host.outcomes.lock().unwrap(), [ended()]);
+        assert_eq!((stored(&host, "$1").status, stored(&host, "$1").error), (Delivery::Failed, detail()));
+        assert!(links.sent("local-1").unwrap().failed);
+        // Read again it is old news, and seen again the message keeps it.
+        run(&host, &links, true, vec![message("$1", ME, 1, text("hi")), refused("$1")]);
+        assert_eq!(host.outcomes.lock().unwrap().len(), 1);
+        assert_eq!((stored(&host, "$1").status, stored(&host, "$1").error), (Delivery::Failed, detail()));
+        // The bridge managed by itself after all.
+        run(&host, &links, false, vec![says("$1", Outcome::Accepted)]);
+        assert_eq!(host.outcomes.lock().unwrap()[1], ("local-1".into(), Some("$1".into()), None));
+        assert_eq!((stored(&host, "$1").status, stored(&host, "$1").error), (Delivery::Sent, None));
+        assert!(!links.sent("local-1").unwrap().failed);
+    }
+
+    #[test]
+    fn a_failure_of_another_clients_send_only_marks_the_message() {
+        let (host, links) = (FakeHost::default(), Links::in_memory());
+        run(&host, &links, false, vec![message("$1", ME, 1, text("hi")), refused("$1")]);
+        assert!(host.outcomes.lock().unwrap().is_empty());
+        assert_eq!(stored(&host, "$1").status, Delivery::Failed);
+        assert_eq!(stored(&host, "$1").error.as_deref(), Some("no such number"));
+        // Nor is one of somebody else touched, whatever the bridge says.
+        run(&host, &links, false, vec![message("$2", "@ana:x", 2, text("hi")), refused("$2")]);
+        assert_eq!(stored(&host, "$2").status, Delivery::Sent);
+    }
+
+    #[test]
+    fn an_unnamed_failure_is_final_while_the_network_is_connected() {
+        for (down, code) in [(false, fail::BRIDGE_REFUSED), (true, fail::BRIDGE_DOWN)] {
+            let (host, links) = (FakeHost::default(), Links::in_memory());
+            links.save_sent("local-1", "!r", "$1", 1, 0);
+            let mut batch = Batch::new(&host, &links, "a", "!r", ME).network_down(down);
+            batch.apply(message("$1", ME, 1, text("hi")), None, false);
+            batch.apply(says("$1", Outcome::Unnamed { detail: None }), None, false);
+            batch.finish(false);
+            assert_eq!(*host.outcomes.lock().unwrap(), [("local-1".into(), Some("$1".into()), Some((code, None)))]);
+        }
+    }
+
+    /// The bridge can be faster than the answer of the server to the send.
+    #[test]
+    fn a_report_waits_for_the_event_it_speaks_of() {
+        let (host, links) = (FakeHost::default(), Links::in_memory());
+        run(&host, &links, false, vec![refused("$1")]);
+        assert!(host.outcomes.lock().unwrap().is_empty());
+        links.save_sent("local-1", "!r", "$1", 1, 0);
+        let mut batch = Batch::new(&host, &links, "a", "!r", ME);
+        batch.early("$1");
+        batch.finish(false);
+        assert_eq!(host.outcomes.lock().unwrap().len(), 1);
+        // The message itself comes last, and is told what was said of it.
+        run(&host, &links, false, vec![message("$1", ME, 1, text("hi"))]);
+        assert_eq!(links.sent("local-1").map(|sent| sent.failed), Some(true));
+        let shown = stored(&host, "$1");
+        assert_eq!((shown.status, shown.error.as_deref()), (Delivery::Failed, Some("no such number")));
+        assert_eq!(links.report("$1", false), None);
+        assert_eq!(host.outcomes.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_message_that_comes_long_after_its_failure_has_failed() {
+        let (host, links) = (FakeHost::default(), Links::in_memory());
+        links.save_sent("local-1", "!r", "$1", 1, 0);
+        links.mark_sent_failed("$1", true);
+        run(&host, &links, false, vec![message("$1", ME, 1, text("hi")), message("$2", ME, 2, text("yes"))]);
+        assert_eq!(["$1", "$2"].map(|id| stored(&host, id).status), [Delivery::Failed, Delivery::Sent]);
+        // The bridge managed by itself after all, and it is read again.
+        run(&host, &links, false, vec![says("$1", Outcome::Accepted), message("$1", ME, 1, text("hi"))]);
+        assert_eq!(stored(&host, "$1").status, Delivery::Sent);
+    }
+
+    #[test]
+    fn a_message_that_was_delivered_does_not_fail_later() {
+        let (host, links) = (FakeHost::default(), Links::in_memory());
+        links.save_sent("local-1", "!r", "$1", 1, 0);
+        run(&host, &links, false, vec![message("$1", ME, 1, text("hi"))]);
+        apply_marks(&host, &links, "a", "!r", Marks { delivered: 1, read: 0 });
+        run(&host, &links, false, vec![refused("$1")]);
+        assert_eq!((stored(&host, "$1").status, stored(&host, "$1").error), (Delivery::Delivered, None));
+        assert!(host.outcomes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_timer_of_the_bridge_ends_the_message() {
+        let (host, links) = (FakeHost::default(), Links::in_memory());
+        let report = Report { target: "$1".into(), expires: Some(5001), ..Default::default() };
+        run(&host, &links, false, vec![message("$1", ME, 1, text("hi")), Mapped::Status(report)]);
+        run(&host, &links, true, vec![message("$1", ME, 1, text("hi"))]);
+        assert_eq!(stored(&host, "$1").expires, Some(5001));
+    }
+
+    #[test]
+    fn a_reaction_that_did_not_arrive_is_taken_back() {
+        let (host, links) = (FakeHost::default(), Links::in_memory());
+        let events = vec![message("$1", "@ana:x", 1, text("hi")), reaction("$r1", ME), reaction("$r2", "@bob:x")];
+        run(&host, &links, false, events);
+        let mut batch = Batch::new(&host, &links, "a", "!r", ME);
+        batch.apply(refused("$r1"), None, false);
+        batch.apply(refused("$r2"), None, false);
+        assert_eq!(batch.take_unwanted(), ["$r1"]);
+        batch.finish(false);
+        let left = Reaction { emoji: "👍".into(), count: 1, mine: false, ..Default::default() };
+        assert_eq!(stored(&host, "$1").reactions, [left]);
+        assert_eq!(stored(&host, "$1").status, Delivery::Sent);
+    }
+
+    #[test]
+    fn a_deletion_that_did_not_arrive_is_told() {
+        let (host, links) = (FakeHost::default(), Links::in_memory());
+        run(&host, &links, false, vec![message("$1", ME, 1, text("hi"))]);
+        let own = Mapped::Redaction { target: "$1".into(), own: Some("$x".into()) };
+        // Here the bridge was faster again.
+        run(&host, &links, false, vec![refused("$x"), own]);
+        assert_eq!(stored(&host, "$1").content, Content::Deleted);
+        assert_eq!(stored(&host, "$1").error.as_deref(), Some(say::DELETED_HERE));
+        assert!(host.outcomes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_redaction_of_the_failed_copy_leaves_the_retried_message() {
+        let (host, links) = (FakeHost::default(), Links::in_memory());
+        run(&host, &links, false, vec![message("$1", ME, 1, text("hi")), refused("$1")]);
+        run(&host, &links, false, vec![retry("$2", "$1", 5)]);
+        assert_eq!(*host.aliases.lock().unwrap(), [("$1".to_string(), "$2".to_string())]);
+        assert_eq!((stored(&host, "$2").content, stored(&host, "$2").status), (text("hi"), Delivery::Sent));
+        // What still comes for the first one does not touch the second.
+        let late = Edit { target: "$1".into(), sender: ME.into(), ts: 9, content: text("other") };
+        run(&host, &links, false, vec![redaction("$1"), refused("$1"), Mapped::Edit(late)]);
+        let shown = stored(&host, "$2");
+        assert_eq!((shown.content, shown.status, shown.error), (text("hi"), Delivery::Sent, None));
+        // But a reaction to it is one to the message.
+        let to_the_second = ReactionRow {
+            id: "$r2".into(),
+            target: "$2".into(),
+            sender: "@bob:x".into(),
+            key: "👍".into(),
+        };
+        run(&host, &links, false, vec![reaction("$r1", "@ana:x"), Mapped::Reaction(to_the_second)]);
+        assert_eq!(stored(&host, "$2").reactions[0].count, 2);
+        assert_eq!(host.messages.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn history_read_again_does_not_bring_the_failed_copy_back() {
+        let (host, links) = (FakeHost::default(), Links::in_memory());
+        // The newest page first, as history is read.
+        assert_eq!(run(&host, &links, true, vec![retry("$3", "$1", 9)]), 1);
+        assert_eq!(run(&host, &links, true, vec![message("$1", ME, 1, text("hi")), retry("$2", "$1", 5)]), 0);
+        assert_eq!(host.messages.lock().unwrap().keys().collect::<Vec<_>>(), ["$3"]);
+        assert_eq!((links.latest("$1").as_str(), links.latest("$2").as_str()), ("$3", "$3"));
+        // Nor does it write over the one that arrived.
+        let old = message("$1", ME, 1, text("as it was"));
+        assert_eq!(run(&host, &links, true, vec![old, refused("$1")]), 0);
+        let shown = stored(&host, "$3");
+        assert_eq!((shown.ts, shown.content, shown.status), (9, text("hi"), Delivery::Sent));
+        // In one page as well.
+        let (host, links) = (FakeHost::default(), Links::in_memory());
+        let page = vec![message("$1", ME, 1, text("hi")), retry("$2", "$1", 5), retry("$3", "$1", 9)];
+        assert_eq!(run(&host, &links, true, page), 1);
+        assert_eq!(host.messages.lock().unwrap().keys().collect::<Vec<_>>(), ["$3"]);
+        assert_eq!(links.latest("$1"), "$3");
+    }
+
+    #[test]
+    fn a_retry_key_of_somebody_else_is_ignored() {
+        let (host, links) = (FakeHost::default(), Links::in_memory());
+        // The mapping leaves the key out of what others send; one of the
+        // account that names a message of somebody else does nothing either.
+        run(&host, &links, false, vec![message("$1", "@ana:x", 1, text("hers")), retry("$2", "$1", 5)]);
+        assert_eq!((stored(&host, "$1").content, stored(&host, "$2").content), (text("hers"), text("hi")));
+        assert!(host.aliases.lock().unwrap().is_empty() && links.superseded("$1").is_none());
+    }
+
+    #[test]
+    fn an_answer_that_was_lost_is_found_in_the_echo() {
+        let (host, links) = (FakeHost::default(), Links::in_memory());
+        let echo = |id: &str, ts| {
+            let Mapped::Message { mut message, edit, again } = message(id, ME, ts, text("hi")) else { panic!() };
+            message.replaces = Some("local-1".into());
+            vec![Mapped::Message { message, edit, again }]
+        };
+        run(&host, &links, false, echo("$1", 1));
+        assert_eq!(links.sent("local-1").map(|sent| (sent.event_id, sent.tries)), Some(("$1".into(), 0)));
+        links.mark_sent_failed("$1", true);
+        run(&host, &links, false, echo("$1", 1));
+        assert!(links.sent("local-1").unwrap().failed);
+        run(&host, &links, false, echo("$2", 5));
+        let sent = links.sent("local-1").unwrap();
+        assert_eq!((sent.event_id.as_str(), sent.tries, sent.failed), ("$2", 1, false));
+    }
+
+    #[test]
+    fn messages_of_one_time_stand_as_the_server_has_them() {
+        let (host, links) = (FakeHost::default(), Links::in_memory());
+        let placed = |id: &str, order| {
+            let Mapped::Message { mut message, edit, again } = message(id, "@ana:x", 5000, text(id)) else { panic!() };
+            message.order = order;
+            Mapped::Message { message, edit, again }
+        };
+        run(&host, &links, false, vec![placed("$3", 30)]);
+        run(&host, &links, true, vec![placed("$1", 10), placed("$2", 20), placed("$3", 0)]);
+        assert_eq!(["$1", "$2", "$3"].map(|id| stored(&host, id).order), [10, 20, 30]);
     }
 
     fn sound(kind: MediaKind) -> Content {
