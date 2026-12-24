@@ -192,7 +192,7 @@ fn until_next(shared: &Shared, id: i64) -> Duration {
 // The header line
 
 /// What the server says of somebody's presence, `now` in milliseconds.
-fn presence(status: Status, now: Timestamp) -> Presence {
+pub fn presence(status: Status, now: Timestamp) -> Presence {
     let about = |about: &str, hidden: bool| {
         let about = if hidden { "hidden" } else { about };
         Presence { about: Some(about.into()), ..Presence::default() }
@@ -213,6 +213,13 @@ fn presence(status: Status, now: Timestamp) -> Presence {
     }
 }
 
+/// How many of these people are there now.
+pub fn online(shared: &Shared, people: &[i64]) -> u32 {
+    let now = now_ms() / 1000;
+    let here = |id: &&i64| shared.peer(**id).and_then(|p| p.status).is_some_and(|s| s.is_online(now));
+    people.iter().filter(here).count() as u32
+}
+
 /// The header line of a chat from what is here. `None` for one that has none:
 /// the interface has fixed words for the chat with oneself, for bots and for
 /// Telegram's own.
@@ -228,10 +235,9 @@ fn header(shared: &Shared, peer: &Peer, online: Option<u32>) -> Option<Header> {
         }
         (Kind::Group, Some(Full::Chat(c))) => {
             let members = caps::members(c);
-            let here = |id: &&i64| shared.peer(**id).and_then(|p| p.status).is_some_and(|s| s.is_online(now / 1000));
-            let online = members.iter().filter(here).count() as u32;
+            let there = self::online(shared, &members);
             let all = if members.is_empty() { peer.members.and_then(count) } else { Some(members.len() as u32) };
-            Header { members: all, online: (!members.is_empty()).then_some(online), ..line }
+            Header { members: all, online: (!members.is_empty()).then_some(there), ..line }
         }
         (Kind::Group, _) => Header { members: peer.members.and_then(count), ..line },
         (kind, full) => {

@@ -25,7 +25,7 @@ use crate::media::Uploaded;
 use crate::mute::Ends;
 use crate::peers::{self, Kind, Peer, ban, flag, forbids};
 use crate::store::SideStore;
-use crate::{caps, info, origin, stickers, typing, words};
+use crate::{actions, caps, info, origin, pages, stickers, typing, words};
 
 /// How long a word of what somebody does lasts without a new one. Telegram
 /// repeats it every five seconds.
@@ -140,6 +140,10 @@ pub struct Shared {
     /// Held while they change on the server, which wants each of them whole:
     /// two changes at a time would each be made without the other.
     pub arranging: tokio::sync::Mutex<()>,
+    /// Parts of the pages that were open last.
+    pub pages: pages::Kept,
+    /// What the spam filter took away, as the logs told it that were read last.
+    pub filtered: Mutex<actions::Filtered>,
 }
 
 /// Rows of the store's `state` with the defaults of `muted`.
@@ -225,6 +229,8 @@ impl Shared {
             drafts: Mutex::new(HashMap::new()),
             folders: Mutex::new(Arc::new(folders)),
             arranging: tokio::sync::Mutex::new(()),
+            pages: pages::Kept::default(),
+            filtered: Mutex::default(),
         }
     }
 

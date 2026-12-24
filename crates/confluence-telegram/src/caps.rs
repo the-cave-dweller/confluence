@@ -26,6 +26,22 @@ const DISAPPEARING: [u32; 3] = [86_400, 604_800, 2_678_400];
 /// The capabilities that something here carries out. The rules know more: a
 /// name is told once what it stands for works.
 const BUILT: &[&str] = &[
+    cap::ADMIN_ADD,
+    cap::ADMIN_BAN,
+    cap::ADMIN_DESCRIPTION,
+    cap::ADMIN_DISAPPEARING,
+    cap::ADMIN_LINK,
+    cap::ADMIN_LINKS,
+    cap::ADMIN_LOG,
+    cap::ADMIN_MY_TAG,
+    cap::ADMIN_NAME,
+    cap::ADMIN_PICTURE,
+    cap::ADMIN_REMOVE,
+    cap::ADMIN_REQUESTS,
+    cap::ADMIN_RIGHTS,
+    cap::ADMIN_ROLES,
+    cap::ADMIN_SETTINGS,
+    cap::ADMIN_TAGS,
     cap::CHAT_ARCHIVE,
     cap::CHAT_BLOCK,
     cap::CHAT_CLEAR,
@@ -39,8 +55,13 @@ const BUILT: &[&str] = &[
     cap::CHAT_PIN,
     cap::CHAT_REPORT,
     cap::CHAT_UNREAD,
+    cap::INFO_COMMON,
+    cap::INFO_MEMBER_SEARCH,
+    cap::INFO_MEMBERS,
     cap::INFO_ONLINE_COUNT,
+    cap::INFO_PAGE,
     cap::INFO_PRESENCE,
+    cap::INFO_SHARED,
     cap::MSG_DELETE_ALL,
     cap::MSG_DELETE_OTHERS,
     cap::MSG_EDIT,
@@ -63,7 +84,8 @@ const BUILT: &[&str] = &[
 
 /// What the account can do, whatever the chat, in the order of the alphabet.
 pub fn of_account() -> Vec<String> {
-    [cap::FOLDERS, cap::FOLDERS_EDIT, cap::SEND_TOKEN].map(String::from).into()
+    let all = [cap::FOLDERS, cap::FOLDERS_EDIT, cap::NEW_CHANNEL, cap::NEW_GROUP, cap::NEW_JOIN, cap::SEND_TOKEN];
+    all.map(String::from).into()
 }
 
 /// What the rules go by.
@@ -226,9 +248,8 @@ impl Look<'_> {
         put(supergroup || channel, &[MSG_LINK]);
 
         // Information
-        let listed = self.channel().is_some_and(|c| c.can_view_participants && !c.participants_hidden);
         let admin = self.is_in() && peer.is_admin();
-        let members = (group && self.is_in()) || admin || (supergroup && listed);
+        let members = sees_members(peer, self.full);
         put(!user && members, &[INFO_MEMBERS]);
         put((supergroup || channel) && members, &[INFO_MEMBER_SEARCH]);
         put(person, &[INFO_COMMON, INFO_PRESENCE]);
@@ -238,6 +259,9 @@ impl Look<'_> {
         let changes = !user && (self.may(right::CHANGE_INFO) || (group && self.is_free(ban::CHANGE_INFO)));
         put(changes, &[ADMIN_NAME, ADMIN_DESCRIPTION, ADMIN_PICTURE, ADMIN_SETTINGS]);
         put(changes || user, &[ADMIN_DISAPPEARING]);
+        // Of the chat with a person, only that nothing is passed on from it.
+        put(person && self.me.is(flag::PREMIUM), &[ADMIN_SETTINGS]);
+        put((group || supergroup) && self.is_open(ban::OWN_TAG), &[ADMIN_MY_TAG]);
         if !user {
             let invites = self.may(right::INVITE);
             put(invites, &[ADMIN_LINK, ADMIN_LINKS, ADMIN_REQUESTS]);
@@ -388,7 +412,19 @@ impl Look<'_> {
     }
 }
 
-fn name_of_reaction(reaction: &tl::enums::Reaction) -> Option<String> {
+/// Whether I get to see who is in a group or channel.
+pub fn sees_members(peer: &Peer, full: Option<&Full>) -> bool {
+    let is_in = !peer.is_out() && !forbids(peer.banned, ban::VIEW);
+    let listed = matches!(full, Some(Full::Channel(c)) if c.can_view_participants && !c.participants_hidden);
+    match peer.kind {
+        Kind::User => false,
+        Kind::Group => is_in,
+        Kind::Supergroup => listed || (is_in && peer.is_admin()),
+        Kind::Channel => is_in && peer.is_admin(),
+    }
+}
+
+pub fn name_of_reaction(reaction: &tl::enums::Reaction) -> Option<String> {
     match reaction {
         tl::enums::Reaction::CustomEmoji(e) => Some(format!("emoji:{}", e.document_id)),
         tl::enums::Reaction::Emoji(_) => crate::convert::emoji(reaction),
@@ -411,6 +447,7 @@ pub fn describe(shared: &Shared, chat: &mut Chat, peer: &Peer) {
     }
     if let Some((full, false)) = &kept {
         chat.disappearing = full.ttl();
+        chat.pinned_message = full.pinned().map(|id| id.to_string());
         if let Full::User(u) = full {
             chat.blocked = u.blocked;
         }
@@ -594,6 +631,9 @@ mod tests {
         let full = user(|u| (u.voice_messages_forbidden, u.noforwards_peer_enabled) = (true, true));
         let caps = look(&person(5), Some(&full), |l| l.chat_caps());
         assert!(!caps.iter().any(|c| ["send.voice", "send.round", "msg.forward", "msg.pin"].contains(c)));
+        // With a subscription I can keep what is said from being passed on.
+        let me = Peer { flags: flag::PREMIUM, ..person(1) };
+        assert!(look_as(&me, &person(5), None, |l| l.chat_caps()).contains(&cap::ADMIN_SETTINGS));
         // A deleted account is nobody to write to.
         let gone = Peer { flags: flag::DELETED, ..person(5) };
         let caps = look(&gone, None, |l| l.chat_caps());
@@ -643,7 +683,7 @@ mod tests {
             "send: poll quiz",
             "msg: around report react react_any edit delete_all delete_me forward forward_anon info",
             "info: page shared members online_count",
-            "admin: add",
+            "admin: add my_tag",
         ];
         assert_caps(look(&group, Some(&full), |l| l.chat_caps()), &member);
         // Whoever made it may do everything a basic group has.
@@ -674,8 +714,12 @@ mod tests {
              preview_layout",
             "msg: around report edit delete_all forward forward_anon link",
             "info: page shared members member_search online_count",
+            "admin: my_tag",
         ];
         assert_caps(look(&trip, Some(&full), |l| l.chat_caps()), &expected);
+        // Tags may be for the admins to give.
+        let tagless = Peer { default_banned: Some(ban::OWN_TAG), ..trip.clone() };
+        assert!(!look(&tagless, Some(&full), |l| l.chat_caps()).contains(&cap::ADMIN_MY_TAG));
         // Who is in it may be hidden from members.
         let hidden = channel(|c| (c.can_view_participants, c.participants_hidden) = (true, true));
         assert!(!look(&trip, Some(&hidden), |l| l.chat_caps()).contains(&cap::INFO_MEMBERS));
@@ -698,7 +742,8 @@ mod tests {
             "send: poll quiz",
             "msg: around report react react_any edit delete_all delete_others forward forward_anon pin link",
             "info: page shared members member_search online_count",
-            "admin: name description picture settings disappearing add link links requests remove ban topics log",
+            "admin: name description picture settings disappearing add link links requests remove ban topics log \
+             my_tag",
         ];
         assert_caps(look(&trip, Some(&full), |l| l.chat_caps()), &expected);
         let all = Peer { admin: Some(rights | right::ADD_ADMINS), ..trip };
@@ -764,6 +809,7 @@ mod tests {
     fn only_what_is_built_is_told() {
         let told = look(&person(5), None, |l| l.told_caps());
         let expected = [
+            "admin.disappearing",
             "chat.archive",
             "chat.block",
             "chat.clear",
@@ -776,7 +822,10 @@ mod tests {
             "chat.pin",
             "chat.report",
             "chat.unread",
+            "info.common",
+            "info.page",
             "info.presence",
+            "info.shared",
             "msg.delete_all",
             "msg.delete_others",
             "msg.edit",

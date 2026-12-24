@@ -32,7 +32,7 @@ pub fn agreed(yes: bool) -> Result<()> {
 }
 
 /// Whether the server says no to something, rather than nothing at all.
-fn is_refusal(e: &InvocationError) -> bool {
+pub fn is_refusal(e: &InvocationError) -> bool {
     matches!(e, InvocationError::Rpc(r) if matches!(r.code, 400 | 403))
 }
 

@@ -41,12 +41,15 @@ pub enum Errand {
     Refresh(i64),
     /// Fetch the picture of a chat.
     Avatar(i64),
+    /// Same, as large as there is, for the page about the chat.
+    Picture(i64),
     /// Fetch the still picture of a sticker that moves.
     Thumbnail { chat: i64, id: MessageRef },
 }
 
 impl Errand {
-    /// Pictures wait until the messages are here.
+    /// Pictures wait until the messages are here, but for the one somebody
+    /// looks at.
     fn slow(&self) -> bool {
         matches!(self, Errand::Avatar(_) | Errand::Thumbnail { .. })
     }
@@ -118,6 +121,7 @@ pub async fn run(shared: Arc<Shared>, mut todo: mpsc::UnboundedReceiver<Errand>)
                     Errand::Fill(chat) => dialogs::fill(shared, &link, chat).await,
                     Errand::Refresh(chat) => dialogs::refresh(shared, &link, chat).await,
                     Errand::Avatar(id) => media::fetch_avatar(shared, &link, id).await,
+                    Errand::Picture(id) => media::fetch_picture(shared, &link, id).await,
                     Errand::Thumbnail { chat, id } => media::fetch_thumbnail(shared, &link, chat, id).await,
                 }
             }

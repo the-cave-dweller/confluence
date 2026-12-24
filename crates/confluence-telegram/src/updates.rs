@@ -10,10 +10,11 @@ use confluence_core::model::*;
 use crate::background::Errand;
 use crate::ids::{ChatRef, MessageRef, Thread};
 use crate::origin::{self, Place};
+use crate::outgoing::Sent;
 use crate::peers::{self, Kind, Peer, Status};
 use crate::shared::{Doing, Shared, check, lock, now_ms};
 use crate::store::{Entry, Token};
-use crate::{caps, config, convert, dialogs, drafts, focus, folders, info, manage, mute, stickers};
+use crate::{caps, config, contacts, convert, dialogs, drafts, focus, folders, info, manage, mute, stickers};
 
 /// Prepares a message for the side store and, unless it has nothing to show,
 /// for the daemon. What only this device knows about it is kept.
@@ -88,7 +89,7 @@ fn compose(shared: &Shared, message: &tl::enums::Message) -> Option<(Entry, Opti
             let reactions = before.map(|b| b.reactions).unwrap_or_default();
             // A name of the group before goes with whatever it names.
             let named = |name: String| if is_old(at.id) { format!("g{name}") } else { name };
-            let entry = Entry { chat, id: m.id, out, media: body.media, old: is_old(at.id) };
+            let entry = Entry { chat, id: m.id, out, media: body.media, old: is_old(at.id), apart: false };
             let message = Message {
                 sender: from.to_string(),
                 sender_name: if from == me { own_name(shared) } else { shared.person(from) },
@@ -102,6 +103,7 @@ fn compose(shared: &Shared, message: &tl::enums::Message) -> Option<(Entry, Opti
                 edited: m.edit_date.is_some() && !m.edit_hide,
                 played,
                 mention: m.mentioned,
+                pinned: m.pinned,
                 ..base(at)
             };
             Some((entry, Some(message)))
@@ -114,7 +116,7 @@ fn compose(shared: &Shared, message: &tl::enums::Message) -> Option<(Entry, Opti
             let content =
                 convert::action(&m.action, from, channel, &shared.person(from), &|id| shared.person(id));
             let content = origin::notice(shared, at, &m.action, content);
-            let entry = Entry { chat, id: m.id, out: m.out, media: None, old: is_old(at.id) };
+            let entry = Entry { chat, id: m.id, out: m.out, media: None, old: is_old(at.id), apart: false };
             let message = content.map(|content| {
                 let call = matches!(content, Content::Call { .. });
                 let person = if from == me { own_name(shared) } else { shared.person(from) };
@@ -325,9 +327,34 @@ pub fn found(shared: &Shared, chat: i64, id: i32, local_id: &str, path: Option<&
 
 /// Stores a page of history, which the server lists newest first.
 pub fn keep_history(shared: &Shared, messages: &[tl::enums::Message]) {
+    keep(shared, messages, |_, _| {});
+}
+
+/// Same for what a search found, which says nothing about the messages in
+/// between. Returns what there is to show, in the order it came; `pinned`: that
+/// was what the search was for.
+pub fn keep_found(shared: &Shared, messages: &[tl::enums::Message], pinned: bool) -> Vec<Message> {
+    let mut found = keep(shared, messages, |entry, message| {
+        entry.apart = true;
+        if let Some(message) = message {
+            message.pinned |= pinned;
+        }
+    });
+    // It was put in the order of the history.
+    found.reverse();
+    found
+}
+
+/// Returns what was shown, the oldest first.
+fn keep(
+    shared: &Shared,
+    messages: &[tl::enums::Message],
+    note: impl Fn(&mut Entry, &mut Option<Message>),
+) -> Vec<Message> {
     messages.iter().for_each(|m| origin::heard(shared, m));
     let _guard = lock(&shared.messages);
     let mut composed: Vec<_> = messages.iter().filter_map(|m| compose(shared, m)).collect();
+    composed.iter_mut().for_each(|(entry, message)| note(entry, message));
     // The daemon shows messages of the same second in the order it got them,
     // and Telegram numbers those of a chat in the order they were sent.
     composed.sort_by_key(|(entry, _)| (!entry.old, entry.id));
@@ -344,11 +371,12 @@ pub fn keep_history(shared: &Shared, messages: &[tl::enums::Message]) {
     let shown: Vec<Message> = shown.into_iter().flatten().collect();
     if let Some(chat) = entries.first() {
         shared.update_chat(chat.chat, |_| {});
-        shared.host.upsert_messages(shown);
+        shared.host.upsert_messages(shown.clone());
     }
     for (token, number) in ours {
         report(shared, &token, &number);
     }
+    shown
 }
 
 /// Stores the outcome of sending a message, with the file it was sent from and
@@ -376,10 +404,35 @@ fn edited(shared: &Shared, message: &tl::enums::Message) {
     if !check("reading a message", shared.store.has(entry.chat, name_of(&entry))) {
         return;
     }
-    check("saving a message", shared.store.add(&[entry]));
+    // Which says nothing of what lies between the message and the others.
+    check("saving a message", shared.store.add(&[Entry { apart: true, ..entry }]));
     if let Some(message) = message {
         shared.host.upsert_message(message, false);
     }
+}
+
+/// Shows a text of my own that the server only gave a number to.
+pub fn keep_text(shared: &Shared, chat: i64, sent: &Sent, text: Message) {
+    let me = shared.me();
+    let entry = Entry { chat, id: sent.id, out: true, ..Entry::default() };
+    check("saving a message", shared.store.add(&[entry]));
+    let read = chat == me || sent.id <= check("reading a chat", shared.store.chat(chat)).read_out;
+    shared.update_chat(chat, |_| {});
+    shared.host.upsert_message(
+        Message {
+            account: shared.account.clone(),
+            chat: chat.to_string(),
+            id: sent.id.to_string(),
+            sender: me.to_string(),
+            sender_name: shared.peer(me).map(|p| p.name).unwrap_or_default(),
+            outgoing: true,
+            ts: if sent.date > 0 { i64::from(sent.date) * 1000 } else { now_ms() },
+            status: if read { Delivery::Read } else { Delivery::Sent },
+            order: i64::from(sent.id),
+            ..text
+        },
+        false,
+    );
 }
 
 /// Shows the changes of this sort that an answer carries right away, and tells
@@ -413,6 +466,20 @@ pub fn keep_edit(shared: &Arc<Shared>, chat: i64, id: i32, body: &str, answer: &
             }
             m.edited = true;
         });
+    }
+}
+
+/// Same, of all that somebody wrote in a supergroup or channel.
+pub fn deleted_from(shared: &Shared, chat: i64, user: i64) {
+    let (name, user) = (chat.to_string(), user.to_string());
+    let all = check("reading the messages", shared.store.until(chat, i32::MAX));
+    // What was said before the group grew is not deleted with it.
+    let own = all.into_iter().filter(|id| matches!(id, MessageRef::Plain(_)));
+    for id in own {
+        let message = shared.host.get_message(&shared.account, &name, &id.to_string());
+        if message.is_some_and(|m| m.sender == user) {
+            remove(shared, chat, id);
+        }
     }
 }
 
@@ -630,11 +697,18 @@ pub fn handle(shared: &Arc<Shared>, update: &tl::enums::Update) {
             if let Some(mut peer) = shared.peer(u.user_id) {
                 let name = peers::full_name(Some(&u.first_name), Some(&u.last_name));
                 if !name.is_empty() {
+                    let part = |name: &str| Some(name.to_string()).filter(|n| !n.is_empty());
                     peer.name = name;
+                    (peer.first, peer.last) = (part(&u.first_name), part(&u.last_name));
+                    peer.username = peers::username(&None, &Some(u.usernames.clone()));
+                    peer.names = peers::names(Some(&u.usernames));
                     shared.learn_peer(&peer);
                 }
             }
         }
+        U::User(_) | U::ContactsReset => contacts::reset(shared),
+        // How many ask to join shows on the page of the chat.
+        U::PendingJoinRequests(u) => info::tell(shared, peers::of(&u.peer)),
         U::DialogPinned(u) => {
             if let Some(chat) = peers::of_dialog(&u.peer) {
                 dialogs::pinned(shared, chat, u.folder_id.unwrap_or(0), u.pinned);

@@ -52,6 +52,43 @@ A folder needs a chat or a kind of chat	Una carpeta necesita un chat o un tipo d
 This folder cannot hold more chats	En esta carpeta no caben más chats
 This folder cannot be deleted from here	Esta carpeta no se puede borrar desde aquí
 There is no such folder	Esa carpeta no existe
+This picture cannot be used	Esta imagen no se puede usar
+Not done: Telegram asks to wait	No se hizo: Telegram pide esperar
+Telegram limited this account	Telegram limitó esta cuenta
+This group is full	Este grupo está lleno
+This person is in too many groups and channels	Esta persona está en demasiados grupos y canales
+This person was banned here; lift that first	Esta persona está vetada aquí; quítale antes el veto
+This person is here already	Esta persona ya está aquí
+This person was removed but is still banned here; lift the ban so that they can come back	Se sacó a esta persona, pero sigue vetada aquí; levanta el veto para que pueda volver
+There are too many bots here	Hay demasiados bots aquí
+This needs a two-step password that is older than a week	Esto requiere una contraseña de dos pasos con más de una semana
+This device was linked too recently for that; try again tomorrow	Este dispositivo se vinculó hace muy poco; prueba mañana
+You cannot change the rights of this person	No puedes cambiar los permisos de esta persona
+There are too many administrators	Hay demasiados administradores
+This tag cannot be used	Esta etiqueta no se puede usar
+This name is taken	Este nombre ya está ocupado
+This name cannot be used	Este nombre no se puede usar
+You have too many public groups and channels	Tienes demasiados grupos y canales públicos
+This time cannot be chosen here	Aquí no se puede elegir ese tiempo
+Only the owner of this group can turn that on	Solo el dueño de este grupo puede activar eso
+{} changed an invitation link	{} cambió un enlace de invitación
+{} changed what a member can do	{} cambió lo que puede hacer un miembro
+{} deleted a message	{} borró un mensaje
+{} edited a message	{} editó un mensaje
+This message was not removed by the spam filter	Este mensaje no lo quitó el filtro de spam
+You are in too many groups and channels	Estás en demasiados grupos y canales
+You were banned from this chat	Te vetaron en este chat
+This chat asks for a step that only the Telegram app can show	Este chat pide un paso que solo muestra la aplicación de Telegram
+Something changed in this chat; see it on the phone	Algo cambió en este chat; míralo en el teléfono
+This number is not on Telegram, or its owner hides it	Este número no está en Telegram, o su dueño lo oculta
+Only with Telegram Premium	Solo con Telegram Premium
+Monday: {}	Lunes: {}
+Tuesday: {}	Martes: {}
+Wednesday: {}	Miércoles: {}
+Thursday: {}	Jueves: {}
+Friday: {}	Viernes: {}
+Saturday: {}	Sábado: {}
+Sunday: {}	Domingo: {}
 not a Telegram chat: {}	no es un chat de Telegram: {}
 not a Telegram message: {}	no es un mensaje de Telegram: {}
 not supported for this kind of message	no se puede con este tipo de mensaje

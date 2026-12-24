@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use confluence_core::model::Timestamp;
 
 use crate::ids::MessageRef;
-use crate::peers::{Kind, Peer, Status};
+use crate::peers::{Kind, Peer, Status, flag};
 use crate::stickers::Record;
 use crate::words;
 
@@ -33,6 +33,9 @@ pub struct Entry {
     /// From the group that the chat was before it became a supergroup, which
     /// numbered its messages apart.
     pub old: bool,
+    /// Found by a search: what lies between it and the rest of what is here is
+    /// not known.
+    pub apart: bool,
 }
 
 /// The group a supergroup was before.
@@ -258,6 +261,14 @@ const STEPS: &[&str] = &[
      ALTER TABLE chats ADD COLUMN unsent_seen INTEGER NOT NULL DEFAULT 0;
      CREATE TABLE IF NOT EXISTS folders(
          id INTEGER PRIMARY KEY, position INTEGER NOT NULL, body BLOB NOT NULL)",
+    // 4: what the page of a person or chat shows, messages that a search
+    // brought, and whose a public name was when it was asked last.
+    "ALTER TABLE peers ADD COLUMN first_name TEXT;
+     ALTER TABLE peers ADD COLUMN last_name TEXT;
+     ALTER TABLE peers ADD COLUMN names TEXT;
+     ALTER TABLE peers ADD COLUMN created INTEGER;
+     ALTER TABLE msgs ADD COLUMN apart INTEGER NOT NULL DEFAULT 0;
+     CREATE TABLE IF NOT EXISTS resolved(name TEXT PRIMARY KEY, peer INTEGER NOT NULL, at INTEGER NOT NULL)",
 ];
 
 /// Takes the steps a store has not seen, all of them or none, and returns how
@@ -311,7 +322,8 @@ pub fn mark(hash: &str) -> &str {
     hash.get(..MARK).unwrap_or(hash)
 }
 const PEER: &str = "id, kind, hash, name, username, phone, photo, bot, me, gone, flags, admin, banned, banned_until, \
-                    default_banned, members, status_kind, status_ts, emoji_status, emoji_until";
+                    default_banned, members, status_kind, status_ts, emoji_status, emoji_until, first_name, \
+                    last_name, names, created";
 const STICKER: &str = "doc, access_hash, reference, dc, size, set_id, set_hash, favorite, used_ts, pack, keywords, hash, path, mime";
 
 fn read_peer(r: &Row) -> rusqlite::Result<Peer> {
@@ -339,6 +351,10 @@ fn read_peer(r: &Row) -> rusqlite::Result<Peer> {
         },
         emoji_status: r.get(18)?,
         emoji_until: r.get(19)?,
+        first: r.get(20)?,
+        last: r.get(21)?,
+        names: r.get::<_, Option<String>>(22)?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
+        created: r.get(23)?,
     })
 }
 
@@ -520,7 +536,8 @@ impl SideStore {
         lock(&self.db).execute_batch(
             "DELETE FROM dcs; UPDATE peers SET me = 0;
              DELETE FROM state WHERE key IN ('pts', 'qts', 'date', 'seq', 'walked', 'sync_offset_0',
-                 'sync_offset_1', 'drafts', 'folders_suggested_at', 'left_on_screen');",
+                 'sync_offset_1', 'drafts', 'folders_suggested_at', 'left_on_screen', 'contacts_hash',
+                 'contacts_seen');",
         )?;
         Ok(())
     }
@@ -561,10 +578,11 @@ impl SideStore {
         }
         let p = &next;
         let status = p.status.map(Status::code).unzip();
+        let names = if p.names.is_empty() { None } else { Some(serde_json::to_string(&p.names)?) };
         lock(&self.db)
             .prepare_cached(&format!(
                 "INSERT OR REPLACE INTO peers({PEER}) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                     ?14, ?15, ?16, ?17, ?18, ?19, ?20)"
+                     ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)"
             ))?
             .execute(params![
                 p.id,
@@ -586,9 +604,77 @@ impl SideStore {
                 status.0,
                 status.1,
                 p.emoji_status,
-                p.emoji_until
+                p.emoji_until,
+                p.first,
+                p.last,
+                names,
+                p.created
             ])?;
         Ok(Some((old, next)))
+    }
+
+    /// The people in my address book.
+    pub fn contacts(&self) -> Result<Vec<Peer>> {
+        Ok(lock(&self.db)
+            .prepare(&format!("SELECT {PEER} FROM peers WHERE kind = ?1 AND flags & ?2 AND NOT flags & ?3"))?
+            .query_map(params![Kind::User.code(), flag::CONTACT, flag::DELETED], read_peer)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Notes that these people and nobody else are in my address book. Returns
+    /// who was and is no more.
+    pub fn set_contacts(&self, people: &[i64]) -> Result<Vec<i64>> {
+        let before = self.contacts()?.into_iter().map(|p| p.id);
+        let gone: Vec<i64> = before.filter(|id| !people.contains(id)).collect();
+        let mut db = lock(&self.db);
+        let tx = db.transaction()?;
+        for id in &gone {
+            let mine = flag::CONTACT | flag::MUTUAL;
+            tx.execute("UPDATE peers SET flags = flags & ~?2 WHERE id = ?1", params![id, mine])?;
+        }
+        tx.commit()?;
+        Ok(gone)
+    }
+
+    /// Whoever has this phone number, written with its `+`.
+    pub fn with_phone(&self, phone: &str) -> Result<Option<i64>> {
+        Ok(lock(&self.db)
+            .query_row("SELECT id FROM peers WHERE phone = ?1 AND NOT flags & ?2", params![phone, flag::DELETED], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    /// Everybody who had this public name when last heard of.
+    pub fn with_username(&self, name: &str) -> Result<Vec<i64>> {
+        Ok(lock(&self.db)
+            .prepare("SELECT id FROM peers WHERE username = ?1 COLLATE NOCASE")?
+            .query_map([name], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Whoever had this public name when it was asked last, unless that was
+    /// before `since`.
+    pub fn resolved(&self, name: &str, since: Timestamp) -> Result<Option<i64>> {
+        Ok(lock(&self.db)
+            .query_row(
+                "SELECT peer FROM resolved WHERE name = ?1 AND at >= ?2",
+                params![name.to_lowercase(), since],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Notes whose name it is. What was noted before `since` is not needed any
+    /// more.
+    pub fn set_resolved(&self, name: &str, peer: i64, now: Timestamp, since: Timestamp) -> Result<()> {
+        let db = lock(&self.db);
+        db.execute("DELETE FROM resolved WHERE at < ?1", [since])?;
+        db.execute(
+            "INSERT OR REPLACE INTO resolved(name, peer, at) VALUES(?1, ?2, ?3)",
+            params![name.to_lowercase(), peer, now],
+        )?;
+        Ok(())
     }
 
     /// Notes when somebody was last there, and tells whether that is news.
@@ -1157,20 +1243,29 @@ impl SideStore {
     // Messages
 
     /// Records messages, bringing the media of known ones up to date, and
-    /// returns whether each one is new.
+    /// returns whether each one is new. One that only a search had brought is
+    /// new once it comes with the others.
     pub fn add(&self, entries: &[Entry]) -> Result<Vec<bool>> {
         let mut db = lock(&self.db);
         let tx = db.transaction()?;
         let mut fresh = Vec::with_capacity(entries.len());
         for e in entries {
-            let n = tx
-                .prepare_cached("INSERT OR IGNORE INTO msgs(chat, id, out, media, old) VALUES(?1, ?2, ?3, ?4, ?5)")?
-                .execute(params![e.chat, e.id, e.out, e.media, e.old])?;
-            if n == 0 {
+            let mut new = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO msgs(chat, id, out, media, old, apart) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                )?
+                .execute(params![e.chat, e.id, e.out, e.media, e.old, e.apart])?
+                > 0;
+            if !new {
                 tx.prepare_cached("UPDATE msgs SET media = ?3 WHERE chat = ?1 AND old = ?4 AND id = ?2")?
                     .execute(params![e.chat, e.id, e.media, e.old])?;
+                new = !e.apart
+                    && tx
+                        .prepare_cached("UPDATE msgs SET apart = 0 WHERE chat = ?1 AND old = ?3 AND id = ?2 AND apart")?
+                        .execute(params![e.chat, e.id, e.old])?
+                        > 0;
             }
-            fresh.push(n > 0);
+            fresh.push(new);
         }
         tx.commit()?;
         Ok(fresh)
@@ -1200,17 +1295,23 @@ impl SideStore {
             .flatten())
     }
 
+    /// The oldest message that is here with all that came after it. What a
+    /// search brought does not count.
     pub fn oldest(&self, chat: i64) -> Result<Option<i32>> {
-        Ok(lock(&self.db).query_row("SELECT min(id) FROM msgs WHERE chat = ?1 AND old = 0", [chat], |r| r.get(0))?)
+        self.end_of(chat, "SELECT min(id) FROM msgs WHERE chat = ?1 AND old = 0 AND NOT apart")
     }
 
     /// Same, of those from the group the chat was before.
     pub fn oldest_before(&self, chat: i64) -> Result<Option<i32>> {
-        Ok(lock(&self.db).query_row("SELECT min(id) FROM msgs WHERE chat = ?1 AND old = 1", [chat], |r| r.get(0))?)
+        self.end_of(chat, "SELECT min(id) FROM msgs WHERE chat = ?1 AND old = 1 AND NOT apart")
     }
 
     pub fn newest(&self, chat: i64) -> Result<Option<i32>> {
-        Ok(lock(&self.db).query_row("SELECT max(id) FROM msgs WHERE chat = ?1 AND old = 0", [chat], |r| r.get(0))?)
+        self.end_of(chat, "SELECT max(id) FROM msgs WHERE chat = ?1 AND old = 0 AND NOT apart")
+    }
+
+    fn end_of(&self, chat: i64, sql: &str) -> Result<Option<i32>> {
+        Ok(lock(&self.db).query_row(sql, [chat], |r| r.get(0))?)
     }
 
     /// The chat of a message known by its number only, and its name there.
@@ -1656,6 +1757,72 @@ mod tests {
     }
 
     #[test]
+    fn people_and_messages_survive_the_fourth_step() {
+        let mut db = Connection::open_in_memory().unwrap();
+        // As version 3 left it.
+        db.execute_batch(SCHEMA).unwrap();
+        assert_eq!(climb(&mut db, &STEPS[..3]).unwrap(), 3);
+        db.execute_batch(
+            "INSERT INTO peers(id, kind, hash, name, username, flags) VALUES(5, 0, 50, 'Ana Ruiz', 'ana', 2);
+             INSERT INTO msgs(chat, id, out, media, old) VALUES(5, 7, 1, x'01', 0), (5, 9, 0, NULL, 0)",
+        )
+        .unwrap();
+        // One that has a part of it already.
+        db.execute_batch("ALTER TABLE peers ADD COLUMN created INTEGER").unwrap();
+        let s = SideStore::with(db, "tg-1").unwrap();
+        let ana = s.peer(5).unwrap().unwrap();
+        assert_eq!((ana.name.as_str(), ana.username.as_deref(), ana.hash), ("Ana Ruiz", Some("ana"), Some(50)));
+        // Nothing is made up about what was never asked.
+        assert_eq!((ana.first, ana.last, ana.names.len(), ana.created), (None, None, 0, None));
+        assert_eq!((s.oldest(5).unwrap(), s.newest(5).unwrap()), (Some(7), Some(9)));
+        assert_eq!(s.media(5, 7).unwrap(), Some(vec![1]));
+        assert_eq!(s.contacts().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn what_a_search_brought_is_no_part_of_the_history() {
+        let s = SideStore::in_memory();
+        let e = |id, apart| Entry { chat: 5, id, apart, ..Entry::default() };
+        let ends = || (s.oldest(5).unwrap(), s.newest(5).unwrap());
+        assert_eq!(s.add(&[e(3, true), e(40, true)]).unwrap(), [true, true]);
+        assert_eq!((ends(), s.has(5, 3).unwrap()), ((None, None), true));
+        s.add(&[e(20, false), e(21, false)]).unwrap();
+        assert_eq!(ends(), (Some(20), Some(21)));
+        // Found once more, one of the history stays part of it.
+        assert_eq!(s.add(&[e(20, true)]).unwrap(), [false]);
+        assert_eq!(ends(), (Some(20), Some(21)));
+        // One that comes with the others at last is new to it, once.
+        assert_eq!((s.add(&[e(40, false)]).unwrap(), s.add(&[e(40, false)]).unwrap()), (vec![true], vec![false]));
+        assert_eq!(ends(), (Some(20), Some(40)));
+    }
+
+    #[test]
+    fn contacts_and_names_are_kept() {
+        let s = SideStore::in_memory();
+        let person = |id: i64, flags| {
+            let (phone, username) = (Some(format!("+3460000{id}")), Some("Ana_R".into()));
+            Peer { id, hash: Some(id), name: "Ana".into(), username, phone, flags, ..Peer::default() }
+        };
+        let gone = flag::CONTACT | flag::DELETED;
+        for (id, flags) in [(5, flag::CONTACT | flag::VERIFIED), (6, flag::CONTACT), (7, 0), (8, gone)] {
+            s.learn(&person(id, flags)).unwrap();
+        }
+        assert_eq!(s.contacts().unwrap().iter().map(|p| p.id).collect::<Vec<_>>(), [5, 6]);
+        assert_eq!(s.set_contacts(&[6]).unwrap(), [5]);
+        assert_eq!(s.peer(5).unwrap().unwrap().flags, flag::VERIFIED);
+        assert_eq!((s.with_phone("+34600005").unwrap(), s.with_phone("+34600008").unwrap()), (Some(5), None));
+        assert_eq!(s.with_username("ana_r").unwrap(), [5, 6, 7, 8]);
+        s.set_resolved("Trips", 9, 1_000, 0).unwrap();
+        assert_eq!((s.resolved("tRIPS", 1_000).unwrap(), s.resolved("trips", 1_001).unwrap()), (Some(9), None));
+        s.set_resolved("news", 8, 5_000, 2_000).unwrap();
+        assert_eq!(s.resolved("trips", 0).unwrap(), None);
+        // Another account has another address book.
+        s.set_number("contacts_hash", 7).unwrap();
+        s.forget_session().unwrap();
+        assert_eq!(s.number("contacts_hash").unwrap(), None);
+    }
+
+    #[test]
     fn a_line_of_the_list_does_not_undo_what_was_seen_here() {
         let s = SideStore::in_memory();
         let line = Line { top: 9, mentions: 2, reactions: 1, marked: true, notify: vec![1], ..Line::default() };
@@ -1723,7 +1890,7 @@ mod tests {
     fn two_numberings_share_one_chat() {
         let s = SideStore::in_memory();
         let trip = crate::peers::channel(9);
-        let e = |chat, id| Entry { chat, id, out: true, media: Some(vec![id as u8]), old: false };
+        let e = |chat, id| Entry { chat, id, out: true, media: Some(vec![id as u8]), old: false, apart: false };
         s.add(&[e(-20, 3), e(-20, 7), e(trip, 7)]).unwrap();
         s.note_origin(trip, Origin { peer: -20, last: None }).unwrap();
         assert!(!s.note_origin(trip, Origin { peer: -20, last: None }).unwrap());

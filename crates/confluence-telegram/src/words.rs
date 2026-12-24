@@ -76,6 +76,46 @@ words! {
     FOLDER_STAYS = "This folder cannot be deleted from here";
     NO_SUCH_FOLDER = "There is no such folder";
 
+    // People, groups and channels
+
+    BAD_PICTURE = "This picture cannot be used";
+    NOT_DONE_WAIT = "Not done: Telegram asks to wait";
+    LIMITED = "Telegram limited this account";
+    GROUP_FULL = "This group is full";
+    PERSON_IN_TOO_MANY = "This person is in too many groups and channels";
+    BANNED_HERE = "This person was banned here; lift that first";
+    HERE_ALREADY = "This person is here already";
+    STILL_BANNED = "This person was removed but is still banned here; lift the ban so that they can come back";
+    TOO_MANY_BOTS = "There are too many bots here";
+    PASSWORD_TOO_NEW = "This needs a two-step password that is older than a week";
+    DEVICE_TOO_NEW = "This device was linked too recently for that; try again tomorrow";
+    RIGHTS_STAY = "You cannot change the rights of this person";
+    TOO_MANY_ADMINS = "There are too many administrators";
+    BAD_TAG = "This tag cannot be used";
+    NAME_TAKEN = "This name is taken";
+    BAD_NAME = "This name cannot be used";
+    TOO_MANY_PUBLIC = "You have too many public groups and channels";
+    BAD_TIME = "This time cannot be chosen here";
+    ONLY_THE_OWNER = "Only the owner of this group can turn that on";
+    LINK_CHANGED = "{} changed an invitation link";
+    MEMBER_CHANGED = "{} changed what a member can do";
+    MESSAGE_DELETED = "{} deleted a message";
+    MESSAGE_EDITED = "{} edited a message";
+    NOT_BY_THE_FILTER = "This message was not removed by the spam filter";
+    IN_TOO_MANY = "You are in too many groups and channels";
+    BANNED_FROM_CHAT = "You were banned from this chat";
+    STEP_IN_THE_APP = "This chat asks for a step that only the Telegram app can show";
+    SOMETHING_CHANGED = "Something changed in this chat; see it on the phone";
+    NUMBER_UNKNOWN = "This number is not on Telegram, or its owner hides it";
+    ONLY_WITH_PREMIUM = "Only with Telegram Premium";
+    MONDAY = "Monday: {}";
+    TUESDAY = "Tuesday: {}";
+    WEDNESDAY = "Wednesday: {}";
+    THURSDAY = "Thursday: {}";
+    FRIDAY = "Friday: {}";
+    SATURDAY = "Saturday: {}";
+    SUNDAY = "Sunday: {}";
+
     // Chats and messages
 
     NOT_A_CHAT = "not a Telegram chat: {}";
@@ -191,6 +231,12 @@ words! {
 pub const TOPIC_CLOSED: &str = "This topic is closed";
 pub const PINS_FULL: &str = "The limit of pinned chats is reached";
 pub const FOLDERS_FULL: &str = "The limit of folders is reached";
+pub const NAME_EMPTY: &str = "The name cannot be empty";
+pub const ABOUT_TOO_LONG: &str = "The description is too long";
+pub const BAD_INVITATION: &str = "This invitation is not valid or has expired";
+
+/// A line for each day of the week, from Monday on.
+pub const DAYS: [&str; 7] = [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY, SATURDAY, SUNDAY];
 
 /// Puts a name or a number into the sentence.
 pub fn fill(sentence: &str, value: impl ToString) -> String {
@@ -249,6 +295,7 @@ mod tests {
             assert!(ALL.contains(&english), "nobody says: {english}");
         }
         // Two rows for the same words could differ.
-        assert!(![TOPIC_CLOSED, PINS_FULL, FOLDERS_FULL].iter().any(|own| list.contains(own)));
+        let elsewhere = [TOPIC_CLOSED, PINS_FULL, FOLDERS_FULL, NAME_EMPTY, ABOUT_TOO_LONG, BAD_INVITATION];
+        assert!(!elsewhere.iter().any(|own| list.contains(own)));
     }
 }

@@ -14,11 +14,13 @@ use confluence_core::backend::MediaGone;
 use confluence_core::model::*;
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 
+use crate::background::Errand;
 use crate::ids::{ChatRef, MessageRef};
 use crate::link::{Link, flood, is};
 use crate::outgoing::Said;
+use crate::peers::Peer;
 use crate::shared::{Shared, lock};
-use crate::{convert, dialogs, errors, stickers, typing, updates, words};
+use crate::{convert, dialogs, errors, info, stickers, typing, updates, words};
 
 /// Bytes asked for at once; the most the server gives.
 const CHUNK: i32 = 512 * 1024;
@@ -404,17 +406,58 @@ fn set_path(shared: &Shared, chat: i64, id: MessageRef, path: &Path) -> String {
     path
 }
 
+fn avatar_file(shared: &Shared, id: i64, photo: i64) -> PathBuf {
+    shared.media_dir().join(format!("avatar-{id}-{photo}.jpg"))
+}
+
+fn picture_file(shared: &Shared, id: i64, photo: i64) -> PathBuf {
+    shared.media_dir().join(format!("picture-{id}-{photo}.jpg"))
+}
+
+fn if_here(path: PathBuf) -> Option<String> {
+    path.exists().then(|| path.to_string_lossy().into_owned())
+}
+
+/// The small picture of somebody, if it is here. Nothing fetches it for a list
+/// of people.
+pub fn avatar(shared: &Shared, peer: &Peer) -> Option<String> {
+    if_here(avatar_file(shared, peer.id, peer.photo?))
+}
+
+/// The large one. When it is not here it is fetched, and the page of the chat
+/// told once it is.
+pub fn picture(shared: &Shared, peer: &Peer) -> Option<String> {
+    let here = if_here(picture_file(shared, peer.id, peer.photo?));
+    if here.is_none() {
+        shared.errand(Errand::Picture(peer.id));
+    }
+    here
+}
+
+/// Where a picture of a peer is on the server.
+fn photo_location(shared: &Shared, id: i64, photo_id: i64, big: bool) -> Result<tl::enums::InputFileLocation> {
+    Ok(tl::types::InputPeerPhotoFileLocation { big, peer: shared.input(id)?, photo_id }.into())
+}
+
+pub async fn fetch_picture(shared: &Shared, link: &Link, id: i64) -> Result<()> {
+    let Some(photo) = shared.peer(id).and_then(|p| p.photo) else { return Ok(()) };
+    let path = picture_file(shared, id, photo);
+    if !path.exists() {
+        download(link, link.home(), photo_location(shared, id, photo, true)?, &path, &unheard).await?;
+        info::tell(shared, id);
+    }
+    Ok(())
+}
+
 pub async fn fetch_avatar(shared: &Shared, link: &Link, id: i64) -> Result<()> {
     let Some(peer) = shared.peer(id) else { return Ok(()) };
     let had = shared.store.chat(id)?.avatar;
-    let file = |photo: i64| shared.media_dir().join(format!("avatar-{id}-{photo}.jpg"));
+    let file = |photo: i64| avatar_file(shared, id, photo);
     let path = peer.photo.map(file);
     if let (Some(photo), Some(path)) = (peer.photo, &path)
         && !path.exists()
     {
-        let location =
-            tl::types::InputPeerPhotoFileLocation { big: false, peer: shared.input(id)?, photo_id: photo };
-        download(link, link.home(), location.into(), path, &unheard).await?;
+        download(link, link.home(), photo_location(shared, id, photo, false)?, path, &unheard).await?;
     }
     shared.update_known_chat(id, |c| c.avatar = path.map(|p| p.to_string_lossy().into_owned()));
     if had != peer.photo {
@@ -896,7 +939,7 @@ fn as_file(kind: MediaKind, gif: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{bench, scratch};
+    use crate::tests::{ANA, bench, scratch, user};
 
     fn atom(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
         [&(body.len() as u32 + 8).to_be_bytes()[..], name, body].concat()
@@ -929,6 +972,34 @@ mod tests {
         }
         std::fs::write(&path, b"not a video at all, really").unwrap();
         assert_eq!(mp4_info(&path), None);
+    }
+
+    #[tokio::test]
+    async fn the_picture_path_differs_from_the_avatar() {
+        let mut b = bench("picture");
+        let photo = tl::types::UserProfilePhoto {
+            has_video: false,
+            personal: false,
+            photo_id: 77,
+            stripped_thumb: None,
+            dc_id: 2,
+        };
+        assert_eq!(picture(&b.shared, &b.shared.peer(ANA).unwrap()), None);
+        assert!(b.errands.try_recv().is_err());
+        b.shared.learn(&[tl::types::User { photo: Some(photo.into()), ..user(ANA, "Ana") }.into()], &[]);
+        let ana = b.shared.peer(ANA).unwrap();
+        let (small, large) = (avatar_file(&b.shared, ANA, 77), picture_file(&b.shared, ANA, 77));
+        assert_ne!(small, large);
+        // Only the large one is fetched for a page, and neither in its place.
+        std::fs::write(&small, b"x").unwrap();
+        assert_eq!((avatar(&b.shared, &ana).as_deref(), picture(&b.shared, &ana)), (small.to_str(), None));
+        assert!(std::iter::from_fn(|| b.errands.try_recv().ok()).any(|e| e == Errand::Picture(ANA)));
+        std::fs::write(&large, b"x").unwrap();
+        assert_eq!(picture(&b.shared, &ana).as_deref(), large.to_str());
+        assert!(b.errands.try_recv().is_err());
+        let of = |big| photo_location(&b.shared, ANA, 77, big).unwrap();
+        assert!(matches!(of(true), tl::enums::InputFileLocation::InputPeerPhotoFileLocation(l) if l.big));
+        assert_ne!(of(true), of(false));
     }
 
     #[test]

@@ -467,12 +467,12 @@ pub fn action(
         A::GiveawayLaunch(_) => format!("{who} started a giveaway"),
         A::GiveawayResults(_) => "The giveaway ended".into(),
         A::BoostApply(_) => format!("{who} boosted the {group}"),
-        _ => "Something changed in this chat; see it on the phone".into(),
+        _ => words::SOMETHING_CHANGED.into(),
     };
     Some(Content::Notice { body })
 }
 
-fn period(seconds: i32) -> String {
+pub fn period(seconds: i32) -> String {
     let (n, unit) = match seconds {
         s if s % 604_800 == 0 => (s / 604_800, "week"),
         s if s % 86_400 == 0 => (s / 86_400, "day"),

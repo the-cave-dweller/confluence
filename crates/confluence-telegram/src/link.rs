@@ -38,6 +38,15 @@ const FLOOD_TRIES: u32 = 3;
 /// Updates held while earlier ones are being stored.
 const UPDATES_HELD: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 
+/// What a request does when the server asks for a pause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pauses {
+    /// Sits it out, as `Link::call` does.
+    SatOut,
+    /// Comes back with it, as `Link::call_now` does.
+    Told,
+}
+
 /// grammers' view of the side store.
 struct Keys(Arc<SideStore>);
 
@@ -200,6 +209,9 @@ pub struct Link {
     outstanding: AtomicUsize,
     /// Parts of files on their way here, through the same line.
     fetching: AtomicUsize,
+    /// Answers instead of the server.
+    #[cfg(test)]
+    script: Option<tests::Script>,
 }
 
 /// Counts something for as long as this lives.
@@ -277,6 +289,8 @@ impl Link {
             last_success: AtomicI64::new(0),
             outstanding: AtomicUsize::new(0),
             fetching: AtomicUsize::new(0),
+            #[cfg(test)]
+            script: None,
         }
     }
 
@@ -308,6 +322,10 @@ impl Link {
     /// for what the daemon tries again by itself (sends, sticker copies and
     /// downloads), and for what is worth nothing later.
     pub async fn call_now<R: tl::RemoteCall>(&self, request: &R) -> Result<R::Return, InvocationError> {
+        #[cfg(test)]
+        if let Some(script) = &self.script {
+            return script.answer(request);
+        }
         let _waiting = Counted::one(&self.outstanding);
         let result = self.client.invoke(request).await;
         self.note(&result);
@@ -388,6 +406,14 @@ impl Link {
             log::info!("[telegram] the server asks to wait {} s", wait.as_secs());
             tokio::time::sleep(wait).await;
             tries += 1;
+        }
+    }
+
+    /// Asks in one of the two ways, for whoever leaves that to somebody else.
+    pub async fn ask<R: tl::RemoteCall>(&self, request: &R, pauses: Pauses) -> Result<R::Return, InvocationError> {
+        match pauses {
+            Pauses::SatOut => self.call(request).await,
+            Pauses::Told => self.call_now(request).await,
         }
     }
 
@@ -501,6 +527,28 @@ pub fn reason(e: &InvocationError) -> Option<String> {
         "CHAT_SEND_POLL_FORBIDDEN" => words::NO_POLLS,
         "CHAT_SEND_GAME_FORBIDDEN" => words::NO_GAMES,
         "CHAT_SEND_INLINE_FORBIDDEN" => words::NO_BOT_RESULTS,
+        "CHAT_TITLE_EMPTY" => words::NAME_EMPTY,
+        "CHAT_ABOUT_TOO_LONG" => words::ABOUT_TOO_LONG,
+        "PHOTO_CROP_SIZE_SMALL" | "PHOTO_INVALID" => words::BAD_PICTURE,
+        "USERS_TOO_MUCH" => words::GROUP_FULL,
+        "USER_CHANNELS_TOO_MUCH" => words::PERSON_IN_TOO_MANY,
+        "USER_KICKED" => words::BANNED_HERE,
+        "USER_ALREADY_PARTICIPANT" => words::HERE_ALREADY,
+        "BOTS_TOO_MUCH" => words::TOO_MANY_BOTS,
+        "PASSWORD_MISSING" | "PASSWORD_TOO_FRESH" => words::PASSWORD_TOO_NEW,
+        "SESSION_TOO_FRESH" => words::DEVICE_TOO_NEW,
+        "RIGHT_FORBIDDEN" | "USER_CREATOR" => words::RIGHTS_STAY,
+        "ADMINS_TOO_MUCH" => words::TOO_MANY_ADMINS,
+        "ADMIN_RANK_INVALID" => words::BAD_TAG,
+        "USERNAME_OCCUPIED" | "USERNAME_PURCHASE_AVAILABLE" => words::NAME_TAKEN,
+        "USERNAME_INVALID" => words::BAD_NAME,
+        "CHANNELS_ADMIN_PUBLIC_TOO_MUCH" => words::TOO_MANY_PUBLIC,
+        "SECONDS_INVALID" | "TTL_PERIOD_INVALID" => words::BAD_TIME,
+        "CHANNELS_TOO_MUCH" => words::IN_TOO_MANY,
+        "USER_RESTRICTED" => words::LIMITED,
+        "INVITE_HASH_EXPIRED" | "INVITE_HASH_INVALID" | "INVITE_HASH_EMPTY" => words::BAD_INVITATION,
+        "PHONE_NOT_OCCUPIED" => words::NUMBER_UNKNOWN,
+        "PREMIUM_ACCOUNT_REQUIRED" => words::ONLY_WITH_PREMIUM,
         name if name.starts_with("CHAT_SEND_") => words::NOT_THIS_KIND,
         _ => return None,
     };
@@ -525,6 +573,7 @@ pub mod tests {
 
     use anyhow::Context;
     use grammers_mtsender::RpcError;
+    use tl::Deserializable;
 
     use super::*;
 
@@ -535,6 +584,42 @@ pub mod tests {
     /// A connection that is over: whatever is asked of it gets no answer.
     pub fn dead_link() -> Link {
         Link::open(&Arc::new(SideStore::in_memory()), 1).0
+    }
+
+    type Answer = Result<Vec<u8>, InvocationError>;
+    type Server = dyn Fn(usize, &[u8]) -> Answer + Send + Sync;
+
+    /// Stands in for the server.
+    pub struct Script {
+        asked: Mutex<Vec<Vec<u8>>>,
+        answer: Box<Server>,
+    }
+
+    impl Script {
+        pub fn answer<R: tl::RemoteCall>(&self, request: &R) -> Result<R::Return, InvocationError> {
+            let request = request.to_bytes();
+            let number = lock(&self.asked).len();
+            lock(&self.asked).push(request.clone());
+            (self.answer)(number, &request).map(|answer| R::Return::from_bytes(&answer).unwrap())
+        }
+    }
+
+    impl Link {
+        /// What was asked of a made-up server since the last look.
+        pub fn asked(&self) -> Vec<Vec<u8>> {
+            std::mem::take(&mut lock(&self.script.as_ref().unwrap().asked))
+        }
+    }
+
+    /// A connection to a made-up server. It is given each request, with how
+    /// many came before it since the last look, and says what to answer.
+    pub fn scripted(answer: impl Fn(usize, &[u8]) -> Answer + Send + Sync + 'static) -> Link {
+        Link { script: Some(Script { asked: Mutex::default(), answer: Box::new(answer) }), ..dead_link() }
+    }
+
+    /// Whether these are the bytes of a request of this kind.
+    pub fn is_a<R: Identifiable>(request: &[u8]) -> bool {
+        request.starts_with(&R::CONSTRUCTOR_ID.to_le_bytes())
     }
 
     /// One that keeps silent: whatever is asked of it waits, for as long as

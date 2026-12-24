@@ -9,15 +9,22 @@
 //! the group it was, `focus` looks after the chat on screen and `typing` tells
 //! what the user does there. `manage` does what is done to a whole chat, `mute`
 //! keeps the time of the silent ones, and `drafts` and `folders` keep what their
-//! names say the same as on the other devices. `words` has every sentence the
-//! user may get to read.
+//! names say the same as on the other devices. `pages` puts together the page of
+//! a chat, `members` tells who is in one, `contacts` who is in the address book.
+//! `admin` changes groups and channels, `create` makes them, `invites` reads the
+//! links to them and `actions` the log of their admins. `words` has every
+//! sentence the user may get to read.
 
+mod actions;
+mod admin;
 mod api;
 mod backend;
 mod background;
 mod caps;
 mod config;
+mod contacts;
 mod convert;
+mod create;
 mod dialogs;
 mod drafts;
 mod entities;
@@ -26,14 +33,17 @@ mod focus;
 mod folders;
 mod ids;
 mod info;
+mod invites;
 mod link;
 mod login;
 mod manage;
 mod media;
+mod members;
 mod mirror;
 mod mute;
 mod origin;
 mod outgoing;
+mod pages;
 mod peers;
 mod session;
 mod shared;

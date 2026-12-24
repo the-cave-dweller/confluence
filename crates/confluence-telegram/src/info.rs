@@ -13,7 +13,7 @@ use grammers_tl_types as tl;
 use tl::{Deserializable, Serializable};
 
 use crate::background::PAUSE;
-use crate::link::{Link, explain};
+use crate::link::{Link, Pauses, explain};
 use crate::origin;
 use crate::peers::{self, Kind, Peer, flag};
 use crate::shared::{Shared, check, now_ms};
@@ -66,6 +66,16 @@ impl Full {
             Full::Channel(c) => c.ttl_period,
         };
         ttl.and_then(|s| u32::try_from(s).ok()).filter(|s| *s > 0)
+    }
+
+    /// The newest of its pinned messages.
+    pub fn pinned(&self) -> Option<i32> {
+        let pinned = match self {
+            Full::User(u) => u.pinned_msg_id,
+            Full::Chat(c) => c.pinned_msg_id,
+            Full::Channel(c) => c.pinned_msg_id,
+        };
+        pinned.filter(|id| *id > 0)
     }
 }
 
@@ -150,10 +160,36 @@ pub fn keep(shared: &Arc<Shared>, peer: i64, full: &Full) -> Result<()> {
         origin::note(shared, peer, Origin { peer: -group, last: c.migrated_from_max_id });
     }
     shared.update_known_chat(peer, |_| {});
+    tell(shared, peer);
+    Ok(())
+}
+
+/// Asks one of the questions the server limits hard: one at a time, with a
+/// pause after it.
+pub async fn carefully<R: tl::RemoteCall>(
+    shared: &Shared,
+    link: &Link,
+    request: &R,
+    pauses: Pauses,
+) -> Result<R::Return, InvocationError> {
+    let _turn = shared.careful.lock().await;
+    let answer = link.ask(request, pauses).await;
+    tokio::time::sleep(PAUSE).await;
+    answer
+}
+
+/// The page of a chat shows something else now.
+pub fn tell(shared: &Shared, peer: i64) {
     if shared.knows_chat(peer) {
         shared.host.chat_info_changed(&shared.account, &peer.to_string());
     }
-    Ok(())
+}
+
+/// Something about a chat was changed from here, and all the server said to it
+/// was yes.
+pub fn renew(shared: &Arc<Shared>, peer: i64) {
+    changed(shared, peer);
+    tell(shared, peer);
 }
 
 /// The server does not let this account look into a channel any more.
@@ -168,6 +204,7 @@ fn shut_out(shared: &Shared, id: i64) {
 /// somebody needs it, which is now if the chat is on screen.
 pub fn changed(shared: &Arc<Shared>, peer: i64) {
     check("saving what changed of a peer", shared.store.mark_stale(peer));
+    shared.pages.outdate(peer);
     focus::changed(shared, peer);
 }
 
@@ -191,6 +228,8 @@ pub fn concerned(update: &tl::enums::Update) -> Option<i64> {
         U::PeerBlocked(u) => peers::of(&u.peer_id),
         U::PeerHistoryTtl(u) => peers::of(&u.peer),
         U::PendingJoinRequests(u) => peers::of(&u.peer),
+        U::PinnedMessages(u) => peers::of(&u.peer),
+        U::PinnedChannelMessages(u) => peers::channel(u.channel_id),
         _ => return None,
     })
 }

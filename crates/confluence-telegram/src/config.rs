@@ -36,6 +36,8 @@ pub struct Config {
     fixed: Option<tl::types::Config>,
     /// The numbers of the other part, by name.
     loose: HashMap<String, f64>,
+    /// In whose name groups are kept free of spam.
+    spam_filter: Option<i64>,
 }
 
 /// What is allowed to an account, with a subscription or without. Durations
@@ -99,6 +101,18 @@ fn numbers(json: &tl::enums::Jsonvalue) -> HashMap<String, f64> {
     object.value.iter().filter_map(number).collect()
 }
 
+/// The number of a user, which comes as text: some are too long for a number
+/// of that language.
+fn user_number(json: &tl::enums::Jsonvalue, name: &str) -> Option<i64> {
+    use tl::enums::{JsonobjectValue::JsonObjectValue as Pair, Jsonvalue as J};
+    let J::JsonObject(object) = json else { return None };
+    object.value.iter().find_map(|Pair(pair)| match &pair.value {
+        J::JsonString(text) if pair.key == name => text.value.parse().ok(),
+        J::JsonNumber(number) if pair.key == name => Some(number.value as i64),
+        _ => None,
+    })
+}
+
 /// A span as the server tells it. Its largest number stands for "always".
 fn window(seconds: i32) -> Option<u32> {
     u32::try_from(seconds).ok().filter(|s| *s < i32::MAX as u32)
@@ -107,7 +121,8 @@ fn window(seconds: i32) -> Option<u32> {
 impl Config {
     fn new(fixed: Option<tl::enums::Config>, loose: Option<&tl::enums::Jsonvalue>) -> Self {
         let fixed = fixed.map(|tl::enums::Config::Config(c)| c);
-        Config { fixed, loose: loose.map(numbers).unwrap_or_default() }
+        let spam_filter = loose.and_then(|json| user_number(json, "telegram_antispam_user_id"));
+        Config { fixed, loose: loose.map(numbers).unwrap_or_default(), spam_filter }
     }
 
     /// What the server said last, as it is kept.
@@ -121,6 +136,11 @@ impl Config {
     /// Whether the server has said anything yet.
     pub fn is_known(&self) -> bool {
         self.fixed.is_some()
+    }
+
+    /// Whether this is who takes spam out of groups for Telegram.
+    pub fn is_spam_filter(&self, user: i64) -> bool {
+        self.spam_filter == Some(user)
     }
 
     fn number(&self, name: &str) -> Option<u32> {
@@ -219,6 +239,14 @@ fn keep(shared: &Arc<Shared>, fixed: &tl::enums::Config, loose: &tl::enums::help
     shared.store.set_number(ASKED, now_ms())?;
     shared.set_config(Config::load(&shared.store));
     Ok(())
+}
+
+#[cfg(test)]
+impl Config {
+    /// One in which only this is said.
+    pub fn with_spam_filter(user: i64) -> Self {
+        Config { spam_filter: Some(user), ..Config::new(None, None) }
+    }
 }
 
 #[cfg(test)]

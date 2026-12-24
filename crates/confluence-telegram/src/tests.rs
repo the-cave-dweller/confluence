@@ -67,14 +67,7 @@ pub fn supergroup(id: i64, title: &str) -> tl::types::Channel {
     c
 }
 
-/// Those of `chatAdminRights` and `chatBannedRights`, from their bits.
-pub fn admin_rights(bits: u32) -> tl::enums::ChatAdminRights {
-    tl::types::ChatAdminRights::from_bytes(&bits.to_le_bytes()).unwrap().into()
-}
-
-pub fn banned_rights(bits: u32, until: i32) -> tl::enums::ChatBannedRights {
-    tl::types::ChatBannedRights::from_bytes(&[bits.to_le_bytes(), until.to_le_bytes()].concat()).unwrap().into()
-}
+pub use crate::peers::{admin_rights, banned_rights};
 
 pub fn group(id: i64, title: &str) -> tl::types::Chat {
     let photo = 0x37c1011cu32.to_le_bytes();
@@ -285,6 +278,11 @@ impl Daemon {
     /// Each list of folders told since the last look.
     pub fn folders_told(&self) -> Vec<Vec<Folder>> {
         std::mem::take(&mut lock(&self.folders))
+    }
+
+    /// The chats whose page was told to have changed since the last look.
+    pub fn pages_told(&self) -> Vec<String> {
+        std::mem::take(&mut lock(&self.pages_changed))
     }
 
     pub fn import_stickers(&self, import: bool) -> Settings {
@@ -564,6 +562,58 @@ async fn edits_reactions_and_deletions_change_the_message() {
 
     b.update(tl::types::UpdateDeleteMessages { messages: vec![10, 99], pts: 0, pts_count: 0 });
     assert_eq!((b.message(ANA, 10), b.chat(ANA).unwrap().unread), (None, 0));
+}
+
+#[tokio::test]
+async fn a_found_message_does_not_hide_what_is_missing() {
+    let b = bench("found");
+    b.live(text(30, ANA, "new"));
+    updates::keep_found(&b.shared, &[text(12, ANA, "old").into()], false);
+    // Shown and brought up to date like any other, it leaves the hole behind it
+    // open.
+    let edit = tl::types::Message { edit_date: Some(1_700_000_100), ..text(12, ANA, "older") };
+    b.update(tl::types::UpdateEditMessage { message: edit.into(), pts: 0, pts_count: 0 });
+    assert_eq!(b.message(ANA, 12).unwrap().content, Content::Text { body: "older".into() });
+    assert_eq!(b.shared.store.oldest(ANA).unwrap(), Some(30));
+    assert_eq!(b.chat(ANA).unwrap().unread, 1);
+    updates::keep_history(&b.shared, &[text(29, ANA, "b").into(), text(12, ANA, "older").into()]);
+    assert_eq!(b.shared.store.oldest(ANA).unwrap(), Some(12));
+}
+
+#[tokio::test]
+async fn all_that_somebody_wrote_goes_at_once() {
+    let b = bench("deleted-from");
+    b.shared.learn(&[user(6, "Bob").into()], &[]);
+    let from = |id, user_id| tl::types::Message { from_id: Some(peer_user(user_id)), ..in_channel(id, 9, "x") };
+    for (id, who) in [(10, ANA), (11, 6), (12, ANA)] {
+        b.in_channel(from(id, who));
+    }
+    updates::deleted_from(&b.shared, channel(9), ANA);
+    assert_eq!(b.shown(channel(9)), ["11"]);
+    assert_eq!(b.chat(channel(9)).unwrap().unread, 1);
+}
+
+#[tokio::test]
+async fn a_new_name_of_somebody_comes_with_its_parts() {
+    let b = bench("new-name");
+    let one = |username: &str, active| {
+        let username = username.to_string();
+        tl::types::Username { username, active, editable: active, deletable: false, expired: false }.into()
+    };
+    b.update(tl::types::UpdateUserName {
+        user_id: ANA,
+        first_name: "Ana".into(),
+        last_name: "Ruiz".into(),
+        usernames: vec![one("ana_r", true), one("ana", false)],
+    });
+    let ana = b.shared.peer(ANA).unwrap();
+    assert_eq!((ana.name.as_str(), ana.first.as_deref(), ana.last.as_deref()), ("Ana Ruiz", Some("Ana"), Some("Ruiz")));
+    assert_eq!((ana.username.as_deref(), ana.names.len()), (Some("ana_r"), 2));
+    // Who asks to join shows on the page.
+    b.shared.update_chat(channel(9), |_| {});
+    let peer = tl::types::PeerChannel { channel_id: 9 }.into();
+    b.update(tl::types::UpdatePendingJoinRequests { peer, requests_pending: 2, recent_requesters: Vec::new() });
+    assert_eq!(b.host.pages_told(), [channel(9).to_string()]);
 }
 
 // What was sent from here
@@ -1427,7 +1477,7 @@ impl Bench {
     fn in_channel(&self, m: impl Into<tl::enums::Message>) {
         self.update(tl::types::UpdateNewChannelMessage { message: m.into(), pts: 0, pts_count: 0 });
     }
-    fn keep_identity(&self, does: bool) {
+    pub fn keep_identity(&self, does: bool) {
         self.host.keeps_identity.store(does, Ordering::Relaxed);
     }
     fn renames(&self) -> Vec<(String, String, Option<String>)> {

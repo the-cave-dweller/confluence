@@ -75,7 +75,7 @@ pub fn lost_parts(e: &InvocationError) -> bool {
 }
 
 /// Whether nobody can tell what became of the request.
-fn unanswered(e: &InvocationError) -> bool {
+pub fn unanswered(e: &InvocationError) -> bool {
     is_network(e) || matches!(e, InvocationError::Rpc(r) if r.code >= 500 || r.code < 0)
 }
 

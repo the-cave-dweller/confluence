@@ -6,6 +6,8 @@
 
 use grammers_tl_types as tl;
 use confluence_core::model::ChatKind;
+use serde::{Deserialize, Serialize};
+use tl::Deserializable;
 
 use crate::words;
 
@@ -94,6 +96,8 @@ pub mod flag {
     pub const LINKED: u32 = 1 << 20;
     /// Closed to this account: thrown out, or banned.
     pub const FORBIDDEN: u32 = 1 << 21;
+    /// A channel whose posts say who wrote them.
+    pub const SIGNATURES: u32 = 1 << 22;
 }
 
 /// The bits of `chatAdminRights` that count here.
@@ -106,6 +110,8 @@ pub mod right {
     pub const INVITE: u32 = 1 << 5;
     pub const PIN: u32 = 1 << 7;
     pub const ADD_ADMINS: u32 = 1 << 9;
+    pub const ANONYMOUS: u32 = 1 << 10;
+    pub const CALLS: u32 = 1 << 11;
     pub const TOPICS: u32 = 1 << 13;
     pub const RANKS: u32 = 1 << 18;
 }
@@ -132,6 +138,8 @@ pub mod ban {
     pub const VOICES: u32 = 1 << 23;
     pub const FILES: u32 = 1 << 24;
     pub const PLAIN: u32 = 1 << 25;
+    /// To give oneself a tag.
+    pub const OWN_TAG: u32 = 1 << 26;
     pub const REACTIONS: u32 = 1 << 27;
 }
 
@@ -192,6 +200,15 @@ impl Status {
     }
 }
 
+/// One of the public names of somebody who has several.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct Name {
+    pub name: String,
+    pub active: bool,
+    /// The one that can be changed in the settings.
+    pub main: bool,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Peer {
     pub id: i64,
@@ -223,6 +240,14 @@ pub struct Peer {
     /// The custom emoji beside the name, and until when.
     pub emoji_status: Option<i64>,
     pub emoji_until: Option<i32>,
+    /// Both parts of a person's name, the way I have it.
+    pub first: Option<String>,
+    pub last: Option<String>,
+    /// All public names, when there is more than the one.
+    pub names: Vec<Name>,
+    /// When a group or channel was made. Of a supergroup or channel that is
+    /// told to its creator only: the others get when they joined.
+    pub created: Option<i32>,
 }
 
 impl Peer {
@@ -309,15 +334,27 @@ fn bits(rights: &impl tl::Serializable) -> u32 {
     bytes.first_chunk().map_or(0, |bytes| u32::from_le_bytes(*bytes))
 }
 
-fn admin(rights: &Option<tl::enums::ChatAdminRights>) -> Option<u32> {
-    let tl::enums::ChatAdminRights::Rights(rights) = rights.as_ref()?;
-    Some(bits(rights))
+/// The bits of an admin's rights.
+pub fn admin_bits(rights: &tl::enums::ChatAdminRights) -> u32 {
+    let tl::enums::ChatAdminRights::Rights(rights) = rights;
+    bits(rights)
+}
+
+/// The other way round.
+pub fn admin_rights(bits: u32) -> tl::enums::ChatAdminRights {
+    tl::types::ChatAdminRights::from_bytes(&bits.to_le_bytes()).expect("rights are nothing but bits").into()
 }
 
 /// Bans and until when they hold.
 pub fn bans(rights: &tl::enums::ChatBannedRights) -> (u32, Option<i32>) {
     let tl::enums::ChatBannedRights::Rights(rights) = rights;
     (bits(rights), end(rights.until_date))
+}
+
+/// The other way round; `until` 0 has no end.
+pub fn banned_rights(bits: u32, until: i32) -> tl::enums::ChatBannedRights {
+    let bytes = [bits.to_le_bytes(), until.to_le_bytes()].concat();
+    tl::types::ChatBannedRights::from_bytes(&bytes).expect("bans are nothing but bits and a date").into()
 }
 
 /// Telegram writes "for ever" in two ways.
@@ -337,7 +374,18 @@ fn emoji_status(status: &Option<tl::enums::EmojiStatus>) -> (Option<i64>, Option
     }
 }
 
-fn username(single: &Option<String>, many: &Option<Vec<tl::enums::Username>>) -> Option<String> {
+/// All the public names, when there are several.
+pub fn names(many: Option<&[tl::enums::Username]>) -> Vec<Name> {
+    let many = many.unwrap_or_default();
+    let name = |tl::enums::Username::Username(u): &tl::enums::Username| Name {
+        name: u.username.clone(),
+        active: u.active,
+        main: u.editable,
+    };
+    if many.len() > 1 { many.iter().map(name).collect() } else { Vec::new() }
+}
+
+pub fn username(single: &Option<String>, many: &Option<Vec<tl::enums::Username>>) -> Option<String> {
     let active = many.iter().flatten().find_map(|tl::enums::Username::Username(u)| u.active.then(|| u.username.clone()));
     single.clone().or(active).filter(|u| !u.is_empty())
 }
@@ -394,6 +442,9 @@ pub fn from_user(user: &tl::enums::User) -> Option<Peer> {
         status: u.status.as_ref().map(Status::of),
         emoji_status,
         emoji_until,
+        first: u.first_name.clone().filter(|n| !n.is_empty()),
+        last: u.last_name.clone().filter(|n| !n.is_empty()),
+        names: names(u.usernames.as_deref()),
         ..Peer::default()
     })
 }
@@ -413,9 +464,10 @@ pub fn from_chat(chat: &tl::enums::Chat) -> Option<Peer> {
                 (c.deactivated, flag::DEACTIVATED),
                 (c.noforwards, flag::PROTECTED),
             ]),
-            admin: admin(&c.admin_rights),
+            admin: c.admin_rights.as_ref().map(admin_bits),
             default_banned: c.default_banned_rights.as_ref().map(|r| bans(r).0),
             members: Some(c.participants_count),
+            created: Some(c.date).filter(|at| *at > 0),
             ..Peer::default()
         },
         Chat::Forbidden(c) => Peer {
@@ -448,14 +500,17 @@ pub fn from_chat(chat: &tl::enums::Chat) -> Option<Peer> {
                 (c.join_to_send, flag::JOIN_TO_SEND),
                 (c.join_request, flag::JOIN_REQUEST),
                 (c.has_link, flag::LINKED),
+                (c.signatures, flag::SIGNATURES),
             ]),
-            admin: admin(&c.admin_rights),
+            admin: c.admin_rights.as_ref().map(admin_bits),
             banned: c.banned_rights.as_ref().map(|r| bans(r).0),
             banned_until: c.banned_rights.as_ref().and_then(|r| bans(r).1),
             default_banned: c.default_banned_rights.as_ref().map(|r| bans(r).0),
             members: c.participants_count,
             emoji_status: emoji_status(&c.emoji_status).0,
             emoji_until: emoji_status(&c.emoji_status).1,
+            names: names(c.usernames.as_deref()),
+            created: Some(c.date).filter(|at| c.creator && *at > 0),
             ..Peer::default()
         },
         Chat::ChannelForbidden(c) => Peer {
@@ -527,8 +582,13 @@ mod tests {
         c.default_banned_rights = Some(banned_rights(ban::PIN, i32::MAX));
         let status = |document_id, until| tl::types::EmojiStatus { document_id, until }.into();
         c.emoji_status = Some(status(77, Some(1_800_000_000)));
+        let name = |username: &str, active, editable| {
+            tl::types::Username { username: username.into(), active, editable, deletable: false, expired: false }.into()
+        };
+        (c.usernames, c.date) = (Some(vec![name("trip", true, true), name("trips", false, false)]), 1_600_000_000);
         let trip = from_chat(&c.into()).unwrap();
         assert_eq!(trip.flags, flag::CREATOR | flag::FORUM | flag::SLOW_MODE);
+        assert_eq!((trip.names.len(), trip.created), (2, Some(1_600_000_000)));
         assert_eq!((trip.admin, trip.banned), (Some(right::DELETE | right::PIN), Some(ban::MEDIA)));
         assert_eq!((trip.banned_until, trip.default_banned), (Some(1_700_000_000), Some(ban::PIN)));
         assert_eq!((trip.members, trip.emoji_status, trip.emoji_until), (Some(40), Some(77), Some(1_800_000_000)));
@@ -537,6 +597,7 @@ mod tests {
 
         let mut u = user(7, "Ana");
         (u.contact, u.verified, u.premium) = (true, true, true);
+        u.last_name = Some("López".into());
         let every = [
             tl::enums::UserStatus::Empty,
             tl::types::UserStatusOnline { expires: 5 }.into(),

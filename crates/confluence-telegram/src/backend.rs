@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use grammers_client::InvocationError;
 use grammers_tl_types as tl;
 use grammers_tl_types::functions::messages::SendMedia;
-use confluence_core::backend::{Backend, HostRef, SendFailed};
+use confluence_core::backend::{Backend, HostRef, MemberPage, SendFailed};
 use confluence_core::model::*;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -19,10 +19,10 @@ use crate::link::{Link, random_id};
 use crate::outgoing::{self, Request, Said, Sent};
 use crate::session::{Session, log_out};
 use crate::shared::{Sending, Shared, chat_id, check, lock, message_id, now_ms};
-use crate::store::{Entry, SideStore, Token};
+use crate::store::{SideStore, Token};
 use crate::{
-    background, caps, convert, dialogs, drafts, errors, focus, folders, manage, media, mirror, mute, stickers, typing,
-    updates, words,
+    admin, background, caps, contacts, convert, create, dialogs, drafts, errors, focus, folders, invites, manage,
+    media, members, mirror, mute, pages, stickers, typing, updates, words,
 };
 
 /// Own messages asked for to find one whose answer got lost.
@@ -309,31 +309,14 @@ impl Telegram {
     /// Stores a text the server only gave a number to.
     fn keep_short(&self, chat: i64, sent: &Sent, item: &Outgoing, options: &SendOptions, local_id: Option<&str>) {
         let Outgoing::Text { body, entities } = item else { return };
-        let shared = &self.shared;
-        let me = shared.me();
-        let entry = Entry { chat, id: sent.id, out: true, ..Entry::default() };
-        check("saving a message", shared.store.add(&[entry]));
-        let read = chat == me || sent.id <= check("reading a chat", shared.store.chat(chat)).read_out;
-        shared.update_chat(chat, |_| {});
-        shared.host.upsert_message(
-            Message {
-                account: shared.account.clone(),
-                chat: chat.to_string(),
-                id: sent.id.to_string(),
-                sender: me.to_string(),
-                sender_name: shared.peer(me).map(|p| p.name).unwrap_or_default(),
-                outgoing: true,
-                ts: if sent.date > 0 { i64::from(sent.date) * 1000 } else { now_ms() },
-                content: Content::Text { body: body.clone() },
-                entities: entities.clone(),
-                reply_to: options.reply_to.clone(),
-                status: if read { Delivery::Read } else { Delivery::Sent },
-                order: i64::from(sent.id),
-                replaces: local_id.map(str::to_string),
-                ..Default::default()
-            },
-            false,
-        );
+        let text = Message {
+            content: Content::Text { body: body.clone() },
+            entities: entities.clone(),
+            reply_to: options.reply_to.clone(),
+            replaces: local_id.map(str::to_string),
+            ..Message::default()
+        };
+        updates::keep_text(&self.shared, chat, sent, text);
     }
 }
 
@@ -377,7 +360,9 @@ impl Backend for Telegram {
             pin: true,
             archive: true,
             delete_chat: true,
-            ..Features::default()
+            contacts: true,
+            new_group: true,
+            details: true,
         }
     }
 
@@ -548,6 +533,73 @@ impl Backend for Telegram {
         manage::report(&self.shared, &*self.shared.online()?, chat_id(chat)?, messages, option, text).await
     }
 
+    async fn contacts(&self, query: Option<&str>) -> Result<Vec<Contact>> {
+        contacts::list(&self.shared, query).await
+    }
+
+    async fn start_chat(&self, contact: &str) -> Result<String> {
+        contacts::start(&self.shared, contact).await
+    }
+
+    async fn create_group(&self, name: &str, members: &[String]) -> Result<String> {
+        self.new_chat("group", name, None, None, members, &ChatSettings::default(), None).await
+    }
+
+    async fn chat_details(&self, chat: &str) -> Result<ChatDetails> {
+        pages::chat_details(&self.shared, chat_id(chat)?).await
+    }
+
+    async fn chat_info(&self, chat: &str) -> Result<ChatInfo> {
+        pages::chat_info(&self.shared, chat_id(chat)?).await
+    }
+
+    async fn members(
+        &self,
+        chat: &str,
+        query: Option<&str>,
+        filter: MemberFilter,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<MemberPage> {
+        members::list(&self.shared, chat_id(chat)?, query, filter, cursor, limit).await
+    }
+
+    async fn shared(
+        &self,
+        chat: &str,
+        kind: SharedKind,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<Option<Found>> {
+        pages::shared_page(&self.shared, chat_id(chat)?, kind, cursor, limit).await.map(Some)
+    }
+
+    async fn administer(&self, chat: &str, action: &AdminAction) -> Result<AdminResult> {
+        admin::act(&self.shared, &*self.shared.online()?, chat_id(chat)?, action).await
+    }
+
+    async fn new_chat(
+        &self,
+        kind: &str,
+        name: &str,
+        about: Option<&str>,
+        picture: Option<&Path>,
+        members: &[String],
+        settings: &ChatSettings,
+        parent: Option<&str>,
+    ) -> Result<String> {
+        let wanted = create::Wanted { kind, name, about, picture, members, settings, parent };
+        create::new_chat(&self.shared, &*self.shared.online()?, &wanted).await
+    }
+
+    async fn invite_preview(&self, link: &str) -> Result<ChatInfo> {
+        invites::preview(&self.shared, link).await
+    }
+
+    async fn join_chat(&self, link: &str, accept: bool) -> Result<String> {
+        invites::join(&self.shared, link, accept).await
+    }
+
     async fn set_draft(&self, chat: &str, text: Option<&str>) -> Result<()> {
         drafts::save(&self.shared, &*self.shared.online()?, ChatRef::parse(chat)?, text).await
     }
@@ -637,11 +689,13 @@ mod tests {
             pin: true,
             archive: true,
             delete_chat: true,
-            ..Features::default()
+            contacts: true,
+            new_group: true,
+            details: true,
         };
         assert_eq!(telegram.features(), expected);
-        assert!(!telegram.features().details && !telegram.features().contacts);
-        assert_eq!(telegram.caps(), ["folders", "folders.edit", "send.token"]);
+        let caps = ["folders", "folders.edit", "new.channel", "new.group", "new.join", "send.token"];
+        assert_eq!(telegram.caps(), caps);
         assert_eq!(telegram.limits(), AccountLimits::default());
     }
 
