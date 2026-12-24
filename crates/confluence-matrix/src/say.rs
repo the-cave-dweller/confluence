@@ -89,6 +89,24 @@ sentences! {
     REPORT = "Report";
     REPORT_AND_BLOCK = "Report and block";
     NO_REPORTS = "This server does not take reports";
+    NOT_HERE = "You cannot do this in this chat";
+
+    // People and groups
+
+    CANNOT_ADD = "This person cannot be added here";
+    OTHER_NETWORK = "Only people of the same network can be added here";
+    NO_HANDING_OVER = "Ownership cannot be handed over here";
+    NO_TEMPORARY_BANS = "This network has no temporary bans";
+    NO_REVOKING = "This address cannot be revoked";
+    NO_SUCH_TIME = "This time is not offered here";
+    NAME_TAKEN = "That name is taken";
+    BAD_PICTURE = "This picture cannot be used";
+    MIXED_NETWORKS = "A group cannot mix networks";
+    SOME_NOT_ADDED = "Some people could not be added";
+    LEADS_NOWHERE = "This address leads nowhere";
+    INVITATION_NEEDED = "You need an invitation";
+    NOT_YOURS = "You are not in this chat";
+    NO_CHAT_YET = "There is no chat with this person yet";
 
     // Everything else
 

@@ -73,6 +73,8 @@ pub struct Report {
     pub outcome: Option<Outcome>,
     /// When the message disappears.
     pub expires: Option<Timestamp>,
+    /// Whom it reached, by their ids.
+    pub reached: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -302,6 +304,32 @@ pub fn makes_a_message(event: &Value) -> bool {
     shown && !edit && event.get("state_key").is_none()
 }
 
+/// Whether an event is something that somebody said, a change of it or a
+/// reaction to something. Having deleted something is not, nor is a change of
+/// the room.
+pub fn is_said(event: &Value) -> bool {
+    let said = matches!(
+        text(event, "type"),
+        Some(
+            "m.room.message"
+                | "m.room.encrypted"
+                | "m.sticker"
+                | "m.reaction"
+                | "m.poll.start"
+                | "org.matrix.msc3381.poll.start"
+                | "m.poll.response"
+                | "org.matrix.msc3381.poll.response"
+                | "m.poll.end"
+                | "org.matrix.msc3381.poll.end"
+                | "m.location"
+                | "m.beacon"
+                | "org.matrix.msc3672.beacon"
+                | "m.call.invite"
+        )
+    );
+    said && event.get("state_key").is_none()
+}
+
 /// Whether a message makes its chat news again for Beeper's programs: one that
 /// somebody else wrote.
 pub fn counts(event: &Value, me: &str) -> bool {
@@ -388,8 +416,9 @@ fn report(target: &str, content: &Value, ts: Timestamp) -> Report {
     match text(content, "status") {
         Some("SUCCESS") => {
             // Without recipients it only says that the bridge passed it on.
-            let reached = content.get("delivered_to_users").and_then(Value::as_array);
-            report.status = reached.filter(|users| !users.is_empty()).map(|_| Delivery::Delivered);
+            let reached = content.get("delivered_to_users").and_then(Value::as_array).into_iter().flatten();
+            report.reached = reached.filter_map(Value::as_str).map(str::to_string).collect();
+            report.status = (!report.reached.is_empty()).then_some(Delivery::Delivered);
             report.outcome = Some(Outcome::Accepted);
             // The other kinds of timer start when the message is read.
             let timer = content.get("disappearing_timer").filter(|timer| text(timer, "type") == Some("after_send"));
@@ -775,13 +804,21 @@ pub fn is_bridge_bot(user: &str) -> bool {
     }
 }
 
+/// Whether a user of a Beeper account's rooms is one that a bridge made for
+/// somebody of another network, or the bot of the bridge itself. Nobody else
+/// can have an id on those servers.
+pub fn is_stand_in(user: &str) -> bool {
+    let server = user.split_once(':').map_or("", |(_, server)| server);
+    server == BRIDGES || server.ends_with(&format!(".{BRIDGES}")) || server.ends_with(".localhost")
+}
+
 fn is_bridge_name(name: &str) -> bool {
     (1..=32).contains(&name.len()) && name.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
 }
 
 /// The network that a bridge's bot, or somebody the bridge stands for, belongs
 /// to by its user id. Only networks known by name: any other id says nothing.
-fn network_of_user(user: &str) -> Option<String> {
+pub fn network_of_user(user: &str) -> Option<String> {
     let (name, server) = user.strip_prefix('@')?.split_once(':')?;
     let bridge = if is_bridge_bot(user) { name.strip_suffix("bot")? } else { name.split_once('_')?.0 };
     if server != BRIDGES || !is_bridge_name(bridge) {

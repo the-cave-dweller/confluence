@@ -13,6 +13,7 @@ use matrix_sdk::ruma::{EventId, OwnedServerName, RoomId, RoomOrAliasId, UserId};
 use matrix_sdk::{Room, RoomState};
 
 use crate::backend::Session;
+use crate::pins::PINS;
 use crate::{errors, say};
 
 /// Rooms followed from one to the next. More than one or two is a mistake, or
@@ -135,7 +136,11 @@ impl Session {
         if !there(from) || !there(to) {
             return;
         }
-        let frozen = |message: Message| Message { frozen: true, ..message };
+        let pins = self.pins(newest);
+        let frozen = |message: Message| {
+            let pinned = pins.iter().any(|id| id.as_str() == message.id);
+            Message { frozen: true, pinned, ..message }
+        };
         // Read again: one may have changed since.
         let messages = messages.iter().filter_map(|id| self.host.get_message(&self.account, from, id));
         let messages: Vec<Message> = messages.filter(|message| !message.frozen).map(frozen).collect();
@@ -143,6 +148,7 @@ impl Session {
             self.host.upsert_messages(messages);
         }
         self.links.save_replaced(from, to);
+        self.links.take_note(&format!("{PINS}{from}"));
         self.host.rename_chat(&self.account, from, to, None);
         log::info!("[matrix] {from} was replaced by {to}, which goes on with its chat");
     }
@@ -157,7 +163,7 @@ impl Session {
         ids
     }
 
-    async fn cached_events(&self, room: &RoomId) -> Result<Vec<TimelineEvent>> {
+    pub async fn cached_events(&self, room: &RoomId) -> Result<Vec<TimelineEvent>> {
         let store = self.client.event_cache_store().lock().await?;
         let (MappedCrossProcessLockState::Clean(store) | MappedCrossProcessLockState::Dirty(store)) = store;
         Ok(store.get_room_events(room, None, None).await?)

@@ -3,9 +3,10 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use anyhow::Result;
 use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState;
 use matrix_sdk::media::{MediaFormat, MediaThumbnailSettings};
 use matrix_sdk::notification_settings::RoomNotificationMode;
@@ -68,8 +69,26 @@ pub fn tidy(name: &str) -> String {
     name.chars().take(LONGEST_NAME).collect()
 }
 
+/// Reads a state event as the server sent it.
+fn state_item(event: &RawAnySyncOrStrippedState) -> Option<StateItem> {
+    fn field<T: DeserializeOwned>(event: &RawAnySyncOrStrippedState, name: &str) -> Option<T> {
+        match event {
+            RawAnySyncOrStrippedState::Sync(raw) => raw.get_field(name),
+            RawAnySyncOrStrippedState::Stripped(raw) => raw.get_field(name),
+        }
+        .ok()
+        .flatten()
+    }
+    Some(StateItem {
+        key: field(event, "state_key").unwrap_or_default(),
+        sender: field(event, "sender")?,
+        ts: field(event, "origin_server_ts").unwrap_or_default(),
+        content: field(event, "content").unwrap_or_default(),
+    })
+}
+
 /// Someone else in a room, as shown in its name.
-struct Person {
+struct Other {
     id: OwnedUserId,
     name: String,
     avatar: Option<OwnedMxcUri>,
@@ -78,25 +97,14 @@ struct Person {
 impl Session {
     /// The state events of one type, or nothing when the store fails.
     async fn state(&self, room: &Room, kind: &str) -> Option<Vec<StateItem>> {
-        fn field<T: DeserializeOwned>(event: &RawAnySyncOrStrippedState, name: &str) -> Option<T> {
-            match event {
-                RawAnySyncOrStrippedState::Sync(raw) => raw.get_field(name),
-                RawAnySyncOrStrippedState::Stripped(raw) => raw.get_field(name),
-            }
-            .ok()
-            .flatten()
-        }
         let events = room.get_state_events(StateEventType::from(kind)).await;
         let events = events.inspect_err(|e| log::warn!("[matrix] {kind} of {}: {e}", room.room_id())).ok()?;
-        let item = |event| {
-            Some(StateItem {
-                key: field(event, "state_key").unwrap_or_default(),
-                sender: field(event, "sender")?,
-                ts: field(event, "origin_server_ts").unwrap_or_default(),
-                content: field(event, "content").unwrap_or_default(),
-            })
-        };
-        Some(events.iter().filter_map(item).collect())
+        Some(events.iter().filter_map(state_item).collect())
+    }
+
+    /// One state event, when it is stored here.
+    pub async fn state_event(&self, room: &Room, kind: StateEventType, key: &str) -> Option<StateItem> {
+        state_item(&room.get_state_event(kind, key).await.ok()??)
     }
 
     /// Bridge data of a room and what else is read of its state, once. On a
@@ -196,9 +204,10 @@ impl Session {
         let direct = match bridge.direct {
             Some(direct) => direct,
             None => {
-                let bots = u64::from(bridge.bot.is_some());
                 room.is_direct().await.unwrap_or(false)
-                    || room.name().is_none() && room.active_members_count().saturating_sub(bots) == 2
+                    || room.name().is_none()
+                        && room.active_members_count() > 1
+                        && self.people_count(room, true).await <= 2
             }
         };
         let levels = room.power_levels().await.ok();
@@ -221,9 +230,12 @@ impl Session {
         } else if bridge.service {
             shape::SERVICE
         } else {
-            ""
+            match others.first().filter(|_| direct) {
+                Some(other) if self.person_here(room, &other.id).await.network_bot => shape::BOT,
+                _ => "",
+            }
         };
-        let other = others.first().filter(|_| direct && shape.is_empty());
+        let other = others.first().filter(|_| direct && matches!(shape, "" | shape::BOT));
         let blocked = match other {
             Some(other) => bridge.blocked || self.client.is_user_ignored(&other.id).await,
             None => false,
@@ -235,6 +247,7 @@ impl Session {
             encrypted: room.encryption_state().is_encrypted(),
             person: direct && shape.is_empty(),
             knock_room: matches!(room.join_rule(), Some(JoinRule::Knock | JoinRule::KnockRestricted(_))),
+            plain_presence: self.tells_presence(),
             features: bridge.features.as_deref(),
             upload_limit: self.upload_limit(),
             own,
@@ -290,6 +303,7 @@ impl Session {
             closed,
             blocked,
             verified: false,
+            pinned_message: self.pins(room).last().map(ToString::to_string),
             // The daemon fills in the rest.
             ..stored.clone().unwrap_or_default()
         };
@@ -322,7 +336,7 @@ impl Session {
     }
 
     /// The same without the bridge bot, as they are shown.
-    async fn others(&self, room: &Room, bot: Option<&str>) -> Vec<Person> {
+    async fn others(&self, room: &Room, bot: Option<&str>) -> Vec<Other> {
         let mut ids = self.other_ids(room).await;
         ids.retain(|id| bot != Some(id.as_str()));
         let mut people = Vec::with_capacity(ids.len());
@@ -330,7 +344,7 @@ impl Session {
             let member = room.get_member_no_sync(&id).await.ok().flatten();
             let name =
                 member.as_ref().and_then(|member| member.display_name()).unwrap_or_else(|| localpart(id.as_str()));
-            people.push(Person {
+            people.push(Other {
                 name: name.to_string(),
                 avatar: member.as_ref().and_then(|member| member.avatar_url()).map(ToOwned::to_owned),
                 id,
@@ -388,11 +402,11 @@ impl Session {
         self.chat_name(room, &self.others(room, bot.as_deref()).await).await
     }
 
-    async fn chat_name(&self, room: &Room, others: &[Person]) -> String {
+    async fn chat_name(&self, room: &Room, others: &[Other]) -> String {
         tidy(&self.whole_name(room, others).await)
     }
 
-    async fn whole_name(&self, room: &Room, others: &[Person]) -> String {
+    async fn whole_name(&self, room: &Room, others: &[Other]) -> String {
         let name = match room.display_name().await {
             Ok(name) => name,
             Err(e) => {
@@ -428,32 +442,38 @@ impl Session {
         names
     }
 
-    fn avatar_path(&self, url: &MxcUri) -> PathBuf {
+    pub fn avatar_path(&self, url: &MxcUri) -> PathBuf {
         let name = format!("avatar-{}", media::file_stem(url.as_str().trim_start_matches("mxc://")));
         self.host.media_dir(&self.account).join(name)
     }
 
+    /// Downloads a picture in the size of a list, unless it is there.
+    pub async fn fetch_small(&self, url: &MxcUri, path: &Path) -> Result<()> {
+        let _permit = self.downloads.acquire().await?;
+        if path.exists() {
+            return Ok(());
+        }
+        let size = UInt::from(AVATAR_SIZE);
+        let thumbnail = MediaFormat::Thumbnail(MediaThumbnailSettings::new(size, size));
+        let source = || MediaSource::Plain(url.to_owned());
+        if media::download(&self.client, source(), thumbnail, path, |_, _| ()).await.is_ok() {
+            return Ok(());
+        }
+        // Some servers cannot scale the images of bridged networks.
+        media::download(&self.client, source(), MediaFormat::File, path, |_, _| ()).await
+    }
+
     fn fetch_avatar(self: &Arc<Self>, chat: String, url: OwnedMxcUri, path: PathBuf) {
-        // One attempt per run: a missing file would be requested on every update.
+        // One attempt per connection: a missing file would be requested on every
+        // update.
         if !self.first_attempt(&format!("{chat} {url}")) {
             return;
         }
         let session = self.clone();
         self.spawn(async move {
-            let Ok(_permit) = session.downloads.acquire().await else { return };
-            if !path.exists() {
-                let size = UInt::from(AVATAR_SIZE);
-                let thumbnail = MediaFormat::Thumbnail(MediaThumbnailSettings::new(size, size));
-                let source = || MediaSource::Plain(url.clone());
-                let mut result = media::download(&session.client, source(), thumbnail, &path, |_, _| ()).await;
-                if result.is_err() {
-                    // Some servers cannot scale the images of bridged networks.
-                    result = media::download(&session.client, source(), MediaFormat::File, &path, |_, _| ()).await;
-                }
-                if let Err(e) = result {
-                    log::debug!("[matrix] avatar of {chat}: {e:#}");
-                    return;
-                }
+            if let Err(e) = session.fetch_small(&url, &path).await {
+                log::debug!("[matrix] avatar of {chat}: {e:#}");
+                return;
             }
             let Some(mut stored) = session.host.get_chat(&session.account, &chat) else { return };
             stored.avatar = path.to_str().map(str::to_string);
@@ -519,7 +539,7 @@ pub fn pin_places(mut pinned: Vec<(String, Option<f64>)>, listed: &[String]) -> 
     pinned.into_iter().zip(0..).map(|((room, _), place)| (room, place)).collect()
 }
 
-fn joined_names(people: &[Person]) -> Option<String> {
+fn joined_names(people: &[Other]) -> Option<String> {
     let names: Vec<&str> = people.iter().map(|person| person.name.as_str()).collect();
     (!names.is_empty()).then(|| names.join(", "))
 }

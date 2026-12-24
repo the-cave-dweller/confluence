@@ -65,7 +65,7 @@ fn why(chat: &Chat) -> Option<(&str, Option<&str>)> {
     chat.closed.as_ref().map(|closed| (closed.reason.as_str(), closed.remedy.as_deref()))
 }
 
-fn refused<T: std::fmt::Debug>(result: anyhow::Result<T>) -> String {
+pub fn refused<T: std::fmt::Debug>(result: anyhow::Result<T>) -> String {
     result.unwrap_err().downcast::<Refused>().expect("a refusal").0
 }
 
@@ -78,7 +78,8 @@ async fn an_invitation_is_a_chat_with_accept() {
     let chat = session.chat(NEW).unwrap();
     assert_eq!((chat.name.as_str(), chat.kind, chat.unread), ("Eva", ChatKind::Direct, 1));
     assert_eq!((chat.membership, why(&chat)), (Membership::Invited, Some(("request", Some("accept")))));
-    assert_eq!(chat.caps.as_deref(), Some(&["chat.delete", "chat.block", "chat.report"].map(String::from)[..]));
+    let caps = ["chat.delete", "info.page", "chat.block", "chat.report"];
+    assert_eq!(chat.caps.as_deref(), Some(&caps.map(String::from)[..]));
     let Content::Service(line) = stored(&session.host, LINE).unwrap().content else { panic!("no line") };
     assert_eq!((line.kind.as_str(), line.text.as_str()), ("added", "You were invited to this chat"));
     assert_eq!((line.actor_name.as_deref(), line.targets), (Some("Eva"), vec!["Me".to_string()]));

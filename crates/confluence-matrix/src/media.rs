@@ -17,7 +17,7 @@ use mime::Mime;
 use confluence_core::model::{MediaKind, OutgoingMedia, fail};
 
 use crate::caps::{self, RoomFeatures};
-use crate::errors::not_sent;
+use crate::errors::{absent, not_sent};
 use crate::say;
 
 /// The SDK downloads without a time limit, which would leave a request hanging
@@ -158,6 +158,12 @@ pub fn is_gone(error: &anyhow::Error) -> bool {
         Some(ErrorKind::Unrecognized) => false,
         _ => error.status_code.as_u16() == 404,
     })
+}
+
+/// Whether a download that failed may succeed later: the server did not say
+/// that the file is not there, or not for this account.
+pub fn may_come(error: &anyhow::Error) -> bool {
+    !error.downcast_ref::<matrix_sdk::Error>().is_some_and(absent)
 }
 
 /// A local file ready for `Room::send_attachment`.

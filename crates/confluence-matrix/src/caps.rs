@@ -39,6 +39,9 @@ pub fn features() -> Features {
         mute: true,
         copies_apart: true,
         delete_chat: true,
+        contacts: true,
+        new_group: true,
+        details: true,
         ..Default::default()
     }
 }
@@ -55,6 +58,8 @@ pub fn account_caps() -> Vec<String> {
         cap::CHAT_BLOCK,
         cap::CHAT_REPORT,
         cap::SEND_TOKEN,
+        cap::NEW_GROUP,
+        cap::NEW_JOIN,
     ];
     names.map(str::to_string).into()
 }
@@ -85,7 +90,25 @@ const BUILT: &[&str] = &[
     cap::MSG_DELETE_ALL,
     cap::MSG_DELETE_OTHERS,
     cap::MSG_REPORT,
+    cap::MSG_PIN,
+    cap::MSG_INFO,
+    cap::MSG_LINK,
     cap::MSG_AROUND,
+    cap::INFO_PAGE,
+    cap::INFO_MEMBERS,
+    cap::INFO_SECURITY_CODE,
+    cap::INFO_PRESENCE,
+    cap::ADMIN_NAME,
+    cap::ADMIN_DESCRIPTION,
+    cap::ADMIN_PICTURE,
+    cap::ADMIN_ADD,
+    cap::ADMIN_LINK,
+    cap::ADMIN_REMOVE,
+    cap::ADMIN_BAN,
+    cap::ADMIN_ROLES,
+    cap::ADMIN_SETTINGS,
+    cap::ADMIN_REQUESTS,
+    cap::ADMIN_DISAPPEARING,
 ];
 
 /// Those of some capabilities that there is a function for.
@@ -333,6 +356,8 @@ pub fn fallback(network: &str) -> Option<RoomFeatures> {
         edit: 1,
         delete: 1,
         reaction: 1,
+        read_receipts: true,
+        typing_notifications: true,
         ..Default::default()
     };
     let each = |f: &mut RoomFeatures, kinds: &[&str], change: &dyn Fn(&mut FileFeatures)| {
@@ -579,6 +604,7 @@ pub fn chat_caps(facts: &Facts) -> (Vec<String>, ChatLimits) {
     // Of a network nobody knows, nothing about its groups is promised.
     let admin = |right: bool, bridge: &dyn Fn(&RoomFeatures) -> bool| !direct && right && said(!bridged, bridge);
     let timer = said(false, &|f| f.disappearing_timer.is_some() && f.state(TIMER));
+    let settings = !direct && (own.state_power_levels || own.state_join_rules);
 
     let table = [
         (cap::CHAT_ARCHIVE, true),
@@ -642,7 +668,7 @@ pub fn chat_caps(facts: &Facts) -> (Vec<String>, ChatLimits) {
             cap::ADMIN_ROLES,
             admin(own.state_power_levels, &|f| f.state.get("m.room.power_levels").is_none_or(|state| state.level >= 1)),
         ),
-        (cap::ADMIN_SETTINGS, if bridged { timer } else { own.state_power_levels || own.state_join_rules }),
+        (cap::ADMIN_SETTINGS, if bridged { timer } else { settings }),
         (cap::ADMIN_REQUESTS, own.invite && facts.knock_room && !bridged),
         (cap::ADMIN_DISAPPEARING, timer),
     ];
@@ -1000,7 +1026,7 @@ pub mod tests {
         let features = read(whatsapp_group());
         let (caps, limits) = offered(&bridged(Some(&features)));
         let there = ["send.voice", "msg.edit", "chat.archive", "chat.leave", "chat.delete", "msg.around"];
-        check(&caps, &there, &["send.poll", "info.page", "admin.name"]);
+        check(&caps, &there, &["send.poll", "send.location", "send.format"]);
         assert_eq!(limits.poll_options, Some(12));
     }
 }

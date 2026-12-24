@@ -27,7 +27,7 @@ use matrix_sdk::store::StateStoreDataKey;
 use matrix_sdk::sync::{JoinedRoomUpdate, State, SyncResponse};
 use matrix_sdk::{Room, RoomState};
 use serde_json::Value;
-use confluence_core::model::{AccountState, ChatKind, Content, MediaKind, Timestamp};
+use confluence_core::model::{AccountState, ChatKind, Content, MediaKind, Membership, Timestamp};
 
 use crate::backend::Session;
 use crate::inbox;
@@ -35,6 +35,7 @@ use crate::links::{Gap, Marks};
 use crate::mapping::{self, Mapped, RoomContext};
 use crate::media;
 use crate::packs;
+use crate::pins::PINNED;
 use crate::rooms::Counted;
 use crate::timeline::apply_marks;
 
@@ -369,15 +370,21 @@ impl Session {
         let state = match &update.state {
             State::Before(events) | State::After(events) => events,
         };
-        let timeline_state =
-            update.timeline.events.iter().any(|e| e.raw().get_field::<Value>("state_key").ok().flatten().is_some());
-        if !state.is_empty() || timeline_state {
+        let mut changes: Vec<(String, String)> = state
+            .iter()
+            .filter_map(|e| Some((e.get_field("type").ok()??, e.get_field("state_key").ok()??)))
+            .collect();
+        changes.extend(update.timeline.events.iter().map(|e| e.raw()).filter_map(|e| {
+            Some((e.get_field::<String>("type").ok()??, e.get_field::<String>("state_key").ok()??))
+        }));
+        if !changes.is_empty() {
             self.forget_bridge(chat);
         }
-        let in_timeline = update.timeline.events.iter().map(|e| e.raw().get_field::<String>("type"));
-        let mut kinds = state.iter().map(|e| e.get_field::<String>("type")).chain(in_timeline);
-        if kinds.any(|kind| kind.ok().flatten().is_some_and(|kind| packs::is_room_pack(&kind))) {
+        if changes.iter().any(|(kind, _)| packs::is_room_pack(kind)) {
             self.pack_wake.notify_one();
+        }
+        for (_, user) in changes.iter().filter(|(kind, _)| kind == "m.room.member") {
+            self.forget_person(user);
         }
         let events = &update.timeline.events;
         if self.links.replaced(chat).is_some() {
@@ -388,6 +395,7 @@ impl Session {
         }
         let (before, last) = self.opened(chat);
         let known = before.is_some();
+        let entered = before.as_ref().is_none_or(|chat| chat.membership != Membership::Member);
         let newest = events.iter().filter_map(|e| e.timestamp()).map(|ts| ts.get().into()).max().unwrap_or(0);
         // Whether the chat is archived depends on it.
         if self.beeper {
@@ -432,6 +440,19 @@ impl Session {
         };
         self.ingest(room, kind == ChatKind::Direct, events, phase == Phase::First, notify).await;
         self.ephemeral(room, &update).await;
+        if changes.iter().any(|(kind, _)| kind == PINNED) {
+            self.show_pins(room);
+            if self.is_watched(chat) {
+                self.fetch_pins(room);
+            }
+        }
+        if entered && self.is_watched(chat) {
+            // Until now there was nothing to ask about it.
+            self.attend_again();
+        }
+        if phase != Phase::First && self.is_watched(chat) {
+            self.page_changed(room, &changes).await;
+        }
         self.fold(room);
 
         // Kept until it is filled, which may take longer than this run. With
@@ -557,25 +578,13 @@ impl Session {
     }
 
     async fn ephemeral(&self, room: &Room, update: &JoinedRoomUpdate) {
-        let chat = room.room_id().as_str();
         for raw in &update.ephemeral {
             let Ok(event) = raw.deserialize_as_unchecked::<Value>() else { continue };
             let content = &event["content"];
             match event["type"].as_str() {
                 Some("m.typing") => {
-                    let users: Vec<&str> = content["user_ids"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .filter(|user| *user != self.me)
-                        .collect();
-                    let names = self.names(room, users.iter().copied()).await;
-                    let shown = users
-                        .iter()
-                        .map(|user| names.get(*user).cloned().unwrap_or_else(|| mapping::localpart(user).to_string()))
-                        .collect();
-                    self.host.typing(&self.account, chat, shown);
+                    let users = content["user_ids"].as_array().into_iter().flatten().filter_map(Value::as_str);
+                    self.show_writing(room, &users.collect::<Vec<_>>()).await;
                 }
                 Some("m.receipt") => self.receipts(room, content, &update.timeline.events).await,
                 _ => {}
@@ -603,6 +612,7 @@ impl Session {
             marks.delivered = marks.delivered.max(ts);
         }
         apply_marks(&*self.host, &self.links, &self.account, chat, marks);
+        self.note_readers(room, content, &times).await;
     }
 
     async fn event_place(&self, room: &Room, id: &EventId) -> Option<Place> {
@@ -615,7 +625,7 @@ impl Session {
         Some(Place { ts: self.event_time(room, id).await?, order: None })
     }
 
-    async fn event_time(&self, room: &Room, id: &EventId) -> Option<Timestamp> {
+    pub async fn event_time(&self, room: &Room, id: &EventId) -> Option<Timestamp> {
         if let Some(message) = self.host.get_message(&self.account, room.room_id().as_str(), id.as_str()) {
             return Some(message.ts);
         }

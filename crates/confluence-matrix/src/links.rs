@@ -23,6 +23,8 @@ use confluence_core::model::{Content, Reaction, Timestamp};
 use tokio::sync::Notify;
 
 use crate::mapping::Report;
+use crate::people::Person;
+use crate::pins::PINS;
 
 /// How long the word of a bridge waits for the event it speaks of.
 const EARLY: Duration = Duration::from_secs(30);
@@ -76,6 +78,17 @@ pub struct Edit {
     pub content: Content,
     /// The message is not to be shown as edited.
     pub quiet: bool,
+}
+
+/// Until where somebody has read a chat.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadUpTo {
+    pub user: String,
+    pub event: String,
+    /// When they read it.
+    pub ts: Timestamp,
+    /// The time of the event.
+    pub at: Timestamp,
 }
 
 /// Newest event of a room that others have received and read.
@@ -181,11 +194,20 @@ CREATE TABLE IF NOT EXISTS orders (
     chat TEXT PRIMARY KEY, shown INTEGER, shown_event TEXT, counted INTEGER, counted_ts INTEGER);
 CREATE TABLE IF NOT EXISTS replaced (room TEXT PRIMARY KEY, chat TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS windows (id TEXT PRIMARY KEY, chat TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS people (
+    user TEXT PRIMARY KEY, name TEXT, network TEXT, remote_id TEXT, phone TEXT, username TEXT, email TEXT,
+    bot INTEGER NOT NULL DEFAULT 0, seen INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS receipts (
+    chat TEXT NOT NULL, user TEXT NOT NULL, event TEXT NOT NULL, ts INTEGER NOT NULL, at INTEGER NOT NULL,
+    PRIMARY KEY (chat, user));
+CREATE TABLE IF NOT EXISTS delivered (
+    event TEXT NOT NULL, user TEXT NOT NULL, chat TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY (event, user));
+CREATE INDEX IF NOT EXISTS delivered_chat ON delivered (chat);
 ";
 
 /// Tables with a row for each event of a chat, which go along when the chat
 /// becomes another one. What is kept for the chat as a whole does not.
-const OF_EVENTS: &[&str] = &["reactions", "edits2", "sent", "superseded", "redactions", "windows"];
+const OF_EVENTS: &[&str] = &["reactions", "edits2", "sent", "superseded", "redactions", "windows", "delivered"];
 
 impl Links {
     pub fn open(path: &Path) -> Result<Self> {
@@ -304,6 +326,18 @@ impl Links {
                 params![row.id, chat, row.target, row.sender, row.key],
             )
         });
+    }
+
+    /// The reactions to a message in their order: their events, who made them
+    /// and with what.
+    pub fn reactions_to(&self, chat: &str, target: &str) -> Vec<(String, String, String)> {
+        self.run(|db| {
+            let mut query = db.prepare_cached(
+                "SELECT id, sender, key FROM reactions WHERE chat = ?1 AND target = ?2 ORDER BY rowid",
+            )?;
+            let rows = query.query_map([chat, target], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect()
+        })
     }
 
     /// Forgets a reaction and returns the message it belonged to.
@@ -456,6 +490,11 @@ impl Links {
             let query = format!("UPDATE OR REPLACE {table} SET chat = ?2 WHERE chat = ?1");
             self.run(|db| db.execute(&query, [room, chat]));
         }
+        // Whoever has read something in the new room has read the old one.
+        self.run(|db| {
+            db.execute("UPDATE OR IGNORE receipts SET chat = ?2 WHERE chat = ?1", [room, chat])?;
+            db.execute("DELETE FROM receipts WHERE chat = ?1", [room])
+        });
     }
 
     /// The rooms that are part of a chat besides its own.
@@ -708,6 +747,10 @@ impl Links {
         }
     }
 
+    pub fn forget_reached_before(&self, ts: Timestamp) {
+        self.run(|db| db.execute("DELETE FROM delivered WHERE ts < ?1", [ts]));
+    }
+
     /// Records that one event took the place of another, or of what had taken
     /// it already, which is then returned. Nothing when it was known.
     pub fn save_superseded(&self, chat: &str, old: &str, new: &str) -> Option<String> {
@@ -787,11 +830,109 @@ impl Links {
         });
     }
 
+    /// Keeps what the server said of somebody, and when.
+    pub fn save_person(&self, person: &Person, seen: Timestamp) {
+        let bot = u8::from(person.bridge_bot) | u8::from(person.network_bot) << 1;
+        self.run(|db| {
+            db.execute(
+                "INSERT OR REPLACE INTO people VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    person.id,
+                    person.name,
+                    person.network,
+                    person.remote_id,
+                    person.phone,
+                    person.username,
+                    person.email,
+                    bot,
+                    seen
+                ],
+            )
+        });
+    }
+
+    pub fn person(&self, user: &str) -> Option<(Person, Timestamp)> {
+        self.run(|db| {
+            let columns = "name, network, remote_id, phone, username, email, bot, seen";
+            db.query_row(&format!("SELECT {columns} FROM people WHERE user = ?1"), [user], |r| {
+                let bot: u8 = r.get(6)?;
+                let person = Person {
+                    id: user.to_string(),
+                    name: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                    network: r.get(1)?,
+                    remote_id: r.get(2)?,
+                    phone: r.get(3)?,
+                    username: r.get(4)?,
+                    email: r.get(5)?,
+                    bridge_bot: bot & 1 != 0,
+                    network_bot: bot & 2 != 0,
+                };
+                Ok((person, r.get(7)?))
+            })
+            .optional()
+        })
+    }
+
     pub fn forget_chat(&self, chat: &str) {
-        let of_chat = ["unread_own", "marks", "undecrypted", "gaps", "places", "orders", "replaced"];
+        let of_chat = ["unread_own", "marks", "undecrypted", "gaps", "places", "orders", "replaced", "receipts"];
         for table in OF_EVENTS.iter().chain(&of_chat) {
             self.run(|db| db.execute(&format!("DELETE FROM {table} WHERE chat = ?1"), [chat]));
         }
+        self.take_note(&format!("{PINS}{chat}"));
+    }
+
+    /// Keeps up to where some people have read a chat. An older receipt does
+    /// not take the place of a newer one.
+    pub fn save_readers(&self, chat: &str, read: &[ReadUpTo]) {
+        if read.is_empty() {
+            return;
+        }
+        self.run(|db| {
+            let all = db.unchecked_transaction()?;
+            for ReadUpTo { user, event, ts, at } in read {
+                all.execute(
+                    "INSERT INTO receipts VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (chat, user) DO UPDATE SET
+                     event = excluded.event, ts = excluded.ts, at = excluded.at WHERE excluded.at >= at",
+                    params![chat, user, event, ts, at],
+                )?;
+            }
+            all.commit()
+        });
+    }
+
+    /// Who has read a chat at least up to a time, and when they did.
+    pub fn readers(&self, chat: &str, at: Timestamp) -> Vec<(String, Timestamp)> {
+        self.run(|db| {
+            let mut query = db.prepare_cached("SELECT user, ts FROM receipts WHERE chat = ?1 AND at >= ?2")?;
+            let rows = query.query_map(params![chat, at], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect()
+        })
+    }
+
+    /// Keeps whom a bridge says that a message reached.
+    pub fn save_reached(&self, chat: &str, event: &str, users: &[String], ts: Timestamp) {
+        self.run(|db| {
+            let all = db.unchecked_transaction()?;
+            for user in users {
+                all.execute("INSERT OR IGNORE INTO delivered VALUES (?1, ?2, ?3, ?4)", params![event, user, chat, ts])?;
+            }
+            all.commit()
+        });
+    }
+
+    pub fn reached(&self, chat: &str, event: &str) -> Vec<String> {
+        self.run(|db| {
+            let mut query =
+                db.prepare_cached("SELECT user FROM delivered WHERE event = ?2 AND chat = ?1 ORDER BY ts, user")?;
+            let rows = query.query_map([chat, event], |r| r.get(0))?;
+            rows.collect()
+        })
+    }
+
+    /// Whether the bridge of a chat has told whom any message of it reached.
+    pub fn tells_reached(&self, chat: &str) -> bool {
+        let known = "SELECT 1 FROM delivered WHERE chat = ?1 LIMIT 1";
+        self.run(|db| db.query_row(known, [chat], |_| Ok(true)).optional()).unwrap_or(false)
     }
 }
 
@@ -917,6 +1058,29 @@ mod tests {
         assert_eq!(links.waiting_for("!a", "session"), ["$u"]);
         links.forget_chat("!c");
         assert!(links.rooms_of("!c").is_empty() && links.reactions("!c", "$m", "@me:x").is_empty());
+    }
+
+    #[test]
+    fn the_newest_receipt_of_somebody_counts() {
+        let links = Links::in_memory();
+        let read = |user: &str, event: &str, ts, at| ReadUpTo { user: user.into(), event: event.into(), ts, at };
+        links.save_readers("!b", &[read("@a:x", "$2", 25, 20), read("@b:x", "$1", 15, 10)]);
+        links.save_readers("!b", &[read("@a:x", "$1", 30, 10)]);
+        links.save_readers("!a", &[read("@b:x", "$0", 6, 5), read("@c:x", "$0", 7, 5)]);
+        assert_eq!(links.readers("!b", 11), [("@a:x".to_string(), 25)]);
+        // Of the room before only the ones who did not come along are left.
+        links.save_replaced("!a", "!b");
+        let mut all = links.readers("!b", 0);
+        all.sort();
+        assert_eq!(all, [("@a:x", 25), ("@b:x", 15), ("@c:x", 7)].map(|(user, ts)| (user.to_string(), ts)));
+
+        links.save_reached("!b", "$1", &["@a:x".to_string(), "@b:x".to_string()], 100);
+        links.save_reached("!b", "$1", &["@a:x".to_string()], 200);
+        assert_eq!(links.reached("!b", "$1"), ["@a:x", "@b:x"]);
+        links.forget_reached_before(150);
+        assert!(!links.tells_reached("!b"));
+        links.forget_chat("!b");
+        assert!(links.readers("!b", 0).is_empty());
     }
 
     #[test]

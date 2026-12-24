@@ -89,11 +89,18 @@ struct Script {
     dated: Option<(u16, Value)>,
     /// Answer to a report, instead of taking it.
     unreported: Option<(u16, Value)>,
+    /// Answers for the requests with this method and with this in their
+    /// address, before anything else and as often as they are asked. The last
+    /// one that fits counts.
+    replies: Mutex<Vec<(&'static str, &'static str, u16, Value)>>,
+    /// Requests by method and a part of their address whose answers break off
+    /// in the middle.
+    cut: Mutex<Vec<(&'static str, &'static str)>>,
 }
 
 /// The path of a request with its ids as they are written elsewhere.
 fn plain(target: &str) -> String {
-    [("%21", "!"), ("%24", "$"), ("%40", "@"), ("%3A", ":"), ("%7E", "~")]
+    [("%21", "!"), ("%23", "#"), ("%24", "$"), ("%2B", "+"), ("%2F", "/"), ("%3A", ":"), ("%40", "@"), ("%7E", "~")]
         .iter()
         .fold(target.to_string(), |target, (code, character)| target.replace(code, character))
 }
@@ -271,6 +278,12 @@ impl Script {
         if *self.revoked.lock().unwrap() {
             return (401, json!({"errcode": "M_UNKNOWN_TOKEN", "error": "gone", "soft_logout": false}));
         }
+        let replies = self.replies.lock().unwrap().clone();
+        let asked = |(how, what, ..): &&(_, _, _, _)| *how == method && target.contains(what);
+        if let Some((.., status, reply)) = replies.iter().rfind(asked) {
+            self.log.lock().unwrap().push(format!("{method} {target} {body}"));
+            return (*status, reply.clone());
+        }
         match (method, path) {
             (_, "/_matrix/client/versions") => (200, json!({"versions": ["v1.11"]})),
             ("GET", "/_matrix/client/v3/login") => (200, json!({"flows": [{"type": "m.login.password"}]})),
@@ -327,9 +340,12 @@ impl Script {
             ("POST", "/_matrix/client/v3/keys/query") => (200, json!({"device_keys": {}})),
             ("GET", "/_matrix/client/v1/media/config") => (200, json!({"m.upload.size": 1000000})),
             ("GET", path) if path.ends_with("/members") => {
-                let mut events = first_sync()["rooms"]["join"][ROOM]["state"]["events"].as_array().unwrap().clone();
+                let asked = self.more_rooms.iter().find(|(id, _)| path.contains(&format!("/rooms/{id}/")));
+                let first = first_sync()["rooms"]["join"][ROOM].take();
+                let (id, room) = asked.map_or((ROOM, &first), |(id, room)| (id, room));
+                let mut events = room["state"]["events"].as_array().unwrap().clone();
                 events.retain(|event| event["type"] == "m.room.member");
-                events.iter_mut().for_each(|event| event["room_id"] = json!(ROOM));
+                events.iter_mut().for_each(|event| event["room_id"] = json!(id));
                 (200, json!({"chunk": events}))
             }
             ("PUT" | "DELETE", path)
@@ -475,11 +491,13 @@ impl Script {
             }
         }
         let reply = reply.to_string();
-        let response = format!(
-            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+        let cut = self.cut.lock().unwrap().iter().any(|(how, what)| *how == method && target.contains(what));
+        let head = format!(
+            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             reply.len()
         );
-        stream.write_all(response.as_bytes()).await
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(&reply.as_bytes()[..if cut { reply.len() / 2 } else { reply.len() }]).await
     }
 }
 
@@ -1631,6 +1649,12 @@ fn beeper_script(state_events: &[Value]) -> Script {
     Script { beeper: true, more_rooms: vec![(CHAT, beeper_room(state_events, &talk()))], ..Default::default() }
 }
 
+impl Script {
+    fn reply(&self, method: &'static str, address: &'static str, status: u16, answer: Value) {
+        self.replies.lock().unwrap().push((method, address, status, answer));
+    }
+}
+
 impl Session {
     async fn ready(script: Script) -> Self {
         let session = start_session(script).await;
@@ -1719,13 +1743,15 @@ async fn losing_a_right_removes_the_option() {
     assert!(["send.text", "send.photo", "msg.react", "chat.archive"].iter().all(|name| session.has(&chat().id, name)));
     assert_eq!((chat().kind, chat().closed), (ChatKind::Group, None));
     // What this program cannot do yet is not offered, whatever the room says.
-    assert!(!session.has(&chat().id, "admin.name") && !session.has(&chat().id, "send.poll"));
+    assert!(!session.has(&chat().id, "send.poll"));
+    assert!(["admin.name", "admin.add", "admin.ban", "msg.pin"].iter().all(|name| session.has(&chat().id, name)));
     assert!(["chat.leave", "chat.delete", "chat.report"].iter().all(|name| session.has(&chat().id, name)));
 
     session.update("!group:test", json!([levels("$levels2:test", 0, 50)]));
     wait_for("the change", || chat().closed.is_some()).await;
     assert_eq!(chat().closed.map(|closed| (closed.reason, closed.remedy)), Some(("channel".into(), None)));
     assert!(!session.has(&chat().id, "send.text") && session.has(&chat().id, "chat.archive"));
+    assert!(!session.has(&chat().id, "admin.name") && session.has(&chat().id, "info.page"));
     // The largest file is the server's.
     wait_for("the limit", || chat().limits.is_some_and(|limits| limits.file == Some(1_000_000))).await;
     assert_eq!(session.backend.limits().file, Some(1_000_000));
@@ -2557,7 +2583,12 @@ async fn a_network_that_is_signed_out_closes_its_chats() {
     session.backend.disconnect().await;
 }
 
+mod admin;
 mod around;
 mod changes;
+mod contacts;
 mod entering;
+mod pages;
+mod people;
+mod pins;
 mod replaced;

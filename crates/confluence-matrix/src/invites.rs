@@ -78,7 +78,7 @@ impl Session {
             self.host.remove_message(&self.account, chat, &format!("{KNOCK}{chat}"));
         }
         let bridge = self.bridge(room).await;
-        let mut names = vec![cap::CHAT_DELETE];
+        let mut names = vec![cap::CHAT_DELETE, cap::INFO_PAGE];
         if inviter.as_ref().is_some_and(|inviter| inviter.person) {
             names.push(cap::CHAT_BLOCK);
         }

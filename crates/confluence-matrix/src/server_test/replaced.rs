@@ -87,6 +87,28 @@ async fn upgraded_room_is_one_chat() {
     session.backend.disconnect().await;
 }
 
+/// The addresses of the old room lead to the chat that goes on, and what was
+/// pinned there only stays so when it is pinned in the new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_address_leads_to_the_chat_that_goes_on() {
+    let mut script = pair();
+    let pins = state("m.room.pinned_events", "", json!({"pinned": ["$one:test"]}));
+    script.more_rooms[0].1["state"]["events"].as_array_mut().unwrap().push(pins);
+    let mut session = keeping(script).await;
+    assert!(stored(&session.host, "$one:test").unwrap().pinned);
+    again(&mut session).await;
+    session.vanished(OLD).await;
+    assert!(!stored(&session.host, "$one:test").unwrap().pinned);
+    let opened = session.backend.open_link("https://matrix.to/#/!old:test/$one:test").await.unwrap();
+    assert_eq!((opened.chat.as_str(), opened.message.as_deref()), (NEXT, Some("$one:test")));
+    // The new room does not have it.
+    let link = session.backend.message_link(NEXT, "$one:test").await.unwrap();
+    assert!(plain(&link).contains("/!old:test/"), "{link}");
+    let info = session.backend.message_info(NEXT, "$one:test").await.unwrap();
+    assert_eq!(info.sent, Some(4000));
+    session.backend.disconnect().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_report_goes_to_the_room_of_the_message() {
     let mut session = keeping(pair()).await;

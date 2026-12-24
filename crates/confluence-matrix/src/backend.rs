@@ -6,7 +6,7 @@ use std::io::Cursor;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -27,19 +27,25 @@ use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedTransactionId, OwnedUserId, R
 use matrix_sdk::{Client, Room, RoomState, SharedObservable, TransmissionProgress};
 use serde::Serialize;
 use serde_json::{Value, json};
-use confluence_core::backend::{Backend, BackendRef, HostRef, MediaGone, Refused};
+use confluence_core::backend::{Backend, BackendRef, HostRef, MediaGone, MemberPage, Opened, Refused};
 use confluence_core::model::{
-    AccountLimits, AccountState, Anchor, BridgeState, Content, Features, MediaKind, Outgoing, OutgoingMedia,
-    ReportStep, SendOptions, Settings, TextEntity, Timestamp, fail,
+    AccountLimits, AccountState, AdminAction, AdminResult, Anchor, BridgeState, ChatDetails, ChatInfo, ChatSettings,
+    Contact, Content, Features, MediaKind, MemberFilter, MessageInfo, Outgoing, OutgoingMedia, ReportStep, SendOptions,
+    Settings, TextEntity, Timestamp, fail,
 };
 use tokio::sync::{Notify, OnceCell, Semaphore};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
+use crate::contacts::Wanted;
 use crate::errors::not_sent;
 use crate::inbox::Written;
+use crate::info::{Listed, Told};
 use crate::links::{Links, Sending, Sent};
 use crate::mapping::{self, Bridge};
 use crate::packs::Kept;
+use crate::people::Person;
+use crate::pins::REACHED_KEPT;
+use crate::provision::Bridges;
 use crate::sync::{json as event_json, now};
 use crate::timeline::Batch;
 use crate::{beeper, caps, errors, media, say};
@@ -53,6 +59,9 @@ const LOCAL_PAGES: u32 = 500;
 /// Time a stop gives a sync response that is being handed to the daemon. The
 /// daemon allows a few seconds for the whole disconnection.
 const HAND_OVER: Duration = Duration::from_secs(3);
+/// Time until something that could not be fetched is tried again. The tests do
+/// not wait that long.
+const TRIED_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 60_000 });
 /// Set when a recovery key brought the identity in and then failed on the key
 /// backup, so that the same key is still worth entering.
 const KEY_UNFINISHED: &str = "recovery-unfinished";
@@ -108,16 +117,31 @@ pub struct Session {
     next_mute_end: AtomicI64,
     /// Whether the server had an address for the inbox when it was last used.
     inbox: Mutex<Option<bool>>,
-    attempts: Mutex<HashSet<String>>,
-    /// The chat that is being looked at.
-    watched: Mutex<Option<String>>,
+    /// What was tried already, and from when on it may be tried once more.
+    attempts: Mutex<HashMap<String, Option<Instant>>>,
+    /// The chat that is being looked at, and what keeps its header true.
+    pub watched: Mutex<Option<String>>,
+    pub attending: Mutex<Option<AbortHandle>>,
+    /// The people a bridge has said something about, by their id.
+    pub people: Mutex<HashMap<String, Person>>,
+    /// Whether the server tells who is online, once it has shown it on this
+    /// connection.
+    pub presence: Mutex<Option<bool>>,
+    /// The list of members that was asked for last.
+    pub listed: Mutex<Option<Arc<Listed>>>,
+    pub pages_told: Mutex<HashMap<String, Told>>,
+    /// Held while a state event of a room that is rewritten whole is read and
+    /// sent, by the room.
+    pub rewriting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// What is known of the bridges of a Beeper account.
+    pub networks: Mutex<Bridges>,
     /// Rooms whose cached events were compared with the stored messages.
     checked: Mutex<HashSet<String>>,
     settings: OnceCell<NotificationSettings>,
     tasks: Mutex<JoinSet<()>>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -196,13 +220,22 @@ impl Session {
         lock(&self.inbox).replace(answers) != Some(answers)
     }
 
-    /// Whether this download has not been tried since the start.
+    /// Whether this download has not been tried on this connection, or may be
+    /// tried again.
     pub fn first_attempt(&self, what: &str) -> bool {
-        lock(&self.attempts).insert(what.to_string())
+        let mut attempts = lock(&self.attempts);
+        let first = attempts.get(what).is_none_or(|again| again.is_some_and(|at| at <= Instant::now()));
+        if first {
+            attempts.insert(what.to_string(), None);
+        }
+        first
     }
 
-    pub fn watch(&self, chat: Option<&str>) {
-        *lock(&self.watched) = chat.map(str::to_string);
+    /// Lets something that failed for a reason that may pass be tried again
+    /// after a while: not at once, since a page that changes is asked for as
+    /// often as it does.
+    pub fn try_later(&self, what: &str) {
+        lock(&self.attempts).insert(what.to_string(), Some(Instant::now() + TRIED_AGAIN));
     }
 
     pub fn is_watched(&self, chat: &str) -> bool {
@@ -210,10 +243,10 @@ impl Session {
     }
 
     /// Runs a task that ends with the connection.
-    pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+    pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> AbortHandle {
         let mut tasks = lock(&self.tasks);
         while tasks.try_join_next().is_some() {}
-        tasks.spawn(task);
+        tasks.spawn(task)
     }
 
     pub async fn notification_settings(&self) -> &NotificationSettings {
@@ -228,7 +261,10 @@ impl Session {
     pub fn batch<'a>(&'a self, chat: &'a str) -> Batch<'a> {
         let network = self.bridges().get(chat).and_then(|bridge| bridge.network.clone());
         let down = network.is_some_and(|network| self.network_down(&network));
-        Batch::new(&*self.host, &self.links, &self.account, chat, self.me.as_str()).network_down(down)
+        let room = self.room(chat).ok();
+        let pinned = room.iter().flat_map(|room| self.pins(room)).map(|id| id.to_string()).collect();
+        let batch = Batch::new(&*self.host, &self.links, &self.account, chat, self.me.as_str());
+        batch.network_down(down).pinned(pinned)
     }
 
     /// Applies what a bridge said of an event before this program knew it.
@@ -394,6 +430,13 @@ impl MatrixBackend {
             inbox: Mutex::default(),
             attempts: Mutex::default(),
             watched: Mutex::default(),
+            attending: Mutex::default(),
+            people: Mutex::default(),
+            presence: Mutex::default(),
+            listed: Mutex::default(),
+            pages_told: Mutex::default(),
+            rewriting: Mutex::default(),
+            networks: Mutex::default(),
             checked: Mutex::default(),
             settings: OnceCell::new(),
             tasks: Mutex::default(),
@@ -742,8 +785,14 @@ impl Backend for MatrixBackend {
             task.abort();
         }
         self.session.links.forget_sent_before(now() - SENT_KEPT);
+        self.session.links.forget_reached_before(now() - REACHED_KEPT);
         self.session.next_mute_end.store(0, Ordering::Relaxed);
         *lock(&self.session.inbox) = None;
+        *lock(&self.session.presence) = None;
+        lock(&self.session.networks).forget();
+        // What was going on ended with the last connection.
+        lock(&self.session.attempts).clear();
+        lock(&self.session.pages_told).clear();
         self.session.host.account_state(&self.session.account, AccountState::Connecting);
         running.push(tokio::spawn(self.session.clone().sync_loop()));
         running.push(tokio::spawn(self.session.clone().watch_keys()));
@@ -754,6 +803,7 @@ impl Backend for MatrixBackend {
         if self.session.beeper {
             running.push(tokio::spawn(self.session.clone().bridge_loop()));
         }
+        self.session.attend_again();
         Ok(())
     }
 
@@ -821,7 +871,7 @@ impl Backend for MatrixBackend {
     }
 
     async fn join_chat(&self, link: &str, accept: bool) -> Result<String> {
-        self.session.answer(link, accept).await
+        self.session.join_chat(link, accept).await
     }
 
     async fn leave_chat(&self, chat: &str, delete: bool) -> Result<()> {
@@ -862,6 +912,86 @@ impl Backend for MatrixBackend {
         self.session.watch(chat);
     }
 
+    async fn contacts(&self, query: Option<&str>) -> Result<Vec<Contact>> {
+        self.session.contacts(query).await
+    }
+
+    async fn start_chat(&self, contact: &str) -> Result<String> {
+        self.session.start_chat(contact).await
+    }
+
+    async fn create_group(&self, name: &str, members: &[String]) -> Result<String> {
+        self.new_chat("group", name, None, None, members, &ChatSettings::default(), None).await
+    }
+
+    async fn new_chat(
+        &self,
+        kind: &str,
+        name: &str,
+        about: Option<&str>,
+        picture: Option<&Path>,
+        members: &[String],
+        settings: &ChatSettings,
+        parent: Option<&str>,
+    ) -> Result<String> {
+        self.session.new_chat(&Wanted { kind, name, about, picture, members, settings, parent }).await
+    }
+
+    async fn invite_preview(&self, link: &str) -> Result<ChatInfo> {
+        self.session.invite_preview(link).await
+    }
+
+    async fn open_link(&self, link: &str) -> Result<Opened> {
+        self.session.open_link(link).await
+    }
+
+    async fn chat_details(&self, chat: &str) -> Result<ChatDetails> {
+        self.session.chat_details(chat).await
+    }
+
+    async fn chat_info(&self, chat: &str) -> Result<ChatInfo> {
+        self.session.chat_info(chat).await
+    }
+
+    async fn members(
+        &self,
+        chat: &str,
+        query: Option<&str>,
+        filter: MemberFilter,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<MemberPage> {
+        self.session.members(chat, query, filter, cursor, limit).await
+    }
+
+    async fn pictures(&self, user: &str, cursor: Option<&str>) -> Result<(Vec<String>, Option<String>)> {
+        self.session.pictures(user, cursor).await
+    }
+
+    async fn administer(&self, chat: &str, action: &AdminAction) -> Result<AdminResult> {
+        self.session.administer(chat, action).await
+    }
+
+    async fn message_link(&self, chat: &str, message: &str) -> Result<String> {
+        self.session.message_link(chat, message).await
+    }
+
+    async fn message_info(&self, chat: &str, message: &str) -> Result<MessageInfo> {
+        self.session.message_info(chat, message).await
+    }
+
+    async fn pin_message(
+        &self,
+        chat: &str,
+        message: &str,
+        pinned: bool,
+        _duration: Option<u32>,
+        _notify: bool,
+        only_me: bool,
+    ) -> Result<()> {
+        self.session.pin_message(chat, message, pinned, only_me).await
+    }
+
     async fn set_archived(&self, chat: &str, archived: bool) -> Result<()> {
         self.session.set_archived(&self.session.room(chat)?, archived).await
     }
@@ -895,8 +1025,13 @@ impl Backend for MatrixBackend {
     }
 
     async fn set_typing(&self, chat: &str, active: bool) -> Result<()> {
+        let room = self.session.room(chat)?;
+        // A bridge that does not pass it on has no use for it.
+        if self.session.bridge(&room).await.features.is_some_and(|features| !features.typing_notifications) {
+            return Ok(());
+        }
         // The SDK leaves out repeated notices.
-        self.session.room(chat)?.typing_notice(active).await.map_err(errors::refused)
+        room.typing_notice(active).await.map_err(errors::refused)
     }
 
     async fn load_older(&self, chat: &str, limit: u32) -> Result<bool> {

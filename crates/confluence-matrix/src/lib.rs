@@ -1,14 +1,18 @@
 //! Matrix backend (matrix-rust-sdk), including Beeper's login.
 
+mod addresses;
+mod admin;
 mod around;
 mod auth;
 mod backend;
 mod beeper;
 mod caps;
 mod changes;
+mod contacts;
 mod errors;
 mod format;
 mod inbox;
+mod info;
 mod invites;
 mod leaving;
 mod links;
@@ -16,6 +20,9 @@ mod mapping;
 mod media;
 mod moderation;
 mod packs;
+mod people;
+mod pins;
+mod provision;
 mod raw;
 mod replaced;
 mod rooms;

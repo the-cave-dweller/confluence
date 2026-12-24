@@ -29,7 +29,7 @@ fn not_reported(error: matrix_sdk::Error) -> anyhow::Error {
 impl Session {
     /// The conversation with somebody: the one the account marked as such, or
     /// one that they are the other member of.
-    async fn direct_room(&self, user: &UserId) -> Option<Room> {
+    pub async fn direct_room(&self, user: &UserId) -> Option<Room> {
         if let Some(room) = self.client.get_dm_room(user) {
             return Some(room);
         }
@@ -42,7 +42,7 @@ impl Session {
     }
 
     /// Who a direct chat is with, or who invited the account to one.
-    async fn other_person(&self, room: &Room) -> Option<OwnedUserId> {
+    pub async fn other_person(&self, room: &Room) -> Option<OwnedUserId> {
         if room.state() == RoomState::Invited {
             return self.inviter(room).await.map(|inviter| inviter.id);
         }

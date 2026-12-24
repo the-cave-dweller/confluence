@@ -66,3 +66,18 @@ It can no longer be deleted for everyone	Ya no se puede borrar para todos
 It can no longer be edited	Ya no se puede editar
 The text is too long	El texto es demasiado largo
 This reaction is not allowed here	Esa reacción no se permite aquí
+You cannot do this in this chat	No puedes hacer eso en este chat
+This person cannot be added here	No se puede añadir a esta persona aquí
+Only people of the same network can be added here	Aquí solo se puede añadir a gente de la misma red
+Ownership cannot be handed over here	Aquí no se puede ceder la propiedad
+This network has no temporary bans	Esta red no tiene vetos temporales
+This address cannot be revoked	Esta dirección no se puede anular
+This time is not offered here	Ese tiempo no está disponible aquí
+That name is taken	Ese nombre ya está en uso
+This picture cannot be used	Esta imagen no se puede usar
+A group cannot mix networks	Un grupo no puede mezclar redes
+Some people could not be added	No se pudo añadir a algunas personas
+This address leads nowhere	Esta dirección no lleva a ninguna parte
+You need an invitation	Necesitas una invitación
+You are not in this chat	No estás en este chat
+There is no chat with this person yet	Aún no hay un chat con esta persona

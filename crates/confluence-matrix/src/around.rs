@@ -90,7 +90,7 @@ impl Session {
         Ok(Some(Window { events, next: context.next_batch_token }))
     }
 
-    async fn store_window(self: &Arc<Self>, room: &Room, events: &[TimelineEvent], state: &[Raw<AnyStateEvent>]) {
+    pub async fn store_window(self: &Arc<Self>, room: &Room, events: &[TimelineEvent], state: &[Raw<AnyStateEvent>]) {
         let chat = self.chat_of(room);
         // The server sends the members of these events with them, and the
         // library does not keep those.

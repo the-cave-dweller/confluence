@@ -62,6 +62,8 @@ pub struct Batch<'a> {
     before_hole: usize,
     /// The network of the chat is known not to be connected.
     down: bool,
+    /// The pinned messages of the chat.
+    pinned: HashSet<String>,
     /// Messages that gave way to another try or are to leave nothing, so what
     /// was changed in them here is not to be stored.
     gone: HashSet<String>,
@@ -91,6 +93,7 @@ impl<'a> Batch<'a> {
             hole: links.gap_start(chat),
             before_hole: 0,
             down: false,
+            pinned: HashSet::new(),
             gone: HashSet::new(),
             outcomes: Vec::new(),
             unwanted: Vec::new(),
@@ -107,6 +110,12 @@ impl<'a> Batch<'a> {
     /// Tells whether the network of the chat is known not to be connected.
     pub fn network_down(mut self, down: bool) -> Self {
         self.down = down;
+        self
+    }
+
+    /// Tells which messages of the chat are pinned.
+    pub fn pinned(mut self, pinned: HashSet<String>) -> Self {
+        self.pinned = pinned;
         self
     }
 
@@ -215,6 +224,9 @@ impl<'a> Batch<'a> {
         if self.links.superseded(target).is_some() {
             return;
         }
+        if !report.reached.is_empty() && (self.get(target).is_some() || self.sent(&report).is_some()) {
+            self.links.save_reached(self.chat, target, &report.reached, now());
+        }
         let failed = match &report.outcome {
             Some(Outcome::Failed { code, detail }) => Some((*code, detail)),
             // While the network is not connected nothing can have gone out.
@@ -313,6 +325,7 @@ impl<'a> Batch<'a> {
             return;
         }
         message.frozen = self.room != self.chat;
+        message.pinned = self.pinned.contains(&message.id);
         if let Some(failed) = again.filter(|failed| self.get(failed).is_none_or(|failed| failed.outgoing))
             && !self.supersede(&failed, &message.id, message.ts)
         {
@@ -682,6 +695,11 @@ pub mod tests {
         pub chats: Mutex<HashMap<String, Chat>>,
         pub states: Mutex<Vec<AccountState>>,
         pub typists: Mutex<Vec<String>>,
+        /// Who was said to be doing something, one list for each time.
+        pub activities: Mutex<Vec<Vec<Activity>>>,
+        pub headers: Mutex<Vec<Header>>,
+        /// The chats whose page was said to have changed.
+        pub pages: Mutex<Vec<String>>,
         pub stickers: Mutex<Vec<(Vec<u8>, StickerInfo)>>,
         pub unstarred: Mutex<Vec<String>>,
         /// `(message, done, total)` of the transfers.
@@ -778,6 +796,15 @@ pub mod tests {
         }
         fn typing(&self, _: &str, _: &str, users: Vec<String>) {
             *self.typists.lock().unwrap() = users;
+        }
+        fn activity(&self, _: &str, _: &str, users: Vec<Activity>) {
+            self.activities.lock().unwrap().push(users);
+        }
+        fn header(&self, header: Header) {
+            self.headers.lock().unwrap().push(header);
+        }
+        fn chat_info_changed(&self, _: &str, chat: &str) {
+            self.pages.lock().unwrap().push(chat.into());
         }
         fn transfer_progress(&self, _: &str, _: &str, message: &str, done: u64, total: Option<u64>) {
             self.progress.lock().unwrap().push((message.into(), done, total));
