@@ -21,6 +21,7 @@ use crate::media;
 use crate::shared::Shared;
 use crate::stickers::{self, Record, file_hash};
 use crate::store::{MARK, OwnSet, mark};
+use crate::words;
 
 /// Stickers that fit in one set.
 const SET_SIZE: i32 = 120;
@@ -51,7 +52,7 @@ fn number_of(title: &str) -> Option<i32> {
 /// the user collects, so it says nothing about whose it is.
 fn random_name() -> Result<String> {
     const LETTERS: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-    let mut source = std::fs::File::open("/dev/urandom").context("the system's random source")?;
+    let mut source = std::fs::File::open("/dev/urandom").context(words::NO_RANDOM_SOURCE)?;
     let mut name = String::from("confluence_");
     let mut byte = [0u8];
     while name.len() < NAME_LENGTH {
@@ -131,7 +132,7 @@ fn refused(e: &anyhow::Error) -> bool {
 fn contents(answer: tl::enums::messages::StickerSet) -> Result<tl::types::messages::StickerSet> {
     match answer {
         tl::enums::messages::StickerSet::Set(s) => Ok(s),
-        tl::enums::messages::StickerSet::NotModified => bail!("Telegram did not return the sticker pack"),
+        tl::enums::messages::StickerSet::NotModified => bail!(words::PACK_NOT_RETURNED),
     }
 }
 
@@ -211,7 +212,7 @@ async fn place(shared: &Shared, link: &Link, record: &Record, emoji: &str, mark:
         return Ok(placed);
     }
     let used: Vec<i32> = shared.store.own_sets()?.iter().map(|s| s.number).collect();
-    let number = (1..=MAX_SETS).find(|n| !used.contains(n)).context("there is no room for more sticker packs")?;
+    let number = (1..=MAX_SETS).find(|n| !used.contains(n)).context(words::NO_ROOM_FOR_PACKS)?;
     for _ in 0..3 {
         let name = short_name(shared, number)?;
         let request = tl::functions::stickers::CreateStickerSet {
@@ -245,7 +246,7 @@ async fn place(shared: &Shared, link: &Link, record: &Record, emoji: &str, mark:
             Err(e) => return Err(explain(e)),
         }
     }
-    bail!("Telegram did not take a name for the sticker pack")
+    bail!(words::PACK_NAME_REFUSED)
 }
 
 /// Puts a document in the first known set that takes it.
@@ -434,7 +435,7 @@ pub fn record_added(
 ) -> Result<()> {
     let ids: Vec<i64> = answer.documents.iter().map(tl::enums::Document::id).collect();
     // New ones go at the end.
-    let doc = if ids.contains(&record.doc) { record.doc } else { *ids.last().context("the sticker pack is empty")? };
+    let doc = if ids.contains(&record.doc) { record.doc } else { *ids.last().context(words::PACK_EMPTY)? };
     shared.store.set_mirrored(hash, doc, set.id)?;
     let copy = answer.documents.iter().find_map(|d| match d {
         tl::enums::Document::Document(d) if d.id == doc => stickers::from_document(d),
@@ -469,7 +470,7 @@ pub async fn remove(shared: &Shared, link: &Link, file: &Path) -> Result<()> {
     }
     let Some((doc, set)) = copy else {
         if shared.store.has_untraced_copies()? {
-            bail!("the account's own sticker packs hold copies that cannot be told apart; this one may be among them");
+            bail!(words::COPIES_UNKNOWN);
         }
         return Ok(());
     };

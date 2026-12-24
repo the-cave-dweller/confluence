@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize};
 use confluence_core::backend::HostRef;
 use confluence_core::paths;
 
+use crate::words;
+
 const SECRET: &str = "telegram_api";
-const MISSING: &str = "Telegram needs API credentials: get an api_id and api_hash at https://my.telegram.org \
-                       (API development tools) and enter them here";
 
 const BUILT_IN: (Option<&str>, Option<&str>) =
     (option_env!("CONFLUENCE_TELEGRAM_API_ID"), option_env!("CONFLUENCE_TELEGRAM_API_HASH"));
@@ -55,12 +55,12 @@ fn choose(
     match (given.0.filter(|id| *id != 0), hash) {
         (Some(api_id), Some(hash)) => {
             if !valid(api_id, hash) {
-                bail!("those API credentials are not valid: the api_id is a number and the api_hash has 32 hexadecimal digits");
+                bail!(words::API_ID_INVALID);
             }
             return Ok((Api { api_id, api_hash: hash.to_ascii_lowercase() }, true));
         }
         (None, None) => {}
-        _ => bail!("enter both the api_id and the api_hash"),
+        _ => bail!(words::API_ID_HALF),
     }
     if let Some(api) = read(file) {
         return Ok((api, false));
@@ -71,7 +71,7 @@ fn choose(
     {
         return Ok((Api { api_id, api_hash: hash.trim().to_string() }, false));
     }
-    bail!(MISSING)
+    bail!(words::API_ID_MISSING)
 }
 
 /// Credentials for a new login, and whether the user has just typed them.

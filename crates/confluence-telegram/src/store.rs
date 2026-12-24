@@ -14,10 +14,12 @@ use anyhow::{Context, Result};
 use grammers_session::SessionData;
 use grammers_session::types::{DcOption, UpdatesState};
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use sha2::{Digest, Sha256};
 use confluence_core::model::Timestamp;
 
 use crate::peers::{Kind, Peer};
 use crate::stickers::Record;
+use crate::words;
 
 /// A message as the side store keeps it.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -65,8 +67,28 @@ pub struct OwnSet {
     pub count: i32,
 }
 
+/// The number under which something was sent, and what became of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Token {
+    /// The daemon's name for the message, and which part of it this is.
+    pub local_id: String,
+    pub part: u32,
+    pub random_id: i64,
+    pub chat: String,
+    /// When it was first about to leave.
+    pub first_try: Timestamp,
+    /// Whether it left, as far as this side can tell.
+    pub left: bool,
+    /// When it is to be delivered, unless that is at once.
+    pub at: Option<Timestamp>,
+    /// The message it became.
+    pub sent_id: Option<String>,
+}
+
 pub struct SideStore {
     db: Mutex<Connection>,
+    /// Whose it is, by the daemon's name.
+    account: String,
     /// Read for every request.
     home_dc: Mutex<i32>,
     dcs: Mutex<HashMap<i32, DcOption>>,
@@ -107,6 +129,58 @@ CREATE TABLE IF NOT EXISTS set_names(number INTEGER PRIMARY KEY, name TEXT NOT N
 CREATE TABLE IF NOT EXISTS mirrored(hash TEXT PRIMARY KEY, doc INTEGER NOT NULL, set_id INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS uploads(hash TEXT PRIMARY KEY, path TEXT NOT NULL);
 ";
+
+/// What later versions of the program added, one entry each. A store counts the
+/// entries it has seen in its `user_version`. An entry never changes once it
+/// was in a release: what is still missing goes into a new one at the end.
+const STEPS: &[&str] = &[
+    // 1: the numbers messages are sent under.
+    "CREATE TABLE IF NOT EXISTS tokens(
+         local_id TEXT NOT NULL, part INTEGER NOT NULL, random_id INTEGER NOT NULL, chat TEXT NOT NULL,
+         first_try INTEGER NOT NULL, \"left\" INTEGER NOT NULL DEFAULT 0, at INTEGER, sent_id TEXT,
+         PRIMARY KEY(local_id, part));
+     CREATE INDEX IF NOT EXISTS tokens_random ON tokens(random_id);
+     CREATE INDEX IF NOT EXISTS tokens_sent ON tokens(sent_id)",
+];
+
+/// Takes the steps a store has not seen, all of them or none, and returns how
+/// many that were. A store of a newer version is left as it is.
+fn climb(db: &mut Connection, steps: &[&str]) -> Result<usize> {
+    let version: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let new = steps.get(version as usize..).unwrap_or_default();
+    if new.is_empty() {
+        return Ok(0);
+    }
+    let tx = db.transaction()?;
+    for statement in new.iter().flat_map(|step| step.split(';')) {
+        match tx.execute_batch(statement) {
+            // The store has it from somewhere else.
+            Err(e) if e.to_string().contains("duplicate column name") => {}
+            done => done?,
+        }
+    }
+    tx.pragma_update(None, "user_version", steps.len() as i64)?;
+    tx.commit()?;
+    Ok(new.len())
+}
+
+/// Numbers of messages are forgotten this long after they were first tried, or
+/// after their hour. Nothing that waits to be sent gets this old.
+const TOKEN_LIFETIME: Timestamp = 30 * 24 * 3600 * 1000;
+const TOKEN: &str = "local_id, part, random_id, chat, first_try, \"left\", at, sent_id";
+
+fn read_token(r: &Row) -> rusqlite::Result<Token> {
+    Ok(Token {
+        local_id: r.get(0)?,
+        part: r.get(1)?,
+        random_id: r.get(2)?,
+        chat: r.get(3)?,
+        first_try: r.get(4)?,
+        left: r.get(5)?,
+        at: r.get(6)?,
+        sent_id: r.get(7)?,
+    })
+}
 
 /// Downloads of a sticker before giving up on it.
 const STICKER_TRIES: i64 = 5;
@@ -160,23 +234,24 @@ fn read_sticker(r: &Row) -> rusqlite::Result<Record> {
 }
 
 impl SideStore {
-    pub fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: &Path, account: &str) -> Result<Self> {
         // Created first: SQLite gives its companion files the same mode.
         std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         let db = Connection::open(path)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
-        Self::with(db)
+        Self::with(db, account)
     }
 
     #[cfg(test)]
     pub fn in_memory() -> Self {
-        Self::with(Connection::open_in_memory().unwrap()).unwrap()
+        Self::with(Connection::open_in_memory().unwrap(), "tg-1").unwrap()
     }
 
-    fn with(db: Connection) -> Result<Self> {
+    fn with(mut db: Connection, account: &str) -> Result<Self> {
         db.execute_batch(SCHEMA)?;
+        climb(&mut db, STEPS)?;
         let version = env!("CARGO_PKG_VERSION");
         if db.execute(
             "INSERT INTO state(key, value) VALUES('version', ?1)
@@ -199,13 +274,18 @@ impl SideStore {
         for (id, ipv4, ipv6, key) in stored {
             let option = DcOption {
                 id,
-                ipv4: ipv4.parse().context("stored server address")?,
-                ipv6: ipv6.parse().context("stored server address")?,
+                ipv4: ipv4.parse().context(words::BAD_SERVER_ADDRESS)?,
+                ipv6: ipv6.parse().context(words::BAD_SERVER_ADDRESS)?,
                 auth_key: key.and_then(|k| k.try_into().ok()),
             };
             dcs.insert(id, option);
         }
-        let store = SideStore { db: Mutex::new(db), home_dc: Mutex::new(known.home_dc), dcs: Mutex::new(dcs) };
+        let store = SideStore {
+            db: Mutex::new(db),
+            account: account.to_string(),
+            home_dc: Mutex::new(known.home_dc),
+            dcs: Mutex::new(dcs),
+        };
         if let Some(dc) = store.number("home_dc")? {
             *lock(&store.home_dc) = dc as i32;
         }
@@ -455,7 +535,103 @@ impl SideStore {
         let db = lock(&self.db);
         db.execute("DELETE FROM msgs WHERE chat = ?1", [id])?;
         db.execute("DELETE FROM chats WHERE id = ?1", [id])?;
+        // With those of its parts.
+        db.execute("DELETE FROM tokens WHERE chat = ?1 OR chat LIKE ?1 || '/%'", [id.to_string()])?;
         Ok(())
+    }
+
+    // Numbers of messages on their way
+
+    /// The number to send this part of a message under: always the same one,
+    /// however often it is tried and even if this store got lost in between.
+    pub fn token(
+        &self,
+        local_id: &str,
+        part: u32,
+        chat: &str,
+        at: Option<Timestamp>,
+        now: Timestamp,
+    ) -> Result<Token> {
+        let digest = Sha256::digest(format!("confluence-send\0{}\0{local_id}\0{part}", self.account));
+        let random_id = match i64::from_le_bytes(digest[..8].try_into()?) {
+            // Stands for "none".
+            0 => 1,
+            id => id,
+        };
+        let db = lock(&self.db);
+        // As long as nothing left, the next try is the first one. The hour may
+        // change until it is there.
+        db.execute(
+            "INSERT INTO tokens(local_id, part, random_id, chat, first_try, at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(local_id, part) DO UPDATE SET chat = ?4, at = ?6,
+                 first_try = CASE WHEN \"left\" THEN first_try ELSE ?5 END
+             WHERE sent_id IS NULL",
+            params![local_id, part, random_id, chat, now, at],
+        )?;
+        let known = format!("SELECT {TOKEN} FROM tokens WHERE local_id = ?1 AND part = ?2");
+        Ok(db.query_row(&known, params![local_id, part], read_token)?)
+    }
+
+    fn one_token(&self, which: &str, value: impl rusqlite::ToSql) -> Result<Option<Token>> {
+        Ok(lock(&self.db)
+            .prepare_cached(&format!("SELECT {TOKEN} FROM tokens WHERE {which} ORDER BY part"))?
+            .query_row([value], read_token)
+            .optional()?)
+    }
+
+    /// What is known of a message that was to be sent before.
+    pub fn known_token(&self, local_id: &str) -> Result<Option<Token>> {
+        self.one_token("local_id = ?1", local_id)
+    }
+
+    pub fn token_by_random(&self, random_id: i64) -> Result<Option<Token>> {
+        self.one_token("random_id = ?1", random_id)
+    }
+
+    /// The one that became this message of the chat or of a part of it, by the
+    /// name it has for the daemon.
+    pub fn token_of(&self, chat: i64, sent_id: &str) -> Result<Option<Token>> {
+        Ok(lock(&self.db)
+            .prepare_cached(&format!(
+                "SELECT {TOKEN} FROM tokens WHERE sent_id = ?2 AND (chat = ?1 OR chat LIKE ?1 || '/%')"
+            ))?
+            .query_row(params![chat.to_string(), sent_id], read_token)
+            .optional()?)
+    }
+
+    /// Notes that all of it is about to leave.
+    pub fn mark_left(&self, local_id: &str) -> Result<()> {
+        lock(&self.db).execute("UPDATE tokens SET \"left\" = 1 WHERE local_id = ?1", [local_id])?;
+        Ok(())
+    }
+
+    /// Records which message it became.
+    pub fn settle(&self, local_id: &str, part: u32, sent_id: &str) -> Result<()> {
+        lock(&self.db).execute(
+            "UPDATE tokens SET sent_id = ?3, \"left\" = 1 WHERE local_id = ?1 AND part = ?2",
+            params![local_id, part, sent_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn drop_tokens_older_than(&self, ts: Timestamp) -> Result<()> {
+        lock(&self.db).execute("DELETE FROM tokens WHERE max(first_try, coalesce(at, 0)) < ?1", [ts])?;
+        Ok(())
+    }
+
+    /// Forgets the numbers nobody will ask for any more.
+    pub fn drop_old_tokens(&self, now: Timestamp) -> Result<()> {
+        self.drop_tokens_older_than(now - TOKEN_LIFETIME)
+    }
+
+    /// The newest own messages of a chat, oldest first.
+    pub fn newest_out(&self, chat: i64, count: u32) -> Result<Vec<i32>> {
+        let mut ids: Vec<i32> = lock(&self.db)
+            .prepare("SELECT id FROM msgs WHERE chat = ?1 AND out ORDER BY id DESC LIMIT ?2")?
+            .query_map(params![chat, count], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        ids.reverse();
+        Ok(ids)
     }
 
     // Messages
@@ -587,6 +763,13 @@ impl SideStore {
     pub fn set_sticker_file(&self, doc: i64, hash: &str, path: &str) -> Result<()> {
         lock(&self.db)
             .execute("UPDATE stickers SET hash = ?2, path = ?3, tries = 0 WHERE doc = ?1", params![doc, hash, path])?;
+        Ok(())
+    }
+
+    /// Leaves a sticker for later: it stays among those to download, which
+    /// finds the file where it is.
+    pub fn hold_sticker(&self, doc: i64) -> Result<()> {
+        lock(&self.db).execute("UPDATE stickers SET path = NULL WHERE doc = ?1", [doc])?;
         Ok(())
     }
 
@@ -826,7 +1009,7 @@ mod tests {
     fn the_session_survives_and_is_private() {
         let dir = scratch("store");
         let path = dir.path().join("telegram.db");
-        let store = SideStore::open(&path).unwrap();
+        let store = SideStore::open(&path, "tg-1").unwrap();
         assert!(!store.signed_in().unwrap());
         store.set_home_dc(4).unwrap();
         let dc = DcOption { auth_key: Some([9; 256]), ..store.dc(4).unwrap() };
@@ -840,12 +1023,111 @@ mod tests {
         }
         drop(store);
 
-        let store = SideStore::open(&path).unwrap();
+        let store = SideStore::open(&path, "tg-1").unwrap();
         assert_eq!((store.home_dc(), store.dc(4), store.updates_state().unwrap()), (4, Some(dc), state));
         assert!(store.signed_in().unwrap());
         store.forget_session().unwrap();
         assert!(!store.signed_in().unwrap());
         assert_eq!(store.dc(4).unwrap().auth_key, None);
+    }
+
+    #[test]
+    fn ladder_runs_once() {
+        let dir = scratch("ladder");
+        let path = dir.path().join("telegram.db");
+        let version = |db: &Connection| db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap();
+        let store = SideStore::open(&path, "tg-1").unwrap();
+        assert_eq!(version(&lock(&store.db)), STEPS.len() as i64);
+        drop(store);
+        let store = SideStore::open(&path, "tg-1").unwrap();
+        assert_eq!(climb(&mut lock(&store.db), STEPS).unwrap(), 0);
+
+        // A step that is new, one that finds its work done, and a store from a
+        // later version of the program.
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE a(x INTEGER)").unwrap();
+        let steps = ["ALTER TABLE a ADD COLUMN x INTEGER; ALTER TABLE a ADD COLUMN y INTEGER;", "CREATE TABLE b(z)"];
+        assert_eq!(climb(&mut db, &steps[..1]).unwrap(), 1);
+        assert_eq!(climb(&mut db, &steps).unwrap(), 1);
+        db.execute("INSERT INTO a(x, y) VALUES(1, 2)", []).unwrap();
+        assert_eq!((climb(&mut db, &steps[..1]).unwrap(), version(&db)), (0, 2));
+        // One that fails leaves nothing behind.
+        let broken = [steps[0], steps[1], "CREATE TABLE c(z); CREATE TABLE b(z)"];
+        assert!(climb(&mut db, &broken).is_err());
+        assert_eq!(version(&db), 2);
+        assert!(db.execute("INSERT INTO c(z) VALUES(1)", []).is_err());
+    }
+
+    #[test]
+    fn ladder_keeps_rows() {
+        let db = Connection::open_in_memory().unwrap();
+        // As the first versions left it.
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute("INSERT INTO chats(id, read_in, marked) VALUES(5, 12, 1)", []).unwrap();
+        let store = SideStore::with(db, "tg-1").unwrap();
+        assert_eq!((store.chat(5).unwrap().read_in, store.marked(5).unwrap()), (12, true));
+        assert_eq!(store.token("local-1", 0, "5", None, 7).unwrap().first_try, 7);
+    }
+
+    #[test]
+    fn the_same_local_id_gives_the_same_token() {
+        let s = SideStore::in_memory();
+        let first = s.token("local-1", 0, "5", None, 100).unwrap();
+        assert!(first.random_id != 0 && !first.left && first.sent_id.is_none());
+        // Nothing left yet, so this is the first try.
+        assert_eq!(s.token("local-1", 0, "5", None, 200).unwrap(), Token { first_try: 200, ..first.clone() });
+        s.mark_left("local-1").unwrap();
+        let again = s.token("local-1", 0, "5", None, 300).unwrap();
+        assert_eq!(again, Token { first_try: 200, left: true, ..first.clone() });
+        // Also for a store that lost everything.
+        assert_eq!(SideStore::in_memory().token("local-1", 0, "5", None, 1).unwrap().random_id, first.random_id);
+    }
+
+    #[test]
+    fn parts_differ() {
+        let s = SideStore::in_memory();
+        let number = |id: &str, part| s.token(id, part, "5", None, 1).unwrap().random_id;
+        let all = [number("local-1", 0), number("local-1", 1), number("local-2", 0), number("local-10", 0)];
+        assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), 4);
+    }
+
+    #[test]
+    fn two_accounts_differ() {
+        let of = |account| {
+            let s = SideStore::with(Connection::open_in_memory().unwrap(), account).unwrap();
+            s.token("local-1", 0, "5", None, 1).unwrap().random_id
+        };
+        assert_ne!(of("tg-1"), of("tg-2"));
+    }
+
+    #[test]
+    fn settled_token_remembers_its_message() {
+        let s = SideStore::in_memory();
+        let token = s.token("local-1", 0, "-1000000000009/77", None, 100).unwrap();
+        assert!(s.token_of(-1_000_000_000_009, "12").unwrap().is_none());
+        s.settle("local-1", 0, "12").unwrap();
+        let settled = s.token("local-1", 0, "-1000000000009/77", None, 200).unwrap();
+        assert_eq!((settled.sent_id.as_deref(), settled.first_try), (Some("12"), 100));
+        assert_eq!(s.token_by_random(token.random_id).unwrap().as_ref(), Some(&settled));
+        assert_eq!(s.known_token("local-1").unwrap().as_ref(), Some(&settled));
+        assert_eq!(s.token_of(-1_000_000_000_009, "12").unwrap(), Some(settled));
+        // The same number in another chat is another message.
+        assert!(s.token_of(-1_000_000_000, "12").unwrap().is_none() && s.token_of(5, "12").unwrap().is_none());
+        assert!(s.token_by_random(token.random_id ^ 1).unwrap().is_none());
+
+        s.token("local-2", 0, "5", Some(900), 100).unwrap();
+        s.settle("local-2", 0, "s12").unwrap();
+        assert_eq!(s.token_of(5, "s12").unwrap().unwrap().at, Some(900));
+        assert!(s.token_of(5, "12").unwrap().is_none());
+
+        // They go with their chat, or when they are too old.
+        s.delete_chat(-1_000_000_000_009).unwrap();
+        assert!(s.known_token("local-1").unwrap().is_none() && s.known_token("local-2").unwrap().is_some());
+        // Counted from its hour, when it has one.
+        s.drop_old_tokens(900 + TOKEN_LIFETIME).unwrap();
+        assert!(s.known_token("local-2").unwrap().is_some());
+        s.drop_old_tokens(901 + TOKEN_LIFETIME).unwrap();
+        assert!(s.known_token("local-2").unwrap().is_none());
     }
 
     #[test]
@@ -954,12 +1236,12 @@ mod tests {
         let dir = scratch("marks");
         let path = dir.path().join("telegram.db");
         let hash = "0123456789abcdef".repeat(4);
-        let store = SideStore::open(&path).unwrap();
+        let store = SideStore::open(&path, "tg-1").unwrap();
         // As earlier versions wrote it.
         lock(&store.db).execute("INSERT INTO mirrored(hash, doc, set_id) VALUES(?1, 8, 77)", [&hash]).unwrap();
         assert_eq!(store.mirrored(&hash).unwrap(), None);
         drop(store);
-        let store = SideStore::open(&path).unwrap();
+        let store = SideStore::open(&path, "tg-1").unwrap();
         assert_eq!(store.mirrored(&hash).unwrap(), Some((8, 77)));
         assert_eq!(store.mirrored(mark(&hash)).unwrap(), Some((8, 77)));
         assert_eq!(mark(&hash).len(), 32);

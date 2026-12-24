@@ -160,6 +160,8 @@ pub fn webp(width: u32, height: u32) -> Vec<u8> {
 
 /// Chat, message, bytes so far and all of them.
 type Transfer = (String, String, u64, Option<u64>);
+/// Chat, the daemon's name for a message and the server's, unless it failed.
+type Outcome = (String, String, Option<String>);
 
 #[derive(Default)]
 pub struct Daemon {
@@ -175,6 +177,9 @@ pub struct Daemon {
     transfers: Mutex<Vec<Transfer>>,
     stickers: Mutex<Vec<(PathBuf, StickerInfo)>>,
     unstarred: Mutex<Vec<String>>,
+    settings: Mutex<Settings>,
+    waits: Mutex<Vec<Option<Timestamp>>>,
+    outcomes: Mutex<Vec<Outcome>>,
 }
 
 impl Daemon {
@@ -184,6 +189,22 @@ impl Daemon {
 
     pub fn transfers(&self) -> Vec<Transfer> {
         lock(&self.transfers).clone()
+    }
+
+    /// Until when nothing was to be sent, as it was told since the last look.
+    pub fn waits(&self) -> Vec<Option<Timestamp>> {
+        std::mem::take(&mut lock(&self.waits))
+    }
+
+    /// What became of messages, as it was told since the last look.
+    pub fn outcomes(&self) -> Vec<Outcome> {
+        std::mem::take(&mut lock(&self.outcomes))
+    }
+
+    pub fn import_stickers(&self, import: bool) -> Settings {
+        let mut settings = lock(&self.settings);
+        settings.stickers.import = import;
+        settings.clone()
     }
 }
 
@@ -246,6 +267,15 @@ impl Host for Daemon {
     }
     fn media_dir(&self, _: &str) -> PathBuf {
         self.dir.clone()
+    }
+    fn settings(&self) -> Settings {
+        lock(&self.settings).clone()
+    }
+    fn send_wait(&self, _: &str, until: Option<Timestamp>) {
+        lock(&self.waits).push(until);
+    }
+    fn send_outcome(&self, _: &str, chat: &str, local_id: &str, id: Option<&str>, _: Option<SendFailed>) {
+        lock(&self.outcomes).push((chat.into(), local_id.into(), id.map(str::to_string)));
     }
     fn save_secret(&self, _: &str, _: &str, _: &str) {}
     fn load_secret(&self, _: &str, _: &str) -> Option<String> {
@@ -398,6 +428,109 @@ async fn edits_reactions_and_deletions_change_the_message() {
 
     b.update(tl::types::UpdateDeleteMessages { messages: vec![10, 99], pts: 0, pts_count: 0 });
     assert_eq!((b.message(ANA, 10), b.chat(ANA).unwrap().unread), (None, 0));
+}
+
+// What was sent from here
+
+/// A message of the own account to Ana.
+fn own(id: i32, body: &str) -> tl::types::Message {
+    let mut m = text(id, ANA, body);
+    m.out = true;
+    m
+}
+
+/// Lets a text leave whose answer gets lost, and gives the number it has.
+fn lost(b: &Bench, local_id: &str, at: Option<Timestamp>) -> i64 {
+    let token = b.shared.store.token(local_id, 0, "5", at, 1_700_000_000_000).unwrap();
+    b.shared.store.mark_left(local_id).unwrap();
+    token.random_id
+}
+
+fn outcome(local_id: &str, id: &str) -> Outcome {
+    ("5".into(), local_id.into(), Some(id.into()))
+}
+
+#[tokio::test]
+async fn an_update_with_the_token_settles_it() {
+    let b = bench("late-number");
+    let settled = |local_id: &str| b.shared.store.known_token(local_id).unwrap().unwrap().sent_id;
+    // The number comes first and the message after it,
+    let random_id = lost(&b, "local-1", None);
+    b.update(tl::types::UpdateMessageId { id: 10, random_id });
+    assert_eq!(settled("local-1").as_deref(), Some("10"));
+    assert!(b.host.outcomes().is_empty());
+    b.live(own(10, "hi"));
+    assert_eq!(b.message(ANA, 10).unwrap().replaces.as_deref(), Some("local-1"));
+    assert_eq!(b.host.outcomes(), [outcome("local-1", "10")]);
+    // the other way round,
+    let random_id = lost(&b, "local-2", None);
+    b.live(own(11, "hi"));
+    assert_eq!(b.message(ANA, 11).unwrap().replaces, None);
+    b.update(tl::types::UpdateMessageId { id: 11, random_id });
+    assert_eq!(b.message(ANA, 11).unwrap().replaces.as_deref(), Some("local-2"));
+    assert_eq!(b.host.outcomes(), [outcome("local-2", "11")]);
+    // or with a page of history.
+    let random_id = lost(&b, "local-3", None);
+    b.update(tl::types::UpdateMessageId { id: 12, random_id });
+    updates::keep_history(&b.shared, &[own(12, "hi").into()]);
+    assert_eq!(b.message(ANA, 12).unwrap().replaces.as_deref(), Some("local-3"));
+    assert_eq!(b.host.outcomes(), [outcome("local-3", "12")]);
+    // Told once, however often the message comes.
+    b.live(own(12, "hi"));
+    b.update(tl::types::UpdateMessageId { id: 12, random_id });
+    assert!(b.host.outcomes().is_empty());
+
+    // Whoever still waits for the answer tells it.
+    let random_id = lost(&b, "local-4", None);
+    let waiting = b.shared.sending("local-4");
+    b.update(tl::types::UpdateMessageId { id: 13, random_id });
+    b.live(own(13, "hi"));
+    drop(waiting);
+    assert!(b.host.outcomes().is_empty() && !b.shared.is_sending("local-4"));
+    assert_eq!(settled("local-4").as_deref(), Some("13"));
+}
+
+#[tokio::test]
+async fn a_scheduled_number_gets_its_letter() {
+    let b = bench("late-scheduled");
+    let random_id = lost(&b, "local-1", Some(1_800_000_000_000));
+    b.live(own(10, "another"));
+    b.update(tl::types::UpdateMessageId { id: 10, random_id });
+    assert_eq!(b.host.outcomes(), [outcome("local-1", "s10")]);
+    // It is not the message of the chat that has the same number.
+    assert_eq!(b.message(ANA, 10).unwrap().replaces, None);
+    assert_eq!(b.shared.store.token_of(ANA, "s10").unwrap().unwrap().local_id, "local-1");
+}
+
+#[tokio::test]
+async fn an_equal_text_from_the_phone_settles_nothing() {
+    let b = bench("late-equal");
+    lost(&b, "local-1", None);
+    b.live(own(10, "hi"));
+    updates::keep_history(&b.shared, &[own(11, "hi").into()]);
+    assert!(b.message(ANA, 10).unwrap().replaces.is_none() && b.message(ANA, 11).unwrap().replaces.is_none());
+    assert!(b.host.outcomes().is_empty());
+    assert_eq!(b.shared.store.known_token("local-1").unwrap().unwrap().sent_id, None);
+}
+
+#[tokio::test]
+async fn an_unknown_number_is_ignored() {
+    let b = bench("late-unknown");
+    let random_id = lost(&b, "local-1", None);
+    b.live(own(10, "hi"));
+    b.update(tl::types::UpdateMessageId { id: 10, random_id: random_id ^ 1 });
+    assert!(b.host.outcomes().is_empty() && b.message(ANA, 10).unwrap().replaces.is_none());
+    assert_eq!(b.shared.store.known_token("local-1").unwrap().unwrap().sent_id, None);
+}
+
+#[tokio::test]
+async fn whoever_is_mentioned_gets_to_know() {
+    let b = bench("mentions");
+    let mut m = text(10, ANA, "@me look");
+    m.mentioned = true;
+    b.live(m);
+    b.live(text(11, ANA, "nothing for me"));
+    assert!(b.message(ANA, 10).unwrap().mention && !b.message(ANA, 11).unwrap().mention);
 }
 
 #[tokio::test]
@@ -559,7 +692,7 @@ async fn every_message_carries_its_number_as_its_order() {
     updates::keep_history(&b.shared, &page);
     let mut own = text(21, ANA, "own");
     own.out = true;
-    updates::keep_sent(&b.shared, &own.into(), None);
+    updates::keep_sent(&b.shared, &own.into(), None, None);
     assert_eq!([10, 11, 12, 20, 21].map(order), [10, 11, 12, 20, 21]);
     assert_eq!(*lock(&b.host.pages), [["10", "11", "12"]]);
 
@@ -678,7 +811,7 @@ async fn own_stickers_stay_drawable_when_the_server_repeats_them() {
     let mut m = text(10, ANA, "");
     m.out = true;
     m.media = Some(document_media(sticker_doc(4, "video/webm")));
-    updates::keep_sent(&b.shared, &m.clone().into(), Some("/library/a.webp".into()));
+    updates::keep_sent(&b.shared, &m.clone().into(), Some("/library/a.webp".into()), None);
     b.live(m);
     let Content::Media(m) = b.message(ANA, 10).unwrap().content else { panic!() };
     assert_eq!((m.mime.as_str(), m.path.as_deref()), ("image/webp", Some("/library/a.webp")));
@@ -792,6 +925,60 @@ async fn favourites_reach_the_library_once_and_leave_it_when_removed() {
     favorites(&b, &[], Missing::PushedOut);
     favorites(&b, &[], Missing::Removed);
     assert!(lock(&b.host.unstarred).is_empty());
+}
+
+#[tokio::test]
+async fn stickers_of_the_account_stay_out_when_nobody_wants_them() {
+    use stickers::Errand as E;
+    let mut b = bench("import");
+    let mut queued = |shared: &Shared| {
+        stickers::resume(shared);
+        std::iter::from_fn(|| b.stickers.try_recv().ok()).collect::<Vec<_>>()
+    };
+    let lists = [E::Favorites, E::Recents, E::Packs, E::Downloads];
+    assert_eq!(queued(&b.shared), [&[E::Uploads][..], &lists].concat());
+
+    // Off, only what was chosen here goes on.
+    b.shared.set_imports_stickers(false);
+    let known = stickers::from_document(&sticker_doc(3, "image/webp")).unwrap();
+    b.shared.store.note_sticker(&known).unwrap();
+    b.shared.store.star_sticker(3, true, true).unwrap();
+    assert_eq!(queued(&b.shared), [E::Star(3), E::Uploads]);
+    lists.into_iter().for_each(|errand| b.shared.sticker_errand(errand));
+    assert!(b.stickers.try_recv().is_err());
+
+    // A list that was on its way brings nothing, and is news afterwards.
+    favorites(&b, &[4], Missing::Removed);
+    arrive(&b, 4).await;
+    assert!(lock(&b.host.stickers).is_empty() && !b.shared.store.sticker(4).unwrap().unwrap().wanted());
+    b.shared.set_imports_stickers(true);
+    favorites(&b, &[4], Missing::Removed);
+    assert_eq!(lock(&b.host.stickers).pop().unwrap().0, stickers::file(&b.shared, 4));
+
+    // One whose file was on its way comes when they are wanted again.
+    favorites(&b, &[4, 6], Missing::Removed);
+    b.shared.set_imports_stickers(false);
+    arrive(&b, 6).await;
+    assert!(lock(&b.host.stickers).is_empty());
+    // Also when it was shown in a chat meanwhile.
+    b.shared.set_link(Some(Arc::new(crate::link::tests::dead_link())));
+    let show = async |id| {
+        let mut m = text(id, ANA, "");
+        m.media = Some(document_media(sticker_doc(6, "image/webp")));
+        b.live(m);
+        crate::media::fetch(&b.shared, ANA, id).await.unwrap()
+    };
+    let file = stickers::file(&b.shared, 6);
+    assert_eq!(Path::new(&show(10).await), file);
+    assert!(lock(&b.host.stickers).is_empty());
+    b.shared.set_imports_stickers(true);
+    let is_to_come = || b.shared.store.sticker(6).unwrap().unwrap().path.is_none();
+    assert!(is_to_come());
+    // Then that brings it as well as the download does, and once.
+    show(11).await;
+    assert_eq!(lock(&b.host.stickers).pop().map(|(path, info)| (path, info.favorite)), Some((file, true)));
+    show(12).await;
+    assert!(!is_to_come() && lock(&b.host.stickers).is_empty());
 }
 
 #[tokio::test]

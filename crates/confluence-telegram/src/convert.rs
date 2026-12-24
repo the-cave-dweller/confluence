@@ -5,7 +5,7 @@ use grammers_tl_types as tl;
 use confluence_core::model::*;
 use tl::{Deserializable, Serializable};
 
-use crate::peers;
+use crate::{peers, words};
 
 /// Samples the model takes per voice note.
 const WAVEFORM_SAMPLES: usize = 64;
@@ -59,8 +59,8 @@ pub fn body(message: &str, media: Option<&tl::enums::MessageMedia>) -> Body {
         None | Some(M::Empty | M::WebPage(_)) => text(message),
         Some(M::Photo(p)) => photo(p, message),
         Some(M::Document(d)) => document(d, message),
-        Some(M::Geo(g)) => place(&g.geo, "Location"),
-        Some(M::GeoLive(g)) => place(&g.geo, "Live location"),
+        Some(M::Geo(g)) => place(&g.geo, words::LOCATION),
+        Some(M::GeoLive(g)) => place(&g.geo, words::LIVE_LOCATION),
         Some(M::Venue(v)) => {
             let name = [v.title.as_str(), v.address.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
             place(&v.geo, &name.join(", "))
@@ -72,27 +72,27 @@ pub fn body(message: &str, media: Option<&tl::enums::MessageMedia>) -> Body {
         Some(M::Dice(d)) => text(format!("{} {}", d.emoticon, d.value)),
         Some(M::Poll(p)) => {
             let tl::enums::Poll::Poll(p) = &p.poll;
-            unsupported(format!("Poll: {}", plain(&p.question)))
+            unsupported(words::fill(words::POLL, plain(&p.question)))
         }
         Some(M::ToDo(t)) => {
             let tl::enums::TodoList::List(t) = &t.todo;
-            unsupported(format!("Checklist: {}", plain(&t.title)))
+            unsupported(words::fill(words::CHECKLIST, plain(&t.title)))
         }
         Some(M::Game(g)) => {
             let tl::enums::Game::Game(g) = &g.game;
-            unsupported(format!("Game: {}", g.title))
+            unsupported(words::fill(words::GAME, &g.title))
         }
-        Some(M::Invoice(i)) => unsupported(format!("Invoice: {}", i.title)),
-        Some(M::PaidMedia(_)) => unsupported(with_text("Paid media")),
-        Some(M::Story(_)) => unsupported("Story"),
-        Some(M::Giveaway(_) | M::GiveawayResults(_)) => unsupported("Giveaway"),
-        Some(M::VideoStream(_)) => unsupported("Live stream"),
-        Some(M::Unsupported | M::Widget(_)) => unsupported(with_text("Message not supported here")),
+        Some(M::Invoice(i)) => unsupported(words::fill(words::INVOICE, &i.title)),
+        Some(M::PaidMedia(_)) => unsupported(with_text(words::PAID_MEDIA)),
+        Some(M::Story(_)) => unsupported(words::STORY),
+        Some(M::Giveaway(_) | M::GiveawayResults(_)) => unsupported(words::GIVEAWAY),
+        Some(M::VideoStream(_)) => unsupported(words::LIVE_STREAM),
+        Some(M::Unsupported | M::Widget(_)) => unsupported(with_text(words::NOT_SUPPORTED)),
     }
 }
 
 fn place(geo: &tl::enums::GeoPoint, name: &str) -> Body {
-    let name = if name.is_empty() { "Location" } else { name };
+    let name = if name.is_empty() { words::LOCATION } else { name };
     match geo {
         tl::enums::GeoPoint::Point(p) => text(format!(
             "📍 {name}\nhttps://www.openstreetmap.org/?mlat={0}&mlon={1}#map=17/{0}/{1}",
@@ -107,9 +107,9 @@ fn side(n: i32) -> Option<u32> {
 }
 
 fn photo(m: &tl::types::MessageMediaPhoto, caption: &str) -> Body {
-    let Some(tl::enums::Photo::Photo(p)) = &m.photo else { return unsupported("Expired photo") };
+    let Some(tl::enums::Photo::Photo(p)) = &m.photo else { return unsupported(words::EXPIRED_PHOTO) };
     if m.ttl_seconds.is_some() {
-        return unsupported("Disappearing photo, open it on the phone");
+        return unsupported(words::DISAPPEARING_PHOTO);
     }
     let largest = largest(&p.sizes);
     let media = Media {
@@ -175,16 +175,16 @@ fn traits(d: &tl::types::Document) -> Traits {
 }
 
 fn document(m: &tl::types::MessageMediaDocument, caption: &str) -> Body {
-    let what = if m.voice {
-        "voice message"
+    let (expired, disappearing) = if m.voice {
+        (words::EXPIRED_VOICE, words::DISAPPEARING_VOICE)
     } else if m.video || m.round {
-        "video"
+        (words::EXPIRED_VIDEO, words::DISAPPEARING_VIDEO)
     } else {
-        "file"
+        (words::EXPIRED_FILE, words::DISAPPEARING_FILE)
     };
-    let Some(tl::enums::Document::Document(d)) = &m.document else { return unsupported(format!("Expired {what}")) };
+    let Some(tl::enums::Document::Document(d)) = &m.document else { return unsupported(expired) };
     if m.ttl_seconds.is_some() {
-        return unsupported(format!("Disappearing {what}, open it on the phone"));
+        return unsupported(disappearing);
     }
     let t = traits(d);
     let kind = t.kind.unwrap_or(MediaKind::File);

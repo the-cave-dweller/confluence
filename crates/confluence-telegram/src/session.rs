@@ -15,15 +15,19 @@ use crate::api::{self, Api};
 use crate::background::Errand;
 use crate::link::{Ends, Link, flood, is_network, is_revoked, reason};
 use crate::shared::{Shared, check, now_ms};
-use crate::{stickers, updates};
+use crate::{stickers, updates, words};
 
 /// How often the clock is checked for a suspend.
 const CLOCK_CHECK: Duration = Duration::from_secs(5);
 /// A gap this long between wall and running time means the device slept.
 const SLEEP_GAP: Duration = Duration::from_secs(10);
-/// How often the server is asked for a sign of life, and how long it has.
+/// After how long without a word the server is asked for a sign of life, and
+/// how long it has.
 const PROBE_EVERY: Duration = Duration::from_secs(60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+/// The same while somebody waits for an answer.
+const BUSY_SILENCE: Duration = Duration::from_secs(10);
+const BUSY_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 /// A file going up that gets no part through for this long does not stand in
 /// for the sign of life any more.
 const UPLOAD_STALL: Duration = Duration::from_secs(120);
@@ -158,7 +162,7 @@ async fn keep_up(shared: Arc<Shared>, api: Api, mut stopped: oneshot::Receiver<(
                     log::warn!("[telegram] {}: starting over from the present", shared.account);
                     check("saving the session", shared.store.set_updates_state(&Default::default()));
                 }
-                let message = format!("Telegram refused the connection: {why}");
+                let message = words::fill(words::CONNECTION_REFUSED, why);
                 shared.state(if refusals > 1 { AccountState::Error { message } } else { AccountState::Connecting });
             }
         }
@@ -241,19 +245,20 @@ async fn connection(shared: &Arc<Shared>, api: &Api, online: &mut bool) -> End {
     shared.errand(Errand::Sync);
     stickers::resume(shared);
     tokio::select! {
-        end = listen(shared, &mut receiver) => end,
+        end = listen(shared, &link, &mut receiver) => end,
         end = watch(shared, &link) => end,
         _ = &mut runner.0 => End::Lost("the connection's task ended".into()),
     }
 }
 
 /// Handles what arrives, in order.
-async fn listen(shared: &Arc<Shared>, receiver: &mut UpdatesReceiver) -> End {
+async fn listen(shared: &Arc<Shared>, link: &Link, receiver: &mut UpdatesReceiver) -> End {
     loop {
         let (news, users, chats) = match receiver.next().await {
             Ok(news) => news,
             Err(e) => return e.into(),
         };
+        link.heard();
         shared.learn(&users, &chats);
         for (update, _) in &news {
             updates::handle(shared, update);
@@ -265,13 +270,53 @@ async fn listen(shared: &Arc<Shared>, receiver: &mut UpdatesReceiver) -> End {
     }
 }
 
+/// What to do about a connection that says nothing.
+#[derive(Debug, PartialEq, Eq)]
+enum Probe {
+    /// Something else shows that it works.
+    None,
+    /// Look again then, at the latest.
+    In(Duration),
+    /// Ask for a sign of life, and give it this long.
+    Now(Duration),
+}
+
+/// `now` and `last_traffic` count milliseconds of the same clock.
+///
+/// `uploading`: a file on its way up is getting through, which is a sign of
+/// life; a ping would wait its turn behind the parts and look like silence.
+/// `fetching`: part of a file is on its way here. That proves nothing, since
+/// nothing is heard of it until it is here whole; but on a slow line the answer
+/// to a ping may have to wait for it, and gets more time.
+fn next_probe(now: u64, last_traffic: u64, outstanding: usize, uploading: bool, fetching: bool) -> Probe {
+    if uploading {
+        return Probe::None;
+    }
+    let (longest, patience) = match outstanding {
+        0 => (PROBE_EVERY, PROBE_TIMEOUT),
+        _ if fetching => (BUSY_SILENCE, PROBE_TIMEOUT),
+        _ => (BUSY_SILENCE, BUSY_PROBE_TIMEOUT),
+    };
+    match longest.saturating_sub(Duration::from_millis(now.saturating_sub(last_traffic))) {
+        Duration::ZERO => Probe::Now(patience),
+        left => Probe::In(left),
+    }
+}
+
+/// Same, of this connection now.
+fn probe(link: &Link) -> Probe {
+    let uploading = link.uploading(UPLOAD_STALL);
+    next_probe(link.clock(), link.last_traffic(), link.outstanding(), uploading, link.fetching())
+}
+
 /// Notices when the connection stops working without saying so.
 async fn watch(shared: &Shared, link: &Link) -> End {
     let mut clock = Clock::now();
-    let mut probed = Instant::now();
     let mut synced = Instant::now();
+    let mut rest = CLOCK_CHECK;
     loop {
-        tokio::time::sleep(CLOCK_CHECK).await;
+        tokio::time::sleep(rest).await;
+        rest = CLOCK_CHECK;
         if clock.slept() {
             return End::Slept;
         }
@@ -279,18 +324,22 @@ async fn watch(shared: &Shared, link: &Link) -> End {
             synced = Instant::now();
             shared.errand(Errand::Sync);
         }
-        if probed.elapsed() > PROBE_EVERY {
-            if link.uploading(UPLOAD_STALL) {
-                // The parts getting through are the sign of life. A ping would
-                // wait its turn behind them and look like silence.
-                probed = Instant::now();
-                continue;
-            }
-            let ping = tl::functions::Ping { ping_id: crate::link::random_id() };
-            match tokio::time::timeout(PROBE_TIMEOUT, link.call(&ping)).await {
-                Ok(Ok(_)) => probed = Instant::now(),
-                Ok(Err(e)) => return e.into(),
-                Err(_) => return End::Lost("the server went silent".into()),
+        shared.got_through(link.last_success());
+        let last = link.last_traffic();
+        match probe(link) {
+            Probe::None => {}
+            Probe::In(left) => rest = left.min(CLOCK_CHECK),
+            Probe::Now(patience) => {
+                let ping = tl::functions::Ping { ping_id: crate::link::random_id() };
+                match tokio::time::timeout(patience, link.call_now(&ping)).await {
+                    Ok(Ok(_)) => {}
+                    // An answer as well.
+                    Ok(Err(e)) if flood(&e).is_some() => {}
+                    Ok(Err(e)) => return e.into(),
+                    // Whatever came before the answer shows as much.
+                    Err(_) if link.last_traffic() > last => {}
+                    Err(_) => return End::Lost("the server went silent".into()),
+                }
             }
         }
     }
@@ -320,9 +369,7 @@ impl Clock {
 /// Ends the session on the server and forgets it here.
 pub async fn log_out(shared: &Shared, link: &Link) -> Result<()> {
     match link.call(&tl::functions::auth::LogOut {}).await {
-        Err(e) if !is_revoked(&e) => {
-            Err(e).context("Telegram did not confirm the logout, end the session under Devices on the phone")
-        }
+        Err(e) if !is_revoked(&e) => Err(e).context(words::LOGOUT_UNCONFIRMED),
         _ => shared.store.forget_session(),
     }
 }
@@ -338,6 +385,51 @@ mod tests {
         clock.wall -= Duration::from_secs(60);
         assert!(clock.slept());
         assert!(!clock.slept());
+    }
+
+    #[test]
+    fn silence_is_looked_into_sooner_while_somebody_waits() {
+        let second = |s| Duration::from_secs(s);
+        // Something came a moment ago.
+        assert_eq!(next_probe(100_000, 95_000, 0, false, false), Probe::In(second(55)));
+        assert_eq!(next_probe(100_000, 95_000, 2, false, false), Probe::In(second(5)));
+        // Nothing came for too long.
+        assert_eq!(next_probe(160_000, 100_000, 0, false, false), Probe::Now(PROBE_TIMEOUT));
+        assert_eq!(next_probe(110_000, 100_000, 1, false, false), Probe::Now(BUSY_PROBE_TIMEOUT));
+        assert_eq!(next_probe(159_999, 100_000, 0, false, false), Probe::In(Duration::from_millis(1)));
+        // A file on its way up shows that the line works.
+        assert_eq!(next_probe(900_000, 0, 3, true, true), Probe::None);
+        // One on its way here does not, but the answer may come after it.
+        assert_eq!(next_probe(110_000, 100_000, 1, false, true), Probe::Now(PROBE_TIMEOUT));
+        assert_eq!(next_probe(110_000, 100_000, 0, false, true), Probe::In(second(50)));
+        assert_eq!(next_probe(160_000, 100_000, 0, false, true), Probe::Now(PROBE_TIMEOUT));
+        // Heard of while this was being asked.
+        assert_eq!(next_probe(5, 9, 0, false, false), Probe::In(PROBE_EVERY));
+        // Noticed within seconds, whatever moment it happens at.
+        assert!(CLOCK_CHECK + BUSY_SILENCE + BUSY_PROBE_TIMEOUT < second(30));
+        assert!(CLOCK_CHECK + BUSY_SILENCE + PROBE_TIMEOUT < second(40));
+    }
+
+    #[tokio::test]
+    async fn a_download_does_not_hide_a_dead_connection() {
+        use crate::link::tests::silent_for;
+        let moment = Duration::from_millis(50);
+        let dir = crate::tests::scratch("watch-download");
+        let path = dir.path().join("a.jpg");
+        let (link, _pool) = silent_for(BUSY_SILENCE);
+        let location = tl::enums::InputFileLocation::InputTakeoutFileLocation;
+        let mut file = Box::pin(crate::media::download(&link, link.home(), location, &path, &crate::media::unheard));
+        assert!(tokio::time::timeout(moment, &mut file).await.is_err() && link.fetching());
+        // Nobody waits for anything else yet.
+        assert!(matches!(probe(&link), Probe::In(_)));
+        let ping = tl::functions::Ping { ping_id: 1 };
+        let mut asked = Box::pin(link.call_now(&ping));
+        assert!(tokio::time::timeout(moment, &mut asked).await.is_err());
+        assert_eq!(probe(&link), Probe::Now(PROBE_TIMEOUT));
+        drop(file);
+        assert_eq!(probe(&link), Probe::Now(BUSY_PROBE_TIMEOUT));
+        drop(asked);
+        assert!(matches!(probe(&link), Probe::In(_)));
     }
 
     #[test]

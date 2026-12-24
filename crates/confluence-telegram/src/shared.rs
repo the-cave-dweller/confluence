@@ -1,28 +1,42 @@
 //! State shared by the connection, the background work and the UI's requests,
 //! with the operations on chats and names all of them need.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use grammers_tl_types as tl;
 use confluence_core::backend::HostRef;
 use confluence_core::model::*;
 use tokio::sync::{mpsc, watch};
 
 use crate::background::Errand;
+use crate::ids::{ChatRef, MessageRef};
 use crate::link::{Link, offline};
+use crate::media::Uploaded;
 use crate::peers::{self, Kind, Peer};
-use crate::stickers;
 use crate::store::SideStore;
+use crate::{stickers, words};
 
 /// How long a "typing" or "recording" notice lasts without a new one. Telegram
 /// repeats it every five seconds.
 const ACTIVITY_LIFETIME: Duration = Duration::from_secs(7);
+
+/// Somebody waits for what becomes of a message, for as long as this lives.
+pub struct Sending<'a> {
+    shared: &'a Shared,
+    local_id: &'a str,
+}
+
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        lock(&self.shared.sending).remove(self.local_id);
+    }
+}
 
 /// What somebody is doing in a chat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +61,17 @@ pub struct Shared {
     /// When the next connection is tried, during the pause before it.
     next_attempt: Mutex<Option<Timestamp>>,
     me: AtomicI64,
+    /// Whether the account has a subscription.
+    premium: AtomicBool,
+    /// Until when the server wants nothing sent, as the daemon was told.
+    send_wait: Mutex<Option<Timestamp>>,
+    /// Messages, by the daemon's name, whose answer somebody waits for.
+    sending: Mutex<HashSet<String>>,
+    /// Files that are on the server and not in a message yet, by the daemon's
+    /// name for the message.
+    pub uploaded: Mutex<HashMap<String, Uploaded>>,
+    /// Whether the stickers of the account go into the library.
+    import: AtomicBool,
     /// Serializes read-modify-write of the daemon's chats.
     chats: Mutex<()>,
     /// Same for its messages.
@@ -79,15 +104,14 @@ pub fn check<T: Default>(what: &str, result: Result<T>) -> T {
     })
 }
 
+/// The number of a chat, for what cannot be done in part of one.
 pub fn chat_id(chat: &str) -> Result<i64> {
-    let id = chat.parse().with_context(|| format!("not a Telegram chat: {chat}"))?;
-    // Nobody has this number.
-    ensure!(id != 0, "not a Telegram chat: {chat}");
-    Ok(id)
+    ChatRef::parse(chat)?.whole()
 }
 
+/// The number of a message, for what cannot be done with those numbered apart.
 pub fn message_id(id: &str) -> Result<i32> {
-    id.parse().with_context(|| format!("not a Telegram message: {id}"))
+    MessageRef::parse(id)?.plain()
 }
 
 /// Whether notification settings keep a chat silent; `None` leaves it to the
@@ -117,6 +141,8 @@ impl Shared {
         stickers: mpsc::UnboundedSender<stickers::Errand>,
     ) -> Self {
         let me = check("reading the own user", store.me()).map_or(0, |p| p.id);
+        check("forgetting old messages", store.drop_old_tokens(now_ms()));
+        let import = host.settings().stickers.import;
         Shared {
             host,
             account: account.to_string(),
@@ -127,6 +153,11 @@ impl Shared {
             link: watch::Sender::new(None),
             next_attempt: Mutex::new(None),
             me: AtomicI64::new(me),
+            premium: AtomicBool::new(false),
+            send_wait: Mutex::new(None),
+            sending: Mutex::new(HashSet::new()),
+            uploaded: Mutex::new(HashMap::new()),
+            import: AtomicBool::new(import),
             chats: Mutex::new(()),
             messages: Mutex::new(()),
             own_sets: tokio::sync::Mutex::new(()),
@@ -178,8 +209,62 @@ impl Shared {
         let _ = self.errands.send(errand);
     }
 
+    /// Queues work on stickers, unless it is about bringing in those of the
+    /// account and the user wants none of that.
     pub fn sticker_errand(&self, errand: stickers::Errand) {
-        let _ = self.stickers.send(errand);
+        if !errand.imports() || self.imports_stickers() {
+            let _ = self.stickers.send(errand);
+        }
+    }
+
+    /// Whether the stickers of the account go into the library. Off, its lists
+    /// are not even read.
+    pub fn imports_stickers(&self) -> bool {
+        self.import.load(Ordering::Relaxed)
+    }
+
+    /// Same, from now on. Returns what it was before.
+    pub fn set_imports_stickers(&self, import: bool) -> bool {
+        self.import.swap(import, Ordering::Relaxed)
+    }
+
+    // Messages on their way
+
+    /// Notes that somebody waits for what becomes of this message.
+    pub fn sending<'a>(&'a self, local_id: &'a str) -> Sending<'a> {
+        lock(&self.sending).insert(local_id.to_string());
+        Sending { shared: self, local_id }
+    }
+
+    /// Whether somebody still does.
+    pub fn is_sending(&self, local_id: &str) -> bool {
+        lock(&self.sending).contains(local_id)
+    }
+
+    /// Tells the daemon until when the server wants nothing sent.
+    pub fn wait_to_send(&self, until: Timestamp) {
+        *lock(&self.send_wait) = Some(until);
+        self.host.send_wait(&self.account, Some(until));
+    }
+
+    /// Same, that this is over: a request got through at that time.
+    pub fn got_through(&self, at: Timestamp) {
+        if lock(&self.send_wait).take_if(|until| *until <= at).is_some() {
+            self.host.send_wait(&self.account, None);
+        }
+    }
+
+    /// Notes when the next message may go to a chat in slow mode.
+    pub fn next_send(&self, chat: i64, at: Timestamp) {
+        self.update_known_chat(chat, |c| c.limits.get_or_insert_default().next_send = Some(at));
+    }
+
+    /// Same, once one has just gone there.
+    pub fn sent_to(&self, chat: i64, now: Timestamp) {
+        let known = self.host.get_chat(&self.account, &chat.to_string());
+        if let Some(pause) = known.and_then(|c| c.limits).and_then(|l| l.slow_mode).filter(|s| *s > 0) {
+            self.next_send(chat, now + i64::from(pause) * 1000);
+        }
     }
 
     // The account's own user
@@ -188,10 +273,16 @@ impl Shared {
         self.me.load(Ordering::Relaxed)
     }
 
+    /// Whether custom emoji may be sent to this chat.
+    pub fn may_send_custom_emoji(&self, chat: i64) -> bool {
+        chat == self.me() || self.premium.load(Ordering::Relaxed)
+    }
+
     /// Learns who is signed in and reports it.
     pub fn signed_in_as(&self, user: &tl::enums::User) -> Result<()> {
-        let me = Peer { me: true, ..peers::from_user(user).context("the server did not say who is signed in")? };
+        let me = Peer { me: true, ..peers::from_user(user).context(words::NOBODY_SIGNED_IN)? };
         self.me.store(me.id, Ordering::Relaxed);
+        self.premium.store(matches!(user, tl::enums::User::User(u) if u.premium), Ordering::Relaxed);
         self.store.learn(&me)?;
         let label = me.phone.or(me.username.map(|u| format!("@{u}"))).unwrap_or_else(|| me.id.to_string());
         self.host.account_profile(&self.account, &label, Some(&me.name));
@@ -249,7 +340,7 @@ impl Shared {
         if id == self.me() {
             return Ok(tl::enums::InputPeer::PeerSelf);
         }
-        self.store.peer(id)?.and_then(|p| p.input()).context("this chat is not known yet")
+        self.store.peer(id)?.and_then(|p| p.input()).context(words::CHAT_UNKNOWN)
     }
 
     /// A channel or supergroup as the requests of their own name it; `None` for
@@ -258,7 +349,12 @@ impl Shared {
         if peers::as_channel(id).is_none() {
             return Ok(None);
         }
-        self.store.peer(id)?.and_then(|p| p.input_channel()).map(Some).context("this chat is not known yet")
+        self.store.peer(id)?.and_then(|p| p.input_channel()).map(Some).context(words::CHAT_UNKNOWN)
+    }
+
+    /// Whether nobody finds this group or channel from outside.
+    pub fn is_private(&self, id: i64) -> bool {
+        self.peer(id).is_some_and(|p| p.kind != Kind::User && p.username.is_none())
     }
 
     /// The chat that messages with this peer are filed under. The library calls
@@ -275,13 +371,13 @@ impl Shared {
     /// Name of a person or, for messages signed by one, of a chat.
     pub fn person(&self, id: i64) -> String {
         if id == self.me() {
-            return "You".into();
+            return words::YOU.into();
         }
-        self.peer(id).map(|p| p.name).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("User {id}"))
+        self.peer(id).map(|p| p.name).filter(|n| !n.is_empty()).unwrap_or_else(|| words::fill(words::SOME_USER, id))
     }
 
     pub fn chat_name(&self, peer: &Peer) -> String {
-        if peer.id == self.me() { "Saved Messages".into() } else { peer.name.clone() }
+        if peer.id == self.me() { words::SAVED_MESSAGES.into() } else { peer.name.clone() }
     }
 
     pub fn knows_chat(&self, id: i64) -> bool {
@@ -301,7 +397,7 @@ impl Shared {
             let peer = self.peer(id).unwrap_or_else(|| Peer {
                 id,
                 kind: if id > 0 { Kind::User } else { Kind::Group },
-                name: format!("Chat {id}"),
+                name: words::fill(words::SOME_CHAT, id),
                 ..Peer::default()
             });
             Chat {

@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Error, Result, bail};
 use grammers_client::InvocationError;
@@ -13,9 +13,11 @@ use confluence_core::backend::MediaGone;
 use confluence_core::model::*;
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 
+use crate::ids::ChatRef;
 use crate::link::{Link, flood, is};
-use crate::shared::Shared;
-use crate::{convert, dialogs, stickers, updates};
+use crate::outgoing::Said;
+use crate::shared::{Shared, lock};
+use crate::{convert, dialogs, errors, stickers, updates, words};
 
 /// Bytes asked for at once; the most the server gives.
 const CHUNK: i32 = 512 * 1024;
@@ -26,7 +28,9 @@ const CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
 const CHUNK_WAIT: u32 = 60;
 const CHUNK_WAITS: u32 = 3;
 /// What Telegram takes from an account without a subscription.
-const MAX_UPLOAD: u64 = 2000 * 1024 * 1024;
+pub const MAX_UPLOAD: u64 = 2000 * 1024 * 1024;
+/// How long a file on the server is good for a message that did not leave.
+const UPLOAD_KEPT: Duration = Duration::from_secs(600);
 /// Limits of what is sent as a photo and not as a file.
 const MAX_PHOTO: usize = 10 * 1024 * 1024;
 const MAX_PHOTO_SIDES: u32 = 10_000;
@@ -153,7 +157,7 @@ impl Parts for Link {
         dc: i32,
         request: &tl::functions::upload::GetFile,
     ) -> Result<tl::enums::upload::File, InvocationError> {
-        self.client.invoke_in_dc(dc, request).await
+        Link::part(self, dc, request).await
     }
 }
 
@@ -233,7 +237,7 @@ async fn write(
                     break;
                 }
             }
-            Ok(tl::enums::upload::File::CdnRedirect(_)) => bail!("the server keeps this file elsewhere"),
+            Ok(tl::enums::upload::File::CdnRedirect(_)) => bail!(words::KEPT_ELSEWHERE),
             Err(InvocationError::Rpc(e)) if e.code == 303 && moves < 3 && e.value.is_some() => {
                 dc = e.value.unwrap_or_default() as i32;
                 moves += 1;
@@ -260,7 +264,7 @@ async fn write(
     }
     file.flush().await?;
     if request.offset == 0 {
-        bail!("the server sent an empty file");
+        bail!(words::DOWNLOAD_EMPTY);
     }
     Ok(())
 }
@@ -279,8 +283,8 @@ fn gone(e: Error) -> Error {
 /// Downloads a message's media and returns its local path.
 pub async fn fetch(shared: &Shared, chat: i64, id: i32) -> Result<String> {
     let stored =
-        shared.host.get_message(&shared.account, &chat.to_string(), &id.to_string()).context("no such message")?;
-    let Content::Media(info) = &stored.content else { bail!("the message has no media") };
+        shared.host.get_message(&shared.account, &chat.to_string(), &id.to_string()).context(words::NO_SUCH_MESSAGE)?;
+    let Content::Media(info) = &stored.content else { bail!(words::NOTHING_TO_DOWNLOAD) };
     if let Some(path) = info.path.clone().filter(|p| Path::new(p).exists()) {
         return Ok(path);
     }
@@ -304,7 +308,7 @@ pub async fn fetch(shared: &Shared, chat: i64, id: i32) -> Result<String> {
         }
     }
     let path = shared.media_dir().join(format!("{chat}-{id}.{}", extension(&info.mime, info.file_name.as_deref())));
-    let from = source(&media).context("this file cannot be downloaded")?;
+    let from = source(&media).context(words::NOT_DOWNLOADABLE)?;
     let told = follow(shared, chat, id, from.size);
     if let Err(first) = download(&link, from.dc, from.location, &path, &told).await {
         if !is_expired(&first) {
@@ -320,7 +324,12 @@ pub async fn fetch(shared: &Shared, chat: i64, id: i32) -> Result<String> {
 
 /// Tells the daemon how far the file of a message has come, by the number of
 /// the message, or by its name here while it is being sent.
-fn follow(shared: &Shared, chat: i64, id: impl ToString, size: Option<u64>) -> impl Fn(u64) + Send + Sync {
+fn follow(
+    shared: &Shared,
+    chat: impl ToString,
+    id: impl ToString,
+    size: Option<u64>,
+) -> impl Fn(u64) + Send + Sync {
     let (chat, id) = (chat.to_string(), id.to_string());
     move |done| shared.host.transfer_progress(&shared.account, &chat, &id, done, size)
 }
@@ -340,6 +349,10 @@ async fn fetch_sticker(shared: &Shared, link: &Link, chat: i64, id: i32, record:
         }
         done => done?,
     };
+    if known.path.is_none() {
+        // One of the account's may have been waiting for its file.
+        stickers::deliver(shared, known.doc, &path)?;
+    }
     updates::change(shared, chat, id, |m| {
         if let Content::Media(info) = &mut m.content {
             info.path = Some(path.to_string_lossy().into_owned());
@@ -591,7 +604,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Upload<'_, R> {
 
 /// The message a file goes up for: its chat, and its name here until it is
 /// sent. `None` when nobody follows the file.
-pub type Bound<'a> = Option<(i64, &'a str)>;
+pub type Bound<'a> = Option<(ChatRef, &'a str)>;
 
 pub async fn upload(
     shared: &Shared,
@@ -616,7 +629,9 @@ async fn upload_from(
     let told = bound.map(|(chat, id)| follow(shared, chat, id, Some(size as u64)));
     let told = told.as_ref().map_or(&unheard as Told, |told| told);
     let mut stream = Upload::new(link, from, told);
-    Ok(link.client.upload_stream(&mut stream, size, name.to_string()).await.context("uploading the file")?.raw)
+    let file = link.client.upload_stream(&mut stream, size, name.to_string()).await.context(words::UPLOADING)?;
+    link.heard();
+    Ok(file.raw)
 }
 
 pub fn uploaded_document(
@@ -696,56 +711,155 @@ fn describe(
     (mime, attributes)
 }
 
-/// Uploads a file and describes it for the message that carries it.
-pub async fn outgoing(shared: &Shared, link: &Link, chat: i64, media: &OutgoingMedia) -> Result<tl::enums::InputMedia> {
-    if media.kind == MediaKind::Sticker {
-        bail!("stickers are sent another way");
-    }
-    let path = PathBuf::from(&media.path);
-    let size = tokio::fs::metadata(&path).await.with_context(|| media.path.clone())?.len();
-    if size == 0 {
-        bail!("the file is empty");
-    }
-    if size > MAX_UPLOAD {
-        bail!("the file is too large to send ({} MB)", size / 1024 / 1024);
-    }
-    let name = match media.kind {
-        MediaKind::Voice => VOICE_NAME.into(),
-        _ => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into()),
-    };
-    let bound = media.local_id.as_deref().map(|id| (chat, id));
+/// A file that is on the server and in no message yet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Uploaded {
+    path: String,
+    len: u64,
+    file: tl::enums::InputFile,
+    /// Whether it is a picture that goes out as a photo.
+    photo: bool,
+    /// Whether it is a GIF, which goes out as one.
+    gif: bool,
+    at: Instant,
+}
 
+/// A file about to be sent.
+pub struct Outgoing {
+    pub media: tl::enums::InputMedia,
+    /// What to know its message by.
+    pub said: Said,
+    /// Whether it went up for an earlier try. The server may have let go of it
+    /// since.
+    pub kept: bool,
+}
+
+/// The bytes of a file that can be sent.
+async fn size_of(media: &OutgoingMedia) -> Result<u64> {
+    let size = tokio::fs::metadata(&media.path).await.with_context(|| media.path.clone())?.len();
+    match size {
+        0 => bail!(words::FILE_EMPTY),
+        size if size > MAX_UPLOAD => Err(errors::not_sent(fail::TOO_LARGE, words::FILE_TOO_LARGE)),
+        size => Ok(size),
+    }
+}
+
+/// The file of this message, when it is on the server already.
+fn uploaded(shared: &Shared, media: &OutgoingMedia, size: u64) -> Option<Uploaded> {
+    let known = lock(&shared.uploaded).get(media.local_id.as_ref()?).cloned()?;
+    (known.path == media.path && known.len == size && known.at.elapsed() < UPLOAD_KEPT).then_some(known)
+}
+
+/// Forgets the file of a message that was sent, or that the server no longer
+/// has whole.
+pub fn forget_upload(shared: &Shared, local_id: &str) {
+    lock(&shared.uploaded).remove(local_id);
+}
+
+/// Uploads a file and keeps it for the message with its name. Nothing is kept
+/// of a file that did not get there whole.
+async fn raise(
+    shared: &Shared,
+    link: &Link,
+    chat: ChatRef,
+    media: &OutgoingMedia,
+    size: u64,
+) -> Result<Uploaded> {
+    let path = Path::new(&media.path);
+    let bound = media.local_id.as_deref().map(|id| (chat, id));
+    let up = |file, photo, gif| Uploaded { path: media.path.clone(), len: size, file, photo, gif, at: Instant::now() };
     let mut gif = false;
+    let mut picture = None;
     if media.kind == MediaKind::Image {
-        let source = tokio::fs::read(&path).await?;
+        let source = tokio::fs::read(path).await?;
         gif = image::guess_format(&source).is_ok_and(|format| format == ImageFormat::Gif);
-        if let Some(bytes) = tokio::task::spawn_blocking(move || prepare_picture(source)).await? {
-            // What goes out may be smaller than the file.
-            let file = upload(shared, link, bytes, "photo.jpg", bound).await?;
-            let photo = tl::types::InputMediaUploadedPhoto {
-                spoiler: false,
-                live_photo: false,
-                file,
-                stickers: None,
-                ttl_seconds: None,
-                video: None,
-            };
-            return Ok(photo.into());
-        }
         // A picture Telegram would refuse, or one that moves, still arrives
         // as a file.
+        picture = tokio::task::spawn_blocking(move || prepare_picture(source)).await?;
     }
+    let up = if let Some(bytes) = picture {
+        // What goes out may be smaller than the file.
+        up(upload(shared, link, bytes, "photo.jpg", bound).await?, true, false)
+    } else {
+        // Read from disk as it goes: videos do not fit in a phone's memory.
+        let from = tokio::fs::File::open(path).await?;
+        let size = usize::try_from(size)?;
+        up(upload_from(shared, link, from, size, &sent_name(media), bound).await?, false, gif)
+    };
+    keep_upload(shared, media, &up);
+    Ok(up)
+}
 
+fn keep_upload(shared: &Shared, media: &OutgoingMedia, up: &Uploaded) {
+    let Some(id) = &media.local_id else { return };
+    let mut all = lock(&shared.uploaded);
+    all.retain(|_, up| up.at.elapsed() < UPLOAD_KEPT);
+    all.insert(id.clone(), up.clone());
+}
+
+fn sent_name(media: &OutgoingMedia) -> String {
+    match media.kind {
+        MediaKind::Voice => VOICE_NAME.into(),
+        _ => {
+            let name = Path::new(&media.path).file_name();
+            name.map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into())
+        }
+    }
+}
+
+/// The bytes of a file that can go up before its message is sent. What cannot
+/// is left to the send, which has the words for it.
+pub async fn to_prepare(media: &OutgoingMedia) -> Option<u64> {
+    if media.kind == MediaKind::Sticker || media.local_id.as_ref().is_none_or(String::is_empty) {
+        return None;
+    }
+    size_of(media).await.ok()
+}
+
+/// Uploads such a file, for `outgoing` to find it.
+pub async fn prepare(shared: &Shared, link: &Link, chat: ChatRef, media: &OutgoingMedia, size: u64) -> Result<()> {
+    if uploaded(shared, media, size).is_none() {
+        raise(shared, link, chat, media, size).await?;
+    }
+    Ok(())
+}
+
+/// Uploads a file, unless it is on the server already, and describes it for
+/// the message that carries it.
+pub async fn outgoing(shared: &Shared, link: &Link, chat: ChatRef, media: &OutgoingMedia) -> Result<Outgoing> {
+    let size = size_of(media).await?;
+    let known = uploaded(shared, media, size);
+    let kept = known.is_some();
+    let up = match known {
+        Some(up) => up,
+        None => raise(shared, link, chat, media, size).await?,
+    };
+    let caption = media.caption.clone().unwrap_or_default();
+    let said = match &up {
+        up if up.photo => Said::Photo { caption },
+        up if up.gif => Said::Gif { caption },
+        _ => Said::File { caption, size },
+    };
+    if up.photo {
+        let photo = tl::types::InputMediaUploadedPhoto {
+            spoiler: false,
+            live_photo: false,
+            file: up.file,
+            stickers: None,
+            ttl_seconds: None,
+            video: None,
+        };
+        return Ok(Outgoing { media: photo.into(), said, kept });
+    }
+    let path = PathBuf::from(&media.path);
     let mut film = Mp4::default();
     if media.kind == MediaKind::Video {
         let from = path.clone();
         film = tokio::task::spawn_blocking(move || mp4_info(&from)).await?.unwrap_or_default();
     }
-    let (mime, attributes) = describe(media, &path, &name, gif, film);
-    // Read from disk as it goes: videos do not fit in a phone's memory.
-    let from = tokio::fs::File::open(&path).await?;
-    let file = upload_from(shared, link, from, usize::try_from(size)?, &name, bound).await?;
-    Ok(uploaded_document(file, &mime, attributes, as_file(media.kind, gif)))
+    let (mime, attributes) = describe(media, &path, &sent_name(media), up.gif, film);
+    let sent = uploaded_document(up.file, &mime, attributes, as_file(media.kind, up.gif));
+    Ok(Outgoing { media: sent, said, kept })
 }
 
 /// Whether what goes out as a document has to stay a plain file. Left to
@@ -1026,6 +1140,90 @@ mod tests {
         let mut whole = crate::tests::text(11, 5, "");
         whole.media = Some(crate::tests::document_media(crate::tests::doc(4, "video/mp4", Vec::new())));
         assert!(file_of(&b.shared, Some(whole.into())).is_ok());
+    }
+
+    /// A file of so many bytes that is to go out as this message.
+    fn to_send(dir: &Path, bytes: u64) -> OutgoingMedia {
+        let path = dir.join("a.bin");
+        std::fs::File::create(&path).unwrap().set_len(bytes).unwrap();
+        let path = path.to_string_lossy().into_owned();
+        OutgoingMedia { path, local_id: Some("local-7".into()), mime: None, ..file(MediaKind::File) }
+    }
+
+    /// What an upload of it leaves.
+    fn there(media: &OutgoingMedia, len: u64) -> Uploaded {
+        let file = tl::types::InputFile { id: 70, parts: 1, name: "a.bin".into(), md5_checksum: String::new() }.into();
+        Uploaded { path: media.path.clone(), len, file, photo: false, gif: false, at: Instant::now() }
+    }
+
+    #[tokio::test]
+    async fn a_prepared_file_is_not_uploaded_twice() {
+        let b = bench("prepared");
+        // Nothing can go up through this one.
+        let link = crate::link::tests::dead_link();
+        let media = to_send(b.shared.media_dir().as_path(), 100);
+        assert!(outgoing(&b.shared, &link, 5.into(), &media).await.is_err());
+        keep_upload(&b.shared, &media, &there(&media, 100));
+        prepare(&b.shared, &link, 5.into(), &media, 100).await.unwrap();
+        for _ in 0..2 {
+            let ready = outgoing(&b.shared, &link, 5.into(), &media).await.unwrap();
+            assert_eq!((ready.kept, ready.said), (true, Said::File { caption: String::new(), size: 100 }));
+            let tl::enums::InputMedia::UploadedDocument(d) = ready.media else { panic!("{:?}", ready.media) };
+            assert!(matches!(&d.file, tl::enums::InputFile::File(f) if f.id == 70));
+        }
+        // It is of that message and no other, and goes with it.
+        let other = OutgoingMedia { local_id: Some("local-8".into()), ..media.clone() };
+        assert!(uploaded(&b.shared, &other, 100).is_none());
+        forget_upload(&b.shared, "local-7");
+        assert!(uploaded(&b.shared, &media, 100).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_changed_file_is_uploaded_again() {
+        let b = bench("prepared-changed");
+        let link = crate::link::tests::dead_link();
+        let dir = b.shared.media_dir();
+        let media = to_send(&dir, 100);
+        keep_upload(&b.shared, &media, &there(&media, 100));
+        assert!(outgoing(&b.shared, &link, 5.into(), &media).await.is_ok());
+        let longer = to_send(&dir, 101);
+        assert!(outgoing(&b.shared, &link, 5.into(), &longer).await.is_err());
+        // Another file under the same name of the message.
+        std::fs::copy(&media.path, dir.join("b.bin")).unwrap();
+        let other = OutgoingMedia { path: dir.join("b.bin").to_string_lossy().into_owned(), ..longer };
+        keep_upload(&b.shared, &media, &there(&media, 101));
+        assert!(uploaded(&b.shared, &media, 101).is_some() && uploaded(&b.shared, &other, 101).is_none());
+        // The server does not keep it for ever.
+        let old = Instant::now().checked_sub(UPLOAD_KEPT).unwrap();
+        lock(&b.shared.uploaded).get_mut("local-7").unwrap().at = old;
+        assert!(uploaded(&b.shared, &media, 101).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_aborted_prepare_leaves_nothing() {
+        let b = bench("prepared-aborted");
+        let minute = Duration::from_secs(60);
+        let (link, _pool) = crate::link::tests::silent_link();
+        let media = to_send(b.shared.media_dir().as_path(), 100);
+        let mut going = Box::pin(prepare(&b.shared, &link, 5.into(), &media, 100));
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut going).await.is_err());
+        assert!(link.uploading(minute));
+        drop(going);
+        assert!(!link.uploading(minute) && lock(&b.shared.uploaded).is_empty());
+    }
+
+    #[tokio::test]
+    async fn what_cannot_go_up_ahead_is_left_to_the_send() {
+        let dir = scratch("prepare-what");
+        let media = to_send(dir.path(), 100);
+        assert_eq!(to_prepare(&media).await, Some(100));
+        let sticker = OutgoingMedia { kind: MediaKind::Sticker, ..media.clone() };
+        let nameless = OutgoingMedia { local_id: None, ..media.clone() };
+        let empty = OutgoingMedia { local_id: Some(String::new()), ..media.clone() };
+        let missing = OutgoingMedia { path: "/nowhere".into(), ..media };
+        for media in [sticker, nameless, empty, missing, to_send(dir.path(), 0), to_send(dir.path(), MAX_UPLOAD + 1)] {
+            assert_eq!(to_prepare(&media).await, None, "{media:?}");
+        }
     }
 
     #[tokio::test]

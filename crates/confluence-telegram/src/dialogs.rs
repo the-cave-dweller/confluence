@@ -242,6 +242,24 @@ pub async fn refresh(shared: &Arc<Shared>, link: &Link, chat: i64) -> Result<()>
     Ok(())
 }
 
+fn history_request(
+    peer: tl::enums::InputPeer,
+    before: i32,
+    after: i32,
+    limit: i32,
+) -> tl::functions::messages::GetHistory {
+    tl::functions::messages::GetHistory {
+        peer,
+        offset_id: before,
+        offset_date: 0,
+        add_offset: 0,
+        limit,
+        max_id: 0,
+        min_id: after,
+        hash: 0,
+    }
+}
+
 /// A page of messages before `before` (zero for the end) and after `after`,
 /// newest first.
 async fn history(
@@ -252,17 +270,15 @@ async fn history(
     after: i32,
     limit: i32,
 ) -> Result<Vec<tl::enums::Message>> {
-    let request = tl::functions::messages::GetHistory {
-        peer: shared.input(chat)?,
-        offset_id: before,
-        offset_date: 0,
-        add_offset: 0,
-        limit,
-        max_id: 0,
-        min_id: after,
-        hash: 0,
-    };
+    let request = history_request(shared.input(chat)?, before, after, limit);
     Ok(take_messages(shared, link.call(&request).await.map_err(explain)?))
+}
+
+/// The latest messages of a chat, newest first, without a word to anybody.
+/// Whoever asks for them does not wait for the server.
+pub async fn latest(shared: &Shared, link: &Link, chat: i64, limit: i32) -> Result<Vec<tl::enums::Message>> {
+    let request = history_request(shared.input(chat)?, 0, 0, limit);
+    Ok(take_messages(shared, link.call_now(&request).await.map_err(explain)?))
 }
 
 /// Fetches the latest messages of a chat that has none or one.

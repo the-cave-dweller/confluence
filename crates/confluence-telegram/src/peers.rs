@@ -7,6 +7,8 @@
 use grammers_tl_types as tl;
 use confluence_core::model::ChatKind;
 
+use crate::words;
+
 const CHANNEL_BASE: i64 = 1_000_000_000_000;
 
 pub fn channel(id: i64) -> i64 {
@@ -90,6 +92,15 @@ impl Peer {
         })
     }
 
+    /// A person as the requests about people name them.
+    pub fn input_user(&self) -> Option<tl::enums::InputUser> {
+        match (self.kind, self.me) {
+            (Kind::User, true) => Some(tl::enums::InputUser::UserSelf),
+            (Kind::User, false) => Some(tl::types::InputUser { user_id: self.id, access_hash: self.hash? }.into()),
+            _ => None,
+        }
+    }
+
     pub fn input_channel(&self) -> Option<tl::enums::InputChannel> {
         Some(tl::types::InputChannel { channel_id: as_channel(self.id)?, access_hash: self.hash? }.into())
     }
@@ -117,9 +128,9 @@ pub fn from_user(user: &tl::enums::User) -> Option<Peer> {
     let phone = u.phone.clone().filter(|p| !p.is_empty()).map(|p| format!("+{}", p.trim_start_matches('+')));
     let mut name = full_name(u.first_name.as_deref(), u.last_name.as_deref());
     if u.deleted {
-        name = "Deleted account".into();
+        name = words::DELETED_ACCOUNT.into();
     } else if name.is_empty() {
-        name = username.clone().or_else(|| phone.clone()).unwrap_or_else(|| format!("User {}", u.id));
+        name = username.clone().or_else(|| phone.clone()).unwrap_or_else(|| words::fill(words::SOME_USER, u.id));
     }
     Some(Peer {
         id: u.id,

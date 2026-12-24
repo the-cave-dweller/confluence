@@ -3,11 +3,11 @@
 use std::io;
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Error, Result, anyhow};
+use anyhow::{Error, Result};
 use grammers_client::Client;
 use grammers_mtsender::{
     ConnectionParams, InvocationError, RetryContext, RetryPolicy, SenderPool, SenderPoolFatHandle,
@@ -16,12 +16,14 @@ use grammers_session::types::{ChannelKind, DcOption, PeerAuth, PeerId, PeerInfo,
 use grammers_session::updates::UpdatesLike;
 use grammers_session::{BoxFuture, Session};
 use grammers_tl_types::{self as tl, Identifiable};
+use confluence_core::model::Timestamp;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::peers::{Kind, Peer};
-use crate::shared::lock;
+use crate::shared::{lock, now_ms};
 use crate::store::SideStore;
+use crate::words;
 
 /// Longest pause, in seconds, that any request sits out without a word.
 const SHORT_WAIT: u32 = 3;
@@ -189,6 +191,31 @@ pub struct Link {
     uploads: Mutex<(usize, Instant)>,
     /// Longest flood, in seconds, that `call` waits out.
     patience: u32,
+    opened: Instant,
+    /// When something last arrived, in milliseconds since `opened`.
+    last_traffic: AtomicU64,
+    /// When a request last got what it asked for.
+    last_success: AtomicI64,
+    /// Requests that wait for their answer.
+    outstanding: AtomicUsize,
+    /// Parts of files on their way here, through the same line.
+    fetching: AtomicUsize,
+}
+
+/// Counts something for as long as this lives.
+struct Counted<'a>(&'a AtomicUsize);
+
+impl<'a> Counted<'a> {
+    fn one(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Counted(count)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// The parts of a new connection only its keeper needs.
@@ -219,6 +246,12 @@ impl Link {
     }
 
     fn with(store: &Arc<SideStore>, api_id: i32, patience: u32) -> (Link, Ends) {
+        let pool = Self::pool(store, api_id, patience);
+        let runner = Runner(tokio::spawn(pool.runner.run()));
+        (Self::over(pool.handle, store, patience), Ends { updates: pool.updates, runner })
+    }
+
+    fn pool(store: &Arc<SideStore>, api_id: i32, patience: u32) -> SenderPool {
         let params = ConnectionParams {
             // What the list of devices in Telegram shows.
             device_model: "Confluence".into(),
@@ -228,17 +261,23 @@ impl Link {
             updates_channel_capacity: UPDATES_HELD,
             ..ConnectionParams::default()
         };
-        let pool = SenderPool::with_configuration(Arc::new(Keys(store.clone())), api_id, params);
-        let runner = Runner(tokio::spawn(pool.runner.run()));
-        let link = Link {
-            client: Client::new(pool.handle.clone()),
-            handle: pool.handle,
+        SenderPool::with_configuration(Arc::new(Keys(store.clone())), api_id, params)
+    }
+
+    fn over(handle: SenderPoolFatHandle, store: &Arc<SideStore>, patience: u32) -> Link {
+        Link {
+            client: Client::new(handle.clone()),
+            handle,
             store: store.clone(),
             introducing: tokio::sync::Mutex::new(()),
             uploads: Mutex::new((0, Instant::now())),
             patience,
-        };
-        (link, Ends { updates: pool.updates, runner })
+            opened: Instant::now(),
+            last_traffic: AtomicU64::new(0),
+            last_success: AtomicI64::new(0),
+            outstanding: AtomicUsize::new(0),
+            fetching: AtomicUsize::new(0),
+        }
     }
 
     /// Counts a file that starts on its way up.
@@ -269,7 +308,72 @@ impl Link {
     /// for what the daemon tries again by itself (sends, sticker copies and
     /// downloads), and for what is worth nothing later.
     pub async fn call_now<R: tl::RemoteCall>(&self, request: &R) -> Result<R::Return, InvocationError> {
-        self.client.invoke(request).await
+        let _waiting = Counted::one(&self.outstanding);
+        let result = self.client.invoke(request).await;
+        self.note(&result);
+        result
+    }
+
+    /// Asks a data centre for part of a file. Nobody else waits for it: it may
+    /// take a slow line a while, and says for itself when it took too long.
+    pub async fn part(
+        &self,
+        dc: i32,
+        request: &tl::functions::upload::GetFile,
+    ) -> Result<tl::enums::upload::File, InvocationError> {
+        if dc != self.home() {
+            return self.client.invoke_in_dc(dc, request).await;
+        }
+        let _fetching = Counted::one(&self.fetching);
+        let result = self.client.invoke_in_dc(dc, request).await;
+        self.note(&result);
+        result
+    }
+
+    // Signs of life
+
+    fn note<T>(&self, result: &Result<T, InvocationError>) {
+        match result {
+            Ok(_) => {
+                self.last_success.store(now_ms(), Ordering::Relaxed);
+                self.heard();
+            }
+            // A refusal comes over the line as well.
+            Err(InvocationError::Rpc(_)) => self.heard(),
+            Err(_) => {}
+        }
+    }
+
+    /// Notes that something arrived.
+    pub fn heard(&self) {
+        self.last_traffic.store(self.clock(), Ordering::Relaxed);
+    }
+
+    /// Milliseconds this connection has been open. Stands still while the
+    /// device sleeps.
+    pub fn clock(&self) -> u64 {
+        self.opened.elapsed().as_millis() as u64
+    }
+
+    /// When something last arrived, by `clock`.
+    pub fn last_traffic(&self) -> u64 {
+        self.last_traffic.load(Ordering::Relaxed)
+    }
+
+    /// When a request last got what it asked for; zero when none did.
+    pub fn last_success(&self) -> Timestamp {
+        self.last_success.load(Ordering::Relaxed)
+    }
+
+    /// Requests whose answer somebody waits for right now.
+    pub fn outstanding(&self) -> usize {
+        self.outstanding.load(Ordering::Relaxed)
+    }
+
+    /// Whether part of a file is on its way here. The answers to anything else
+    /// may come after it.
+    pub fn fetching(&self) -> bool {
+        self.fetching.load(Ordering::Relaxed) > 0
     }
 
     /// Asks, and waits out the pauses the server asks for, within reason: for
@@ -365,22 +469,39 @@ pub fn is_revoked(e: &InvocationError) -> bool {
 /// The common failures in words; `None` for the rest.
 pub fn reason(e: &InvocationError) -> Option<String> {
     let InvocationError::Rpc(r) = e else {
-        return is_network(e).then(|| "the connection to Telegram failed".into());
+        return is_network(e).then(|| words::NO_CONNECTION.into());
     };
     let wait = r.value.unwrap_or(0);
-    Some(match r.name.as_str() {
-        "FLOOD_WAIT" | "FLOOD_PREMIUM_WAIT" => format!("Telegram asks to wait {} before trying again", span(wait)),
-        "SLOWMODE_WAIT" => format!("this group is in slow mode, wait {}", span(wait)),
-        "MESSAGE_TOO_LONG" | "MEDIA_CAPTION_TOO_LONG" => "the text is too long for Telegram".into(),
-        "CHAT_WRITE_FORBIDDEN" | "CHAT_ADMIN_REQUIRED" | "USER_BANNED_IN_CHANNEL" | "CHAT_RESTRICTED"
-        | "CHAT_GUEST_SEND_FORBIDDEN" => "you may not write in this chat".into(),
-        "USER_IS_BLOCKED" | "YOU_BLOCKED_USER" => "this person cannot be written to: one of you blocked the other".into(),
-        "PEER_FLOOD" => "Telegram limited this account for writing to too many strangers".into(),
-        "REACTION_INVALID" | "REACTIONS_TOO_MANY" => "this chat does not allow that reaction".into(),
-        "CHANNEL_PRIVATE" | "CHAT_FORBIDDEN" => "you are no longer in this chat".into(),
-        name if name.starts_with("CHAT_SEND_") => "this chat does not allow that kind of message".into(),
+    let sentence = match r.name.as_str() {
+        "FLOOD_WAIT" | "FLOOD_PREMIUM_WAIT" => return Some(words::wait(wait)),
+        "SLOWMODE_WAIT" => return Some(words::slow_mode(wait)),
+        "MESSAGE_TOO_LONG" | "MEDIA_CAPTION_TOO_LONG" => words::TEXT_TOO_LONG,
+        "CHAT_WRITE_FORBIDDEN" | "USER_BANNED_IN_CHANNEL" | "CHAT_RESTRICTED" | "CHAT_GUEST_SEND_FORBIDDEN"
+        | "CHAT_SEND_PLAIN_FORBIDDEN" => words::MAY_NOT_WRITE,
+        "CHAT_ADMIN_REQUIRED" => words::ONLY_ADMINS_DO,
+        "TOPIC_CLOSED" => words::TOPIC_CLOSED,
+        "USER_IS_BLOCKED" | "YOU_BLOCKED_USER" => words::BLOCKED,
+        "VOICE_MESSAGES_FORBIDDEN" => words::NO_VOICE_FOR_PERSON,
+        "ALLOW_PAYMENT_REQUIRED" => words::ONLY_PAID_FOR_PERSON,
+        "PEER_FLOOD" => words::ACCOUNT_LIMITED,
+        "REACTION_INVALID" | "REACTIONS_TOO_MANY" => words::NOT_THIS_REACTION,
+        "CHANNEL_PRIVATE" | "CHAT_FORBIDDEN" | "USER_NOT_PARTICIPANT" => words::LEFT_THE_CHAT,
+        "CHAT_SEND_MEDIA_FORBIDDEN" => words::NO_MEDIA_AT_ALL,
+        "CHAT_SEND_PHOTOS_FORBIDDEN" => words::NO_PHOTOS,
+        "CHAT_SEND_VIDEOS_FORBIDDEN" => words::NO_VIDEOS,
+        "CHAT_SEND_DOCS_FORBIDDEN" => words::NO_FILES,
+        "CHAT_SEND_AUDIOS_FORBIDDEN" => words::NO_AUDIO,
+        "CHAT_SEND_VOICES_FORBIDDEN" => words::NO_VOICE,
+        "CHAT_SEND_ROUNDVIDEOS_FORBIDDEN" => words::NO_ROUND_VIDEOS,
+        "CHAT_SEND_STICKERS_FORBIDDEN" => words::NO_STICKERS,
+        "CHAT_SEND_GIFS_FORBIDDEN" => words::NO_GIFS,
+        "CHAT_SEND_POLL_FORBIDDEN" => words::NO_POLLS,
+        "CHAT_SEND_GAME_FORBIDDEN" => words::NO_GAMES,
+        "CHAT_SEND_INLINE_FORBIDDEN" => words::NO_BOT_RESULTS,
+        name if name.starts_with("CHAT_SEND_") => words::NOT_THIS_KIND,
         _ => return None,
-    })
+    };
+    Some(sentence.into())
 }
 
 /// Puts the common failures in words.
@@ -391,20 +512,8 @@ pub fn explain(e: InvocationError) -> Error {
     }
 }
 
-/// A wait in whole units, exact up to a minute and a half.
-fn span(seconds: u32) -> String {
-    let (count, unit) = match seconds.max(1) {
-        60 => (1, "minute"),
-        s @ 1..=90 => (s, "second"),
-        3600 => (1, "hour"),
-        s @ 91..=5400 => (s.div_ceil(60), "minute"),
-        s => (s.div_ceil(3600), "hour"),
-    };
-    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
-}
-
 pub fn offline() -> Error {
-    anyhow!("Telegram is offline")
+    Error::msg(words::OFFLINE)
 }
 
 #[cfg(test)]
@@ -418,6 +527,25 @@ pub mod tests {
 
     pub fn rpc(code: i32, message: &str) -> InvocationError {
         InvocationError::Rpc(RpcError::from(tl::types::RpcError { error_code: code, error_message: message.into() }))
+    }
+
+    /// A connection that is over: whatever is asked of it gets no answer.
+    pub fn dead_link() -> Link {
+        Link::open(&Arc::new(SideStore::in_memory()), 1).0
+    }
+
+    /// One that keeps silent: whatever is asked of it waits, for as long as
+    /// the second value lives. Nothing goes out.
+    pub fn silent_link() -> (Link, impl Sized) {
+        let store = Arc::new(SideStore::in_memory());
+        let pool = Link::pool(&store, 1, MAX_FLOOD_WAIT);
+        (Link::over(pool.handle, &store, MAX_FLOOD_WAIT), (pool.runner, pool.updates))
+    }
+
+    /// Same, one that has been silent for so long already.
+    pub fn silent_for(time: Duration) -> (Link, impl Sized) {
+        let (link, pool) = silent_link();
+        (Link { opened: Instant::now().checked_sub(time).unwrap(), ..link }, pool)
     }
 
     fn policy(error: InvocationError, tries: u32) -> ControlFlow<(), Duration> {
@@ -551,6 +679,27 @@ pub mod tests {
         assert!(link.uploading(minute));
         link.upload_ended();
         assert!(!link.uploading(minute));
+    }
+
+    #[tokio::test]
+    async fn whoever_waits_for_an_answer_is_counted() {
+        let link = dead_link();
+        {
+            let _waiting = Counted::one(&link.outstanding);
+            assert_eq!(link.outstanding(), 1);
+        }
+        let ping = tl::functions::Ping { ping_id: 1 };
+        assert!(is_network(&link.call_now(&ping).await.unwrap_err()));
+        assert_eq!((link.outstanding(), link.last_traffic(), link.last_success()), (0, 0, 0));
+        // Whatever comes from the server is a sign of life, what it grants a
+        // success.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        link.note::<()>(&Err(InvocationError::Dropped("x")));
+        assert_eq!(link.last_traffic(), 0);
+        link.note::<()>(&Err(rpc(400, "MESSAGE_ID_INVALID")));
+        assert!(link.last_traffic() > 0 && link.last_success() == 0);
+        link.note(&Ok(()));
+        assert!(link.last_success() > 0);
     }
 
     #[test]

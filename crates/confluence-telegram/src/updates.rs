@@ -8,10 +8,11 @@ use confluence_core::model::*;
 
 use crate::background::Errand;
 use crate::convert;
+use crate::ids::{ChatRef, MessageRef};
 use crate::peers::{self, Kind};
 use crate::shared::{Activity, Shared, check, lock, silenced};
 use crate::stickers;
-use crate::store::Entry;
+use crate::store::{Entry, Token};
 
 /// Prepares a message for the side store and, unless it has nothing to show,
 /// for the daemon. What only this device knows about it is kept.
@@ -92,6 +93,7 @@ fn compose(shared: &Shared, message: &tl::enums::Message) -> Option<(Entry, Opti
                 status: if out { status(chat, m.id) } else { Delivery::Sent },
                 edited: m.edit_date.is_some() && !m.edit_hide,
                 played,
+                mention: m.mentioned,
                 ..base(chat, m.id)
             };
             Some((entry, Some(message)))
@@ -167,7 +169,8 @@ pub fn receive(shared: &Arc<Shared>, message: &tl::enums::Message, notify: bool)
     let Some((entry, message)) = compose(shared, message) else { return };
     let (chat, id) = (entry.chat, entry.id);
     let fresh = check("saving a message", shared.store.add(&[entry])).first() == Some(&true);
-    let Some(message) = message else { return };
+    let Some(mut message) = message else { return };
+    let ours = if fresh { sent_as(shared, chat, &mut message) } else { None };
     let known = check("reading a chat", shared.store.chat(chat));
     let unread = fresh && !message.outgoing && id > known.read_in;
     if !known.filled && !shared.knows_chat(chat) {
@@ -194,7 +197,72 @@ pub fn receive(shared: &Arc<Shared>, message: &tl::enums::Message, notify: bool)
         Content::Call { missed, .. } => *missed,
         _ => true,
     };
+    let number = message.id.clone();
     shared.host.upsert_message(message, notify && unread && worthy);
+    if let Some(token) = ours {
+        report(shared, &token, &number);
+    }
+}
+
+// What was sent from here
+
+/// Whether a message is one that was sent from here and whose number is known
+/// already. It takes the place of what the daemon shows for it.
+fn sent_as(shared: &Shared, chat: i64, message: &mut Message) -> Option<Token> {
+    if !message.outgoing {
+        return None;
+    }
+    let token = check("reading a sent message", shared.store.token_of(chat, &message.id))?;
+    message.replaces = Some(token.local_id.clone());
+    Some(token)
+}
+
+/// Tells the daemon what became of a message, unless `send` still waits for
+/// the answer and will do so.
+fn report(shared: &Shared, token: &Token, number: &str) {
+    if !shared.is_sending(&token.local_id) {
+        shared.host.send_outcome(&shared.account, &token.chat, &token.local_id, Some(number), None);
+    }
+}
+
+/// The server names the message that something sent from here became. Told only
+/// to whoever sent it, so nothing else needs to be compared: the same words
+/// from another device are another message.
+fn numbered(shared: &Shared, id: i32, random_id: i64) {
+    let _guard = lock(&shared.messages);
+    let token = check("reading a sent message", shared.store.token_by_random(random_id));
+    let Some(token) = token.filter(|t| t.sent_id.is_none()) else { return };
+    // What waits for its hour has a number of another kind.
+    let number = if token.at.is_some() { MessageRef::Scheduled(id) } else { MessageRef::Plain(id) }.to_string();
+    check("saving a sent message", shared.store.settle(&token.local_id, token.part, &number));
+    if token.at.is_some() {
+        return report(shared, &token, &number);
+    }
+    // The message itself comes next, unless it is here.
+    let Ok(to) = ChatRef::parse(&token.chat) else { return };
+    if shared.host.get_message(&shared.account, &to.peer.to_string(), &number).is_some() {
+        put_in_place(shared, to.peer, id, &token.local_id, None);
+        report(shared, &token, &number);
+    }
+}
+
+/// Shows a message that is here in the place of the one the daemon shows for
+/// it, with the file it was sent from.
+fn put_in_place(shared: &Shared, chat: i64, id: i32, local_id: &str, path: Option<&str>) {
+    let known = shared.host.get_message(&shared.account, &chat.to_string(), &id.to_string());
+    let Some(mut message) = known else { return };
+    message.replaces = Some(local_id.to_string());
+    message.order = i64::from(id);
+    if let (Content::Media(m), Some(path)) = (&mut message.content, path) {
+        m.path.get_or_insert_with(|| path.to_string());
+    }
+    shared.host.upsert_message(message, false);
+}
+
+/// Same, for a message found while nothing else happens to its chat.
+pub fn found(shared: &Shared, chat: i64, id: i32, local_id: &str, path: Option<&str>) {
+    let _guard = lock(&shared.messages);
+    put_in_place(shared, chat, id, local_id, path);
 }
 
 /// Stores a page of history, which the server lists newest first.
@@ -204,17 +272,29 @@ pub fn keep_history(shared: &Shared, messages: &[tl::enums::Message]) {
     // The daemon shows messages of the same second in the order it got them,
     // and Telegram numbers those of a chat in the order they were sent.
     composed.sort_by_key(|(entry, _)| entry.id);
-    let (entries, shown): (Vec<_>, Vec<_>) = composed.into_iter().unzip();
-    check("saving messages", shared.store.add(&entries));
+    let (entries, mut shown): (Vec<_>, Vec<_>) = composed.into_iter().unzip();
+    let fresh = check("saving messages", shared.store.add(&entries));
+    let mut ours = Vec::new();
+    for ((entry, message), _) in entries.iter().zip(&mut shown).zip(fresh).filter(|(_, fresh)| *fresh) {
+        if let Some(message) = message
+            && let Some(token) = sent_as(shared, entry.chat, message)
+        {
+            ours.push((token, message.id.clone()));
+        }
+    }
     let shown: Vec<Message> = shown.into_iter().flatten().collect();
     if let Some(chat) = entries.first() {
         shared.update_chat(chat.chat, |_| {});
         shared.host.upsert_messages(shown);
     }
+    for (token, number) in ours {
+        report(shared, &token, &number);
+    }
 }
 
-/// Stores the outcome of sending a message, with the file it was sent from.
-pub fn keep_sent(shared: &Shared, message: &tl::enums::Message, path: Option<String>) {
+/// Stores the outcome of sending a message, with the file it was sent from and
+/// the name the daemon had for it.
+pub fn keep_sent(shared: &Shared, message: &tl::enums::Message, path: Option<String>, local_id: Option<&str>) {
     let _guard = lock(&shared.messages);
     let Some((entry, Some(mut message))) = compose(shared, message) else { return };
     check("saving a message", shared.store.add(std::slice::from_ref(&entry)));
@@ -225,6 +305,7 @@ pub fn keep_sent(shared: &Shared, message: &tl::enums::Message, path: Option<Str
             m.mime = "image/webp".into();
         }
     }
+    message.replaces = local_id.map(str::to_string);
     shared.update_chat(entry.chat, |_| {});
     shared.host.upsert_message(message, false);
 }
@@ -385,6 +466,7 @@ fn notify_settings(shared: &Shared, u: &tl::types::UpdateNotifySettings) {
 pub fn handle(shared: &Arc<Shared>, update: &tl::enums::Update) {
     use tl::enums::Update as U;
     match update {
+        U::MessageId(u) => numbered(shared, u.id, u.random_id),
         U::NewMessage(u) => receive(shared, &u.message, true),
         U::NewChannelMessage(u) => receive(shared, &u.message, true),
         U::EditMessage(u) => edited(shared, &u.message),

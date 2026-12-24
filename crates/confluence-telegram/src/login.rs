@@ -18,23 +18,22 @@ use crate::api::{self, Api};
 use crate::backend::Telegram;
 use crate::link::{Ends, Link, Runner, explain};
 use crate::session::{greet, log_out};
+use crate::words;
 
 /// How long QR codes are shown before giving up.
 const QR_PATIENCE: Duration = Duration::from_secs(600);
 /// How long to wait for any one answer.
 const TIMEOUT: Duration = Duration::from_secs(60);
-const NO_ACCOUNT: &str =
-    "this number has no Telegram account; create one with the Telegram app on a phone first";
 
 pub async fn run(ctx: LoginContext, start: LoginStart) -> Result<BackendRef> {
     let (phone, api_id, api_hash) = match start {
         LoginStart::Telegram { phone, api_id, api_hash } => (Some(phone_digits(&phone)?), api_id, api_hash),
         LoginStart::TelegramQr { api_id, api_hash } => (None, api_id, api_hash),
-        _ => bail!("not a Telegram login"),
+        _ => bail!(words::NOT_A_LOGIN),
     };
     let (api, typed) = api::resolve(api_id, api_hash.as_deref())?;
     let backend = Telegram::new(ctx.host.clone(), &ctx.account)?;
-    ctx.working("Connecting to Telegram…");
+    ctx.working(words::CONNECTING);
     let (link, Ends { mut updates, runner }) = Link::open_for_login(&backend.shared().store, api.api_id);
     let link = Arc::new(link);
     // On an error the attempt is dropped, which ends the session.
@@ -43,11 +42,11 @@ pub async fn run(ctx: LoginContext, start: LoginStart) -> Result<BackendRef> {
         Some(phone) => with_code(&ctx, &link, &api, phone, &mut attempt.signed_in).await?,
         None => with_qr(&ctx, &link, &api, &mut updates, &mut attempt.signed_in).await?,
     }
-    ctx.working("Signing in…");
+    ctx.working(words::SIGNING_IN);
     let backend = attempt.backend.as_ref().expect("only taken below");
     within(greet(backend.shared(), &link)).await?.map_err(explain)?;
     if !backend.shared().store.signed_in()? {
-        bail!("Telegram did not say who signed in");
+        bail!(words::NOBODY_SIGNED_IN);
     }
     api::remember(&ctx.host, &ctx.account, &api, typed);
     let backend = attempt.backend.take().expect("only taken here");
@@ -60,13 +59,13 @@ fn phone_digits(phone: &str) -> Result<String> {
     let odd = phone.chars().any(|c| !c.is_ascii_digit() && !matches!(c, '+' | ' ' | '-' | '(' | ')' | '.' | '/'));
     let digits = digits.strip_prefix("00").unwrap_or(&digits);
     if odd || !(7..=15).contains(&digits.len()) {
-        bail!("enter the phone number with its country code");
+        bail!(words::PHONE_INCOMPLETE);
     }
     Ok(digits.to_string())
 }
 
 async fn within<T>(work: impl Future<Output = T>) -> Result<T> {
-    tokio::time::timeout(TIMEOUT, work).await.context("Telegram does not answer; check the network and try again")
+    tokio::time::timeout(TIMEOUT, work).await.context(words::NO_ANSWER)
 }
 
 /// Asks the data centre the account lives in, moving there when told to.
@@ -79,29 +78,28 @@ async fn ask<R: tl::RemoteCall>(link: &Link, request: &R) -> Result<Result<R::Re
             answer => return Ok(answer),
         }
     }
-    bail!("Telegram keeps sending us to other servers")
+    bail!(words::SENT_AROUND)
 }
 
 fn refused(e: InvocationError) -> anyhow::Error {
     let InvocationError::Rpc(r) = &e else { return explain(e) };
     let text = match r.name.as_str() {
-        "API_ID_INVALID" => "Telegram does not accept those API credentials; check them at my.telegram.org",
-        "API_ID_PUBLISHED_FLOOD" => "Telegram blocked those API credentials because they were made public",
-        "PHONE_NUMBER_INVALID" => "Telegram does not accept that phone number; enter it with its country code",
-        "PHONE_NUMBER_BANNED" => "Telegram banned this phone number",
-        "PHONE_NUMBER_UNOCCUPIED" => NO_ACCOUNT,
-        "PHONE_NUMBER_FLOOD" | "PHONE_PASSWORD_FLOOD" => "too many attempts; wait some hours before trying again",
-        "UPDATE_APP_TO_LOGIN" => "Telegram asks for a newer version of this program",
+        "API_ID_INVALID" => words::API_ID_REFUSED,
+        "API_ID_PUBLISHED_FLOOD" => words::API_ID_PUBLIC,
+        "PHONE_NUMBER_INVALID" => words::PHONE_REFUSED,
+        "PHONE_NUMBER_BANNED" => words::PHONE_BANNED,
+        "PHONE_NUMBER_UNOCCUPIED" => words::NO_ACCOUNT,
+        "PHONE_NUMBER_FLOOD" | "PHONE_PASSWORD_FLOOD" => words::TOO_MANY_ATTEMPTS,
+        "UPDATE_APP_TO_LOGIN" => words::PROGRAM_TOO_OLD,
         _ => return explain(e),
     };
-    let text = text.to_string();
     anyhow::Error::from(e).context(text)
 }
 
 fn authorized(answer: tl::enums::auth::Authorization) -> Result<()> {
     match answer {
         tl::enums::auth::Authorization::Authorization(_) => Ok(()),
-        tl::enums::auth::Authorization::SignUpRequired(_) => bail!(NO_ACCOUNT),
+        tl::enums::auth::Authorization::SignUpRequired(_) => bail!(words::NO_ACCOUNT),
     }
 }
 
@@ -111,20 +109,23 @@ fn authorized(answer: tl::enums::auth::Authorization) -> Result<()> {
 fn prompt(kind: &tl::enums::auth::SentCodeType) -> Result<(String, bool)> {
     use tl::enums::auth::SentCodeType as T;
     let text = match kind {
-        T::App(_) => "Enter the code Telegram sent to your other devices".into(),
-        T::Sms(_) | T::FirebaseSms(_) => "Enter the code you got by SMS".into(),
-        T::Call(_) => "Enter the code from the phone call".into(),
-        T::FlashCall(_) => "Enter the number that has just called you".into(),
-        T::MissedCall(c) => format!("Enter the last {} digits of the number that has just called you", c.length),
-        T::FragmentSms(_) => "Enter the code you got on Fragment".into(),
-        T::SmsWord(_) => "Enter the word you got by SMS".into(),
-        T::SmsPhrase(_) => "Enter the phrase you got by SMS".into(),
-        T::EmailCode(c) => return Ok((format!("Enter the code sent to {}", c.email_pattern), true)),
-        T::SetUpEmailRequired(_) => {
-            bail!("Telegram wants an e-mail address for this account; add it with the Telegram app first")
-        }
+        T::App(_) => words::CODE_BY_APP.into(),
+        T::Sms(_) | T::FirebaseSms(_) => words::CODE_BY_SMS.into(),
+        T::Call(_) => words::CODE_BY_CALL.into(),
+        T::FlashCall(_) => words::CODE_IS_CALLER.into(),
+        T::MissedCall(c) => words::fill(words::CODE_ENDS_CALLER, c.length),
+        T::FragmentSms(_) => words::CODE_ON_FRAGMENT.into(),
+        T::SmsWord(_) => words::WORD_BY_SMS.into(),
+        T::SmsPhrase(_) => words::PHRASE_BY_SMS.into(),
+        T::EmailCode(c) => return Ok((words::fill(words::CODE_BY_MAIL, &c.email_pattern), true)),
+        T::SetUpEmailRequired(_) => bail!(words::MAIL_NEEDED),
     };
     Ok((text, false))
+}
+
+/// One sentence after another; the first may be missing.
+fn told(first: &str, then: &str) -> String {
+    if first.is_empty() { then.to_string() } else { format!("{first} {then}") }
 }
 
 async fn with_code(ctx: &LoginContext, link: &Link, api: &Api, phone: &str, signed_in: &mut bool) -> Result<()> {
@@ -154,17 +155,15 @@ async fn with_code(ctx: &LoginContext, link: &Link, api: &Api, phone: &str, sign
                 *signed_in = true;
                 return Ok(());
             }
-            tl::enums::auth::SentCode::PaymentRequired(_) => {
-                bail!("Telegram asks to pay for the code of this number; sign in with a QR code instead")
-            }
+            tl::enums::auth::SentCode::PaymentRequired(_) => bail!(words::CODE_COSTS),
         };
         let (prompt, email) = prompt(&sent.r#type)?;
         loop {
-            let code = ctx.ask(&format!("{trouble}{prompt}")).await?.trim().to_string();
+            let code = ctx.ask(&told(trouble, &prompt)).await?.trim().to_string();
             if code.is_empty() {
                 continue;
             }
-            ctx.working("Checking the code…");
+            ctx.working(words::CHECKING_CODE);
             let request = tl::functions::auth::SignIn {
                 phone_number: phone.to_string(),
                 phone_code_hash: sent.phone_code_hash.clone(),
@@ -179,11 +178,11 @@ async fn with_code(ctx: &LoginContext, link: &Link, api: &Api, phone: &str, sign
                 }
                 Err(e) if e.is("SESSION_PASSWORD_NEEDED") => return with_password(ctx, link, signed_in).await,
                 Err(e) if e.is("PHONE_CODE_EXPIRED") || e.is("EMAIL_VERIFY_EXPIRED") => {
-                    trouble = "That code has expired and another one is on its way. ";
+                    trouble = words::CODE_EXPIRED;
                     continue 'send;
                 }
                 Err(e) if e.is("PHONE_CODE_*") || e.is("CODE_INVALID") || e.is("EMAIL_CODE_INVALID") => {
-                    trouble = "That code is not right. ";
+                    trouble = words::CODE_WRONG;
                 }
                 Err(e) => return Err(refused(e)),
             }
@@ -200,23 +199,25 @@ async fn with_password(ctx: &LoginContext, link: &Link, signed_in: &mut bool) ->
         let tl::enums::account::Password::Password(challenge) =
             ask(link, &tl::functions::account::GetPassword {}).await?.map_err(refused)?;
         if !matches!(&challenge.current_algo, Some(a) if !matches!(a, tl::enums::PasswordKdfAlgo::Unknown)) {
-            bail!("Telegram checks this account's password in a way not supported here");
+            bail!(words::PASSWORD_UNSUPPORTED);
         }
-        let hint = challenge.hint.as_deref().filter(|h| !h.is_empty()).map(|h| format!(" (hint: {h})"));
-        let question = format!("{trouble}Enter your two-step verification password{}", hint.unwrap_or_default());
+        let mut question = told(trouble, words::PASSWORD);
+        if let Some(hint) = challenge.hint.as_deref().filter(|h| !h.is_empty()) {
+            question = told(&question, &words::fill(words::PASSWORD_HINT, hint));
+        }
         let password = ctx.ask(&question).await?;
         if password.is_empty() {
             continue;
         }
-        ctx.working("Checking the password…");
+        ctx.working(words::CHECKING_PASSWORD);
         match within(link.client.check_password(PasswordToken::new(challenge), password)).await? {
             Ok(_) => {
                 *signed_in = true;
                 return Ok(());
             }
-            Err(SignInError::InvalidPassword(_)) => trouble = "That password is not right. ",
+            Err(SignInError::InvalidPassword(_)) => trouble = words::PASSWORD_WRONG,
             Err(SignInError::Other(e)) => return Err(refused(e)),
-            Err(e) => bail!("signing in: {e}"),
+            Err(e) => bail!("{}: {e}", words::WHILE_SIGNING_IN),
         }
     }
 }
@@ -240,7 +241,7 @@ async fn with_qr(
     let started = Instant::now();
     loop {
         if started.elapsed() > QR_PATIENCE {
-            bail!("the time to scan the code ran out");
+            bail!(words::NOBODY_SCANNED);
         }
         let mut answer = ask(link, &export).await?;
         if let Ok(T::MigrateTo(m)) = answer {
@@ -255,8 +256,8 @@ async fn with_qr(
                 let left = Duration::from_secs(left.clamp(10, 30) as u64);
                 tokio::select! {
                     _ = tokio::time::sleep(left) => {}
-                    _ = scanned(updates) => ctx.working("Signing in…"),
-                    _ = cancelled(ctx) => bail!("cancelled"),
+                    _ = scanned(updates) => ctx.working(words::SIGNING_IN),
+                    _ = cancelled(ctx) => bail!(words::CANCELLED),
                 }
             }
             Ok(T::Success(s)) => {
@@ -264,7 +265,7 @@ async fn with_qr(
                 *signed_in = true;
                 return Ok(());
             }
-            Ok(T::MigrateTo(_)) => bail!("Telegram keeps sending us to other servers"),
+            Ok(T::MigrateTo(_)) => bail!(words::SENT_AROUND),
             Err(e) if e.is("SESSION_PASSWORD_NEEDED") => return with_password(ctx, link, signed_in).await,
             // Scanned too late; the next one is on its way.
             Err(e) if e.is("AUTH_TOKEN_EXPIRED") || e.is("AUTH_TOKEN_INVALID*") => {}

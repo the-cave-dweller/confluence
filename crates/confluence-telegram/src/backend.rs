@@ -3,20 +3,27 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Error, Result};
 use async_trait::async_trait;
+use grammers_client::InvocationError;
 use grammers_tl_types as tl;
-use confluence_core::backend::{Backend, HostRef};
+use grammers_tl_types::functions::messages::SendMedia;
+use confluence_core::backend::{Backend, HostRef, SendFailed};
 use confluence_core::model::*;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::ids::{ChatRef, MessageRef};
 use crate::link::{Link, explain, random_id};
+use crate::outgoing::{self, Request, Said, Sent};
 use crate::peers;
 use crate::session::{Session, log_out};
-use crate::shared::{Shared, chat_id, check, message_id, now_ms};
-use crate::store::{Entry, SideStore};
-use crate::{background, convert, dialogs, errors, media, mirror, stickers, updates};
+use crate::shared::{Sending, Shared, chat_id, check, lock, message_id, now_ms};
+use crate::store::{Entry, SideStore, Token};
+use crate::{background, convert, dialogs, errors, media, mirror, stickers, updates, words};
+
+/// Own messages asked for to find one whose answer got lost.
+const LATEST: i32 = 20;
 
 pub struct Telegram {
     shared: Arc<Shared>,
@@ -24,69 +31,23 @@ pub struct Telegram {
     lanes: [JoinHandle<()>; 2],
 }
 
-/// What came out of sending something.
-struct Sent {
-    id: i32,
-    /// The message as the server stored it, unless it only gave its number.
-    message: Option<tl::enums::Message>,
-    date: i32,
+/// A message on its way, as long as its request is under way.
+struct Leaving<'a> {
+    link: &'a Link,
+    to: ChatRef,
+    token: Token,
+    options: &'a SendOptions,
 }
 
-/// Finds the message sent with `random` among the changes it caused.
-fn find_sent(answer: &tl::enums::Updates, random: i64) -> Option<Sent> {
-    use tl::enums::{Update as U, Updates as A};
-    let updates = match answer {
-        A::UpdateShortSentMessage(s) => return Some(Sent { id: s.id, message: None, date: s.date }),
-        A::Updates(u) => &u.updates,
-        A::Combined(u) => &u.updates,
-        _ => return None,
-    };
-    let id = updates.iter().find_map(|u| match u {
-        U::MessageId(u) if u.random_id == random => Some(u.id),
-        _ => None,
-    })?;
-    let message = updates.iter().find_map(|u| {
-        let message = match u {
-            U::NewMessage(u) => &u.message,
-            U::NewChannelMessage(u) => &u.message,
-            _ => return None,
-        };
-        matches!(message, tl::enums::Message::Message(m) if m.id == id).then(|| message.clone())
-    });
-    Some(Sent { id, message, date: 0 })
+/// What was sent, for the time after the answer.
+struct Carried {
+    said: Said,
+    /// The file it was made from.
+    path: Option<String>,
+    sticker: Option<stickers::Outgoing>,
 }
 
-/// The message that carries a file.
-fn media_request(
-    peer: tl::enums::InputPeer,
-    media: tl::enums::InputMedia,
-    caption: &str,
-    reply_to: Option<tl::enums::InputReplyTo>,
-) -> tl::functions::messages::SendMedia {
-    tl::functions::messages::SendMedia {
-        silent: false,
-        background: false,
-        clear_draft: false,
-        noforwards: false,
-        update_stickersets_order: false,
-        invert_media: false,
-        allow_paid_floodskip: false,
-        peer,
-        reply_to,
-        media,
-        message: caption.to_string(),
-        random_id: random_id(),
-        reply_markup: None,
-        entities: None,
-        schedule_date: None,
-        schedule_repeat_period: None,
-        send_as: None,
-        quick_reply_shortcut: None,
-        effect: None,
-        allow_paid_stars: None,
-        suggested_post: None,
-    }
-}
+type Answer = Result<tl::enums::Updates, InvocationError>;
 
 fn edit_request(peer: tl::enums::InputPeer, id: i32, body: &str) -> tl::functions::messages::EditMessage {
     tl::functions::messages::EditMessage {
@@ -109,7 +70,7 @@ impl Telegram {
     pub fn new(host: HostRef, account: &str) -> Result<Self> {
         let dir = host.data_dir(account);
         std::fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
-        let store = SideStore::open(&dir.join("telegram.db")).context("opening the Telegram session")?;
+        let store = SideStore::open(&dir.join("telegram.db"), account).context(words::SESSION_UNREADABLE)?;
         let (errands, todo) = mpsc::unbounded_channel();
         let (sticker_errands, sticker_todo) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared::new(host, account, store, errands, sticker_errands));
@@ -124,104 +85,208 @@ impl Telegram {
         &self.shared
     }
 
-    fn reply(id: Option<&str>) -> Result<Option<tl::enums::InputReplyTo>> {
-        let Some(id) = id else { return Ok(None) };
-        let reply = tl::types::InputReplyToMessage {
-            reply_to_msg_id: message_id(id)?,
-            top_msg_id: None,
-            reply_to_peer_id: None,
-            quote_text: None,
-            quote_entities: None,
-            quote_offset: None,
-            monoforum_peer_id: None,
-            todo_item_id: None,
-            poll_option: None,
-            quote_rich: None,
-        };
-        Ok(Some(reply.into()))
-    }
-
     /// The connection a send needs, or word of when there may be one.
     fn link(&self) -> Result<Arc<Link>> {
         self.shared.online().map_err(|_| errors::no_connection(self.shared.next_attempt()))
     }
 
-    async fn text(&self, chat: &str, body: &str, reply_to: Option<&str>) -> Result<String> {
-        let id = chat_id(chat)?;
-        let link = self.link()?;
-        let random = random_id();
-        let request = tl::functions::messages::SendMessage {
-            no_webpage: false,
-            silent: false,
-            background: false,
-            clear_draft: false,
-            noforwards: false,
-            update_stickersets_order: false,
-            invert_media: false,
-            allow_paid_floodskip: false,
-            peer: self.shared.input(id)?,
-            reply_to: Self::reply(reply_to)?,
-            message: body.to_string(),
-            random_id: random,
-            reply_markup: None,
-            entities: None,
-            schedule_date: None,
-            schedule_repeat_period: None,
-            send_as: None,
-            quick_reply_shortcut: None,
-            effect: None,
-            allow_paid_stars: None,
-            suggested_post: None,
-            rich_message: None,
+    /// Sends one item. See the module `outgoing` for what holds for all of them.
+    async fn deliver(&self, chat: &str, item: &Outgoing, options: &SendOptions) -> Result<String> {
+        let shared = &self.shared;
+        let to = ChatRef::parse(chat)?;
+        let of_file = match item {
+            Outgoing::Media(media) => media.local_id.as_deref(),
+            Outgoing::Text { .. } => None,
+            // The daemon sends no other kind here, and has the sentence.
+            _ => return Err(SendFailed { code: fail::KIND_NOT_ALLOWED, detail: None, retry_at: None }.into()),
         };
-        let answer = link.call_now(&request).await?;
-        let sent = self.settle(&answer, random)?;
-        match &sent.message {
-            Some(message) => updates::keep_sent(&self.shared, message, None),
-            None => self.keep_short(id, &sent, body, reply_to),
+        let local_id = [of_file, options.local_id.as_deref()].into_iter().flatten().find(|id| !id.is_empty());
+        // Asked again for something that is done.
+        if let Some(id) = local_id
+            && let Some(Token { sent_id: Some(sent), .. }) = shared.store.known_token(id)?
+        {
+            return Ok(sent);
         }
-        Ok(sent.id.to_string())
+        let link = self.link()?;
+        let token = match local_id {
+            Some(id) => shared.store.token(id, 0, &to.to_string(), options.at, now_ms())?,
+            // Nobody can ask for it again.
+            None => Token { random_id: random_id(), chat: chat.into(), at: options.at, ..Token::default() },
+        };
+        let waiting = local_id.map(|id| shared.sending(id));
+        let leaving = Leaving { link: &link, to, token, options };
+        let (answer, carried) = match item {
+            Outgoing::Media(media) => self.media(&leaving, media).await?,
+            Outgoing::Text { body, entities } => {
+                let number = leaving.token.random_id;
+                let request = outgoing::text(shared, &leaving.to, body, entities, options, number)?;
+                let said = Said::Text(body.clone());
+                (self.leave(&leaving, request).await, Carried { said, path: None, sticker: None })
+            }
+            _ => unreachable!("answered above"),
+        };
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(e) => return self.unanswered(&leaving, &carried, waiting, e).await,
+        };
+        // A file is shown as the server has it. The next try finds it there.
+        let shown = |s: &Sent| s.message.is_some() || s.scheduled || matches!(item, Outgoing::Text { .. });
+        let Some(sent) = self.settle(&answer, &leaving.token).filter(shown) else {
+            return self.settled_meanwhile(&leaving.token, waiting)?.ok_or_else(errors::unconfirmed);
+        };
+        let name = sent.name();
+        check("saving a sent message", shared.store.settle(&leaving.token.local_id, 0, &name));
+        if let Some(id) = local_id {
+            media::forget_upload(shared, id);
+        }
+        // What waits for its hour is no message of the chat yet.
+        if !sent.scheduled {
+            match &sent.message {
+                Some(message) => self.keep(message, &carried, local_id),
+                None => self.keep_short(to.peer, &sent, item, options, local_id),
+            }
+            shared.sent_to(to.peer, now_ms());
+        }
+        shared.got_through(link.last_success());
+        Ok(name)
     }
 
-    async fn media(&self, chat: &str, media: &OutgoingMedia) -> Result<String> {
-        let id = chat_id(chat)?;
-        let link = self.link()?;
-        let peer = self.shared.input(id)?;
-        let reply_to = Self::reply(media.reply_to.as_deref())?;
+    /// Lets a message leave. Formatting the server does not take costs the
+    /// message its formatting and nothing else.
+    async fn leave(&self, leaving: &Leaving<'_>, mut request: Request) -> Answer {
+        check("saving a message on its way", self.shared.store.mark_left(&leaving.token.local_id));
+        let answer = request.send(leaving.link).await;
+        if matches!(&answer, Err(e) if e.is("ENTITY_BOUNDS_INVALID")) && request.drop_entities() {
+            log::warn!("[telegram] the server did not take the formatting of a message, it goes without");
+            return request.send(leaving.link).await;
+        }
+        answer
+    }
+
+    async fn media(&self, leaving: &Leaving<'_>, media: &OutgoingMedia) -> Result<(Answer, Carried)> {
+        let Leaving { link, to, token, options } = leaving;
+        let shared = &self.shared;
+        let caption = media.caption.as_deref().filter(|_| media.kind != MediaKind::Sticker).unwrap_or_default();
+        // Made before the file goes up: a chat nobody knows, or an answer to
+        // what is no message there, must not cost an upload.
+        let blank = tl::enums::InputMedia::Empty;
+        let message = outgoing::media_request(shared, to, blank, caption, &media.entities, options, token.random_id)?;
+        let carry = |file| Request::Media(Box::new(SendMedia { media: file, ..message.clone() }));
         // What fails before the message leaves cannot make it arrive twice.
         let unsent = |e| errors::of_upload(e, now_ms());
-        let mut sticker = None;
-        let (answer, random) = if media.kind == MediaKind::Sticker {
-            let carry = |file| media_request(peer.clone(), file, "", reply_to.clone());
-            let bound = media.local_id.as_deref().map(|local| (id, local));
-            let mut outgoing =
-                stickers::outgoing(&self.shared, &link, &media.path, true, bound).await.map_err(unsent)?;
-            let mut request = carry(outgoing.media.clone());
-            let mut result = link.call_now(&request).await;
-            if let (Err(e), Some(doc)) = (&result, outgoing.doc)
+        let path = Some(media.path.clone());
+        if media.kind == MediaKind::Sticker {
+            let bound = (!token.local_id.is_empty()).then_some((*to, token.local_id.as_str()));
+            let mut sticker = stickers::outgoing(shared, link, &media.path, true, bound).await.map_err(unsent)?;
+            let mut answer = self.leave(leaving, carry(sticker.media.clone())).await;
+            if let (Err(e), Some(doc)) = (&answer, sticker.doc)
                 && (e.is("FILE_REFERENCE_*") || e.is("MEDIA_EMPTY"))
             {
-                outgoing =
-                    stickers::outgoing_again(&self.shared, &link, &media.path, doc, bound).await.map_err(unsent)?;
-                request = carry(outgoing.media.clone());
-                result = link.call_now(&request).await;
+                sticker = stickers::outgoing_again(shared, link, &media.path, doc, bound).await.map_err(unsent)?;
+                answer = self.leave(leaving, carry(sticker.media.clone())).await;
             }
-            sticker = Some(outgoing);
-            (result?, request.random_id)
-        } else {
-            let file = media::outgoing(&self.shared, &link, id, media).await.map_err(unsent)?;
-            let request = media_request(peer, file, media.caption.as_deref().unwrap_or_default(), reply_to);
-            (link.call_now(&request).await?, request.random_id)
-        };
-
-        let sent = self.settle(&answer, random)?;
-        let message = sent.message.as_ref().ok_or_else(errors::unconfirmed)?;
-        if let (Some(sticker), tl::enums::Message::Message(m)) = (&sticker, message) {
-            let kept = stickers::sent(&self.shared, sticker, m.media.as_ref(), &media.path);
-            check("saving a sticker", kept);
+            let said = Said::Sticker { size: sticker.size };
+            return Ok((answer, Carried { said, path, sticker: Some(sticker) }));
         }
-        updates::keep_sent(&self.shared, message, Some(media.path.clone()));
-        Ok(sent.id.to_string())
+
+        let local_id = Some(token.local_id.clone()).filter(|id| !id.is_empty());
+        let media = OutgoingMedia { local_id, ..media.clone() };
+        loop {
+            let file = media::outgoing(shared, link, *to, &media).await.map_err(unsent)?;
+            let answer = self.leave(leaving, carry(file.media)).await;
+            let lost = matches!(&answer, Err(e) if errors::lost_parts(e));
+            if lost {
+                media::forget_upload(shared, &token.local_id);
+            }
+            // The server keeps parts for a while only. Those that have just
+            // gone up are not what it misses.
+            if !lost || !file.kept {
+                return Ok((answer, Carried { said: file.said, path, sticker: None }));
+            }
+        }
+    }
+
+    /// The message that something became, when the updates told it before the
+    /// answer did.
+    fn settled_meanwhile(&self, token: &Token, waiting: Option<Sending<'_>>) -> Result<Option<String>> {
+        // From here on they tell the daemon themselves.
+        let _guard = lock(&self.shared.messages);
+        drop(waiting);
+        Ok(self.shared.store.known_token(&token.local_id)?.and_then(|t| t.sent_id))
+    }
+
+    /// What became of a message whose request brought no message back.
+    async fn unanswered(
+        &self,
+        leaving: &Leaving<'_>,
+        carried: &Carried,
+        waiting: Option<Sending<'_>>,
+        e: InvocationError,
+    ) -> Result<String> {
+        let Leaving { link, to, token, .. } = leaving;
+        let shared = &self.shared;
+        if let Some(id) = self.settled_meanwhile(token, waiting)? {
+            return Ok(id);
+        }
+        if !e.is("RANDOM_ID_DUPLICATE") {
+            return Err(e.into());
+        }
+        // An earlier try arrived. What waits for its hour is in no history.
+        if token.at.is_some() {
+            return Err(errors::lost_sight());
+        }
+        if let Some(id) = outgoing::match_known(shared, to.peer, token, &carried.said) {
+            shared.store.settle(&token.local_id, 0, &id.to_string())?;
+            updates::found(shared, to.peer, id, &token.local_id, carried.path.as_deref());
+            return Ok(id.to_string());
+        }
+        let latest = dialogs::latest(shared, link, to.peer, LATEST).await?;
+        self.adopt(to.peer, token, carried, &latest)
+    }
+
+    /// Takes the message that an earlier try became out of the latest ones of
+    /// its chat.
+    fn adopt(&self, chat: i64, token: &Token, carried: &Carried, latest: &[tl::enums::Message]) -> Result<String> {
+        let messages: Vec<tl::types::Message> = latest
+            .iter()
+            .filter_map(|m| match m {
+                tl::enums::Message::Message(m) => Some(m.clone()),
+                _ => None,
+            })
+            .collect();
+        let id = outgoing::match_sent(&self.shared, chat, token, &carried.said, &messages)
+            .ok_or_else(errors::lost_sight)?;
+        let name = MessageRef::Plain(id).to_string();
+        self.shared.store.settle(&token.local_id, token.part, &name)?;
+        if let Some(message) = messages.into_iter().find(|m| m.id == id) {
+            self.keep(&message.into(), carried, Some(&token.local_id));
+        }
+        Ok(name)
+    }
+
+    /// Shows a message as the server has it, in the place of the one that
+    /// waited to be sent.
+    fn keep(&self, message: &tl::enums::Message, carried: &Carried, local_id: Option<&str>) {
+        if let (Some(sticker), tl::enums::Message::Message(m), Some(path)) = (&carried.sticker, message, &carried.path)
+        {
+            check("saving a sticker", stickers::sent(&self.shared, sticker, m.media.as_ref(), path));
+        }
+        updates::keep_sent(&self.shared, message, carried.path.clone(), local_id);
+    }
+
+    /// Says why a message was not sent, and tells the daemon how long the
+    /// server wants none.
+    fn failed(&self, chat: &str, e: Error) -> Error {
+        let shared = &self.shared;
+        let chat = ChatRef::parse(chat).ok().map(|to| to.peer);
+        let e = errors::of_send(e, now_ms(), chat.is_some_and(|id| shared.is_private(id)));
+        let failed = e.downcast_ref::<SendFailed>().and_then(|f| Some((f.code, f.retry_at?)));
+        match (failed, chat) {
+            (Some((fail::RATE, until)), _) => shared.wait_to_send(until),
+            (Some((fail::SLOW_MODE, until)), Some(chat)) => shared.next_send(chat, until),
+            _ => {}
+        }
+        e
     }
 
     /// Tells a chat what the user is doing there. One that comes late is
@@ -238,13 +303,17 @@ impl Telegram {
     }
 
     /// Learns the people an answer mentions and finds the sent message in it.
-    fn settle(&self, answer: &tl::enums::Updates, random: i64) -> Result<Sent> {
+    fn settle(&self, answer: &tl::enums::Updates, token: &Token) -> Option<Sent> {
         self.shared.learn_from(answer);
-        find_sent(answer, random).ok_or_else(errors::unconfirmed)
+        let sent = outgoing::find_sent(answer, token.random_id)?;
+        // A number alone does not say what it counts.
+        let scheduled = sent.scheduled || (sent.message.is_none() && token.at.is_some());
+        Some(Sent { scheduled, ..sent })
     }
 
     /// Stores a text the server only gave a number to.
-    fn keep_short(&self, chat: i64, sent: &Sent, body: &str, reply_to: Option<&str>) {
+    fn keep_short(&self, chat: i64, sent: &Sent, item: &Outgoing, options: &SendOptions, local_id: Option<&str>) {
+        let Outgoing::Text { body, entities } = item else { return };
         let shared = &self.shared;
         let me = shared.me();
         let entry = Entry { chat, id: sent.id, out: true, media: None };
@@ -260,16 +329,12 @@ impl Telegram {
                 sender_name: shared.peer(me).map(|p| p.name).unwrap_or_default(),
                 outgoing: true,
                 ts: if sent.date > 0 { i64::from(sent.date) * 1000 } else { now_ms() },
-                content: Content::Text { body: body.to_string() },
-                reply_to: reply_to.map(str::to_string),
-                reactions: Vec::new(),
+                content: Content::Text { body: body.clone() },
+                entities: entities.clone(),
+                reply_to: options.reply_to.clone(),
                 status: if read { Delivery::Read } else { Delivery::Sent },
-                edited: false,
-                played: false,
-                error: None,
-                mention: false,
                 order: i64::from(sent.id),
-                replaces: None,
+                replaces: local_id.map(str::to_string),
                 ..Default::default()
             },
             false,
@@ -315,12 +380,42 @@ impl Backend for Telegram {
         }
     }
 
+    fn caps(&self) -> Vec<String> {
+        vec![cap::SEND_TOKEN.into()]
+    }
+
+    fn settings_changed(&self, settings: &Settings) {
+        let import = settings.stickers.import;
+        // Without a connection the next one brings them.
+        if !self.shared.set_imports_stickers(import) && import && self.shared.online().is_ok() {
+            stickers::resume(&self.shared);
+        }
+    }
+
+    async fn send(&self, chat: &str, item: &Outgoing, options: &SendOptions) -> Result<String> {
+        self.deliver(chat, item, options).await.map_err(|e| self.failed(chat, e))
+    }
+
+    async fn prepare(&self, chat: &str, media: &OutgoingMedia) -> Result<()> {
+        // What cannot be sent does not go up; the send says why.
+        let Some(size) = media::to_prepare(media).await else { return Ok(()) };
+        let to = ChatRef::parse(chat)?;
+        // Nor what has nowhere to go.
+        if self.shared.input(to.peer).is_err() {
+            return Ok(());
+        }
+        let up = media::prepare(&self.shared, &*self.link()?, to, media, size).await;
+        up.map_err(|e| errors::of_upload(e, now_ms()))
+    }
+
     async fn send_text(&self, chat: &str, body: &str, reply_to: Option<&str>) -> Result<String> {
-        self.text(chat, body, reply_to).await.map_err(|e| errors::of_send(e, now_ms()))
+        let options = SendOptions { reply_to: reply_to.map(str::to_string), ..SendOptions::default() };
+        self.send(chat, &Outgoing::Text { body: body.into(), entities: Vec::new() }, &options).await
     }
 
     async fn send_media(&self, chat: &str, media: OutgoingMedia) -> Result<String> {
-        self.media(chat, &media).await.map_err(|e| errors::of_send(e, now_ms()))
+        let options = SendOptions { reply_to: media.reply_to.clone(), ..SendOptions::default() };
+        self.send(chat, &Outgoing::Media(media), &options).await
     }
 
     async fn edit_text(&self, chat: &str, message: &str, body: &str) -> Result<()> {
@@ -330,7 +425,7 @@ impl Backend for Telegram {
             Ok(answer) => updates::keep_edit(&self.shared, chat, id, body, &answer),
             // It says so already.
             Err(e) if e.is("MESSAGE_NOT_MODIFIED") => {}
-            Err(e) => return Err(explain(e)),
+            Err(e) => return Err(errors::refused(e)),
         }
         Ok(())
     }
@@ -342,7 +437,7 @@ impl Backend for Telegram {
             Some(channel) => link.call(&tl::functions::channels::DeleteMessages { channel, id: vec![id] }).await,
             None => link.call(&tl::functions::messages::DeleteMessages { revoke: true, id: vec![id] }).await,
         };
-        result.map_err(explain)?;
+        result.map_err(errors::refused)?;
         // Who asks for it gets no news of it.
         updates::deleted(&self.shared, Some(chat), &[id]);
         Ok(())
@@ -357,7 +452,7 @@ impl Backend for Telegram {
             }
             None => link.call(&tl::functions::messages::ReadMessageContents { id: vec![id] }).await.map(|_| ()),
         };
-        result.map_err(explain)
+        result.map_err(errors::refused)
     }
 
     async fn react(&self, chat: &str, message: &str, emoji: &str) -> Result<()> {
@@ -368,7 +463,7 @@ impl Backend for Telegram {
             msg_id: message_id(message)?,
             reaction: Some(convert::reaction(emoji)),
         };
-        let answer = self.shared.online()?.call(&request).await.map_err(explain)?;
+        let answer = self.shared.online()?.call(&request).await.map_err(errors::refused)?;
         updates::apply(&self.shared, &answer, |u| matches!(u, tl::enums::Update::MessageReactions(_)));
         Ok(())
     }
@@ -422,9 +517,12 @@ impl Backend for Telegram {
 
 #[cfg(test)]
 mod tests {
-    use confluence_core::backend::{Host, SendFailed};
+    use std::time::Duration;
+
+    use confluence_core::backend::Host;
 
     use super::*;
+    use crate::link::tests::{dead_link, rpc, silent_link};
     use crate::tests::{Daemon, doc, document_media, reaction_list, scratch, supergroup, text, user};
 
     /// The backend of an account that is signed in and has no connection.
@@ -453,6 +551,7 @@ mod tests {
         };
         assert_eq!(telegram.features(), expected);
         assert!(!telegram.features().mute && !telegram.features().details);
+        assert_eq!((telegram.caps(), telegram.limits()), (vec!["send.token".to_string()], AccountLimits::default()));
     }
 
     #[tokio::test]
@@ -494,6 +593,298 @@ mod tests {
         assert!(telegram.mark_played("5", "10").await.is_err());
     }
 
+    fn failure(e: &Error) -> &SendFailed {
+        e.downcast_ref::<SendFailed>().unwrap_or_else(|| panic!("{e:#}"))
+    }
+
+    fn hi() -> Outgoing {
+        Outgoing::Text { body: "hi".into(), entities: Vec::new() }
+    }
+
+    /// With the name the daemon has for the message.
+    fn named(local_id: &str) -> SendOptions {
+        SendOptions { local_id: Some(local_id.into()), ..SendOptions::default() }
+    }
+
+    fn a_file(path: &Path) -> OutgoingMedia {
+        let path = path.to_string_lossy().into_owned();
+        OutgoingMedia { kind: MediaKind::File, path, local_id: Some("local-1".into()), ..OutgoingMedia::default() }
+    }
+
+    #[tokio::test]
+    async fn offline_is_reported_at_once() {
+        let (dir, host, telegram) = offline("at-once");
+        let minute = Duration::from_secs(60);
+        let sent = tokio::time::timeout(minute / 60, telegram.send("5", &hi(), &named("local-1"))).await.unwrap();
+        assert_eq!(failure(&sent.unwrap_err()).code, fail::OFFLINE);
+        // Nothing left, so nothing is known of it.
+        assert!(telegram.shared.store.known_token("local-1").unwrap().is_none());
+        let path = dir.path().join("a.bin");
+        std::fs::write(&path, b"x").unwrap();
+        let up = tokio::time::timeout(minute / 60, telegram.prepare("5", &a_file(&path))).await.unwrap();
+        assert_eq!(failure(&up.unwrap_err()).code, fail::OFFLINE);
+        // What is there already is told without asking anybody.
+        telegram.shared.store.token("local-1", 0, "5", None, 1).unwrap();
+        telegram.shared.store.settle("local-1", 0, "12").unwrap();
+        assert_eq!(telegram.send("5", &hi(), &named("local-1")).await.unwrap(), "12");
+        assert!(host.outcomes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn other_kinds_are_not_sent_here() {
+        let (_dir, _host, telegram) = offline("kinds");
+        let e = telegram.send("5", &Outgoing::Dice { emoji: "🎲".into() }, &named("local-1")).await.unwrap_err();
+        assert_eq!((failure(&e).code, failure(&e).detail.as_deref()), (fail::KIND_NOT_ALLOWED, None));
+    }
+
+    #[tokio::test]
+    async fn a_missing_file_fails_before_the_upload() {
+        let (dir, host, telegram) = offline("missing-file");
+        telegram.shared.set_link(Some(Arc::new(dead_link())));
+        let media = a_file(&dir.path().join("gone.bin"));
+        let e = telegram.send("5", &Outgoing::Media(media.clone()), &SendOptions::default()).await.unwrap_err();
+        assert_eq!(failure(&e).code, fail::FILE_MISSING);
+        std::fs::write(&media.path, b"").unwrap();
+        let e = telegram.send_media("5", media).await.unwrap_err();
+        assert_eq!((failure(&e).code, failure(&e).detail.as_deref()), (fail::OTHER, Some(words::FILE_EMPTY)));
+        assert!(host.transfers().is_empty() && !telegram.shared.store.known_token("local-1").unwrap().unwrap().left);
+    }
+
+    #[tokio::test]
+    async fn too_large_is_refused_locally() {
+        let (dir, host, telegram) = offline("too-large");
+        telegram.shared.set_link(Some(Arc::new(dead_link())));
+        let media = a_file(&dir.path().join("large.bin"));
+        std::fs::File::create(&media.path).unwrap().set_len(media::MAX_UPLOAD + 1).unwrap();
+        telegram.prepare("5", &media).await.unwrap();
+        let e = telegram.send_media("5", media.clone()).await.unwrap_err();
+        assert_eq!((failure(&e).code, failure(&e).detail.as_deref()), (fail::TOO_LARGE, Some(words::FILE_TOO_LARGE)));
+        assert!(host.transfers().is_empty());
+        // One that fits gets as far as the connection does, and did not leave.
+        std::fs::write(&media.path, b"x").unwrap();
+        let e = telegram.send_media("5", media).await.unwrap_err();
+        assert_eq!(failure(&e).code, fail::UPLOAD);
+        assert!(!telegram.shared.store.known_token("local-1").unwrap().unwrap().left);
+    }
+
+    #[tokio::test]
+    async fn what_cannot_be_sent_is_not_uploaded() {
+        let (dir, host, telegram) = offline("no-upload");
+        telegram.shared.set_link(Some(Arc::new(dead_link())));
+        let file = a_file(&dir.path().join("a.bin"));
+        std::fs::write(&file.path, b"x").unwrap();
+        let sticker = OutgoingMedia {
+            kind: MediaKind::Sticker,
+            path: dir.path().join("a.webp").to_string_lossy().into_owned(),
+            ..file.clone()
+        };
+        std::fs::write(&sticker.path, crate::tests::webp(20, 10)).unwrap();
+        // An answer to one that is itself still waiting to be sent.
+        let answer = SendOptions { reply_to: Some("local-0".into()), ..SendOptions::default() };
+        for media in [file.clone(), sticker] {
+            for (chat, options, why) in [
+                ("6", SendOptions::default(), words::CHAT_UNKNOWN.to_string()),
+                ("5", answer.clone(), words::fill(words::NOT_A_MESSAGE, "local-0")),
+            ] {
+                let e = telegram.send(chat, &Outgoing::Media(media.clone()), &options).await.unwrap_err();
+                assert_eq!((failure(&e).code, failure(&e).detail.as_ref()), (fail::OTHER, Some(&why)));
+                assert!(host.transfers().is_empty());
+            }
+        }
+        // Nor ahead of its message.
+        telegram.prepare("6", &file).await.unwrap();
+        assert!(host.transfers().is_empty());
+        // With both in order it does go up, as far as this connection lets it.
+        let e = telegram.send("5", &Outgoing::Media(file), &SendOptions::default()).await.unwrap_err();
+        assert_eq!((failure(&e).code, host.transfers().len()), (fail::UPLOAD, 1));
+    }
+
+    #[tokio::test]
+    async fn an_empty_name_is_none() {
+        let (dir, host, telegram) = offline("empty-name");
+        telegram.shared.set_link(Some(Arc::new(dead_link())));
+        let media = OutgoingMedia { local_id: Some(String::new()), ..a_file(&dir.path().join("a.bin")) };
+        std::fs::write(&media.path, b"x").unwrap();
+        telegram.prepare("5", &media).await.unwrap();
+        assert!(host.transfers().is_empty());
+        let item = Outgoing::Media(media);
+        telegram.send("5", &item, &named("local-9")).await.unwrap_err();
+        assert!(telegram.shared.store.known_token("local-9").unwrap().is_some());
+        assert!(host.transfers().iter().all(|(_, name, ..)| name == "local-9"));
+        // One with no name at all goes as well, and leaves nothing behind.
+        telegram.send("5", &item, &named("")).await.unwrap_err();
+        assert!(telegram.shared.store.known_token("").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_is_repeated_with_the_same_number() {
+        let (_dir, host, telegram) = offline("lost-answer");
+        let shared = &telegram.shared;
+        shared.set_link(Some(Arc::new(dead_link())));
+        let known = || shared.store.known_token("local-1").unwrap().unwrap();
+        let e = telegram.send("5", &hi(), &named("local-1")).await.unwrap_err();
+        assert_eq!(failure(&e).code, fail::UNCONFIRMED);
+        let first = known();
+        assert!(first.left && first.sent_id.is_none() && !shared.is_sending("local-1"));
+        let e = telegram.send("5", &hi(), &named("local-1")).await.unwrap_err();
+        assert_eq!((failure(&e).code, known()), (fail::UNCONFIRMED, first.clone()));
+        // The server says in between that it arrived.
+        let number = tl::types::UpdateMessageId { id: 12, random_id: first.random_id };
+        updates::handle(shared, &number.into());
+        assert_eq!(telegram.send("5", &hi(), &named("local-1")).await.unwrap(), "12");
+        assert!(host.waits().is_empty());
+        // One that nobody named is sent all the same.
+        let e = telegram.send_text("5", "hi", None).await.unwrap_err();
+        assert_eq!(failure(&e).code, fail::UNCONFIRMED);
+    }
+
+    /// A text on its way whose first try was answered by nobody.
+    fn lost(shared: &Shared, local_id: &str) -> (Token, Carried) {
+        shared.store.token(local_id, 0, "5", None, 1_700_000_000_000).unwrap();
+        shared.store.mark_left(local_id).unwrap();
+        let carried = Carried { said: Said::Text("hi".into()), path: None, sticker: None };
+        (shared.store.known_token(local_id).unwrap().unwrap(), carried)
+    }
+
+    fn own(id: i32, body: &str) -> tl::enums::Message {
+        let mut m = text(id, 5, body);
+        m.out = true;
+        m.into()
+    }
+
+    #[tokio::test]
+    async fn duplicate_is_success() {
+        let (_dir, host, telegram) = offline("duplicate");
+        let shared = &telegram.shared;
+        let settled = |local_id: &str| shared.store.known_token(local_id).unwrap().unwrap().sent_id;
+        // Among the latest messages the server has.
+        let (token, carried) = lost(shared, "local-1");
+        let latest = [own(13, "later"), own(12, "hi"), own(11, "before")];
+        assert_eq!(telegram.adopt(5, &token, &carried, &latest).unwrap(), "12");
+        assert_eq!(settled("local-1").as_deref(), Some("12"));
+        assert_eq!(host.get_message("", "5", "12").unwrap().replaces.as_deref(), Some("local-1"));
+
+        // Among those that are here, without asking for more.
+        let (token, carried) = lost(shared, "local-2");
+        updates::keep_sent(shared, &own(14, "hi"), None, None);
+        let link = dead_link();
+        let options = named("local-2");
+        let leaving = Leaving { link: &link, to: 5.into(), token, options: &options };
+        let duplicate = || rpc(400, "RANDOM_ID_DUPLICATE");
+        assert_eq!(telegram.unanswered(&leaving, &carried, None, duplicate()).await.unwrap(), "14");
+        assert_eq!(settled("local-2").as_deref(), Some("14"));
+        assert_eq!(host.get_message("", "5", "14").unwrap().replaces.as_deref(), Some("local-2"));
+
+        // One that waits for its hour is not looked for in the chat.
+        let (token, carried) = lost(shared, "local-3");
+        updates::keep_sent(shared, &own(15, "hi"), None, None);
+        let leaving = Leaving { token: Token { at: Some(1_800_000_000_000), ..token }, ..leaving };
+        let e = telegram.unanswered(&leaving, &carried, None, duplicate()).await.unwrap_err();
+        assert_eq!(failure(&e).detail.as_deref(), Some(words::SENT_BUT_NOT_FOUND));
+    }
+
+    #[tokio::test]
+    async fn nothing_found_is_a_stated_failure() {
+        let (_dir, _host, telegram) = offline("not-found");
+        let (token, carried) = lost(&telegram.shared, "local-1");
+        let e = telegram.adopt(5, &token, &carried, &[own(12, "other")]).unwrap_err();
+        let detail = "Telegram already has this message, but it could not be found in the chat";
+        assert_eq!((failure(&e).code, failure(&e).detail.as_deref()), (fail::OTHER, Some(detail)));
+        // The next try has the same number.
+        assert_eq!(telegram.shared.store.known_token("local-1").unwrap(), Some(token));
+    }
+
+    #[tokio::test]
+    async fn flood_wait_reaches_the_account() {
+        let (_dir, host, telegram) = offline("flood");
+        let e = telegram.failed("5", rpc(420, "FLOOD_WAIT_30").into());
+        let until = failure(&e).retry_at.unwrap();
+        assert!(failure(&e).code == fail::RATE && until > now_ms() + 29_000);
+        assert_eq!(host.waits(), [Some(until)]);
+        // Something that got through before the pause is over says nothing.
+        telegram.shared.got_through(until - 1);
+        assert!(host.waits().is_empty());
+        telegram.shared.got_through(until);
+        telegram.shared.got_through(until + 1);
+        assert_eq!(host.waits(), [None]);
+        // A failure of another kind is no pause.
+        telegram.failed("5", rpc(400, "PEER_FLOOD").into());
+        assert!(host.waits().is_empty());
+    }
+
+    #[tokio::test]
+    async fn slow_mode_wait_corrects_the_chat() {
+        let (_dir, host, telegram) = offline("slow-mode");
+        let trip = peers::channel(9);
+        telegram.shared.update_chat(trip, |_| {});
+        let e = telegram.failed(&trip.to_string(), rpc(420, "SLOWMODE_WAIT_45").into());
+        assert_eq!(failure(&e).code, fail::SLOW_MODE);
+        let limits = host.get_chat("", &trip.to_string()).unwrap().limits.unwrap();
+        assert_eq!(limits, ChatLimits { next_send: failure(&e).retry_at, ..ChatLimits::default() });
+        assert!(limits.next_send.unwrap() > now_ms() + 44_000);
+        // It is about this chat, and not about the account.
+        assert!(host.waits().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_send_moves_next_send_forward() {
+        let (_dir, host, telegram) = offline("slow-next");
+        let shared = &telegram.shared;
+        let trip = peers::channel(9);
+        let limits = || host.get_chat("", &trip.to_string()).unwrap().limits;
+        shared.update_chat(trip, |_| {});
+        shared.sent_to(trip, 1_000);
+        assert_eq!(limits(), None);
+        shared.update_chat(trip, |c| {
+            c.limits = Some(ChatLimits { slow_mode: Some(30), next_send: Some(5), ..ChatLimits::default() });
+        });
+        shared.sent_to(trip, 1_000);
+        assert_eq!(limits().unwrap().next_send, Some(31_000));
+        shared.update_chat(trip, |c| c.limits.as_mut().unwrap().slow_mode = Some(0));
+        shared.sent_to(trip, 9_000);
+        assert_eq!(limits().unwrap().next_send, Some(31_000));
+    }
+
+    #[tokio::test]
+    async fn reading_without_a_word_sends_nothing() {
+        let (_dir, _host, telegram) = offline("quietly");
+        updates::receive(&telegram.shared, &text(10, 5, "hello").into(), false);
+        // Whatever is asked of this one waits for ever.
+        let (link, _pool) = silent_link();
+        let link = Arc::new(link);
+        telegram.shared.set_link(Some(link.clone()));
+        tokio::time::timeout(Duration::from_secs(5), telegram.mark_read_quietly("5")).await.unwrap().unwrap();
+        assert!(telegram.shared.store.owed_reads().unwrap().is_empty());
+        assert_eq!(link.outstanding(), 0);
+        // As it does for a word.
+        let told = tokio::time::timeout(Duration::from_millis(100), telegram.mark_read("5")).await;
+        assert!(told.is_err() && !telegram.shared.store.owed_reads().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn turning_the_sticker_import_on_reads_the_account() {
+        let dir = scratch("import-switch");
+        let host = Daemon::at(&dir);
+        let off = host.import_stickers(false);
+        let telegram = Telegram::new(host.clone(), "tg-1").unwrap();
+        assert!(!telegram.shared.imports_stickers());
+        let (link, _pool) = silent_link();
+        let link = Arc::new(link);
+        telegram.shared.set_link(Some(link.clone()));
+        stickers::resume(&telegram.shared);
+        telegram.settings_changed(&off);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(link.outstanding(), 0);
+        telegram.settings_changed(&host.import_stickers(true));
+        assert!(telegram.shared.imports_stickers());
+        let asked = async {
+            while link.outstanding() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), asked).await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_text_confirmed_by_its_number_alone_keeps_its_place() {
         let (_dir, host, telegram) = offline("short");
@@ -507,27 +898,20 @@ mod tests {
             entities: None,
             ttl_period: None,
         };
-        let sent = telegram.settle(&answer.into(), 1).unwrap();
-        telegram.keep_short(5, &sent, "hi", Some("10"));
+        let token = Token { random_id: 1, ..Token::default() };
+        let sent = telegram.settle(&answer.clone().into(), &token).unwrap();
+        let hi = Outgoing::Text { body: "hi".into(), entities: Vec::new() };
+        let options = SendOptions { reply_to: Some("10".into()), ..SendOptions::default() };
+        telegram.keep_short(5, &sent, &hi, &options, Some("local-1"));
         let kept = host.get_message("", "5", "12").unwrap();
         assert_eq!((kept.order, kept.reply_to.as_deref(), kept.status), (12, Some("10"), Delivery::Sent));
+        assert_eq!(kept.replaces.as_deref(), Some("local-1"));
+        // The same number for something that waits for its hour.
+        let later = Token { at: Some(1_800_000_000_000), ..token.clone() };
+        assert_eq!(telegram.settle(&answer.into(), &later).unwrap().name(), "s12");
         // Taken, but nobody knows as what.
-        let e = telegram.settle(&tl::enums::Updates::TooLong, 1).err().unwrap();
-        assert_eq!(e.downcast_ref::<SendFailed>().unwrap().code, fail::UNCONFIRMED);
-    }
-
-    #[test]
-    fn reply_reaches_send_file() {
-        let request = |reply_to: Option<&str>| {
-            let reply_to = Telegram::reply(reply_to).unwrap();
-            media_request(tl::enums::InputPeer::PeerSelf, tl::enums::InputMedia::Empty, "look", reply_to)
-        };
-        let Some(tl::enums::InputReplyTo::Message(to)) = request(Some("10")).reply_to else { panic!() };
-        assert_eq!(to.reply_to_msg_id, 10);
-        let plain = request(None);
-        assert!(plain.reply_to.is_none() && plain.message == "look");
-        assert_ne!(plain.random_id, request(None).random_id);
-        assert!(Telegram::reply(Some("local-1")).is_err());
+        assert!(telegram.settle(&tl::enums::Updates::TooLong, &token).is_none());
+        assert_eq!(failure(&errors::unconfirmed()).code, fail::UNCONFIRMED);
     }
 
     #[tokio::test]
@@ -536,7 +920,7 @@ mod tests {
         let shared = &telegram.shared;
         let mut own = text(10, 5, "helo");
         own.out = true;
-        updates::keep_sent(shared, &own.clone().into(), None);
+        updates::keep_sent(shared, &own.clone().into(), None, None);
         let request = edit_request(shared.input(5).unwrap(), 10, "hello");
         assert_eq!((request.id, request.message.as_deref(), request.media), (10, Some("hello"), None));
 
@@ -562,7 +946,7 @@ mod tests {
         // Under a file the text is its caption, and the file stays.
         let mut film = text(11, 5, "old");
         film.media = Some(document_media(doc(4, "video/mp4", Vec::new())));
-        updates::keep_sent(shared, &film.into(), None);
+        updates::keep_sent(shared, &film.into(), None, None);
         updates::keep_edit(shared, 5, 11, "new", &answer(Vec::new()));
         let Content::Media(info) = host.get_message("", "5", "11").unwrap().content else { panic!() };
         assert_eq!((info.caption.as_deref(), info.mime.as_str()), (Some("new"), "video/mp4"));
@@ -582,22 +966,5 @@ mod tests {
         // One nobody told about must not be taken for another kind of chat,
         // where the same number is another message.
         assert!(shared.input_channel(peers::channel(8)).is_err());
-    }
-
-    #[test]
-    fn the_sent_message_is_found_in_the_answer() {
-        let new = |id| tl::types::UpdateNewMessage { message: text(id, 5, "x").into(), pts: 1, pts_count: 1 }.into();
-        let number = |id, random_id| tl::types::UpdateMessageId { id, random_id }.into();
-        let answer = tl::types::Updates {
-            updates: vec![number(7, 1), number(8, 2), new(7), new(8)],
-            users: Vec::new(),
-            chats: Vec::new(),
-            date: 0,
-            seq: 0,
-        }
-        .into();
-        let sent = find_sent(&answer, 2).unwrap();
-        assert!(matches!(sent.message, Some(tl::enums::Message::Message(m)) if m.id == 8));
-        assert!(find_sent(&answer, 3).is_none());
     }
 }

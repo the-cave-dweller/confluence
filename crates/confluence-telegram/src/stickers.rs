@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 use crate::background::{PAUSE, persist, retry_after};
 use crate::link::{Link, cause, flood_wait, is};
 use crate::shared::{Shared, check, now_ms};
-use crate::{media, mirror};
+use crate::{media, mirror, words};
 use crate::store::Pack;
 
 /// Side of the square every sticker has to fit.
@@ -44,6 +44,13 @@ pub enum Errand {
     Animate { chat: i64, id: i32 },
     /// There is something new to download.
     Downloads,
+}
+
+impl Errand {
+    /// Whether it brings the stickers of the account into the library.
+    pub fn imports(&self) -> bool {
+        matches!(self, Errand::Favorites | Errand::Recents | Errand::Packs | Errand::Downloads)
+    }
 }
 
 /// A sticker as the side store keeps it.
@@ -163,7 +170,7 @@ fn prepare(bytes: Vec<u8>) -> Result<(Vec<u8>, WebpInfo)> {
     if let Some(info) = webp_info(&bytes) {
         return Ok((bytes, info));
     }
-    let picture = image::load_from_memory(&bytes).context("not a picture that can become a sticker")?;
+    let picture = image::load_from_memory(&bytes).context(words::NOT_A_STICKER_PICTURE)?;
     let picture = picture.resize(SIDE, SIDE, imageops::FilterType::Lanczos3).to_rgba8();
     let mut square = RgbaImage::new(SIDE, SIDE);
     let margin = |side: u32| i64::from((SIDE - side) / 2);
@@ -221,6 +228,13 @@ impl Shared {
     /// Records what was learned about a sticker and puts it in the library,
     /// right away when its file is here and after a download otherwise.
     pub fn note_sticker(&self, record: &Record) {
+        if !self.imports_stickers() {
+            // Only what it takes to show and to send it. That it is for the
+            // library is news again when the user wants them there.
+            let known = Record { favorite: false, used_ts: 0, pack: None, ..record.clone() };
+            check("saving a sticker", self.store.note_sticker(&known));
+            return;
+        }
         // Old news, repeated by every sync, would bring back stickers the user
         // removed from the library.
         if !check("saving a sticker", self.store.note_sticker(record)) {
@@ -355,7 +369,7 @@ pub async fn run(shared: Arc<Shared>, mut todo: mpsc::UnboundedReceiver<Errand>)
         // Lists and stars go before the next download.
         let errand = match todo.try_recv() {
             Ok(errand) => errand,
-            Err(_) => match check("reading the stickers", shared.store.next_sticker()) {
+            Err(_) => match next_download(&shared) {
                 Some(doc) => {
                     if let Err(e) = persist(&shared, |link| fetch(&shared, link, doc)).await {
                         log::warn!("[telegram] fetching a sticker: {e:#}");
@@ -369,7 +383,8 @@ pub async fn run(shared: Arc<Shared>, mut todo: mpsc::UnboundedReceiver<Errand>)
                 },
             },
         };
-        if errand == Errand::Downloads {
+        // The user may have turned the import off since it was queued.
+        if errand == Errand::Downloads || (errand.imports() && !shared.imports_stickers()) {
             continue;
         }
         let shared = &shared;
@@ -395,7 +410,13 @@ pub async fn run(shared: Arc<Shared>, mut todo: mpsc::UnboundedReceiver<Errand>)
     }
 }
 
-/// Queues all there is to do after connecting.
+/// The next sticker of the account that is to come here.
+fn next_download(shared: &Shared) -> Option<i64> {
+    shared.imports_stickers().then(|| check("reading the stickers", shared.store.next_sticker())).flatten()
+}
+
+/// Queues all there is to do after connecting. With the import off that is
+/// only what the user did here.
 pub fn resume(shared: &Shared) {
     // Choices made here go first, or the lists would undo them.
     for doc in check("reading the stickers", shared.store.unsent_stars()) {
@@ -412,8 +433,11 @@ async fn read_favorites(shared: &Shared, link: &Link, missing: Missing) -> Resul
         tl::enums::messages::FavedStickers::NotModified => {}
         tl::enums::messages::FavedStickers::Stickers(s) => {
             shared.on_favorites(&s.stickers, missing);
-            // Kept last, so that a list cut short is read again.
-            shared.store.set_number("faved_hash", s.hash)?;
+            // Kept last, so that a list cut short is read again. So is one that
+            // came when it was no longer wanted.
+            if shared.imports_stickers() {
+                shared.store.set_number("faved_hash", s.hash)?;
+            }
         }
     }
     Ok(())
@@ -425,7 +449,9 @@ async fn read_recents(shared: &Shared, link: &Link, again: bool) -> Result<()> {
         tl::enums::messages::RecentStickers::NotModified => {}
         tl::enums::messages::RecentStickers::Stickers(s) => {
             shared.on_recents(&s.stickers, &s.dates);
-            shared.store.set_number("recent_hash", s.hash)?;
+            if shared.imports_stickers() {
+                shared.store.set_number("recent_hash", s.hash)?;
+            }
         }
     }
     Ok(())
@@ -450,6 +476,9 @@ async fn read_packs(shared: &Shared, link: &Link) -> Result<()> {
             Err(e) if is(&e, "STICKERSET_INVALID") => {}
             other => other?,
         }
+        if !shared.imports_stickers() {
+            return Ok(());
+        }
         shared.store.pack_synced(id)?;
         tokio::time::sleep(PAUSE).await;
     }
@@ -466,10 +495,11 @@ async fn read_pack_unguarded(shared: &Shared, link: &Link, set: (i64, i64)) -> R
     match link.call_now(&tl::functions::messages::GetStickerSet { stickerset, hash: 0 }).await? {
         tl::enums::messages::StickerSet::NotModified => {}
         // Someone else's pack, read only for its permits, does not become one
-        // of the user's.
+        // of the user's. Nor does any while they stay out of the library, but
+        // for those made from it.
         tl::enums::messages::StickerSet::Set(s) => match shared.store.pack(set.0)? {
-            Some(_) => shared.on_pack(&s),
-            None => records(&s.documents).for_each(|r| {
+            Some(_) if shared.imports_stickers() || shared.is_own_set(set.0) => shared.on_pack(&s),
+            _ => records(&s.documents).for_each(|r| {
                 if check("reading a sticker", shared.store.sticker(r.doc)).is_some() {
                     shared.note_sticker(&r);
                 }
@@ -485,15 +515,18 @@ async fn read_pack_unguarded(shared: &Shared, link: &Link, set: (i64, i64)) -> R
 pub async fn renew(shared: &Shared, link: &Link, old: &Record) -> Result<Record> {
     if let Some(set) = old.set {
         read_pack(shared, link, set).await?;
+    } else if !shared.imports_stickers() {
+        // Only the lists of the account have it, and they are not read.
+        bail!(words::STICKER_UNAVAILABLE);
     } else if old.favorite {
         shared.store.set_number("faved_hash", 0)?;
         read_favorites(shared, link, Missing::Removed).await?;
     } else {
         read_recents(shared, link, true).await?;
     }
-    let new = shared.store.sticker(old.doc)?.context("the sticker is gone")?;
+    let new = shared.store.sticker(old.doc)?.context(words::STICKER_GONE)?;
     if new.reference == old.reference {
-        bail!("the sticker is no longer available");
+        bail!(words::STICKER_UNAVAILABLE);
     }
     Ok(new)
 }
@@ -524,9 +557,13 @@ async fn fetch(shared: &Shared, link: Arc<Link>, doc: i64) -> Result<()> {
 /// Adds a sticker whose file has just come to the library.
 pub fn deliver(shared: &Shared, doc: i64, path: &Path) -> Result<()> {
     // Read again: more may be known by now.
-    if let Some(record) = shared.store.sticker(doc)?.filter(|r| r.wanted() && !shared.is_stray_copy(r)) {
-        shared.host.sync_sticker(&shared.account, path, record.info());
+    let known = shared.store.sticker(doc)?;
+    let Some(record) = known.filter(|r| r.wanted() && !shared.is_stray_copy(r)) else { return Ok(()) };
+    if !shared.imports_stickers() {
+        // Turned off while it was on its way.
+        return shared.store.hold_sticker(doc);
     }
+    shared.host.sync_sticker(&shared.account, path, record.info());
     Ok(())
 }
 
@@ -546,7 +583,7 @@ struct Unconvertible;
 
 impl std::fmt::Display for Unconvertible {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("the animation cannot be converted")
+        f.write_str(words::ANIMATION_UNCONVERTIBLE)
     }
 }
 
@@ -572,7 +609,7 @@ pub async fn obtain(shared: &Shared, link: &Link, record: &Record, told: media::
         };
         tokio::time::timeout(FETCH_TIMEOUT, media::download(link, record.dc, location.into(), &original, told))
             .await
-            .context("the download took too long")??;
+            .context(words::DOWNLOAD_TOO_SLOW)??;
     }
     finish(shared, record.doc, kind, &original, &path).await?;
     Ok(path)
@@ -596,7 +633,7 @@ pub async fn finish(shared: &Shared, doc: i64, kind: Option<Animated>, original:
     let bytes = tokio::fs::read(path).await?;
     if webp_info(&bytes).is_none() {
         let _ = tokio::fs::remove_file(path).await;
-        bail!("a sticker is not a WebP picture");
+        bail!(words::STICKER_NOT_WEBP);
     }
     shared.store.set_sticker_file(doc, &file_hash(&bytes), &path.to_string_lossy())
 }
@@ -626,7 +663,7 @@ async fn send_star(shared: &Shared, link: &Link, doc: i64) -> Result<()> {
         }
         return Err(e);
     }
-    if favorite {
+    if favorite && shared.imports_stickers() {
         read_favorites(shared, link, Missing::PushedOut).await?;
     }
     // Still to be sent if the user changed their mind meanwhile.
@@ -657,13 +694,13 @@ async fn send_uploads(shared: &Shared, link: &Link) -> Result<()> {
 /// remembers which document it became.
 pub async fn document(shared: &Shared, link: &Link, path: &Path, hash: &str) -> Result<Record> {
     let bytes = tokio::fs::read(path).await.with_context(|| path.display().to_string())?;
-    let media = upload(shared, link, path, bytes, None).await?;
+    let (media, _) = upload(shared, link, path, bytes, None).await?;
     let request =
         tl::functions::messages::UploadMedia { business_connection_id: None, peer: tl::enums::InputPeer::PeerSelf, media };
     let answer = link.call_now(&request).await?;
     let record = crate::convert::document_of(&answer)
         .and_then(from_document)
-        .context("Telegram does not take this file as a sticker")?;
+        .context(words::STICKER_NOT_TAKEN)?;
     let record = Record {
         hash: Some(hash.to_string()),
         path: Some(path.to_string_lossy().into_owned()),
@@ -675,15 +712,15 @@ pub async fn document(shared: &Shared, link: &Link, path: &Path, hash: &str) -> 
     Ok(record)
 }
 
-/// Uploads a file in the format Telegram has for it: WebP for still stickers
-/// and WebM for moving ones.
+/// Uploads a file in the format Telegram has for it, WebP for still stickers
+/// and WebM for moving ones, and tells how many bytes that made.
 async fn upload(
     shared: &Shared,
     link: &Link,
     path: &Path,
     bytes: Vec<u8>,
     bound: media::Bound<'_>,
-) -> Result<tl::enums::InputMedia> {
+) -> Result<(tl::enums::InputMedia, i64)> {
     let (bytes, info) = tokio::task::spawn_blocking(move || prepare(bytes)).await??;
     if !info.animated {
         return upload_as(shared, link, bytes, "image/webp", (info.width, info.height), bound).await;
@@ -705,7 +742,8 @@ async fn upload_as(
     mime: &str,
     size: (u32, u32),
     bound: media::Bound<'_>,
-) -> Result<tl::enums::InputMedia> {
+) -> Result<(tl::enums::InputMedia, i64)> {
+    let length = bytes.len() as i64;
     let name = if mime == "video/webm" { "sticker.webm" } else { "sticker.webp" };
     let file = media::upload(shared, link, bytes, name, bound).await?;
     let attributes = vec![
@@ -719,13 +757,13 @@ async fn upload_as(
         .into(),
         tl::types::DocumentAttributeFilename { file_name: name.into() }.into(),
     ];
-    Ok(media::uploaded_document(file, mime, attributes, false))
+    Ok((media::uploaded_document(file, mime, attributes, false), length))
 }
 
 /// The first frame of an animated WebP, as a still one.
 fn first_frame(bytes: &[u8]) -> Result<Vec<u8>> {
     let decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes))?;
-    let frame = decoder.into_frames().next().context("the animation is empty")??;
+    let frame = decoder.into_frames().next().context(words::ANIMATION_EMPTY)??;
     let mut out = std::io::Cursor::new(Vec::new());
     frame.into_buffer().write_to(&mut out, ImageFormat::WebP)?;
     Ok(out.into_inner())
@@ -740,6 +778,8 @@ pub struct Outgoing {
     pub doc: Option<i64>,
     /// SHA-256 of the library's file, unless only its first frame was sent.
     pub hash: Option<String>,
+    /// Bytes of the document, as the message will have it.
+    pub size: i64,
 }
 
 fn known_document(record: &Record) -> tl::enums::InputMedia {
@@ -765,16 +805,17 @@ pub async fn outgoing(
     let bytes = tokio::fs::read(path).await.with_context(|| path.to_string())?;
     let hash = file_hash(&bytes);
     if reuse && let Some(record) = shared.store.stickers_with(&hash)?.first() {
-        return Ok(Outgoing { media: known_document(record), doc: Some(record.doc), hash: Some(hash) });
+        let (doc, size) = (Some(record.doc), record.size);
+        return Ok(Outgoing { media: known_document(record), doc, hash: Some(hash), size });
     }
     match upload(shared, link, Path::new(path), bytes.clone(), bound).await {
         Err(e) if is_unconvertible(&e) => {
             log::info!("[telegram] sending the first frame of a sticker: {e:#}");
             let still = tokio::task::spawn_blocking(move || first_frame(&bytes)).await??;
-            let media = upload(shared, link, Path::new(path), still, bound).await?;
-            Ok(Outgoing { media, doc: None, hash: None })
+            let (media, size) = upload(shared, link, Path::new(path), still, bound).await?;
+            Ok(Outgoing { media, doc: None, hash: None, size })
         }
-        media => Ok(Outgoing { media: media?, doc: None, hash: Some(hash) }),
+        up => up.map(|(media, size)| Outgoing { media, doc: None, hash: Some(hash), size }),
     }
 }
 
@@ -789,7 +830,8 @@ pub async fn outgoing_again(
     if let Some(record) = shared.store.sticker(doc)? {
         match renew(shared, link, &record).await {
             Ok(record) => {
-                return Ok(Outgoing { media: known_document(&record), doc: Some(doc), hash: record.hash });
+                let media = known_document(&record);
+                return Ok(Outgoing { media, doc: Some(doc), hash: record.hash, size: record.size });
             }
             // Uploading would run into the same pause.
             Err(e) if flood_wait(&e).is_some() => return Err(e),
@@ -846,15 +888,81 @@ mod tests {
         std::fs::write(&path, &picture).unwrap();
         let path = path.to_str().unwrap();
         // A connection that is over: the file is read, and nothing leaves.
-        let (link, ends) = Link::open(&Arc::new(crate::store::SideStore::in_memory()), 1);
-        drop(ends);
+        let link = crate::link::tests::dead_link();
         assert!(outgoing(&b.shared, &link, path, true, None).await.is_err());
         assert!(b.host.transfers().is_empty());
-        assert!(outgoing(&b.shared, &link, path, true, Some((5, "local-7"))).await.is_err());
+        assert!(outgoing(&b.shared, &link, path, true, Some((5.into(), "local-7"))).await.is_err());
         // What goes up is the square made of it, and its size is what counts.
         let size = prepare(picture).unwrap().0.len() as u64;
         let whole = ("5".to_string(), "local-7".to_string(), size, Some(size));
         assert_eq!(b.host.transfers().last(), Some(&whole));
+    }
+
+    /// A picture of the library that Telegram has as this document.
+    fn known(b: &crate::tests::Bench, doc: i64) -> String {
+        let path = b.shared.media_dir().join("known.webp");
+        let bytes = crate::tests::webp(doc as u32, 1);
+        std::fs::write(&path, &bytes).unwrap();
+        let hash = Some(file_hash(&bytes));
+        let record = Record { hash, ..from_document(&sticker_doc(doc, "image/webp")).unwrap() };
+        b.shared.store.note_sticker(&record).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn request(
+        b: &crate::tests::Bench,
+        file: &Outgoing,
+        options: &SendOptions,
+    ) -> tl::functions::messages::SendMedia {
+        let token = b.shared.store.token("local-1", 0, "5", None, now_ms()).unwrap();
+        let media = file.media.clone();
+        crate::outgoing::media_request(&b.shared, &5.into(), media, "", &[], options, token.random_id).unwrap()
+    }
+
+    #[tokio::test]
+    async fn sticker_request_reuses_the_known_document() {
+        let b = crate::tests::bench("sticker-known");
+        let path = known(&b, 4);
+        // Nothing is asked of a connection that is over.
+        let link = crate::link::tests::dead_link();
+        let file = outgoing(&b.shared, &link, &path, true, None).await.unwrap();
+        assert_eq!((file.doc, file.size), (Some(4), 1000));
+        let request = request(&b, &file, &SendOptions::default());
+        let tl::enums::InputMedia::Document(d) = &request.media else { panic!("{:?}", request.media) };
+        let tl::enums::InputDocument::Document(d) = &d.id else { panic!() };
+        assert_eq!((d.id, d.access_hash, d.file_reference.as_slice()), (4, 40, &[1][..]));
+        assert_eq!(request.message, "");
+        // Unless it was refused with that document.
+        assert!(outgoing(&b.shared, &link, &path, false, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn sticker_token_is_stable() {
+        let b = crate::tests::bench("sticker-token");
+        let link = crate::link::tests::dead_link();
+        let path = known(&b, 4);
+        let file = outgoing(&b.shared, &link, &path, true, None).await.unwrap();
+        let first = request(&b, &file, &SendOptions::default());
+        b.shared.store.mark_left("local-1").unwrap();
+        // With a new permit, and at any later try.
+        let mut again = from_document(&sticker_doc(4, "image/webp")).unwrap();
+        again.reference = vec![2];
+        b.shared.store.note_sticker(&again).unwrap();
+        let file = outgoing(&b.shared, &link, &path, true, None).await.unwrap();
+        let second = request(&b, &file, &SendOptions::default());
+        assert_ne!(first.media, second.media);
+        assert_eq!(first.random_id, second.random_id);
+    }
+
+    #[tokio::test]
+    async fn a_sticker_keeps_its_reply() {
+        let b = crate::tests::bench("sticker-reply");
+        let link = crate::link::tests::dead_link();
+        let file = outgoing(&b.shared, &link, &known(&b, 4), true, None).await.unwrap();
+        let options = SendOptions { reply_to: Some("10".into()), silent: true, ..SendOptions::default() };
+        let request = request(&b, &file, &options);
+        let Some(tl::enums::InputReplyTo::Message(to)) = &request.reply_to else { panic!() };
+        assert_eq!((to.reply_to_msg_id, request.silent), (10, true));
     }
 
     #[test]
