@@ -13,11 +13,14 @@ QSize size(const QString &path);
 // `radius` units of a picture `Image.sourceSize` big; -1 makes a circle of
 // its middle.
 QString address(const QString &path, int radius);
+// The same, filling `Image.sourceSize` whatever its shape: what does not fit is
+// cropped, and a small one is enlarged.
+QString coverAddress(const QString &path, int radius);
 
 } // namespace pictures
 
-// image://picture/RADIUS/PATH-IN-HEX: decodes to the size asked for, off the
-// main thread, and rounds the corners there.
+// image://picture/RADIUS/PATH-IN-HEX, or cover-RADIUS: decodes to the size
+// asked for, off the main thread, and rounds the corners there.
 class PictureProvider : public QQuickImageProvider
 {
 public:

@@ -52,7 +52,8 @@ public:
 
 Q_SIGNALS:
     void changed();
-    void toast(const QString &text);
+    // `brief`: for what the user already knows and only wants confirmed.
+    void toast(const QString &text, bool brief);
     void remotePicture(const QImage &picture);
     void localPicture(const QImage &picture);
 

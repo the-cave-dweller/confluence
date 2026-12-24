@@ -7,14 +7,17 @@ there is no display, the bus address leads nowhere and HOME is a new folder.
 Nor does it reach a real camera, microphone or sound card: it fails if a
 program of the run holds one open.
 
-    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene demo|full|leave|looks|trouble]...
+    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene demo|full|leave|looks|media|older|replaced|trouble]...
                               [--scheme dark|light] [--motion on|off] [--lang es_MX.UTF-8]
                               [--bin DIR] [--app BINARY] [--daemon BINARY] [--older-service]
 
 Scenes: `demo` uses the real daemon with its demo account; the others use
 tests/qt_fake_daemon.py, which has more networks and contacts nothing. In
 `leave` things are left half done and found again; in `trouble` that daemon
-fails, goes away and comes back.
+fails, goes away and comes back. `media` has files in every state, the viewer
+and messages that are too wide, and is as narrow as a phone gets; `older` has
+a daemon made before downloads were its business, and in `replaced` the
+interface puts the real one in its place.
 
 --motion starts the interface with that choice for the animations; without it
 they follow the system, which says nothing here. `looks` makes its own choices.
@@ -32,6 +35,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -44,7 +48,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 from daemon_smoke import Client, built, write_png  # noqa: E402
 
-SCENES = ["demo", "full", "leave", "looks", "trouble"]
+SCENES = ["demo", "full", "leave", "looks", "media", "older", "replaced", "trouble"]
+SIZES = {"media": ["360x720", "1100x720"]}
 
 
 # Plugins of GStreamer that look for cameras and sound cards as soon as they
@@ -74,6 +79,7 @@ def environment(home, lang):
         "PATH": os.environ["PATH"],
         "LANG": lang,
         "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent",
+        "DBUS_SYSTEM_BUS_ADDRESS": "unix:path=/nonexistent",
         "QT_QPA_PLATFORM": "offscreen",
         "QT_QUICK_BACKEND": "software",
         "QT_QPA_PLATFORMTHEME": "",
@@ -163,6 +169,11 @@ def run(options, scene, size):
         env = environment(home, options.lang)
         if scene == "trouble":
             env["FAKE_TROUBLE"] = "1"
+        if scene in ("older", "replaced"):
+            env["FAKE_OLDER"] = "1"
+        if scene == "replaced":
+            del env["CONFLUENCE_KEEP_SERVICE"]
+            env["PATH"] = os.path.dirname(options.daemon) + os.pathsep + env["PATH"]
         # A new home has no list of GStreamer's plugins; making it takes a while.
         subprocess.run(["gst-inspect-1.0", "opusenc"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
         socket_path = os.path.join(env["XDG_RUNTIME_DIR"], "confluence", "daemon.sock")
@@ -203,6 +214,7 @@ def run(options, scene, size):
             "CONFLUENCE_QT_TOUR_MOTION": options.motion or "",
             "CONFLUENCE_QT_TOUR_PLASMA": os.path.join(env["XDG_CONFIG_HOME"], "kdeglobals"),
             "CONFLUENCE_QT_TOUR_PHOTO": os.path.join(data, "photo.jpg"),
+            "CONFLUENCE_QT_TOUR_LOG": os.path.join(out, "daemon.log"),
         }
         with open(os.path.join(out, "app.log"), "w") as log:
             app = subprocess.Popen([options.app], env=app_env, stdout=log, stderr=log, stdin=subprocess.DEVNULL)
@@ -215,6 +227,16 @@ def run(options, scene, size):
             held |= devices(home)
             time.sleep(0.3)
         code = app.returncode
+        if scene == "replaced":
+            # The one the interface started stays after it.
+            if processes[0].poll() != 0:
+                print("the older daemon was not asked to leave")
+                code = code or 1
+            else:
+                Client(socket_path).call("quit")
+                until = time.time() + 10
+                while leftovers(home) and time.time() < until:
+                    time.sleep(0.1)
         if held:
             print("a real device was open:", ", ".join(sorted(held)))
             code = code or 1
@@ -238,6 +260,10 @@ def run(options, scene, size):
         shutil.rmtree(home, ignore_errors=True)
     with open(os.path.join(out, "app.log")) as f:
         log = f.read()
+    # The interface goes on after these, without what it was doing.
+    if re.search(r"^qrc:.*(TypeError|ReferenceError|Binding loop|Unable to assign)", log, re.M):
+        print("the interface has errors of its own")
+        code = code or 1
     print(f"{scene} {size} {options.scheme}: exit {code}, {len([n for n in os.listdir(out) if n.endswith('.png')])} screenshots in {out}")
     if log:
         print(log.rstrip())
@@ -262,7 +288,7 @@ def main():
         beside = os.path.join(options.bin or os.path.dirname(options.app), "confluenced")
         options.daemon = beside if options.bin or os.path.exists(beside) else built("confluenced")
     options.daemon = os.path.abspath(options.daemon)
-    codes = [run(options, scene, size) for scene in options.scene or SCENES for size in options.size or ["400x760", "1100x720"]]
+    codes = [run(options, scene, size) for scene in options.scene or SCENES for size in options.size or SIZES.get(scene, ["400x760", "1100x720"])]
     return max(codes)
 
 

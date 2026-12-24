@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
+import QtQuick
+import QtQuick.Templates as Base
+import Confluence
+
+// A file in a conversation: what it is, its name and its size, or how its
+// download goes.
+Base.AbstractButton {
+    id: row
+    required property var message
+    required property var holder
+    readonly property int most: Math.min(holder.room, 320)
+    readonly property int beside: 44 + 12
+
+    objectName: "file-button"
+    width: Math.min(most, beside + Math.ceil(Math.max(Math.min(name.implicitWidth, most - beside), line.implicitWidth)))
+    height: Math.max(48, words.height)
+    padding: 0
+    Accessible.name: message.file + ", " + (mark.action || message.fileLine)
+    onClicked: Chat.touch(message.message)
+    onPressAndHold: holder.openMenu(Qt.point(pressX, pressY))
+
+    background: Rectangle {
+        // Around the row, inside its bubble.
+        anchors.fill: parent
+        anchors.margins: -4
+        radius: 12
+        color: Qt.alpha(row.holder.ink, row.pressed ? 0.12 : row.hovered ? 0.06 : 0)
+        border.width: row.visualFocus ? 2 : 0
+        border.color: Theme.accentText
+    }
+    contentItem: Item {
+        Rectangle {
+            id: tile
+            anchors.verticalCenter: parent.verticalCenter
+            width: 44
+            height: 44
+            radius: 10
+            color: row.holder.mine || row.holder.tinted ? Qt.alpha(row.holder.ink, 0.15) : Qt.alpha(Theme.accent, 0.15)
+            MediaMark {
+                id: mark
+                anchors.centerIn: parent
+                size: 42
+                view: row.message.fileState
+                percent: row.message.percent
+                still: row.message.fileIcon
+                lost: "warning"
+                fill: "transparent"
+                ink: row.holder.mine || row.holder.tinted ? row.holder.ink : Theme.accentText
+            }
+        }
+        // The end of a name says what the file is, so it is cut in the
+        // middle, which a text of several lines cannot do by itself.
+        TextMetrics {
+            id: cut
+            font: name.font
+            text: row.message.file
+            elide: Text.ElideMiddle
+            elideWidth: (row.most - row.beside) * 1.7
+        }
+        Column {
+            id: words
+            x: row.beside
+            anchors.verticalCenter: parent.verticalCenter
+            width: parent.width - x
+            spacing: 2
+            Txt {
+                id: name
+                width: parent.width
+                text: cut.elidedText
+                color: row.holder.ink
+                font.pixelSize: row.holder.px
+                font.weight: Font.DemiBold
+                maximumLineCount: 2
+                elide: Text.ElideRight
+            }
+            Txt {
+                id: line
+                objectName: "file-line"
+                visible: text !== ""
+                width: parent.width
+                text: row.message.fileLine
+                color: row.holder.dim
+                font.pixelSize: row.holder.smallPx
+                wrapMode: Text.NoWrap
+                elide: Text.ElideRight
+            }
+        }
+    }
+}

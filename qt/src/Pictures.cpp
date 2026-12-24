@@ -36,6 +36,13 @@ QString address(const QString &path, int radius)
     return QStringLiteral("image://picture/%1/%2").arg(radius).arg(QLatin1String(path.toUtf8().toHex()));
 }
 
+QString coverAddress(const QString &path, int radius)
+{
+    if (path.isEmpty())
+        return {};
+    return QStringLiteral("image://picture/cover-%1/%2").arg(radius).arg(QLatin1String(path.toUtf8().toHex()));
+}
+
 } // namespace pictures
 
 PictureProvider::PictureProvider()
@@ -45,7 +52,11 @@ PictureProvider::PictureProvider()
 
 QImage PictureProvider::requestImage(const QString &id, QSize *size, const QSize &requested)
 {
-    const int radius = id.section(QLatin1Char('/'), 0, 0).toInt();
+    QString shape = id.section(QLatin1Char('/'), 0, 0);
+    const bool cover = shape.startsWith(QLatin1String("cover-"));
+    if (cover)
+        shape.remove(0, 6);
+    const int radius = shape.toInt();
     QImageReader reader(QString::fromUtf8(QByteArray::fromHex(id.section(QLatin1Char('/'), 1).toLatin1())));
     reader.setDecideFormatFromContent(true);
     reader.setAutoTransform(true);
@@ -54,13 +65,18 @@ QImage PictureProvider::requestImage(const QString &id, QSize *size, const QSize
     const QSize box = turned ? requested.transposed() : requested;
     if (!whole.isEmpty() && !box.isEmpty()) {
         // A circle is filled; anything else fits in the box. Never enlarged.
-        const QSize fit = whole.scaled(box, radius < 0 ? Qt::KeepAspectRatioByExpanding : Qt::KeepAspectRatio);
+        const QSize fit = whole.scaled(box, radius < 0 || cover ? Qt::KeepAspectRatioByExpanding : Qt::KeepAspectRatio);
         if (fit.width() < whole.width())
             reader.setScaledSize(fit.expandedTo({1, 1}));
     }
     QImage image = reader.read();
     if (image.isNull())
         return image;
+    if (cover && !requested.isEmpty()) {
+        if (const QSize fit = image.size().scaled(requested, Qt::KeepAspectRatioByExpanding); fit != image.size())
+            image = image.scaled(fit, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        image = image.copy((image.width() - requested.width()) / 2, (image.height() - requested.height()) / 2, requested.width(), requested.height());
+    }
     if (radius != 0) {
         QRect part = image.rect();
         if (radius < 0) {
@@ -71,14 +87,14 @@ QImage PictureProvider::requestImage(const QString &id, QSize *size, const QSize
         rounded.fill(Qt::transparent);
         QPainter painter(&rounded);
         painter.setRenderHint(QPainter::Antialiasing);
-        QPainterPath shape;
+        QPainterPath outline;
         const qreal r = radius < 0 ? part.width() / 2.0 : radius;
-        shape.addRoundedRect(QRectF({0, 0}, QSizeF(part.size())), r, r);
+        outline.addRoundedRect(QRectF({0, 0}, QSizeF(part.size())), r, r);
         painter.setPen(Qt::NoPen);
         QBrush brush(image);
         brush.setTransform(QTransform::fromTranslate(-part.x(), -part.y()));
         painter.setBrush(brush);
-        painter.drawPath(shape);
+        painter.drawPath(outline);
         painter.end();
         image = rounded;
     }

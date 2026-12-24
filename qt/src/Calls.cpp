@@ -54,7 +54,7 @@ void Calls::replace(const QJsonArray &calls)
     const bool alive = reported_.contains(shown.toString()) || std::any_of(calls.begin(), calls.end(), [&](const QJsonValue &call) { return call["id"] == shown; });
     if (active() && !alive) {
         end();
-        Q_EMIT toast(text("Call ended"));
+        Q_EMIT toast(text("Call ended"), true);
     }
     for (const QJsonValue &call : calls)
         if (!reported_.contains(call["id"].toString()))
@@ -68,7 +68,7 @@ void Calls::update(const QJsonObject &call)
     if (now == QLatin1String("ended")) {
         if (same) {
             end();
-            Q_EMIT toast(text("Call ended"));
+            Q_EMIT toast(text("Call ended"), true);
         }
         return;
     }
@@ -114,7 +114,7 @@ void Calls::act(const QJsonObject &call, QJsonObject action)
     action["call"] = call["id"];
     link_->request({{"method", "call"}, {"account", call["account"]}, {"action", action}}, this, [this](const QJsonObject &, const QString &error) {
         if (!error.isEmpty())
-            Q_EMIT toast(daemonText(error));
+            Q_EMIT toast(daemonText(error), false);
     });
 }
 

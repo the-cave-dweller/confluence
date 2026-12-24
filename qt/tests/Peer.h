@@ -40,7 +40,11 @@ public:
 
     // The reply to a request, by its method. An empty one leaves it waiting.
     std::function<QJsonObject(const QString &method, const QJsonObject &request)> answer;
-    QJsonObject hello{{"reply", "hello"}, {"version", 1}, {"daemon", "0.2.0"}, {"features", QJsonArray{}}};
+    QJsonObject hello{{"reply", "hello"}, {"version", 1}, {"daemon", "0.2.0"}, {"features", QJsonArray{"transfers", "settings", "storage"}}};
+
+    // What it answers to `list_transfers` and `get_settings`.
+    QJsonArray transfers;
+    QJsonObject settings{{"reply", "settings"}, {"settings", QJsonObject{}}, {"status", QJsonObject{}}};
 
     // Every request so far, or those of one method.
     QList<QJsonObject> asked(const QString &method) const
@@ -82,7 +86,10 @@ private:
         frames_.append(frame);
         const QJsonObject request = frame["body"].toObject();
         const QString method = request["method"].toString();
-        const QJsonObject body = method == QLatin1String("hello") ? hello : answer ? answer(method, request) : QJsonObject{{"reply", "ok"}};
+        const QJsonObject body = method == QLatin1String("hello") ? hello
+            : method == QLatin1String("list_transfers") ? QJsonObject{{"reply", "transfers"}, {"transfers", transfers}}
+            : method == QLatin1String("get_settings") ? settings
+            : answer ? answer(method, request) : QJsonObject{{"reply", "ok"}};
         if (!body.isEmpty())
             reply(frame["id"].toInteger(), body);
     }

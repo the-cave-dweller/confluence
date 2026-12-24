@@ -27,6 +27,13 @@ private Q_SLOTS:
         QCOMPARE(textWith("Reply", "Ana"), spanish ? "Responder" : "Reply");
     }
 
+    void fill2FillsBothPlacesInOrder()
+    {
+        QCOMPARE(textWith2("{} of {}", "45 %", "1.2 MB"), spanish ? "45 % de 1.2 MB" : "45 % of 1.2 MB");
+        QCOMPARE(textWith2("{} of {}", "{}", "b"), spanish ? "{} de b" : "{} of b");
+        QCOMPARE(textWith2("Reply", "a", "b"), text("Reply"));
+    }
+
     void textsOfTheDaemon()
     {
         QCOMPARE(daemonText("Reply"), spanish ? "Responder" : "Reply");
@@ -74,6 +81,12 @@ private Q_SLOTS:
         row("That code is not right. Enter the code you got by SMS", "Ese código no es correcto. Escribe el código que te llegó por SMS");
         row("That code has expired and another one is on its way. Enter the last 4 digits of the number that has just called you",
             "Ese código caducó y ya va otro en camino. Escribe los últimos 4 dígitos del número que te acaba de llamar");
+        // A length of time in it is translated, too, but not a name that
+        // looks like one or like a number of something.
+        row("The network asks to wait 5 minutes", "La red pide esperar 5 minutos");
+        row("Telegram asks to wait 1 hour before trying again", "Telegram pide esperar 1 hora antes de volver a intentarlo");
+        row("Poll: 5 minutes", "Encuesta: 5 minutes");
+        row("my old files", "my old files");
         // Nothing the table knows.
         row("M_UNKNOWN: something odd. Try later", "M_UNKNOWN: something odd. Try later");
         row("", "");
@@ -124,6 +137,7 @@ private Q_SLOTS:
         const Texts bridge;
         QCOMPARE(bridge.of("Reply"), text("Reply"));
         QCOMPARE(bridge.fill("Version {}", "1.2"), spanish ? "Versión 1.2" : "Version 1.2");
+        QCOMPARE(bridge.fill2("{} of {}", "1", "2"), textWith2("{} of {}", "1", "2"));
         QCOMPARE(bridge.count("{} sticker could not be changed", "{} stickers could not be changed", 1), textCount("{} sticker could not be changed", "{} stickers could not be changed", 1));
     }
 };

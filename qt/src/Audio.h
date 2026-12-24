@@ -112,6 +112,8 @@ public:
     qint64 length() const;
 
     Q_INVOKABLE void toggle(const QString &path);
+    // Something else is to be heard.
+    Q_INVOKABLE void pause();
     Q_INVOKABLE void stop();
 
 Q_SIGNALS:

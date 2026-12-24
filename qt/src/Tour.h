@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 #pragma once
 #include <QDir>
+#include <QEvent>
 #include <QObject>
 #include <QPointF>
 #include <QQuickItem>
@@ -22,10 +23,18 @@ public:
     Q_INVOKABLE bool tap(const QString &name, int nth = 0);
     Q_INVOKABLE bool press(const QString &name, int nth = 0);
     Q_INVOKABLE void release();
+    // From the middle of an item, as a finger draws; `ms` is what it takes.
+    Q_INVOKABLE bool drag(const QString &name, int x, int y, int ms = 200);
+    Q_INVOKABLE bool tapTwice(const QString &name);
+    // Turns the wheel by one notch over an item, with Ctrl held.
+    Q_INVOKABLE bool wheel(const QString &name, bool up);
+    // What of an item sticks out at a side of it, or nothing.
+    Q_INVOKABLE QString overflow(const QString &name, int nth = 0) const;
     Q_INVOKABLE void type(const QString &text);
     Q_INVOKABLE void key(int key);
     // Writes over a file, as another program would.
     Q_INVOKABLE void write(const QString &path, const QString &text);
+    Q_INVOKABLE QString read(const QString &path) const;
     Q_INVOKABLE void finish(int code = 0);
     Q_INVOKABLE QString option(const QString &name) const { return qEnvironmentVariable(("CONFLUENCE_QT_TOUR_" + name).toLatin1().constData()); }
 
@@ -34,4 +43,6 @@ private:
     QQuickWindow *window_;
     QDir out_;
     QPointF at_;
+    // When the last event of the mouse happened: what tells a tap from two.
+    quint64 time_ = 0;
 };

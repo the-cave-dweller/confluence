@@ -19,7 +19,7 @@ import sys
 STRING = r'"((?:[^"\\]|\\.)*)"'
 PAIR = re.compile(r"\(\s*" + STRING + r"\s*,\s*" + STRING + r"\s*,?\s*\)", re.S)
 # What the lookups are called with, and what is marked to be looked up later.
-USED = re.compile(r"\b(?:T\.of|T\.fill|text|textWith|QT_TR_NOOP)\(\s*" + STRING)
+USED = re.compile(r"\b(?:T\.of|T\.fill2?|text|textWith2?|QT_TR_NOOP)\(\s*" + STRING)
 # A text that counts has two wordings.
 COUNTED = re.compile(r"\b(?:T\.count|textCount)\(\s*" + STRING + r"\s*,\s*" + STRING)
 

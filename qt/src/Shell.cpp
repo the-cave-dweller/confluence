@@ -7,6 +7,7 @@
 #include "Link.h"
 #include "Log.h"
 #include "Pictures.h"
+#include "Texts.h"
 
 #include <QClipboard>
 #include <QDesktopServices>
@@ -167,10 +168,12 @@ void Shell::closeChat()
 
 void Shell::openFile(const QString &path)
 {
-    if (sealed_)
+    if (sealed_) {
         qCInfo(LOG) << "[app] would open" << path;
-    else if (!QDesktopServices::openUrl(QUrl::fromLocalFile(path)))
-        qCWarning(LOG) << "[app] cannot open" << path;
+    } else if (!QDesktopServices::openUrl(QUrl::fromLocalFile(path))) {
+        qCWarning(LOG) << "[app] no program opened a file";
+        Q_EMIT toast(text("Could not open the file"));
+    }
 }
 
 void Shell::openAddress(const QString &address)
@@ -193,6 +196,11 @@ void Shell::copy(const QString &text)
 QString Shell::picture(const QString &path, int radius) const
 {
     return pictures::address(path, radius);
+}
+
+QString Shell::cover(const QString &path, int radius) const
+{
+    return pictures::coverAddress(path, radius);
 }
 
 QString Shell::clock(qint64 ms) const

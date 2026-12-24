@@ -3,6 +3,7 @@
 
 #include "Calls.h"
 #include "Conversation.h"
+#include "Film.h"
 #include "Log.h"
 #include "Paths.h"
 
@@ -308,7 +309,7 @@ void Player::toggle(const QString &path)
 {
     if (!player_) {
         player_ = std::make_unique<QMediaPlayer>();
-        if (qEnvironmentVariable("CONFLUENCE_AUDIO_SINK").trimmed().isEmpty())
+        if (hasSound())
             player_->setAudioOutput(new QAudioOutput(player_.get()));
         connect(player_.get(), &QMediaPlayer::playbackStateChanged, this, &Player::changed);
         connect(player_.get(), &QMediaPlayer::durationChanged, this, &Player::changed);
@@ -333,6 +334,12 @@ void Player::toggle(const QString &path)
         Q_EMIT changed();
     }
     player_->play();
+}
+
+void Player::pause()
+{
+    if (playing())
+        player_->pause();
 }
 
 void Player::stop()

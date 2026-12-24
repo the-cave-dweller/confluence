@@ -5,11 +5,8 @@
 #include "Paths.h"
 #include "Texts.h"
 
-#include <QCoreApplication>
-#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QProcess>
 #include <QRegularExpression>
 #include <QSet>
 
@@ -20,8 +17,8 @@ namespace {
 constexpr int PROTOCOL = 1;
 
 // The optional parts of the protocol whose replies and events this program
-// reads, by their names in `confluence_core::ipc::feature`. None yet.
-const QStringList UNDERSTOOD{};
+// reads, by their names in `confluence_core::ipc::feature`.
+const QStringList UNDERSTOOD{QStringLiteral("transfers"), QStringLiteral("settings")};
 
 // The kind of reply of every request whose reply is read. One of another kind
 // would pass for an empty list or a zero.
@@ -41,6 +38,9 @@ const QHash<QString, QString> &answers()
         {"sticker_sync_status", "sticker_sync"},
         {"set_sticker_sync", "sticker_sync"},
         {"undo_sticker_sync", "sticker_sync"},
+        {"list_transfers", "transfers"},
+        {"get_settings", "settings"},
+        {"set_settings", "settings"},
     };
     return all;
 }
@@ -79,6 +79,7 @@ Link::Link(QObject *parent)
     connect(&retry_, &QTimer::timeout, this, &Link::connectNow);
     connect(&socket_, &QLocalSocket::connected, this, [this] {
         attempts_ = 0;
+        starter_.end();
         greet();
         Q_EMIT upChanged(true);
     });
@@ -88,6 +89,7 @@ Link::Link(QObject *parent)
         limit_.stop();
         held_.clear();
         holding_ = foreign_ = false;
+        features_.clear();
         failAll(text("the background service went away"));
         Q_EMIT upChanged(false);
         retry_.start(1000);
@@ -95,8 +97,8 @@ Link::Link(QObject *parent)
     connect(&socket_, &QLocalSocket::errorOccurred, this, [this](QLocalSocket::LocalSocketError error) {
         if (error == QLocalSocket::PeerClosedError || socket_.state() == QLocalSocket::ConnectedState)
             return;
-        if (attempts_++ == 0)
-            spawnDaemon();
+        if (attempts_++ == 0 && !keep_)
+            starter_.begin();
         // Quick while the daemon starts, then at ease.
         retry_.start(attempts_ < 20 ? 300 : 3000);
     });
@@ -140,12 +142,46 @@ void Link::greet()
             qCWarning(LOG) << "[link] asking the daemon for its version:" << error;
             return;
         }
-        const int version = reply["version"].toInt();
-        foreign_ = version != PROTOCOL;
-        if (foreign_)
+        features_ = reply["features"].toVariant().toStringList();
+        if (const int version = reply["version"].toInt(); version != PROTOCOL)
             qCCritical(LOG) << "[link] the daemon" << reply["daemon"].toString() << "speaks protocol" << version << "and this program protocol" << PROTOCOL;
-        Q_EMIT greeted();
+        if (judge(reply, 0, !keep_ && !replaced_) != Standing::Replace) {
+            settle(reply, std::nullopt);
+            return;
+        }
+        request({{"method", "list_calls"}}, this, [this, reply](const QJsonObject &answer, const QString &error) {
+            settle(reply, error.isEmpty() ? std::optional(answer["calls"].toArray().size()) : std::nullopt);
+        });
     });
+}
+
+Link::Standing Link::judge(const QJsonObject &hello, std::optional<qsizetype> calls, bool mayReplace)
+{
+    const bool complete = hello["version"].toInt() == PROTOCOL && hello["features"].toArray().contains(QStringLiteral("transfers"));
+    const bool same = hello["daemon"].toString() == QStringLiteral(CONFLUENCE_VERSION);
+    if (complete && same)
+        return Standing::Fits;
+    if (mayReplace && calls == 0)
+        return Standing::Replace;
+    return complete ? Standing::Fits : Standing::Unfit;
+}
+
+void Link::settle(const QJsonObject &hello, std::optional<qsizetype> calls)
+{
+    // The connection can be over by the time the calls are known.
+    if (!up())
+        return;
+    const Standing standing = judge(hello, calls, !keep_ && !replaced_);
+    if (standing == Standing::Replace) {
+        qCInfo(LOG) << "[link] the daemon is" << hello["daemon"].toString() << "and this program" << CONFLUENCE_VERSION << ": replacing it";
+        replaced_ = true;
+        send({{"method", "quit"}});
+        return;
+    }
+    foreign_ = standing == Standing::Unfit;
+    if (foreign_)
+        qCWarning(LOG) << "[link] the daemon is of another version and stays";
+    Q_EMIT greeted();
 }
 
 void Link::hold()
@@ -215,20 +251,4 @@ void Link::failAll(const QString &error)
     for (const Waiter &waiter : waiting)
         if (waiter.context)
             waiter.done({}, error);
-}
-
-// Detached, so it outlives the window.
-void Link::spawnDaemon()
-{
-    // For tests: the daemon that is there is the one to talk to.
-    if (qgetenv("CONFLUENCE_KEEP_SERVICE") == "1")
-        return;
-    const QString beside = QCoreApplication::applicationDirPath() + QStringLiteral("/confluenced");
-    QProcess daemon;
-    daemon.setProgram(QFileInfo::exists(beside) ? beside : QStringLiteral("confluenced"));
-    daemon.setStandardInputFile(QProcess::nullDevice());
-    if (daemon.startDetached())
-        qCInfo(LOG) << "[link] started" << daemon.program();
-    else
-        qCWarning(LOG) << "[link] cannot start" << daemon.program();
 }

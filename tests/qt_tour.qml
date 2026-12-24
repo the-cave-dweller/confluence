@@ -58,8 +58,24 @@ Item {
             tap("net-whatsapp"), shot("05-whatsapp"), tap("dialog-back"),
             tap("net-matrix"), shot("06-matrix"), tap("dialog-back"),
             tap("net-demo"),
-            until(() => count("chat-row") === 3 && !tour.find("net-demo")), shot("07-list"),
+            until(() => count("chat-row") === 4 && !tour.find("net-demo")), shot("07-list"),
             tap("chat-row", 0), until(() => count("bubble") > 1), shot("08-family"), ...leaveChat(),
+
+            // The daemon fetches by its own rules; the rest waits for a tap.
+            tap("chat-row", 3), until(() => count("bubble") > 1), shot("08a-media"),
+            until(() => viewOf("m-photo") === "here" && viewOf("m-video") === "here" && viewOf("m-song") === "here" && viewOf("m-voice-2") === "here" && viewOf("m-gone") === "gone"),
+            check("a document waits", () => viewOf("m-doc") === "remote" && viewOf("m-flaky") === "remote" && viewOf("m-big") === "remote"), shot("08b-media-here"),
+            ...tapMessage("file-button", "m-flaky"), until(() => viewOf("m-flaky") === "failed"), shot("08c-failed"), check("it says why", () => saidLast("Connection lost")),
+            ...tapMessage("file-button", "m-flaky"), until(() => viewOf("m-flaky") === "here"),
+            ...tapMessage("media-tile", "m-big"), until(() => messageOf("m-big").percent >= 15), shot("08d-big-comes"),
+            ...tapMessage("media-tile", "m-big"), until(() => viewOf("m-big") === "remote"), check("it was stopped, without a word", () => saidLast("Connection lost")),
+            ...tapMessage("media-tile", "m-photo"), check("the picture is seen", () => viewing("m-photo")), shot("08e-photo"),
+            key(Qt.Key_Right), check("then the video, which waits", () => viewing("m-video") && !film().playing), until(() => film().drawn || film().length > 0), shot("08f-video"),
+            key(Qt.Key_Escape), check("closed", () => !tour.find("viewer-pages")),
+            ...tapMessage("media-tile", "m-video"), until(() => film()?.playing && film().position > 300), shot("08g-video-plays"),
+            tap("viewer-close"), check("closed again", () => !tour.find("viewer-pages")),
+            ...tapMessage("play", "m-song"), wait(800), check("the sound plays", () => Player.playing && Player.position > 200), shot("08h-song"), ...tapMessage("play", "m-song"),
+            ...leaveChat(),
             tap("chat-row", 1), until(() => count("bubble") > 1), shot("09-ana"),
             tap("entry"), type("Hola, probando"), shot("10-typed"), key(Qt.Key_Return),
             until(() => Chat.detail !== ""), shot("11-writing"), wait(2600), shot("12-reply"),
@@ -111,6 +127,7 @@ Item {
             tap("pick-all"), shot("50-picked"), tap("add-to"), shot("51-add-to"), key(Qt.Key_Escape),
             // A network without a connection takes none, and says so.
             [() => { Chat.sendText("offline"); }, 500], tap("add-to"), tap("menu-entry", 2), shot("51b-not-connected"),
+            check("above what can be done", () => tour.find("toast").mapToItem(null, 0, 0).y + tour.find("toast").height < tour.find("add-to").mapToItem(null, 0, 0).y),
             check("it says what is not connected", () => root.said[root.said.length - 1] === T.fill("{} is not connected: the stickers were not added", "Matrix")),
             check("the selection stays to try again", () => tour.find("delete-picked") !== null), [() => { Chat.sendText("online"); }, 300],
             tap("delete-picked"), shot("52-delete"), tap("ask-cancel"),
@@ -131,6 +148,195 @@ Item {
             tap("call-accept"), wait(2500), shot("66-video"), tap("call-mute"), shot("67-muted"),
             wait(2500), shot("67b-turned"), tap("call-hangup"), wait(500),
             check("call over", () => !Calls.active),
+        ];
+    }
+
+    // Where a message is in the conversation on screen, and what is shown of
+    // it, also when it is out of view.
+    Instantiator {
+        id: every
+        model: Chat
+        delegate: QtObject {
+            required property string message
+            required property string kind
+            required property string fileState
+            required property int percent
+        }
+    }
+    function rowOf(message) {
+        for (let row = 0; row < every.count; ++row)
+            if (every.objectAt(row).message === message)
+                return row;
+        return -1;
+    }
+    // Twice: rows that come into being on the way have their height a frame
+    // later, and move what is above them.
+    function goTo(message) {
+        const go = () => {
+            const view = tour.find("messages");
+            view.stuck = false;
+            view.positionViewAtIndex(rowOf(message), ListView.Center);
+        };
+        return [[go, 150], [go, 150]];
+    }
+    // The nth item of a name that belongs to a message, once it is in view.
+    function nthOf(name, message) {
+        for (let n = 0, item; (item = tour.find(name, n)); ++n) {
+            let owner = item;
+            while (owner && owner.message?.message === undefined)
+                owner = owner.parent;
+            if (owner?.message.message === message)
+                return n;
+        }
+        return -1;
+    }
+    function messageOf(id) { return every.objectAt(rowOf(id)); }
+    function viewOf(id) { return messageOf(id)?.fileState; }
+    function tapMessage(name, message) { return [...goTo(message), [() => { tour.tap(name, nthOf(name, message)); }, 350]]; }
+
+    // The viewer.
+    function film() { return tour.find("film"); }
+    function page() { return tour.find("viewer-pages")?.currentItem; }
+    function viewing(message) { return page()?.message === message && page().current; }
+    // What it says under the page, and of one that does not play.
+    function words() { return tour.find("viewer-words")?.text ?? ""; }
+    function complains(english) { return tour.find("viewer-trouble").text === T.of(english); }
+    // How often the conversation was loaded again, and what played then.
+    property int reloads: 0
+    property var films: null
+    // How often the stand-in daemon was asked for something.
+    function asked(method) { return tour.read(tour.option("LOG")).split('"method": "' + method + '"').length - 1; }
+    // Every page of the conversation, from its end.
+    function pages(name, many) {
+        const out = [[() => { const view = tour.find("messages"); view.stuck = false; view.positionViewAtBeginning(); }, 300]];
+        for (let i = 0; i < many; ++i)
+            out.push(shot(name + String.fromCharCode(97 + i)), noOverflow(name + " " + i), [() => {
+                const view = tour.find("messages");
+                view.contentY = Math.max(view.originY, view.contentY - view.height * 0.85);
+            }, 300]);
+        return out;
+    }
+    // One message that is too wide makes nothing else so here, but it would
+    // be cut.
+    function noOverflow(where) {
+        return check("nothing is wider than its place: " + where, () => {
+            const wide = [tour.overflow("messages")];
+            for (let n = 0; tour.find("bubble", n); ++n)
+                wide.push(tour.overflow("bubble", n));
+            const found = wide.filter(text => text !== "");
+            if (found.length > 0)
+                console.warn("[tour]", found.join("\n"));
+            return found.length === 0;
+        });
+    }
+
+    // Files in every state, seen and stopped and fetched.
+    function media() {
+        const open = chat => [() => { App.openChat("whatsapp-1", chat); }, 700];
+        const states = [].concat(...["image", "video", "voice", "file"].map(kind => ["here", "remote", "running", "failed", "gone"].map(state => kind + "-" + state)));
+        const wanted = { here: "here", remote: "remote", running: "downloading", waiting: "waiting", failed: "failed", gone: "gone" };
+        const zoomed = () => page().zoom;
+        let before = 0;
+        return [
+            until(() => count("chat-row") >= 8), open("files"), until(() => tour.find("messages").count === 28), wait(300),
+            check("each is shown as it is", () => states.every(id => viewOf(id) === wanted[id.split("-")[1]])),
+            ...pages("a0-states-", narrow ? 10 : 8),
+            check("and nothing was asked for", () => asked("list_transfers") === 1 && asked("fetch_media") + asked("cancel_transfer") === 0),
+
+            // Taps in the conversation.
+            ...tapMessage("play", "voice-running"), until(() => viewOf("voice-running") === "remote"), check("a tap stops it", () => asked("cancel_transfer") === 1 && root.said.length === 0),
+            ...tapMessage("play", "voice-remote"), until(() => viewOf("voice-remote") === "here"), check("it does not play by itself", () => !Player.playing),
+            ...tapMessage("play", "voice-remote"), wait(500), check("it plays", () => Player.playing), shot("a1-voice"), ...tapMessage("play", "voice-remote"),
+            ...tapMessage("file-button", "file-remote"), until(() => viewOf("file-remote") === "failed"), check("it says why", () => saidLast("Connection lost")), wait(100), shot("a2-failed"),
+            ...tapMessage("file-button", "file-remote"), until(() => viewOf("file-remote") === "here"),
+            [() => { root.said = []; before = asked("fetch_media"); }, 10], ...tapMessage("file-button", "file-gone"), until(() => asked("fetch_media") > before), wait(300),
+            check("still gone, which the message says already", () => viewOf("file-gone") === "gone" && root.said.length === 0),
+
+            // A picture: as large as the window, larger, and the ones beside it.
+            wait(3000), ...tapMessage("media-tile", "image-here"), check("the picture is seen", () => viewing("image-here") && zoomed() === 1), shot("a3-viewer"),
+            [() => { tour.tapTwice("viewer-pages"); }, 400], check("two taps make it larger", () => zoomed() > 1.5), shot("a4-zoomed"),
+            [() => { tour.drag("viewer-pages", 0, 150); }, 400], check("it is moved", () => page().pan.y > 50 && viewing("image-here")), shot("a5-moved"),
+            [() => { tour.tapTwice("viewer-pages"); }, 400], check("and back", () => zoomed() === 1),
+            [() => { tour.wheel("viewer-pages", true); tour.wheel("viewer-pages", true); }, 300], check("the wheel", () => Math.abs(zoomed() - 1.5625) < 0.01),
+            key(Qt.Key_Plus), check("the keys", () => zoomed() > 1.9), key(Qt.Key_0), check("all of it", () => zoomed() === 1),
+            wait(3300), check("the bars go", () => !tour.find("viewer-close")), shot("a6-alone"),
+            [() => { tour.drag("viewer-pages", parseInt(tour.option("WIDTH")) * 0.4, 0); }, 700], check("a finger turns the page", () => viewing("image-remote")),
+            until(() => page().fileState === "here"), wait(300), shot("a7-came"), check("asked for once", () => asked("fetch_media") >= 1),
+            key(Qt.Key_Left), check("one on its way", () => viewing("image-running")), shot("a8-running"),
+            key(Qt.Key_Left), key(Qt.Key_Left), until(() => viewing("image-failed") && page().fileState === "here"),
+            [() => { before = asked("fetch_media"); }, 10], key(Qt.Key_Left), wait(400), check("one that is gone is not asked for", () => viewing("image-gone") && page().fileState === "gone" && asked("fetch_media") === before), shot("a9-gone"),
+            tap("viewer-mark"), until(() => asked("fetch_media") > before), until(() => page().fileState === "gone"), check("still gone", () => root.said.length === 0),
+            key(Qt.Key_Escape), check("closed", () => !tour.find("viewer-pages") && tour.find("entry").activeFocus || !tour.find("viewer-pages")),
+
+            // Videos.
+            ...tapMessage("play", "voice-here"), wait(300), ...tapMessage("media-tile", "video-here"), until(() => film()?.playing && film().position > 400),
+            check("one sound at a time", () => !Player.playing), check("there is a picture", () => film().drawn), shot("b1-video"),
+            key(Qt.Key_Space), check("it waits", () => !film().playing), [() => { before = film().position; }, 10], tap("viewer-sound"), check("quiet", () => film().muted), shot("b2-paused"),
+            tap("viewer-seek"), check("somewhere else", () => film().position > before + 500), key(Qt.Key_Left), check("back to the start", () => film().position < 300),
+            key(Qt.Key_Left), check("then the one before", () => viewing("video-remote")), until(() => page().fileState === "here"), wait(300), check("which waits to be played", () => !film().playing), shot("b3-came"),
+            // Moved before it has shown anything: that is no failure.
+            key(Qt.Key_Right), wait(300), check("at its end", () => film().position === film().length && !page().broken), tap("viewer-seek"), wait(300),
+            check("in the middle", () => Math.abs(film().position - 2500) < 200 && !film().playing && !page().broken), shot("b3b-moved"),
+            key(Qt.Key_Space), until(() => film().drawn && film().position > 2600), check("it plays from there", () => film().playing && !page().broken),
+            tap("viewer-close"), check("closed", () => !film()),
+            ...tapMessage("media-tile", "video-odd"), until(() => tour.find("viewer-trouble")), check("a decoder is missing", () => complains("This video needs a decoder that is not installed (gstreamer1.0-libav).")), shot("b4-decoder"), tap("viewer-other"), tap("viewer-close"),
+            ...tapMessage("media-tile", "video-damaged"), until(() => tour.find("viewer-trouble")), check("it is not for want of a decoder", () => complains("Could not play the video")), shot("b4b-damaged"), tap("viewer-close"),
+
+            // One that is asked for opens when it is here.
+            [() => { Chat.sendText("clean"); }, 500], until(() => viewOf("video-remote") !== "here"), ...goTo("image-here"), wait(300), shot("b5-cleaned"),
+            ...tapMessage("media-tile", "video-remote"), until(() => film()?.playing), shot("b6-opened"), key(Qt.Key_Escape),
+            // Unless the user went on to something else.
+            ...tapMessage("media-tile", "video-here"), act("about"), until(() => viewOf("video-here") === "here"), wait(300), check("not over a dialog", () => !tour.find("viewer-pages")), closeDialog(),
+
+            // Seen while its file is deleted.
+            ...tapMessage("media-tile", "video-remote"), until(() => film()?.drawn), key(Qt.Key_Space), [() => { Chat.sendText("clean"); }, 600],
+            check("it stays", () => film()?.drawn), shot("b7-deleted"), key(Qt.Key_Escape),
+
+            // Its message is deleted for everyone: what is said is still of it,
+            // and what is said of the next one is not. It does not come back.
+            ...tapMessage("media-tile", "image-remote"), until(() => viewOf("image-remote") === "here"), ...tapMessage("media-tile", "image-here"), until(() => viewOf("image-here") === "here"),
+            ...tapMessage("media-tile", "image-here"), check("with its words", () => viewing("image-here") && words() === "Las cuentas del año, línea por línea"),
+            [() => { Chat.sendText("revoke image-here"); }, 700], check("deleted, and still on show", () => messageOf("image-here").kind === "deleted" && viewing("image-here") && words() === "Las cuentas del año, línea por línea"), shot("b8-revoked"),
+            key(Qt.Key_Left), check("the one before has its own", () => viewing("image-remote") && words() === ""), shot("b9-the-one-before"),
+            key(Qt.Key_Left), check("and the next", () => viewing("image-running")), key(Qt.Key_Right), key(Qt.Key_Right), wait(300), check("it is the last one", () => viewing("image-remote")),
+            // One that is not here leaves nothing to look at.
+            key(Qt.Key_Left), [() => { Chat.sendText("remove image-running"); }, 700], check("the one before, as if turned to", () => viewing("image-waiting") && words() === ""),
+            check("the header is that of the page", () => tour.find("viewer-who").text === page().about.who && tour.find("viewer-when").text === page().about.when), key(Qt.Key_Escape),
+
+            // The daemon goes away and comes back while a video plays.
+            ...tapMessage("media-tile", "video-here"), until(() => film()?.playing && film().drawn), [() => { root.reloads = 0; root.films = film(); Chat.sendText("restart"); }, 10],
+            until(() => root.reloads === 1), wait(300), check("the same goes on", () => viewing("video-here") && film() === root.films && film().position > 1500), shot("ba-back"),
+            [() => { film().pause(); before = film().position; Chat.sendText("lose video-here"); }, 300], [() => { Chat.sendText("restart"); }, 10],
+            until(() => root.reloads === 2), wait(300), check("also one that is not loaded any more", () => rowOf("video-here") < 0 && viewing("video-here") && film().position === before && film().drawn), shot("bb-not-loaded"),
+            key(Qt.Key_Escape), check("closed", () => !tour.find("viewer-pages")),
+
+            open("wide"), until(() => tour.find("messages").count === 14), wait(400), ...pages("c0-wide-", narrow ? 6 : 5),
+            [() => { Theme.set("text_percent", 200); }, 400], ...pages("c1-large-", narrow ? 4 : 2), [() => { Theme.set("text_percent", 100); }, 300],
+        ];
+    }
+
+    // With a daemon that only fetches what it is asked for.
+    function older() {
+        return [
+            until(() => count("chat-row") >= 8), check("it says so", () => Accounts.notice === T.of("The background service is from another version of Confluence. Restart it or the device.")), shot("d0-list"),
+            [() => { App.openChat("whatsapp-1", "files"); }, 800], until(() => tour.find("messages").count === 28), ...pages("d1-states-", 3),
+            check("nothing was asked for", () => asked("fetch_media") === 0),
+            ...tapMessage("media-tile", "image-remote"), check("a tap asks", () => viewOf("image-remote") === "waiting" || viewOf("image-remote") === "here"), shot("d2-coming"),
+            until(() => viewOf("image-remote") === "here"), ...tapMessage("sticker-spot", "sticker-waiting"), until(() => viewOf("sticker-waiting") === "here"), wait(200), shot("d3-sticker"),
+            ...tapMessage("media-tile", "image-remote"), check("the viewer works", () => viewing("image-remote")), wait(300), shot("d4-viewer"), key(Qt.Key_Escape),
+            check("it only got what it knows", () => asked("fetch_media") === 2 && asked("list_transfers") + asked("cancel_transfer") + asked("get_settings") + asked("network_hint") + asked("quit") === 0),
+        ];
+    }
+
+    // The same one, when it need not stay.
+    function replaced() {
+        return [
+            until(() => Settings.known), wait(500), shot("e0-replaced"),
+            // The lists are asked for as soon as it answers; whether there is
+            // a call is known before it is told to go.
+            check("it was asked to leave, once", () => asked("hello") === 1 && asked("list_calls") >= 1 && asked("quit") === 1),
+            check("and for nothing it does not know", () => asked("get_settings") + asked("list_transfers") + asked("network_hint") === 0),
+            check("nothing is wrong now", () => Accounts.notice === "" && count("chat-row") === 0),
         ];
     }
 
@@ -165,10 +371,10 @@ Item {
             // What was said about the call is over the last message for a while.
             tap("record-discard"), check("thrown away", () => !Recorder.held), wait(3000),
 
-            // Files that are not there any more are offered again; a picture
-            // comes by itself.
-            pablo, until(() => last().message === "paper"), check("the document can be downloaded again", () => last().fetchText !== ""), shot("96-files-gone"),
-            until(() => !tour.find("file-button", 1)), tap("file-button"), until(() => last().fetchText === ""), wait(300), shot("97-files-back"),
+            // Files that are not there any more are offered again; the daemon
+            // brings a picture by itself.
+            pablo, until(() => last().message === "paper"), check("the document can be downloaded again", () => last().fileState === "remote"), until(() => viewOf("photo") === "here"), shot("96-files-gone"),
+            check("nothing was asked for", () => asked("fetch_media") === 0), tap("file-button"), until(() => last().fileState === "here"), wait(300), shot("97-files-back"),
 
             // Its sticker is deleted elsewhere while it is seen large.
             tap("stickers"), until(() => tour.find("sticker-cell")), wait(300), ...hold("sticker-cell"),
@@ -195,6 +401,7 @@ Item {
         target: Chat
         function onOpened() { ++root.openings; }
         function onClosed() { ++root.openings; }
+        function onReloaded() { ++root.reloads; }
     }
 
     // The stand-in daemon fails, goes away and comes back.
@@ -296,7 +503,7 @@ Item {
         const scene = tour.option("SCENE");
         const motion = tour.option("MOTION");
         run([check("the motion asked for", () => !motion || Motion.choice === motion && Motion.on === (motion === "on")), scheme(tour.option("SCHEME") || "dark")]);
-        run(scene === "demo" ? demo() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "trouble" ? trouble() : full());
+        run(scene === "demo" ? demo() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "trouble" ? trouble() : full());
         run([[() => { tour.finish(0); }, 100]]);
         next.start();
     }

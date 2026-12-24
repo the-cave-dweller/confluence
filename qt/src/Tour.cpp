@@ -4,10 +4,13 @@
 #include "Log.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QFile>
 #include <QImage>
 #include <QKeyEvent>
+#include <QMetaObject>
 #include <QMouseEvent>
+#include <QWheelEvent>
 #include <algorithm>
 
 namespace {
@@ -21,6 +24,31 @@ void collect(QQuickItem *item, const QString &name, QList<QQuickItem *> &out)
     const QList<QQuickItem *> children = item->childItems();
     for (QQuickItem *child : children)
         collect(child, name, out);
+}
+
+// The first thing in an item that is drawn beyond `edges` at a side. What is
+// cut there anyway does not matter.
+QString outside(QQuickItem *item, const QRectF &edges)
+{
+    const QList<QQuickItem *> children = item->childItems();
+    for (QQuickItem *child : children) {
+        if (!child->isVisible() || child->opacity() == 0)
+            continue;
+        // A text can be wider than its item.
+        const QVariant written = child->property("contentWidth");
+        const bool text = child->inherits("QQuickText");
+        const qreal width = text ? std::max(child->width(), written.toReal()) : child->width();
+        const QRectF place = child->mapRectToScene({0, 0, width, child->height()});
+        if (width > 0 && child->height() > 0 && (place.left() < edges.left() - 1 || place.right() > edges.right() + 1))
+            return QStringLiteral("%1 %2 \"%3\": %4 to %5 of %6 to %7")
+                .arg(QLatin1String(child->metaObject()->className()), child->objectName(), text ? child->property("text").toString().left(40) : QString())
+                .arg(place.left()).arg(place.right()).arg(edges.left()).arg(edges.right());
+        if (child->clip())
+            continue;
+        if (const QString found = outside(child, edges); !found.isEmpty())
+            return found;
+    }
+    return {};
 }
 
 } // namespace
@@ -60,7 +88,9 @@ QQuickItem *Tour::find(const QString &name, int nth) const
 
 void Tour::mouse(QEvent::Type type, Qt::MouseButton button, Qt::MouseButtons buttons)
 {
+    time_ = std::max(time_ + 1, quint64(QDateTime::currentMSecsSinceEpoch()));
     QMouseEvent event(type, at_, window_->mapToGlobal(at_), button, buttons, Qt::NoModifier);
+    event.setTimestamp(time_);
     QCoreApplication::sendEvent(window_, &event);
 }
 
@@ -98,6 +128,45 @@ bool Tour::tap(const QString &name, int nth)
     return true;
 }
 
+bool Tour::drag(const QString &name, int x, int y, int ms)
+{
+    if (!press(name))
+        return false;
+    const QPointF from = at_;
+    constexpr int steps = 10;
+    for (int i = 1; i <= steps; ++i) {
+        at_ = from + QPointF(x, y) * i / steps;
+        time_ += ms / steps;
+        mouse(QEvent::MouseMove, Qt::NoButton, Qt::LeftButton);
+    }
+    release();
+    return true;
+}
+
+bool Tour::tapTwice(const QString &name)
+{
+    return tap(name) && tap(name);
+}
+
+bool Tour::wheel(const QString &name, bool up)
+{
+    QQuickItem *item = find(name);
+    if (!item)
+        return false;
+    at_ = item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
+    QWheelEvent event(at_, window_->mapToGlobal(at_), {}, {0, up ? 120 : -120}, Qt::NoButton, Qt::ControlModifier, Qt::NoScrollPhase, false);
+    QCoreApplication::sendEvent(window_, &event);
+    return true;
+}
+
+QString Tour::overflow(const QString &name, int nth) const
+{
+    QQuickItem *item = find(name, nth);
+    if (!item)
+        return QStringLiteral("there is no ") + name;
+    return outside(item, item->mapRectToScene({0, 0, item->width(), item->height()}));
+}
+
 void Tour::type(const QString &text)
 {
     for (const QChar c : text) {
@@ -119,6 +188,12 @@ void Tour::write(const QString &path, const QString &text)
     QFile file(path);
     if (!file.open(QIODevice::WriteOnly) || file.write(text.toUtf8()) < 0)
         qCWarning(LOG) << "[tour] cannot write" << path;
+}
+
+QString Tour::read(const QString &path) const
+{
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
 }
 
 void Tour::finish(int code)

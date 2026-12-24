@@ -11,6 +11,10 @@ Base.ApplicationWindow {
     readonly property alias asker: asker
     readonly property alias menus: menus
     readonly property alias files: files
+    // Where short notes go when nothing covers the window.
+    readonly property Item ground: App.chatShown ? conversation.ground : contentItem
+    // Whether the user still looks at the conversation and at nothing else.
+    readonly property bool idle: App.chatShown && active && !viewer.active && Ui.covers.length === 0 && !asker.opened && !menus.opened
 
     title: Chat.open && !narrow && Chat.name ? Chat.name + " · Confluence" : "Confluence"
     width: 1040
@@ -35,25 +39,37 @@ Base.ApplicationWindow {
     Binding { target: App; property: "chatShown"; value: Chat.open && (!window.narrow || window.inChat) }
     Connections {
         target: App
-        function onToast(text) { toaster.show(text); }
+        function onToast(text, brief) { toaster.show(text, brief); }
         function onWanted(screen) { window.show(screen); }
         function onChatWanted() { window.inChat = true; }
     }
     Connections {
         target: Chat
         function onClosed() { window.inChat = false; }
+        // What was asked for a while ago opens only if nothing else did.
+        function onViewerWanted(message, late) {
+            if (viewer.active || (late && !window.idle))
+                return;
+            viewer.before = window.activeFocusItem;
+            viewer.active = true;
+            viewer.item.open(message);
+        }
+        function onFileWanted(path, late) {
+            if (!late || window.idle)
+                App.openFile(path);
+        }
     }
 
     // The mobile Back key, and Escape, go back to the list.
     Shortcut {
         sequences: ["Back", "Esc"]
-        enabled: window.narrow && window.inChat
+        enabled: window.narrow && window.inChat && !viewer.active
         onActivated: window.leaveChat()
     }
     Shortcut { sequences: [StandardKey.Quit]; onActivated: App.act("quit") }
     Shortcut {
         sequences: [StandardKey.Find]
-        enabled: !window.narrow || !window.inChat
+        enabled: (!window.narrow || !window.inChat) && !viewer.active
         onActivated: list.search()
     }
 
@@ -63,6 +79,7 @@ Base.ApplicationWindow {
         height: window.height
         x: window.narrow && window.inChat ? -width / 4 : 0
         visible: !window.narrow || conversation.x > 0
+        enabled: !viewer.active
         onWanted: screen => window.show(screen)
         Behavior on x {
             enabled: window.narrow
@@ -82,11 +99,32 @@ Base.ApplicationWindow {
         width: window.narrow ? window.width : window.width - list.width - 1
         height: window.height
         visible: x < window.width
+        enabled: !viewer.active
         canGoBack: window.narrow
         onBack: window.leaveChat()
         Behavior on x {
             enabled: window.narrow
             NumberAnimation { duration: Motion.normal; easing.type: Easing.OutCubic }
+        }
+    }
+
+    // What it covers is disabled: a finger on a picture must not scroll the
+    // messages below it.
+    Loader {
+        id: viewer
+        // What had the keyboard, and gets it back.
+        property Item before: null
+        anchors.fill: parent
+        active: false
+        sourceComponent: Viewer {}
+        Connections {
+            target: viewer.item
+            function onClosed() {
+                Qt.callLater(() => {
+                    viewer.active = false;
+                    viewer.before?.forceActiveFocus();
+                });
+            }
         }
     }
 

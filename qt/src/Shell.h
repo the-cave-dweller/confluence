@@ -42,6 +42,7 @@ public:
     Q_INVOKABLE void openAddress(const QString &address);
     Q_INVOKABLE void copy(const QString &text);
     Q_INVOKABLE QString picture(const QString &path, int radius) const;
+    Q_INVOKABLE QString cover(const QString &path, int radius) const;
     Q_INVOKABLE QString fileUrl(const QString &path) const { return QUrl::fromLocalFile(path).toString(QUrl::FullyEncoded); }
     Q_INVOKABLE QString fileName(const QString &path) const { return path.section(QLatin1Char('/'), -1); }
     Q_INVOKABLE QString localPath(const QUrl &url) const { return url.toLocalFile(); }
@@ -58,7 +59,8 @@ public Q_SLOTS:
 Q_SIGNALS:
     void visibleChanged();
     void chatShownChanged();
-    void toast(const QString &text);
+    // `brief`: for what the user already knows and only wants confirmed.
+    void toast(const QString &text, bool brief = false);
     // `add-account`, `accounts`, `stickers`, `appearance` or `about`.
     void wanted(const QString &screen);
     // The window should show the conversation.

@@ -8,6 +8,7 @@
 #include "Peer.h"
 #include "Tests.h"
 #include "Texts.h"
+#include "Transfers.h"
 
 #include <QSignalSpy>
 
@@ -19,7 +20,8 @@ class ShellTest : public QObject
         Link link;
         Accounts accounts{&link};
         ChatList chats{&link, &accounts};
-        Conversation chat{&link, &accounts, &chats};
+        Transfers transfers{&link};
+        Conversation chat{&link, &accounts, &chats, &transfers};
         Calls calls{&link};
         Shell shell{&link, &accounts, &chats, &chat, &calls};
     };

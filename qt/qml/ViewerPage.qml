@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
+import QtQuick
+import Confluence
+
+// One picture or video of the viewer. A file that is not here is asked for
+// when its page is shown, except one the server has no more, which waits for a
+// tap.
+Item {
+    id: page
+    required property string message
+    required property string kind
+    required property string path
+    required property string thumbnail
+    required property string fileState
+    required property int percent
+    required property string note
+    required property int pictureWidth
+    required property int pictureHeight
+    required property bool animated
+    // {who, when, text}
+    required property var about
+    // Whether it is the one on show.
+    property bool current: false
+    // A video that was opened by a tap plays by itself.
+    property bool plays: false
+    property bool quiet: false
+    // It will play as soon as it is read.
+    property bool starting: false
+
+    readonly property bool video: kind === "video"
+    readonly property bool here: fileState === "here"
+    // The file on show. It stays until the page is left, also when it is
+    // deleted meanwhile.
+    property string held
+    readonly property FilmItem film: movie.item
+    readonly property bool broken: film !== null && film.trouble !== FilmItem.Trouble.None
+    readonly property bool zoomed: zoom > 1
+
+    signal tapped()
+
+    function settle() {
+        if (here)
+            held = path;
+        else if (!current)
+            held = "";
+    }
+    onHereChanged: settle()
+    onPathChanged: settle()
+    onCurrentChanged: {
+        settle();
+        if (current) {
+            show();
+        } else {
+            zoom = 1;
+            plays = false;
+        }
+    }
+    Component.onCompleted: {
+        settle();
+        if (current)
+            show();
+    }
+    function show() {
+        if (here)
+            Chat.use(message);
+        else if (fileState === "remote" || fileState === "failed")
+            Chat.fetch(message);
+    }
+    function start() {
+        // One sound at a time.
+        Player.pause();
+        starting = true;
+        film?.play();
+    }
+
+    // How much larger than the whole picture in the window, and how far its
+    // middle is from the middle of the page.
+    property real zoom: 1
+    property point pan: Qt.point(0, 0)
+    readonly property size whole: {
+        const w = pictureWidth || 240, h = pictureHeight || 180;
+        // A small one is not blown up, except the preview of what is to come.
+        const scale = Math.min(width / w, height / h, held === "" ? Infinity : 2);
+        return Qt.size(w * scale, h * scale);
+    }
+    // The zoom at which each point of the picture is one of the screen, or
+    // twice the size when that is no larger.
+    readonly property real natural: {
+        const scale = pictureWidth / (whole.width * Screen.devicePixelRatio);
+        return scale > 1.2 ? Math.min(8, scale) : 2;
+    }
+    function bound(x, y) {
+        const w = Math.max(0, (whole.width * zoom - width) / 2), h = Math.max(0, (whole.height * zoom - height) / 2);
+        pan = Qt.point(Math.max(-w, Math.min(w, x)), Math.max(-h, Math.min(h, y)));
+    }
+    // Keeps what is at a point of the page where it is.
+    function zoomTo(value, at) {
+        if (video || held === "")
+            return;
+        const next = Math.max(1, Math.min(8, value)), grown = next / zoom;
+        const x = (at?.x ?? width / 2) - width / 2, y = (at?.y ?? height / 2) - height / 2;
+        zoom = next;
+        bound(x - (x - pan.x) * grown, y - (y - pan.y) * grown);
+    }
+    onWidthChanged: bound(pan.x, pan.y)
+    onHeightChanged: bound(pan.x, pan.y)
+
+    clip: true
+
+    Item {
+        id: sheet
+        objectName: page.current ? "viewer-picture" : ""
+        width: page.whole.width * page.zoom
+        height: page.whole.height * page.zoom
+        x: (page.width - width) / 2 + page.pan.x
+        y: (page.height - height) / 2 + page.pan.y
+        visible: !page.film?.drawn
+        Loader {
+            id: moving
+            anchors.fill: parent
+            active: page.held !== "" && page.animated && !page.video
+            sourceComponent: Picture { path: page.held; animated: true; opened: true }
+        }
+        Image {
+            // Every point of it, once the user wants to see them.
+            property bool fine: false
+            visible: !moving.active
+            anchors.fill: parent
+            source: moving.active ? "" : App.picture(page.held !== "" && !page.video ? page.held : page.thumbnail, 0)
+            sourceSize: fine || page.zoomed ? Qt.size(4096, 4096)
+                : Qt.size(Math.ceil(page.width * Screen.devicePixelRatio), Math.ceil(page.height * Screen.devicePixelRatio))
+            onStatusChanged: {
+                if (status === Image.Ready && page.zoomed)
+                    fine = true;
+                else if (status === Image.Error && page.current && page.held !== "")
+                    App.toast(T.of("Could not open the file"), false);
+            }
+            fillMode: Image.PreserveAspectFit
+            retainWhileLoading: true
+            mipmap: true
+        }
+    }
+    Loader {
+        id: movie
+        anchors.fill: parent
+        active: page.video && page.current && page.held !== ""
+        sourceComponent: FilmItem {
+            objectName: "film"
+            path: page.held
+            muted: page.quiet
+            onPlayingChanged: page.starting = false
+            Component.onCompleted: {
+                page.starting = page.plays;
+                // The page does not know it yet.
+                if (page.plays)
+                    Qt.callLater(page.start);
+            }
+        }
+    }
+
+    TapHandler {
+        // A second tap acts at once; the first one waits to see whether one
+        // comes.
+        onTapped: point => {
+            if (tapCount === 2) {
+                alone.stop();
+                page.zoomTo(page.zoomed ? 1 : page.natural, point.position);
+            } else {
+                alone.restart();
+            }
+        }
+    }
+    Timer { id: alone; interval: Application.styleHints.mouseDoubleClickInterval; onTriggered: page.tapped() }
+    PinchHandler {
+        id: pinch
+        property real from: 1
+        target: null
+        enabled: !page.video && page.held !== ""
+        onActiveChanged: if (active) from = page.zoom
+        onActiveScaleChanged: if (active) page.zoomTo(from * activeScale, centroid.position)
+    }
+    DragHandler {
+        property point from
+        target: null
+        enabled: page.zoomed
+        onActiveChanged: if (active) from = page.pan
+        onTranslationChanged: if (active) page.bound(from.x + activeTranslation.x, from.y + activeTranslation.y)
+    }
+    WheelHandler {
+        acceptedModifiers: Qt.ControlModifier
+        target: null
+        onWheel: event => page.zoomTo(page.zoom * Math.pow(1.25, event.angleDelta.y / 120), Qt.point(event.x, event.y))
+    }
+
+    // What is missing, or a video that waits to be played.
+    Column {
+        visible: !page.broken && (page.held === "" || (page.film !== null && !page.film.playing && !page.starting))
+        anchors.centerIn: parent
+        spacing: 10
+        MediaMark {
+            id: mark
+            objectName: page.current ? "viewer-mark" : ""
+            anchors.horizontalCenter: parent.horizontalCenter
+            size: 56
+            // Seen on the black, too.
+            fill: "#cc2e2e33"
+            view: page.held !== "" ? "here" : page.fileState
+            percent: page.percent
+            Accessible.role: Accessible.Button
+            Accessible.name: action || T.of("Play")
+            Accessible.onPressAction: page.press()
+            TapHandler { onTapped: page.press() }
+        }
+        Rectangle {
+            anchors.horizontalCenter: parent.horizontalCenter
+            visible: words.text !== ""
+            width: words.width + 18
+            height: words.height + 8
+            radius: height / 2
+            color: "#99000000"
+            Txt {
+                id: words
+                anchors.centerIn: parent
+                text: page.held !== "" ? "" : page.note
+                color: "#ffffff"
+                font.pixelSize: Theme.small
+                wrapMode: Text.NoWrap
+            }
+        }
+    }
+    function press() {
+        if (held !== "") {
+            start();
+        } else {
+            plays = true;
+            Chat.touch(message);
+        }
+    }
+
+    Rectangle {
+        visible: page.broken
+        anchors.centerIn: parent
+        width: Math.min(420, page.width - 32)
+        height: complaint.height + 40
+        radius: 16
+        color: "#d9202024"
+        Column {
+            id: complaint
+            anchors.centerIn: parent
+            width: parent.width - 36
+            spacing: 16
+            Icon { anchors.horizontalCenter: parent.horizontalCenter; name: "warning"; size: 32; color: "#ffffff" }
+            Txt {
+                objectName: "viewer-trouble"
+                width: parent.width
+                horizontalAlignment: Text.AlignHCenter
+                color: "#ffffff"
+                text: page.film?.trouble === FilmItem.Trouble.Decoder ? T.of("This video needs a decoder that is not installed (gstreamer1.0-libav).") : T.of("Could not play the video")
+            }
+            TextButton {
+                objectName: "viewer-other"
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: Math.min(implicitWidth, parent.width)
+                suggested: true
+                text: T.of("Open with another application")
+                onClicked: App.openFile(page.held)
+            }
+        }
+    }
+}

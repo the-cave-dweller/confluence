@@ -29,6 +29,30 @@ void WaveformItem::paint(QPainter *painter)
     }
 }
 
+RingItem::RingItem(QQuickItem *parent)
+    : QQuickPaintedItem(parent)
+{
+    connect(this, &RingItem::repaint, this, [this] { update(); });
+}
+
+void RingItem::paint(QPainter *painter)
+{
+    const qreal edge = thickness_ / 2, side = std::min(width(), height()) - thickness_;
+    const QRectF circle((width() - side) / 2, (height() - side) / 2, side, side);
+    if (side <= edge)
+        return;
+    painter->setRenderHint(QPainter::Antialiasing);
+    QColor track = color_;
+    track.setAlphaF(color_.alphaF() * 0.25f);
+    painter->setPen(QPen(track, thickness_));
+    painter->drawEllipse(circle);
+    painter->setPen(QPen(color_, thickness_, Qt::SolidLine, Qt::RoundCap));
+    // From the top, clockwise, in sixteenths of a degree. Never quite nothing:
+    // it has begun.
+    const qreal part = progress_ < 0 ? 0.25 : std::clamp<qreal>(progress_, 0.02, 1);
+    painter->drawArc(circle, 90 * 16, -int(part * 360 * 16));
+}
+
 void QrItem::setText(const QString &text)
 {
     if (text == text_)

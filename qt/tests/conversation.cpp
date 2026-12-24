@@ -2,10 +2,12 @@
 #include "Conversation.h"
 
 #include "Accounts.h"
+#include "Gallery.h"
 #include "Link.h"
 #include "Peer.h"
 #include "Tests.h"
 #include "Texts.h"
+#include "Transfers.h"
 
 #include <QElapsedTimer>
 #include <QImage>
@@ -20,6 +22,7 @@ class ConversationTest : public QObject
     std::unique_ptr<Link> link_;
     std::unique_ptr<Accounts> accounts_;
     std::unique_ptr<ChatList> chats_;
+    std::unique_ptr<Transfers> transfers_;
     std::unique_ptr<Conversation> chat_;
     QList<QJsonObject> store_; // oldest first
     // Replies that stand in for the usual ones, by method.
@@ -34,6 +37,37 @@ class ConversationTest : public QObject
     static QJsonObject message(const QString &id, qint64 time)
     {
         return {{"account", "a"}, {"chat", "ana"}, {"id", id}, {"ts", time}, {"sender_name", "Ana"}, {"content", QJsonObject{{"type", "text"}, {"body", id}}}};
+    }
+    // One with a file of a kind, as the daemon tells it.
+    static QJsonObject media(const QString &id, const QString &kind, QJsonObject content = {})
+    {
+        QJsonObject out = message(id, 1000);
+        content["type"] = "media";
+        content["kind"] = kind;
+        out["content"] = content;
+        return out;
+    }
+    static QJsonObject transfer(const char *id, const char *state, int done = 0, QJsonValue total = {})
+    {
+        return {{"event", "transfer"}, {"transfer", QJsonObject{{"account", "a"}, {"chat", "ana"}, {"message", id}, {"upload", false}, {"state", state}, {"done", done}, {"total", total}}}};
+    }
+    QVariant shows(const QString &id, int role) const
+    {
+        for (int row = 0; row < chat_->rowCount(); ++row)
+            if (chat_->index(row).data(Conversation::IdRole).toString() == id)
+                return chat_->index(row).data(role);
+        return {};
+    }
+    QString view(const QString &id) const { return shows(id, Conversation::ViewRole).toString(); }
+    void greetAs(const QStringList &features)
+    {
+        QSignalSpy greeted(link_.get(), &Link::greeted);
+        peer_->hello["features"] = QJsonArray::fromStringList(features);
+        peer_->leave();
+        QTRY_VERIFY(!link_->up());
+        peer_->listen();
+        QVERIFY(greeted.wait());
+        peer_->forget();
     }
     static QJsonObject reported(const QJsonArray &messages) { return {{"event", "messages"}, {"account", "a"}, {"chat", "ana"}, {"messages", messages}}; }
 
@@ -87,6 +121,21 @@ class ConversationTest : public QObject
         entry_ = text;
         chat_->setDraft(text);
     }
+    static QStringList pages(const Gallery &gallery)
+    {
+        QStringList out;
+        for (int row = 0; row < gallery.rowCount(); ++row)
+            out.append(gallery.messageAt(row));
+        return out;
+    }
+    // A file that is no picture.
+    static QString keep(const QTemporaryDir &cache, const QString &name)
+    {
+        QFile file(cache.filePath(name));
+        if (!file.open(QIODevice::WriteOnly) || file.write("words") != 5)
+            qFatal("the test cannot write");
+        return file.fileName();
+    }
     // As the view does near the start of the messages: a page that did not
     // fill it is followed by a request for the next one.
     void follow()
@@ -108,7 +157,8 @@ private Q_SLOTS:
         link_ = std::make_unique<Link>();
         accounts_ = std::make_unique<Accounts>(link_.get());
         chats_ = std::make_unique<ChatList>(link_.get(), accounts_.get());
-        chat_ = std::make_unique<Conversation>(link_.get(), accounts_.get(), chats_.get());
+        transfers_ = std::make_unique<Transfers>(link_.get());
+        chat_ = std::make_unique<Conversation>(link_.get(), accounts_.get(), chats_.get(), transfers_.get());
         connect(chat_.get(), &Conversation::toast, this, [this](const QString &text) { toasts_.append(text); });
         connect(chat_.get(), &Conversation::opened, this, [this] { write(chat_->draft()); });
         connect(chat_.get(), &Conversation::closed, this, [this] { write(chat_->draft()); });
@@ -124,6 +174,7 @@ private Q_SLOTS:
     void cleanup()
     {
         chat_.reset();
+        transfers_.reset();
         chats_.reset();
         accounts_.reset();
         link_.reset();
@@ -567,50 +618,322 @@ private Q_SLOTS:
         QCOMPARE(toasts_, QStringList{text("Could not send the file")});
     }
 
+    // The daemon decides what is downloaded; showing a message asks nothing.
+    void whatIsShownIsNotAskedFor()
+    {
+        store_ = {media("photo", "image"), media("sticker", "sticker"), media("voice", "voice"), media("clip", "video"), media("paper", "file")};
+        open();
+        QJsonObject other = media("other", "image");
+        other["ts"] = 2000;
+        peer_->say(reported({other}));
+        QTRY_COMPARE(chat_->rowCount(), 6);
+        QTest::qWait(30);
+        QCOMPARE(peer_->asked("fetch_media").size(), 0);
+        for (const QString &id : shown())
+            QCOMPARE(view(id), "remote");
+    }
+
     // The path a file was once kept at says little: caches get emptied.
     void aFileThatIsGoneIsOfferedAgain()
     {
         const QTemporaryDir cache;
         const QString path = cache.filePath("photo.png"), preview = cache.filePath("preview.png");
         QImage(8, 4, QImage::Format_RGB32).save(preview);
-        const auto media = [&](const char *id, const char *kind) {
-            QJsonObject out = message(id, 1000);
-            out["content"] = QJsonObject{{"type", "media"}, {"kind", kind}, {"path", path}, {"thumbnail", preview}};
-            return out;
-        };
-        store_ = {media("photo", "image"), media("clip", "video")};
-        instead_["fetch_media"] = {};
+        const QJsonObject content{{"path", path}, {"thumbnail", preview}};
+        store_ = {media("photo", "image", content), media("clip", "video", content)};
         open();
-        const auto shows = [this](const QString &id, int role) {
-            for (int row = 0; row < chat_->rowCount(); ++row)
-                if (chat_->index(row).data(Conversation::IdRole).toString() == id)
-                    return chat_->index(row).data(role);
-            return QVariant();
-        };
-        // Offered, with its preview meanwhile; a picture is asked for at once.
+        // Its preview meanwhile, and its size from it.
         for (const char *id : {"photo", "clip"}) {
-            QVERIFY(!shows(id, Conversation::FetchRole).toString().isEmpty());
-            QCOMPARE(shows(id, Conversation::PathRole).toString(), preview);
+            QCOMPARE(view(id), "remote");
+            QCOMPARE(shows(id, Conversation::ThumbnailRole).toString(), preview);
             QCOMPARE(shows(id, Conversation::WidthRole).toInt(), 8);
         }
-        QTRY_COMPARE(peer_->asked("fetch_media").size(), 1);
-        QCOMPARE(peer_->asked("fetch_media").first()["message"], "photo");
 
         // The very same message comes back, now with its file.
         QImage(16, 16, QImage::Format_RGB32).save(path);
         QSignalSpy changes(chat_.get(), &Conversation::dataChanged);
         peer_->say(reported({store_[0], store_[1]}));
-        QTRY_VERIFY(shows("photo", Conversation::FetchRole).toString().isEmpty());
-        QCOMPARE(shows("photo", Conversation::PathRole).toString(), path);
+        QTRY_COMPARE(view("photo"), "here");
         QCOMPARE(shows("photo", Conversation::WidthRole).toInt(), 16);
-        QTRY_VERIFY(shows("clip", Conversation::FetchRole).toString().isEmpty());
+        QTRY_COMPARE(view("clip"), "here");
         QVERIFY(changes.size() >= 2);
         // Once more, and nothing changes.
         changes.clear();
         peer_->say(reported({store_[0]}));
         QTest::qWait(30);
         QCOMPARE(changes.size(), 0);
+
+        // The daemon deletes files of any chat, and says so once.
+        QVERIFY(QFile::remove(path));
+        QCOMPARE(view("photo"), "here");
+        peer_->say({{"event", "media_removed"}, {"freed", 100}, {"files", 1}});
+        QTRY_COMPARE(view("photo"), "remote");
+        QCOMPARE(view("clip"), "remote");
+        QCOMPARE(peer_->asked("fetch_media").size(), 0);
+    }
+
+    // The list must not jump when a picture comes.
+    void aPictureHasItsPlaceBeforeItIsHere()
+    {
+        store_ = {media("photo", "image", {{"width", 1280}, {"height", 960}}), media("plain", "image")};
+        open();
+        QCOMPARE(shows("photo", Conversation::WidthRole).toInt(), 1280);
+        QCOMPARE(shows("photo", Conversation::HeightRole).toInt(), 960);
+        QCOMPARE(shows("plain", Conversation::WidthRole).toInt(), 0);
+    }
+
+    void aPictureThatCannotBeReadIsAFile()
+    {
+        const QTemporaryDir cache;
+        const QString path = cache.filePath("photo.jpg");
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly) && file.write("no picture") > 0);
+        file.close();
+        store_ = {media("photo", "image", {{"path", path}, {"width", 1280}, {"height", 960}})};
+        open();
+        QCOMPARE(shows("photo", Conversation::DrawableRole).toBool(), false);
+        QSignalSpy viewer(chat_.get(), &Conversation::viewerWanted), files(chat_.get(), &Conversation::fileWanted);
+        chat_->touch("photo");
+        QCOMPARE(viewer.size(), 0);
+        QCOMPARE(files.first(), (QVariantList{path, false}));
+    }
+
+    // The pages of the viewer are the pictures and videos, newest first.
+    void theGalleryHoldsWhatCanBeSeen()
+    {
+        const QTemporaryDir cache;
+        store_ = {message("words", 1000), media("photo", "image"), media("paper", "file"), media("clip", "video"), media("sticker", "sticker")};
+        open();
+        Gallery gallery(chat_.get());
+        QCOMPARE(gallery.rowCount(), 0);
+        QCOMPARE(gallery.open("paper"), -1);
+        QCOMPARE(gallery.rowCount(), 0);
+        QCOMPARE(gallery.open("photo"), 1);
+        QCOMPARE(pages(gallery), QStringList({"clip", "photo"}));
+        QCOMPARE(gallery.rowOf("paper"), -1);
+        // How a download goes is seen there, too.
+        peer_->say(transfer("photo", "running", 90, 200));
+        QTRY_COMPARE(gallery.index(1).data(Conversation::PercentRole).toInt(), 45);
+        QCOMPARE(gallery.index(1).data(Conversation::ViewRole).toString(), "downloading");
+        peer_->say(transfer("photo", "done"));
+        // One that arrives, and words that do not matter.
+        QJsonObject fresh = media("new", "image");
+        fresh["ts"] = 2000;
+        peer_->say(reported({message("more", 1500), fresh}));
+        QTRY_COMPARE(pages(gallery), QStringList({"new", "clip", "photo"}));
+        // One that turns out to be no picture goes, unless it is on show.
+        const QString path = keep(cache, "photo.jpg");
+        peer_->say(reported({media("photo", "image", {{"path", path}})}));
+        QTRY_COMPARE(gallery.index(2).data(Conversation::PathRole).toString(), path);
+        QCOMPARE(pages(gallery), QStringList({"new", "clip", "photo"}));
+        gallery.setShown("clip");
+        gallery.setShown("new");
+        QTRY_COMPARE(pages(gallery), QStringList({"new", "clip"}));
+        gallery.close();
+        QCOMPARE(gallery.rowCount(), 0);
+    }
+
+    // The user goes on looking at it, with what was said of it.
+    void whatIsOnShowStaysWhenItsMessageGoes()
+    {
+        const QTemporaryDir cache;
+        const QString path = keep(cache, "clip.webm");
+        const auto clip = [&path](const char *id) { return media(id, "video", {{"path", path}, {"caption", id}}); };
+        store_ = {clip("a"), clip("b"), clip("c"), clip("d"), media("e", "video")};
+        open();
+        Gallery gallery(chat_.get());
+        const auto said = [&gallery](int row) { return gallery.index(row).data(gallery.roleNames().key("about")).toMap()["text"].toString(); };
+        const QJsonObject removed{{"event", "message_removed"}, {"account", "a"}, {"chat", "ana"}, {"message", "c"}};
+        QJsonObject revoked = message("b", 1000);
+        revoked["content"] = QJsonObject{{"type", "deleted"}};
+        for (const QJsonObject &event : {reported({revoked}), removed}) {
+            const QString id = event == removed ? "c" : "b";
+            QCOMPARE(gallery.open(id), id == "c" ? 2 : 3);
+            const QStringList all = pages(gallery);
+            peer_->say(event);
+            QTRY_VERIFY(shows(id, Conversation::KindRole) != "video");
+            QCOMPARE(pages(gallery), all);
+            QCOMPARE(said(gallery.rowOf(id)), id);
+            // It is beside the page the user turned to, and then out of sight.
+            const int at = gallery.rowOf(id);
+            gallery.setShown(all[at - 1]);
+            QTest::qWait(30);
+            QCOMPARE(pages(gallery), all);
+            gallery.setShown(all[at - 2]);
+            QTRY_COMPARE(gallery.rowOf(id), -1);
+            QCOMPARE(gallery.rowCount(), all.size() - 1);
+        }
+        // Of one that is not here there is nothing to look at.
+        QCOMPARE(gallery.open("e"), 0);
+        revoked["id"] = "e";
+        peer_->say(reported({revoked}));
+        QTRY_COMPARE(pages(gallery), QStringList({"d", "a"}));
+    }
+
+    // What plays goes on when the daemon is back: its page is the same one.
+    void theGalleryOutlivesANewConnection()
+    {
+        const QTemporaryDir cache;
+        const QString path = keep(cache, "clip.webm");
+        const auto clip = [&path](const char *id) { return media(id, "video", {{"path", path}}); };
+        store_ = {clip("a"), clip("b"), clip("c")};
+        open();
+        Gallery gallery(chat_.get());
+        QCOMPARE(gallery.open("b"), 1);
+        QSignalSpy resets(&gallery, &Gallery::modelReset), gone(&gallery, &Gallery::rowsRemoved), reloaded(chat_.get(), &Conversation::reloaded);
+        // Of the others one went, one came and one changed.
+        store_ = {media("a", "video"), clip("b"), clip("d")};
+        chat_->reload();
+        QTRY_COMPARE(reloaded.size(), 1);
+        QCOMPARE(pages(gallery), QStringList({"d", "b", "a"}));
+        QCOMPARE(resets.size(), 0);
+        QCOMPARE(gone.size(), 1);
+        QCOMPARE(gone.first()[1].toInt(), 0);
+        QCOMPARE(gallery.index(2).data(Conversation::ViewRole).toString(), "remote");
+        // The one on show is not among those that were loaded.
+        store_ = {clip("d")};
+        chat_->reload();
+        QTRY_COMPARE(reloaded.size(), 2);
+        QCOMPARE(pages(gallery), QStringList({"d", "b"}));
+        // Another conversation has nothing to do with it.
+        gallery.close();
+        open("bea");
+        QCOMPARE(gallery.rowCount(), 0);
+        QCOMPARE(gallery.open("d"), 0);
+    }
+
+    void aDownloadShowsHowItGoes()
+    {
+        store_ = {media("clip", "video", {{"size", 2'000'000}})};
+        open();
+        QCOMPARE(shows("clip", Conversation::NoteRole).toString(), media::sizeText(2'000'000));
+        peer_->say(transfer("clip", "waiting"));
+        QTRY_COMPARE(view("clip"), "waiting");
+        QCOMPARE(shows("clip", Conversation::PercentRole).toInt(), -1);
+        peer_->say(transfer("clip", "running", 90, 200));
+        QTRY_COMPARE(view("clip"), "downloading");
+        QCOMPARE(shows("clip", Conversation::PercentRole).toInt(), 45);
+        QCOMPARE(shows("clip", Conversation::NoteRole).toString(), "45 %");
+        // One of another chat is not this one.
+        QJsonObject other = transfer("clip", "failed");
+        QJsonObject body = other["transfer"].toObject();
+        body["chat"] = "bea";
+        other["transfer"] = body;
+        peer_->say(other);
+        QTest::qWait(30);
+        QCOMPARE(view("clip"), "downloading");
+        // It ends, and what the message says counts again.
+        peer_->say(transfer("clip", "cancelled"));
+        QTRY_COMPARE(view("clip"), "remote");
+        QCOMPARE(toasts_, QStringList());
+    }
+
+    void aTapAsksForTheFileOrStopsIt()
+    {
+        store_ = {media("clip", "video"), media("gone", "image", {{"state", "gone"}}), media("bad", "file", {{"state", "failed"}})};
+        open();
+        QCOMPARE(view("gone"), "gone");
+        QCOMPARE(view("bad"), "failed");
+        instead_["fetch_media"] = {};
+        chat_->touch("clip");
+        // At once, before the daemon has said a word.
+        QCOMPARE(view("clip"), "waiting");
+        QTRY_COMPARE(peer_->asked("fetch_media").size(), 1);
+        QCOMPARE(peer_->asked("fetch_media").first(), (QJsonObject{{"method", "fetch_media"}, {"account", "a"}, {"chat", "ana"}, {"message", "clip"}}));
+        const qint64 asked = peer_->idOf("fetch_media");
+        chat_->touch("clip");
+        QTRY_COMPARE(peer_->asked("cancel_transfer").size(), 1);
+        QCOMPARE(peer_->asked("cancel_transfer").first()["message"], "clip");
         QCOMPARE(peer_->asked("fetch_media").size(), 1);
+        // The answer to the request that was stopped is nobody's news.
+        peer_->reply(asked, error("Cancelled"));
+        QTRY_COMPARE(view("clip"), "remote");
+        QCOMPARE(toasts_, QStringList());
+
+        // What failed or is gone can be asked for again.
+        chat_->touch("gone");
+        QTRY_COMPARE(peer_->asked("fetch_media").size(), 2);
+        const qint64 gone = peer_->idOf("fetch_media");
+        chat_->touch("bad");
+        QTRY_COMPARE(peer_->asked("fetch_media").size(), 3);
+        peer_->reply(peer_->idOf("fetch_media"), error("Not enough free space"));
+        QTRY_COMPARE(toasts_, QStringList{text("Not enough free space")});
+        QCOMPARE(view("bad"), "failed");
+        QCOMPARE(view("gone"), "waiting");
+        // The message says already that it is gone.
+        peer_->reply(gone, error("The file is no longer on the server"));
+        QTRY_COMPARE(view("gone"), "gone");
+        QCOMPARE(toasts_.size(), 1);
+    }
+
+    // It gets no answer: nothing would ever end it.
+    void aRequestEndsWithTheConnection()
+    {
+        store_ = {media("clip", "video")};
+        open();
+        instead_["fetch_media"] = {};
+        chat_->touch("clip");
+        QTRY_COMPARE(peer_->asked("fetch_media").size(), 1);
+        peer_->leave();
+        QTRY_COMPARE(view("clip"), "failed");
+        chat_->reload();
+    }
+
+    void aVideoAndAFileOpenWhenTheyCome()
+    {
+        const QTemporaryDir cache;
+        const auto here = [&cache](const QString &id, const QString &kind) {
+            QFile file(cache.filePath(id));
+            if (!file.open(QIODevice::WriteOnly) || file.write("x") != 1)
+                qFatal("the test cannot write");
+            return media(id, kind, {{"path", file.fileName()}});
+        };
+        store_ = {media("clip", "video"), media("paper", "file"), media("photo", "image")};
+        open();
+        QSignalSpy viewer(chat_.get(), &Conversation::viewerWanted), files(chat_.get(), &Conversation::fileWanted);
+        instead_["fetch_media"] = {};
+        chat_->touch("clip");
+        peer_->say(reported({here("clip", "video")}));
+        QTRY_COMPARE(viewer.size(), 1);
+        QCOMPARE(viewer.first(), (QVariantList{"clip", true}));
+        // Only once.
+        peer_->say(reported({media("clip", "video"), here("clip", "video")}));
+        // Of several, the one that was touched last; a picture stays where it is.
+        chat_->touch("paper");
+        chat_->touch("photo");
+        peer_->say(reported({here("paper", "file"), here("photo", "image")}));
+        QTRY_COMPARE(view("photo"), "here");
+        QCOMPARE(viewer.size(), 1);
+        QCOMPARE(files.size(), 0);
+        // One that is here opens at once, and the daemon hears that it is used.
+        QTRY_COMPARE(peer_->asked("fetch_media").size(), 3);
+        peer_->forget();
+        chat_->touch("paper");
+        QCOMPARE(files.size(), 1);
+        QCOMPARE(files.first().last().toBool(), false);
+        QTRY_COMPARE(peer_->asked("fetch_media").size(), 1);
+        QCOMPARE(peer_->asked("fetch_media").first()["message"], "paper");
+    }
+
+    // One without transfers only fetches; what it can do is all that is asked.
+    void anOlderDaemonIsAskedForFilesOnly()
+    {
+        greetAs({});
+        QVERIFY(!chat_->stoppable());
+        store_ = {media("clip", "video"), media("photo", "image")};
+        open();
+        instead_["fetch_media"] = {};
+        chat_->touch("clip");
+        QCOMPARE(view("clip"), "waiting");
+        // It cannot stop one, and does not hear of files in use.
+        chat_->touch("clip");
+        chat_->use("photo");
+        QTest::qWait(30);
+        QCOMPARE(peer_->asked("cancel_transfer").size(), 0);
+        QCOMPARE(peer_->asked("list_transfers").size(), 0);
+        QCOMPARE(peer_->asked("fetch_media").size(), 1);
+        peer_->reply(peer_->idOf("fetch_media"), error("the server does not answer"));
+        QTRY_COMPARE(view("clip"), "failed");
     }
 
     void callsAreOfferedInDirectChatsOnly()

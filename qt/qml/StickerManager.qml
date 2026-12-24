@@ -10,6 +10,7 @@ AppDialog {
     title: T.of("Sticker manager")
     wide: 620
     tall: 680
+    foot: bar.height
     onOpened: {
         Library.ensureLoaded();
         Library.readSync();

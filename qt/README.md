@@ -24,7 +24,10 @@ On Debian:
   qml6-module-qtquick-templates qml6-module-qtquick-dialogs
   qml6-module-qtqml-models qml6-module-qtqml-workerscript`, with
   `qt6-image-formats-plugins` for WebP and `qt6-svg-plugins` for SVG
-  wallpapers. Voice messages and the pictures of calls use `gst-launch-1.0`:
+  wallpapers. Videos and sound need a backend of Qt Multimedia with its
+  decoders. Whether the connection is metered comes from a network information
+  plugin of Qt Base; without one the daemon finds out by itself. Voice messages
+  and the pictures of calls use `gst-launch-1.0`:
   `gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
   gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav`.
 
@@ -32,15 +35,23 @@ On Debian:
 
 `src/` holds bridges, QObjects that QML sees as singletons of the module
 `Confluence`: `App`, `T` (texts), `Theme`, `Motion`, `Accounts`, `Chats`,
-`Chat`, `Library`, `SignIn`, `Calls`, `Recorder` and `Player`. `Link` is the
-only one that talks to the daemon; it starts it if needed and connects again
-when it goes away. `Paging` is the arithmetic of older messages. `Activation`
-is the program on the session bus: one instance, `--gapplication-service`,
-`--chat ACCOUNT CHAT`. Without a bus it runs as a plain window.
+`Chat`, `Gallery` (its pictures and videos while the viewer is open; the one on
+show stays when its message goes), `Settings` (the ones the daemon keeps),
+`Library`, `SignIn`, `Calls`, `Recorder` and `Player`.
+`Link` is the only one that talks to the daemon and connects again when it goes
+away. A daemon from before this version that lacks something needed is asked to
+leave, once and never during a call, and the new one is started: `Starter` does
+that with the systemd unit when the program is installed, or else runs the one
+beside it. `Transfers` knows what is being downloaded, and `Media` says how a
+file is shown because of it. `Film` draws a video. `Paging` is the arithmetic
+of older messages. `Activation` is the program on the session bus: one
+instance, `--gapplication-service`, `--chat ACCOUNT CHAT`. Without a bus it
+runs as a plain window.
 
 `qml/` holds the screens, drawn over `QtQuick.Templates` with the colours of
 `Theme`. `Ui` lets any screen ask for a question, a menu or a file. File
-dialogs are the desktop's own where there are any.
+dialogs are the desktop's own where there are any. What covers the window tells
+it (`Ui.cover`), so that a short note is shown over what the user looks at.
 
 - **Texts** come from the table in `crates/confluence-app/src/i18n.rs`, read by
   `tools/texts.py` during the build. What only this interface says is in
@@ -60,6 +71,14 @@ dialogs are the desktop's own where there are any.
 - **Animated stickers** use the WebP plugin of Qt (`AnimatedImage`), and stop
   while the window is not visible. `Picture` plays them always, three times
   after a tap, or never, as `Motion.media` says.
+- **Files** of messages are the daemon's: it alone decides what is fetched,
+  keeps it and deletes it. This interface asks for one when it is tapped or its
+  page of the viewer is shown, says that it is in use when it is opened, and
+  never writes or removes any. `Chat` has the state of each as `fileState`:
+  here, waiting, downloading, remote, failed or gone.
+- **Settings** of the daemon are read with `Settings.values` and changed one at
+  a time with `Settings.set("storage.images_days", 30)`. The control shows what
+  is in `values`, which comes back when the daemon refuses a change.
 - **Recordings** are in `~/.cache/confluence/media/ACCOUNT/outgoing`, which
   only the user can read. One that is not sent waits in its conversation until
   it is sent or thrown away, or until the program ends.
@@ -74,9 +93,14 @@ dialogs are the desktop's own where there are any.
   `Motion.slow`, never a number: they are zero with motion off. One without an
   end runs only while `Motion.on`.
 - A field takes the focus only when the user asked to write.
-- Text that comes from outside is always plain text (`Txt`).
+- Text that comes from outside is always plain text (`Txt`), and wraps or is
+  cut: no message is wider than its place. The scene `media` of the screenshots
+  checks it at 360 px.
+- `visible` is false when that of a parent is: what decides about the parent
+  must not read it from the child.
 - A property never starts with `on` and a capital: QML takes it for a handler.
-- No Qt function newer than 6.8, no KDE Frameworks.
+- No Qt function newer than 6.8 unless `QT_VERSION` guards it and 6.8 has its
+  own way. No KDE Frameworks.
 - Names, comments and log messages in English; the interface in Spanish and
   English.
 
@@ -98,13 +122,16 @@ All of them run off screen in a throwaway home, without the session bus, a
 microphone, a camera or a sound card. The second drives the program with
 `tests/qt_tour.qml`, which the variable `CONFLUENCE_QT_TOUR` loads;
 `tests/qt_fake_daemon.py` stands in for the daemon where the demo account
-falls short. With `--motion off` the pictures are of a program that does not
-move. Variables of the program that tests set:
+falls short: files in every state, a daemon that fails, and an older one, which
+stays (`older`) or gives way to the real one (`replaced`). An error of QML in
+the log makes a scene fail. With `--motion off` the pictures are of a program
+that does not move. Variables of the program that tests set:
 
 - `CONFLUENCE_MICROPHONE` and `CONFLUENCE_CAMERA`: the GStreamer element to
   record from.
 - `CONFLUENCE_AUDIO_SINK`: with any value, no sound device is opened to play.
-- `CONFLUENCE_KEEP_SERVICE=1`: the daemon is not started when it is not there.
+- `CONFLUENCE_KEEP_SERVICE=1`: the daemon is neither started when it is not
+  there nor replaced when it is an older one.
 
 ## Not there yet
 

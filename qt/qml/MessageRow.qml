@@ -19,12 +19,17 @@ Item {
     required property string quoteWho
     required property string quoteWhat
     required property string path
+    required property string thumbnail
+    required property string fileState
+    required property int percent
+    required property string note
+    required property string fileLine
+    required property string fileIcon
+    required property bool drawable
     required property bool animated
     required property int pictureWidth
     required property int pictureHeight
     required property string file
-    required property string fetchText
-    required property bool fetching
     required property real length
     required property var waveform
     required property bool hasMenu

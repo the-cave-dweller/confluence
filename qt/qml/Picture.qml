@@ -11,6 +11,8 @@ Item {
     property bool animated: false
     // Of its corners, in pixels of the screen, while it is still.
     property int radius: 0
+    // Fills the item and is cropped, instead of being shown whole.
+    property bool cover: false
     // Shown because the user opened it: that counts as a tap.
     property bool opened: false
 
@@ -34,7 +36,7 @@ Item {
     Component {
         id: still
         Image {
-            source: App.picture(picture.path, picture.radius)
+            source: picture.cover ? App.cover(picture.path, picture.radius) : App.picture(picture.path, picture.radius)
             sourceSize: Qt.size(Math.ceil(width * Screen.devicePixelRatio), Math.ceil(height * Screen.devicePixelRatio))
             fillMode: Image.PreserveAspectFit
         }
@@ -47,7 +49,8 @@ Item {
             source: App.fileUrl(picture.path)
             cache: false
             playing: App.visible
-            fillMode: Image.PreserveAspectFit
+            fillMode: picture.cover ? Image.PreserveAspectCrop : Image.PreserveAspectFit
+            clip: picture.cover
             smooth: true
             mipmap: true
             onCurrentFrameChanged: {

@@ -8,6 +8,8 @@ Item {
     id: page
     property bool canGoBack: false
     readonly property int most: 760
+    // Where short notes about the conversation go: over its messages.
+    readonly property alias ground: view
     signal back()
 
     Rectangle {

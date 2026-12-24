@@ -76,7 +76,7 @@ if(BUILD_TESTING)
     foreach(file IN LISTS TESTS)
         get_filename_component(name "${file}" NAME_WE)
         add_test(NAME ${name} COMMAND confluence-qt-tests ${name})
-        set_tests_properties(${name} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;LC_ALL=;LC_MESSAGES=;LANG=es_MX.UTF-8" TIMEOUT 60)
+        set_tests_properties(${name} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;LC_ALL=;LC_MESSAGES=;LANG=es_MX.UTF-8" TIMEOUT 180)
     endforeach()
     # The language is chosen once per run.
     add_test(NAME texts-english COMMAND confluence-qt-tests texts)

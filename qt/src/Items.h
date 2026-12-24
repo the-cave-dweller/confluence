@@ -27,6 +27,25 @@ private:
     QColor color_;
 };
 
+// How much of something is done, around a button. With a negative `progress`
+// it is a piece of the ring, to be turned.
+class RingItem : public QQuickPaintedItem
+{
+    Q_OBJECT
+    Q_PROPERTY(qreal progress MEMBER progress_ NOTIFY repaint)
+    Q_PROPERTY(QColor color MEMBER color_ NOTIFY repaint)
+    Q_PROPERTY(qreal thickness MEMBER thickness_ NOTIFY repaint)
+public:
+    explicit RingItem(QQuickItem *parent = nullptr);
+    void paint(QPainter *painter) override;
+Q_SIGNALS:
+    void repaint();
+
+private:
+    qreal progress_ = 0, thickness_ = 3;
+    QColor color_;
+};
+
 // A QR code, dark on white whatever the theme.
 class QrItem : public QQuickPaintedItem
 {

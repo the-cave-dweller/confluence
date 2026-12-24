@@ -17,15 +17,31 @@ Used by tests/qt_shots.py. Words that make it do things, sent as a text:
     newer         the daemon goes away and comes back with another protocol
     offline       the Matrix account loses its connection
     online        and has it again
+    clean         every downloaded file is deleted, as by another interface
+    restart       the daemon goes away for two seconds and is the same again
+    revoke ID     the message with that id is deleted for everyone
+    remove ID     it is deleted, and nothing is left of it
+    lose ID       the same, and nobody is told
 
 Of Pablo's chat a picture and a document are known by files that are gone;
-asked for again, they come after a moment. Four seconds into a video call the
+the picture is fetched when the chat is opened, the document once it is asked
+for. In "Archivos" there is a file of every kind in every state; the downloads
+that are on their way there never end, the others can be asked for, and the
+one named Informe.pdf fails the first time. "Mensajes anchos" has whatever
+could make a bubble wider than the screen. Four seconds into a video call the
 contact turns the phone on its side.
+
+A setting that is not what it was made for is refused, and `storage.max_mb`
+is always.
 
 With FAKE_TROUBLE=1 a chat changes while the list is on its way, and in every
 chat the first text sent and the first request for older messages fail. In the
 one of Marta, who has little more than a page stored, that is the first one
 that reaches the network.
+
+With FAKE_OLDER=1 it is a daemon from before the optional parts of the
+protocol: it names none, fetches nothing by itself, and knows no transfers,
+settings or storage.
 """
 
 import glob
@@ -50,9 +66,25 @@ with open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8") as manifest:
     VERSION = re.search(r'^version = "(.*)"', manifest.read(), re.M)[1]
 # What it implements of the optional parts of the protocol, by their names in
 # `ipc::feature`.
-FEATURES = []
+FEATURES = ["settings", "transfers", "storage", "played"]
+OLDER = os.environ.get("FAKE_OLDER") == "1"
 TROUBLE = os.environ.get("FAKE_TROUBLE") == "1"
+# What an older daemon does not know.
+SINCE = ("list_transfers", "cancel_transfer", "get_settings", "set_settings", "network_hint", "storage_usage", "clear_storage", "mark_played")
+# Of a request that is answered once something has happened.
+LATER = {}
 ASLEEP = {"reply": "error", "message": "the phone did not answer; it has to be online to send older messages"}
+GONE = "The file is no longer on the server"
+# What kind of file belongs to which part of the storage page.
+CLASSES = {"image": "images", "video": "videos", "voice": "voice", "audio": "voice", "file": "files", "sticker": "stickers"}
+SETTINGS = {
+    "auto_download": {name: {"images": True, "voice": True, "audio": free, "video": free, "files": False, "max_mb": 25 if free else 2,
+                             "direct": True, "groups": True, "channels": free} for name, free in (("unmetered", True), ("metered", False))},
+    "storage": {"images_days": 0, "videos_days": 0, "voice_days": 0, "files_days": 0, "max_mb": 0, "include_sent": False},
+    "playback": {"continue_next": True, "speed": 100},
+    "privacy": {"read_receipts": True, "typing": True, "played": True, "online": True, "link_previews": False},
+    "notifications": {"enabled": True, "preview": True, "sound": True, "groups": "all", "calls": True, "accounts": {}},
+}
 WAVE = [int(20 + 75 * abs(math.sin(i / 3.1) * math.cos(i / 9))) for i in range(64)]
 
 
@@ -67,6 +99,15 @@ def pictures(data):
             photo.putpixel((x, y), (40 + x // 5, 90 + y // 4, 200 - y // 3))
     ImageDraw.Draw(photo).ellipse((430, 50, 540, 160), fill=(255, 225, 120))
     photo.save(os.path.join(data, "photo.jpg"))
+    photo.resize((64, 42)).save(os.path.join(data, "small.jpg"))
+    # Fine lines, to see whether every point of it is shown.
+    tall = Image.new("RGB", (1200, 1800), (24, 60, 52))
+    draw = ImageDraw.Draw(tall)
+    for i in range(0, 1800, 40):
+        draw.line((0, i, 1200, i), fill=(90, 160, 130), width=3)
+        draw.text((20, i + 8), f"{i}", fill=(240, 240, 220))
+    draw.ellipse((350, 650, 850, 1150), outline=(250, 200, 90), width=14)
+    tall.save(os.path.join(data, "tall.jpg"))
 
     def face(color, turn=0, size=160):
         image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -90,6 +131,20 @@ def pictures(data):
          "x264enc", "tune=zerolatency", "key-int-max=15", "!", "h264parse", "config-interval=-1", "!",
          "video/x-h264,stream-format=byte-stream,alignment=au", "!", "multifilesink", f"location={data}/video-%03d.h264"],
         check=True, timeout=60)
+    subprocess.run(
+        ["gst-launch-1.0", "-q", "videotestsrc", "num-buffers=75", "!", "video/x-raw,width=480,height=270,framerate=15/1", "!", "vp8enc", "deadline=1", "!", "queue", "!",
+         "webmmux", "name=mux", "!", "filesink", f"location={data}/clip.webm", "audiotestsrc", "num-buffers=215", "volume=0.2", "!", "audioconvert", "!", "opusenc", "!", "queue", "!", "mux."],
+        check=True, timeout=60)
+    # One that says it needs a decoder nobody has, and one that is no video.
+    with open(os.path.join(data, "clip.webm"), "rb") as f:
+        clip = f.read()
+    assert clip.count(b"V_VP8") == 1
+    with open(os.path.join(data, "odd.webm"), "wb") as f:
+        f.write(clip.replace(b"V_VP8", b"V_ODD"))
+    with open(os.path.join(data, "damaged.webm"), "wb") as f:
+        f.write(b"\x1a\x45\xdf\xa3" + bytes(range(256)) * 40)
+    with open(os.path.join(data, "file.bin"), "wb") as f:
+        f.write(b"x" * 4000)
 
 
 class Fake:
@@ -100,6 +155,12 @@ class Fake:
         self.server = None
         self.protocol = 1
         self.failed = set()
+        # What is on its way, by account, chat and message, and who waits for it.
+        self.transfers = {}
+        self.waiting = {}
+        self.replying = threading.local()
+        self.settings = json.loads(json.dumps(SETTINGS))
+        self.status = {"metered": False, "metered_source": "unknown", "voice_converter": None}
         self.cut = None
         self.flow = 0
         self.login = None
@@ -118,6 +179,8 @@ class Fake:
             self.chat("telegram-1", "pablo", "Pablo", "direct", 1, DAY, "🏷"),
             self.chat("matrix-1", "room", "Sala de proyectos con un nombre muy largo que no cabe", "group", 0, 3 * DAY, "Nuria: De acuerdo"),
             self.chat("matrix-1", "bridge", "Tía Rosa", "direct", 0, 30 * DAY, "📷", network="whatsapp"),
+            self.chat("whatsapp-1", "files", "Archivos", "direct", 0, 40 * DAY, "📄 Informe.pdf"),
+            self.chat("whatsapp-1", "wide", "🐾 Zelix Wolf 🐾 - Music, Tech, & Video - DENFUR", "group", 0, 41 * DAY, "https://github.com/organicmaps/organicmaps"),
         ]
         self.messages = {("whatsapp-1", "team"): self.showcase()}
         for chat in self.chats[1:]:
@@ -136,6 +199,8 @@ class Fake:
             self.message(pablo, "photo", {"type": "media", "kind": "image", "mime": "image/jpeg", "path": gone("photo.jpg"), "width": 640, "height": 420}, pablo["last_ts"] + MINUTE),
             self.message(pablo, "paper", {"type": "media", "kind": "file", "mime": "", "path": gone("Recibo.pdf"), "size": 52_000, "file_name": "Recibo.pdf"}, pablo["last_ts"] + 2 * MINUTE),
         ]
+        self.messages[("whatsapp-1", "files")] = self.files()
+        self.messages[("whatsapp-1", "wide")] = self.wide()
         packs = [("Caritas", ["whatsapp"]), ("Caritas", ["whatsapp", "telegram"]), ("Colores", ["telegram"]), ("Colores", ["telegram"]),
                  ("Colores", ["whatsapp"]), (None, []), (None, ["matrix"]), ("Un paquete de nombre largo", [])]
         words = [["😂", "risa"], ["❤️", "amor"], ["👍"], ["😢"], ["😡"], [], ["🎉"], ["😴"]]
@@ -192,6 +257,243 @@ class Fake:
         ]
         return out
 
+    def files(self):
+        """Every kind of file in every state."""
+        chat = next(c for c in self.chats if c["id"] == "files")
+        own = os.path.join(self.data, "arrived")
+        os.makedirs(own, exist_ok=True)
+        small = os.path.join(self.data, "small.jpg")
+        # What each is a copy of, by message.
+        self.sources = {}
+        kinds = {
+            "image": ("tall.jpg", {"mime": "image/jpeg", "width": 1200, "height": 1800, "size": 480_000}),
+            "video": ("clip.webm", {"mime": "video/webm", "width": 480, "height": 270, "thumbnail": small, "size": 7_400_000, "duration_ms": 5000}),
+            "voice": ("voice.ogg", {"mime": "audio/ogg; codecs=opus", "duration_ms": 3000, "waveform": WAVE, "size": 18_400}),
+            "audio": ("voice.ogg", {"mime": "audio/ogg", "duration_ms": 3000, "file_name": "Canción de la abuela con guitarra.ogg", "size": 3_200_000}),
+            "file": ("file.bin", {"mime": "application/pdf", "file_name": "Informe.pdf", "size": 1_249_000}),
+            "sticker": ("sticker3.webp", {"mime": "image/webp", "width": 160, "height": 160}),
+        }
+        states = [("file", "failed"), ("file", "gone"), ("file", "waiting"), ("file", "running"), ("file", "remote"), ("file", "here"),
+                  ("sticker", "failed"), ("sticker", "waiting"), ("audio", "remote"), ("audio", "here"),
+                  ("voice", "remote"), ("voice", "running"), ("voice", "failed"), ("voice", "gone"), ("voice", "here"),
+                  ("video", "gone"), ("video", "failed"), ("video", "running"), ("video", "damaged"), ("video", "odd"), ("video", "remote"), ("video", "here"),
+                  ("image", "gone"), ("image", "failed"), ("image", "waiting"), ("image", "running"), ("image", "remote"), ("image", "here")]
+        out = []
+        start = chat["last_ts"] - len(states) * MINUTE
+        for i, (kind, state) in enumerate(states):
+            source, content = kinds[kind]
+            id_ = f"{kind}-{state}"
+            content = {"type": "media", "kind": kind, "state": state if state in ("failed", "gone") else "remote", **content}
+            if state in ("odd", "damaged"):
+                source = state + ".webm"
+            self.sources[id_] = source
+            if state in ("here", "odd", "damaged"):
+                content["path"] = os.path.join(own, id_ + os.path.splitext(source)[1])
+                shutil.copy(os.path.join(self.data, source), content["path"])
+            if kind == "image" and state in ("remote", "running"):
+                content["thumbnail"] = small
+            if id_ == "image-here":
+                content["caption"] = "Las cuentas del año, línea por línea"
+            if id_ == "video-gone":
+                del content["thumbnail"]
+            if state in ("waiting", "running") and not OLDER:
+                self.transfers[(chat["account"], chat["id"], id_)] = self.transfer(chat, id_, state, 562_050 if state == "running" else 0, 1_249_000)
+            # The first and the last ones are on two sides.
+            out.append(self.message(chat, id_, content, start + i * MINUTE, mine=i % 5 == 4, status="read"))
+        return out
+
+    def wide(self):
+        """What could make a bubble wider than the screen."""
+        chat = next(c for c in self.chats if c["id"] == "wide")
+        media = lambda kind, **more: {"type": "media", "kind": kind, "mime": "", **more}
+        file = lambda name: os.path.join(self.data, name)
+        who = chat["name"]
+        address = "https://github.com/organicmaps/organicmaps/blob/master/data/copyright/of/every/map/that/is/shown/DATA_LICENSE.txt"
+        name = "KernelDSP-1.19.0-Experimental-aarch64-unknown-linux-gnu-release-with-debug-info.apk"
+        reactions = [{"emoji": e, "count": 11 * (i + 1), "mine": i == 2} for i, e in enumerate("👍❤️😂😮😢🙏🔥🎉👏🤔😡💯".replace("\ufe0f", ""))]
+        contents = [
+            ({"type": "notice", "body": f"{who} cambió el nombre del grupo a {who} y su descripción a {address}"}, {}),
+            ({"type": "text", "body": f"Los datos están en {address}"}, {}),
+            ({"type": "text", "body": "W" * 90}, {"reactions": reactions}),
+            ({"type": "text", "body": "Sí"}, {"reactions": reactions + [{"emoji": "una reacción escrita con muchas letras", "count": 3, "mine": False}], "mine": True, "status": "failed", "edited": True}),
+            ({"type": "text", "body": "¿Este?"}, {"reply_to": "w1"}),
+            (media("file", size=24_900_000, file_name=name), {}),
+            (media("file", path=file("file.bin"), size=24_900_000, file_name=name), {"mine": True, "status": "read", "reply_to": "w5", "reactions": reactions[:3]}),
+            (media("audio", path=file("voice.ogg"), duration_ms=3_723_000, file_name=name), {"reply_to": "w5"}),
+            (media("voice", duration_ms=3_723_000, waveform=WAVE, size=9_000_000, state="failed"), {}),
+            (media("image", path=file("photo.jpg"), width=640, height=420, caption=address), {"reactions": reactions}),
+            (media("image", path=file("photo.jpg"), width=640, height=420), {"mine": True, "status": "failed", "edited": True}),
+            (media("video", width=2000, height=300, size=7_400_000, duration_ms=3_723_000, state="gone"), {"reply_to": "w6"}),
+            (media("sticker", path=file("moving.webp"), width=160, height=160), {"reply_to": "w5"}),
+            ({"type": "call", "video": True, "missed": False, "duration_ms": 3_723_000}, {}),
+        ]
+        start = chat["last_ts"] - len(contents) * MINUTE
+        return [self.message(chat, f"w{i}", content, start + i * MINUTE, who=who, **more) for i, (content, more) in enumerate(contents)]
+
+    # Files.
+
+    @staticmethod
+    def transfer(chat, id_, state, done=0, total=None, error=None):
+        return {"account": chat["account"], "chat": chat["id"], "message": id_, "upload": False, "state": state, "done": done, "total": total, "error": error}
+
+    def report(self, key, state, done=0, total=None, error=None):
+        transfer = self.transfer({"account": key[0], "id": key[1]}, key[2], state, done, total, error)
+        if state in ("waiting", "running"):
+            self.transfers[key] = transfer
+        else:
+            self.transfers.pop(key, None)
+        if not OLDER:
+            self.emit("transfer", transfer=transfer)
+
+    def begin(self, key):
+        """Fetches a file in half a second, in steps."""
+        with self.lock:
+            if key in self.transfers:
+                return
+            self.report(key, "waiting")
+        self.later(0.15, self.go_on, key, 0)
+
+    def go_on(self, key, step):
+        with self.lock:
+            # Stopped by the user.
+            if key not in self.transfers:
+                return
+            message = self.find_message(key)
+            content = message["content"]
+            total = content.get("size") or 4000
+            if step < 5:
+                self.report(key, "running", total * step // 5, total)
+                self.later(0.1, self.go_on, key, step + 1)
+                return
+            error = None
+            if content.get("state") == "gone":
+                error, state = GONE, "gone"
+            elif content.get("file_name") == "Informe.pdf" and key not in self.failed:
+                self.failed.add(key)
+                content["state"], error, state = "failed", "Connection lost", "failed"
+            else:
+                state = "done"
+                content["state"] = "remote"
+                self.arrive(key, content)
+            self.report(key, state, total if state == "done" else 0, total, error)
+            self.emit("messages", account=key[0], chat=key[1], messages=[message])
+            self.answer_waiting(key, error)
+
+    def arrive(self, key, content):
+        """The file is where the message always said, or among the others."""
+        source = getattr(self, "sources", {}).get(key[2], "photo.jpg")
+        path = content.get("path") or os.path.join(self.data, "arrived", key[2] + os.path.splitext(source)[1])
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        shutil.copy(os.path.join(self.data, source), path)
+        content["path"] = path
+
+    def answer_waiting(self, key, error):
+        for client, id_ in self.waiting.pop(key, []):
+            self.write(client, {"t": "res", "id": id_, "body": {"reply": "error", "message": error} if error else {"reply": "ok"}})
+
+    def find_message(self, key):
+        return next(m for m in self.messages[(key[0], key[1])] if m["id"] == key[2])
+
+    @staticmethod
+    def key_of(body):
+        return body["account"], body["chat"], body["message"]
+
+    def on_fetch_media(self, body):
+        """Answered once the file is there, or will not come."""
+        key = self.key_of(body)
+        content = self.find_message(key)["content"]
+        if os.path.exists(content.get("path") or ""):
+            return None
+        self.waiting.setdefault(key, []).append((self.replying.client, self.replying.id))
+        self.begin(key)
+        return LATER
+
+    def on_cancel_transfer(self, body):
+        key = self.key_of(body)
+        with self.lock:
+            if key in self.transfers:
+                self.report(key, "cancelled")
+                self.answer_waiting(key, "Cancelled")
+
+    def on_list_transfers(self, _):
+        return {"reply": "transfers", "transfers": list(self.transfers.values())}
+
+    def on_mark_played(self, body):
+        message = self.find_message(self.key_of(body))
+        if not message["content"].get("played"):
+            message["content"]["played"] = True
+            self.later(0.05, self.emit, "messages", account=body["account"], chat=body["chat"], messages=[message])
+
+    def downloaded(self, classes=None):
+        """The files that came, with what they are and whose."""
+        for (account, chat), messages in self.messages.items():
+            for message in messages:
+                content = message["content"]
+                path = content.get("path") or ""
+                # What was drawn at the start is not in a cache.
+                if content["type"] == "media" and os.path.exists(path) and os.path.dirname(path) != self.data and (classes is None or CLASSES[content["kind"]] in classes):
+                    yield account, path, CLASSES[content["kind"]]
+
+    def usage(self):
+        items = {name: {"class": name, "bytes": 0, "files": 0, "clearable": True} for name in dict.fromkeys(CLASSES.values())}
+        for _, path, name in self.downloaded():
+            items[name]["bytes"] += os.path.getsize(path)
+            items[name]["files"] += 1
+        history = {"class": "history", "bytes": 102_816, "files": 3, "clearable": False}
+        return {"items": [*items.values(), history], "free": 48_000_000_000, "chats": []}
+
+    def on_storage_usage(self, _):
+        return {"reply": "storage", "usage": self.usage(), "freed": 0}
+
+    def on_clear_storage(self, body):
+        files = [(account, path) for account, path, _ in self.downloaded(body["classes"]) if body.get("account") in (None, account)]
+        freed = sum(os.path.getsize(path) for _, path in files)
+        for _, path in files:
+            os.unlink(path)
+        if files:
+            self.emit("media_removed", freed=freed, files=len(files))
+        return {"reply": "storage", "usage": self.usage(), "freed": freed}
+
+    def on_quit(self, _):
+        def leave():
+            os.unlink(self.path)
+            os._exit(0)
+
+        self.later(0.1, leave)
+
+    # Settings.
+
+    def settings_now(self):
+        return {"settings": self.settings, "status": self.status}
+
+    def on_get_settings(self, _):
+        return {"reply": "settings", **self.settings_now()}
+
+    def on_set_settings(self, body):
+        def merge(into, changes, path=()):
+            for name, value in changes.items():
+                if isinstance(value, dict):
+                    merge(into.setdefault(name, {}), value, (*path, name))
+                elif value is None:
+                    into.pop(name, None)
+                elif ".".join((*path, name)) == "storage.max_mb" or (name in into and type(into[name]) is not type(value)):
+                    raise ValueError(name)
+                else:
+                    into[name] = value
+
+        changed = json.loads(json.dumps(self.settings))
+        try:
+            merge(changed, body["changes"])
+        except ValueError:
+            return {"reply": "error", "message": "Could not save the settings"}
+        self.settings = changed
+        self.emit("settings", **self.settings_now())
+        return {"reply": "settings", **self.settings_now()}
+
+    def on_network_hint(self, body):
+        self.status = {**self.status, "metered": body["metered"], "metered_source": "interface"}
+        self.emit("settings", **self.settings_now())
+
     # Sending.
 
     def write(self, client, frame):
@@ -214,14 +516,20 @@ class Fake:
     # Requests.
 
     def answer(self, body):
+        if OLDER and body["method"] in SINCE:
+            return {"reply": "error", "message": f"bad frame: unknown variant `{body['method']}`"}
         handler = getattr(self, "on_" + body["method"], None)
         if handler is None:
             return {"reply": "ok"}
-        return handler(body) or {"reply": "ok"}
+        answer = handler(body)
+        return {"reply": "ok"} if answer is None else answer
 
     def on_hello(self, body):
         assert isinstance(body.get("understands", []), list)
-        return {"reply": "hello", "version": self.protocol, "daemon": VERSION, "features": FEATURES}
+        hello = {"reply": "hello", "version": self.protocol, "daemon": VERSION, "features": FEATURES}
+        if OLDER:
+            del hello["features"]
+        return hello
 
     def on_list_accounts(self, _):
         self.later(0.1, self.emit, "something_new")
@@ -247,6 +555,11 @@ class Fake:
         if before is not None and body["chat"] != "marta" and self.fails(body):
             return ASLEEP
         older = [m for m in every if before is None or m["ts"] < before]
+        if body["chat"] == "pablo" and not OLDER:
+            for message in older:
+                content = message["content"]
+                if content.get("kind") == "image" and not os.path.exists(content["path"]):
+                    self.later(1, self.begin, (body["account"], body["chat"], message["id"]))
         return {"reply": "messages", "messages": older[-body["limit"]:], "more": len(older) > body["limit"]}
 
     def fails(self, body):
@@ -279,17 +592,6 @@ class Fake:
         self.later(0.3, self.emit, "messages", account=chat["account"], chat=chat["id"], messages=[{**message, "status": "read"}])
         return {"reply": "sent", "message": {**message, "status": "pending"}}
 
-    def on_fetch_media(self, body):
-        if body["chat"] == "pablo":
-            self.later(1, self.fetched, body)
-
-    def fetched(self, body):
-        """The file is back where the message always said it was."""
-        message = next(m for m in self.messages[(body["account"], body["chat"])] if m["id"] == body["message"])
-        os.makedirs(os.path.dirname(message["content"]["path"]), exist_ok=True)
-        shutil.copy(os.path.join(self.data, "photo.jpg"), message["content"]["path"])
-        self.emit("messages", account=body["account"], chat=body["chat"], messages=[message])
-
     def on_send_text(self, body):
         word = body["body"]
         if self.fails(body):
@@ -303,10 +605,29 @@ class Fake:
         elif word == "newer":
             self.protocol = 2
             self.later(0.5, self.go_away)
+        elif word == "restart":
+            self.later(0.5, self.go_away)
+        elif word.split(" ")[0] in ("revoke", "remove", "lose"):
+            self.later(0.1, self.drop, body, *word.split(" "))
+        elif word == "clean":
+            self.later(0.1, self.on_clear_storage, {"classes": list(CLASSES.values())})
         elif word in ("offline", "online"):
             self.accounts[2]["state"] = {"state": word}
             self.later(0.1, self.emit, "account", account=self.accounts[2])
         return self.sent(body, body["body"], reply_to=body.get("reply_to"))
+
+    def drop(self, body, how, id_):
+        """A message is deleted, in one of three ways."""
+        of = {"account": body["account"], "chat": body["chat"]}
+        messages = self.messages[(body["account"], body["chat"])]
+        message = next(m for m in messages if m["id"] == id_)
+        if how == "revoke":
+            message["content"] = {"type": "deleted"}
+            self.emit("messages", messages=[message], **of)
+            return
+        messages.remove(message)
+        if how == "remove":
+            self.emit("message_removed", message=id_, **of)
 
     def on_send_media(self, body):
         media = body["media"]
@@ -507,7 +828,10 @@ class Fake:
         for line in client.makefile("rb"):
             frame = json.loads(line)
             print("fake daemon:", json.dumps(frame["body"], ensure_ascii=False), flush=True)
-            self.write(client, {"t": "res", "id": frame["id"], "body": self.answer(frame["body"])})
+            self.replying.client, self.replying.id = client, frame["id"]
+            answer = self.answer(frame["body"])
+            if answer is not LATER:
+                self.write(client, {"t": "res", "id": frame["id"], "body": answer})
         self.clients.remove(client)
 
 

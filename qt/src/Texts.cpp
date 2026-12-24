@@ -62,21 +62,61 @@ const QStringList &patterns()
     return all;
 }
 
+// What stands for the `{}` of a pattern in a text, when the rest of the two is
+// the same and that part is on one line; empty otherwise.
+QString fit(const QString &pattern, const QString &english)
+{
+    const qsizetype at = pattern.indexOf(hole);
+    const QStringView before = QStringView(pattern).left(at), after = QStringView(pattern).mid(at + hole.size());
+    if (english.size() <= before.size() + after.size() || !english.startsWith(before) || !english.endsWith(after))
+        return {};
+    const QString inner = english.mid(before.size(), english.size() - before.size() - after.size());
+    return inner.contains(QLatin1Char('\n')) ? QString() : inner;
+}
+
+bool isNumber(const QString &text)
+{
+    return !text.isEmpty() && std::all_of(text.begin(), text.end(), [](QChar c) { return c >= u'0' && c <= u'9'; });
+}
+
+// Whether an entry is no more than a number and what it counts, as in
+// "{} files". Such an entry fits nothing but a number: any sentence that ends
+// in that word would do otherwise.
+bool counts(const QString &pattern)
+{
+    return pattern.startsWith(QLatin1String("{} ")) && pattern.indexOf(QLatin1Char(' '), 3) < 0;
+}
+
+// The Spanish for a length of time as the daemon and the networks write it,
+// as in "5 minutes".
+QString span(const QString &english)
+{
+    static const QStringList spans{QStringLiteral("1 second"), QStringLiteral("{} seconds"), QStringLiteral("1 minute"), QStringLiteral("{} minutes"),
+        QStringLiteral("1 hour"), QStringLiteral("{} hours")};
+    for (const QString &one : spans) {
+        if (one == english)
+            return table().value(one);
+        if (const QString number = one.contains(hole) ? fit(one, english) : QString(); isNumber(number))
+            return filled(table().value(one), number);
+    }
+    return {};
+}
+
 // The Spanish for a text the table holds: as it is, or with a name or a
 // number where the entry has its `{}`, as in "Poll: Lunch?".
 std::optional<QString> direct(const QString &english)
 {
     if (const auto whole = table().constFind(english); whole != table().constEnd())
         return *whole;
-    for (const QString &pattern : patterns()) {
-        const qsizetype at = pattern.indexOf(hole);
-        const QStringView before = QStringView(pattern).left(at), after = QStringView(pattern).mid(at + hole.size());
-        if (english.size() <= before.size() + after.size() || !english.startsWith(before) || !english.endsWith(after))
-            continue;
-        const QString inner = english.mid(before.size(), english.size() - before.size() - after.size());
-        if (!inner.contains(QLatin1Char('\n')))
+    // A sentence that asks to wait: the time in it is translated too. Only
+    // there: a poll may well be called "5 minutes".
+    for (const QString &pattern : patterns())
+        if (pattern.contains(QLatin1String("wait {}")))
+            if (const QString time = span(fit(pattern, english)); !time.isEmpty())
+                return filled(table().value(pattern), time);
+    for (const QString &pattern : patterns())
+        if (const QString inner = fit(pattern, english); !inner.isEmpty() && (!counts(pattern) || isNumber(inner)))
             return filled(table().value(pattern), inner);
-    }
     return std::nullopt;
 }
 
@@ -125,6 +165,20 @@ QString text(const QString &english)
 QString textWith(const QString &english, const QString &argument)
 {
     return filled(text(english), argument);
+}
+
+QString textWith2(const QString &english, const QString &first, const QString &second)
+{
+    const QString pattern = text(english);
+    const qsizetype at = pattern.indexOf(hole);
+    if (at < 0)
+        return pattern;
+    return pattern.left(at) + first + filled(pattern.mid(at + hole.size()), second);
+}
+
+QChar decimalMark()
+{
+    return spanish() ? QLatin1Char(',') : QLatin1Char('.');
 }
 
 QString textCount(const QString &one, const QString &many, qsizetype count)

@@ -8,6 +8,7 @@
 #include "Peer.h"
 #include "Programs.h"
 #include "Tests.h"
+#include "Transfers.h"
 
 #include <QSignalSpy>
 
@@ -20,7 +21,8 @@ class RecorderTest : public QObject
         Link link;
         Accounts accounts{&link};
         ChatList chats{&link, &accounts};
-        Conversation chat{&link, &accounts, &chats};
+        Transfers transfers{&link};
+        Conversation chat{&link, &accounts, &chats, &transfers};
         Calls calls{&link};
         std::unique_ptr<Recorder> recorder = std::make_unique<Recorder>(&chats, &chat, &calls);
     };

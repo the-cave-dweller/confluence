@@ -12,9 +12,13 @@ Base.Popup {
     // Shown when there is somewhere to go back to inside the dialog.
     property bool canGoBack: false
     property Component actions
+    // How high what it has at its foot is, for short notes to stay above it.
+    property int foot: 0
     readonly property bool narrow: parent && parent.width < 700
     default property alias body: body.data
     signal goBack()
+    onAboutToShow: Ui.cover(contentItem)
+    onAboutToHide: Ui.uncover(contentItem)
 
     parent: Base.Overlay.overlay
     modal: true
@@ -39,6 +43,7 @@ Base.Popup {
         border.color: Theme.line
     }
     contentItem: Item {
+        readonly property int foot: dialog.foot
         Item {
             id: header
             width: parent.width

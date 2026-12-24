@@ -3,9 +3,11 @@
 
 #include "Accounts.h"
 #include "Peer.h"
+#include "Programs.h"
 #include "Tests.h"
 #include "Texts.h"
 
+#include <QScopeGuard>
 #include <QSignalSpy>
 
 class LinkTest : public QObject
@@ -21,6 +23,10 @@ class LinkTest : public QObject
         link_->request({{"method", method}}, this, [this](const QJsonObject &reply, const QString &error) {
             ended_.append(error.isEmpty() ? reply["reply"].toString() : error);
         });
+    }
+    static QJsonObject hello(int version, const QString &daemon, const QStringList &features)
+    {
+        return {{"reply", "hello"}, {"version", version}, {"daemon", daemon}, {"features", QJsonArray::fromStringList(features)}};
     }
     static QString notUnderstood(const QString &what) { return textWith("the background service gave an answer that is not understood: {}", what); }
 
@@ -70,6 +76,99 @@ private Q_SLOTS:
         peer_->listen();
         QVERIFY(greeted.wait());
         QCOMPARE(accounts.property("notice").toString(), text("The background service is from another version of Confluence. Restart it or the device."));
+    }
+
+    // It has all that is needed, whatever its number.
+    void whatADaemonCanDoIsKnownOnceItAnswered()
+    {
+        QVERIFY(link_->has("transfers") && link_->has("settings"));
+        QVERIFY(!link_->has("something_new"));
+        peer_->leave();
+        QTRY_VERIFY(!link_->up());
+        QVERIFY(!link_->has("transfers"));
+    }
+
+    void aDaemonOfAnotherVersionIsReplacedOnce()
+    {
+        using Standing = Link::Standing;
+        const QString own = CONFLUENCE_VERSION;
+        const QStringList all{"transfers"};
+        const QJsonObject good = hello(1, own, all);
+        QCOMPARE(Link::judge(good, 0, true), Standing::Fits);
+        // Of this version by its number, but without what came since.
+        const QJsonObject old = hello(1, own, {});
+        QCOMPARE(Link::judge(old, 0, true), Standing::Replace);
+        // Never during a call, nor without knowing whether there is one.
+        QCOMPARE(Link::judge(old, 1, true), Standing::Unfit);
+        QCOMPARE(Link::judge(old, std::nullopt, true), Standing::Unfit);
+        // Another version that has all that is needed: worth replacing, not
+        // worth a word when it cannot be.
+        const QJsonObject near = hello(1, "0.0.1", all), foreign = hello(2, own, all);
+        QCOMPARE(Link::judge(near, 0, true), Standing::Replace);
+        QCOMPARE(Link::judge(near, 1, true), Standing::Fits);
+        QCOMPARE(Link::judge(foreign, 0, true), Standing::Replace);
+        // The next one is no better: nothing more is tried.
+        QCOMPARE(Link::judge(old, 0, false), Standing::Unfit);
+        QCOMPARE(Link::judge(foreign, 0, false), Standing::Unfit);
+        QCOMPARE(Link::judge(near, 0, false), Standing::Fits);
+        QCOMPARE(Link::judge(good, 0, false), Standing::Fits);
+    }
+
+    // As every test of this file has it: CONFLUENCE_KEEP_SERVICE is 1.
+    void aDaemonToBeKeptIsNotReplaced()
+    {
+        QSignalSpy greeted(link_.get(), &Link::greeted);
+        peer_->hello = hello(1, "0.0.1", {});
+        peer_->leave();
+        QTRY_VERIFY(!link_->up());
+        peer_->listen();
+        QVERIFY(greeted.wait());
+        QVERIFY(link_->foreign());
+        QCOMPARE(peer_->asked("quit").size() + peer_->asked("list_calls").size(), 0);
+    }
+
+    void anOldServiceIsAskedToQuitOnceAndNotDuringACall()
+    {
+        // What starts the next one leaves a line here instead.
+        const QString started = QDir::homePath() + "/started";
+        standIn("confluenced", "echo started >> \"$HOME/started\"\n");
+        QVERIFY(!QFile::exists(QCoreApplication::applicationDirPath() + "/confluenced"));
+        qputenv("CONFLUENCE_KEEP_SERVICE", "0");
+        const auto back = qScopeGuard([] { qputenv("CONFLUENCE_KEEP_SERVICE", "1"); });
+        link_ = std::make_unique<Link>();
+        QJsonArray calls{QJsonObject{{"id", "c1"}}};
+        peer_->answer = [&calls](const QString &method, const QJsonObject &) {
+            return method == "list_calls" ? QJsonObject{{"reply", "calls"}, {"calls", calls}} : QJsonObject{{"reply", "ok"}};
+        };
+        peer_->hello = hello(1, "0.0.1", {});
+        peer_->forget();
+
+        QSignalSpy greeted(link_.get(), &Link::greeted);
+        link_->start();
+        QVERIFY(greeted.wait());
+        QVERIFY(link_->foreign());
+        QCOMPARE(peer_->asked("list_calls").size(), 1);
+        QCOMPARE(peer_->asked("quit").size(), 0);
+
+        // The call is over by the next connection.
+        calls = {};
+        peer_->leave();
+        QTRY_VERIFY(!link_->up());
+        peer_->listen();
+        QTRY_COMPARE_WITH_TIMEOUT(peer_->asked("quit").size(), 1, 10'000);
+        // Nobody is told of one that is about to go.
+        QCOMPARE(greeted.size(), 1);
+        QVERIFY(!link_->foreign());
+        QFile::remove(started);
+        peer_->leave();
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(started), 10'000);
+
+        // The new one is no better.
+        peer_->listen();
+        QTRY_COMPARE_WITH_TIMEOUT(greeted.size(), 2, 10'000);
+        QVERIFY(link_->foreign());
+        QTest::qWait(50);
+        QCOMPARE(peer_->asked("quit").size(), 1);
     }
 
     void aReplyOfAnUnknownKindEndsItsRequest()

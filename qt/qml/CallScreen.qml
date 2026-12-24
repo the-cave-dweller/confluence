@@ -22,7 +22,12 @@ Base.Popup {
     Base.Overlay.modal: Rectangle { color: "#a0000000" }
     background: Rectangle { color: Theme.window; radius: screen.narrow ? 0 : 16 }
 
+    onAboutToShow: Ui.cover(contentItem)
+    onAboutToHide: Ui.uncover(contentItem)
+
     contentItem: Item {
+        // Short notes stay off the controls.
+        readonly property int foot: controls.height + 48
         Item {
             id: stage
             anchors { top: who.bottom; topMargin: 12; bottom: controls.top; bottomMargin: 18; left: parent.left; right: parent.right; leftMargin: 12; rightMargin: 12 }

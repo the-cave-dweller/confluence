@@ -5,21 +5,26 @@
 #include "Calls.h"
 #include "ChatList.h"
 #include "Conversation.h"
+#include "Film.h"
+#include "Gallery.h"
 #include "Items.h"
 #include "Library.h"
 #include "Link.h"
 #include "Log.h"
 #include "Motion.h"
 #include "Pictures.h"
+#include "Settings.h"
 #include "Shell.h"
 #include "SignIn.h"
 #include "StickerView.h"
 #include "Texts.h"
 #include "Theme.h"
 #include "Tour.h"
+#include "Transfers.h"
 
 #include <QApplication>
 #include <QIcon>
+#include <QNetworkInformation>
 #include <QQmlApplicationEngine>
 #include <QQmlComponent>
 #include <QQmlContext>
@@ -62,6 +67,16 @@ Options readOptions(int &argc, char **argv)
     return options;
 }
 
+// Tells whether the connection is paid by what goes over it, where Qt can.
+void watchMetered(Settings &settings)
+{
+    if (!QNetworkInformation::loadBackendByFeatures(QNetworkInformation::Feature::Metered))
+        return;
+    const auto *network = QNetworkInformation::instance();
+    settings.setMetered(network->isMetered());
+    QObject::connect(network, &QNetworkInformation::isMeteredChanged, &settings, &Settings::setMetered);
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -85,7 +100,10 @@ int main(int argc, char **argv)
     Motion motion(&theme);
     Accounts accounts(&link);
     ChatList chats(&link, &accounts);
-    Conversation chat(&link, &accounts, &chats);
+    Transfers transfers(&link);
+    Settings settings(&link);
+    Conversation chat(&link, &accounts, &chats, &transfers);
+    Gallery gallery(&chat);
     Library library(&link, &accounts);
     SignIn signIn(&link);
     Calls calls(&link);
@@ -93,11 +111,13 @@ int main(int argc, char **argv)
     Player player;
     Shell shell(&link, &accounts, &chats, &chat, &calls);
 
-    QObject::connect(&accounts, &Accounts::complaint, &shell, &Shell::toast);
-    QObject::connect(&chat, &Conversation::toast, &shell, &Shell::toast);
-    QObject::connect(&library, &Library::toast, &shell, &Shell::toast);
+    const auto say = [&shell](const QString &text) { Q_EMIT shell.toast(text); };
+    QObject::connect(&accounts, &Accounts::complaint, &shell, say);
+    QObject::connect(&chat, &Conversation::toast, &shell, say);
+    QObject::connect(&library, &Library::toast, &shell, say);
     QObject::connect(&calls, &Calls::toast, &shell, &Shell::toast);
-    QObject::connect(&signIn, &SignIn::toast, &shell, &Shell::toast);
+    QObject::connect(&signIn, &SignIn::toast, &shell, say);
+    QObject::connect(&settings, &Settings::toast, &shell, say);
     QObject::connect(&signIn, &SignIn::copy, &shell, &Shell::copy);
     QObject::connect(&signIn, &SignIn::openAddress, &shell, &Shell::openAddress);
     QObject::connect(&recorder, &Recorder::failed, &shell, [&shell] { Q_EMIT shell.toast(text("Could not record audio")); });
@@ -122,10 +142,14 @@ int main(int argc, char **argv)
     bridge("Calls", &calls);
     bridge("Recorder", &recorder);
     bridge("Player", &player);
+    bridge("Settings", &settings);
+    bridge("Gallery", &gallery);
     StickerView::setLibrary(&library);
     VideoItem::setCalls(&calls);
     qmlRegisterType<StickerView>(uri, 1, 0, "StickerView");
     qmlRegisterType<WaveformItem>(uri, 1, 0, "WaveformItem");
+    qmlRegisterType<RingItem>(uri, 1, 0, "RingItem");
+    qmlRegisterType<FilmItem>(uri, 1, 0, "FilmItem");
     qmlRegisterType<QrItem>(uri, 1, 0, "QrItem");
     qmlRegisterType<VideoItem>(uri, 1, 0, "VideoItem");
 
@@ -158,6 +182,7 @@ int main(int argc, char **argv)
         });
     else
         window->show();
+    watchMetered(settings);
     link.start();
 
     if (const QString script = qEnvironmentVariable("CONFLUENCE_QT_TOUR"); !script.isEmpty()) {
