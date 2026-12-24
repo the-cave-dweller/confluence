@@ -1,0 +1,8 @@
+{
+  "user": {
+    "bridges": [
+      {"bridge": "whatsapp", "stateEvent": "RUNNING"}
+    ]
+  },
+  "userInfo": {"username": "example", "email": "someone@example.org"}
+}

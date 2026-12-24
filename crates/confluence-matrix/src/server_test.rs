@@ -5,11 +5,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use confluence_core::backend::{BackendRef, Host, LoginContext, MediaGone};
+use confluence_core::backend::{BackendRef, Host, LoginContext, MediaGone, Refused, RetryAfter};
 use confluence_core::model::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::beeper;
+use crate::media::tests::{webm_file, webp_file};
 use crate::timeline::tests::FakeHost;
 
 const ACCOUNT: &str = "matrix-1";
@@ -47,6 +49,14 @@ struct Script {
     pages: Mutex<Vec<String>>,
     /// Makes the requests about keys and secret storage fail.
     keys_down: Mutex<bool>,
+    /// The account is one of Beeper.
+    beeper: bool,
+    /// Beeper's list of bridges. Without one, the request fails.
+    whoami: Mutex<Value>,
+    /// `Authorization` of the requests for that list.
+    asked: Mutex<Vec<String>>,
+    /// Answer to a mark of what was read, instead of taking it.
+    unread: Mutex<Option<(u16, Value)>>,
 }
 
 fn message(id: &str, sender: &str, ts: i64, body: &str) -> Value {
@@ -184,7 +194,8 @@ impl Script {
             (_, "/_matrix/client/versions") => (200, json!({"versions": ["v1.11"]})),
             ("GET", "/_matrix/client/v3/login") => (200, json!({"flows": [{"type": "m.login.password"}]})),
             ("POST", "/_matrix/client/v3/login") => {
-                (200, json!({"user_id": "@me:test", "device_id": "DEV", "access_token": "token"}))
+                let user = if self.beeper { "@me:beeper.com" } else { "@me:test" };
+                (200, json!({"user_id": user, "device_id": "DEV", "access_token": "token"}))
             }
             ("GET", "/_matrix/client/v3/sync") if !target.contains("since=") => self.sync(first_sync()),
             ("GET", "/_matrix/client/v3/sync") if target.contains("since=s1") => self.sync(second_sync()),
@@ -253,6 +264,13 @@ impl Script {
                 }
                 (200, self.page(from))
             }
+            ("GET", "/whoami") => match self.whoami.lock().unwrap().clone() {
+                Value::Null => (500, json!({"error": "not now"})),
+                answer => (200, answer),
+            },
+            ("POST", path) if path.ends_with("/read_markers") && self.unread.lock().unwrap().is_some() => {
+                self.unread.lock().unwrap().clone().unwrap_or(not_found)
+            }
             ("POST" | "PUT", path) if path.contains("/rooms/") || path.contains("/upload") => {
                 self.log.lock().unwrap().push(format!("{method} {path} {body}"));
                 (200, json!({"event_id": "$sent:test", "content_uri": "mxc://test/file"}))
@@ -278,12 +296,11 @@ impl Script {
             data.extend_from_slice(&chunk[..read]);
         };
         let header = String::from_utf8_lossy(&data[..head]).to_string();
-        let length = header
-            .lines()
-            .filter_map(|line| line.split_once(':'))
-            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
-            .unwrap_or(0);
+        let field = |wanted: &str| {
+            let mut fields = header.lines().filter_map(|line| line.split_once(':'));
+            fields.find(|(name, _)| name.eq_ignore_ascii_case(wanted)).map(|(_, value)| value.trim())
+        };
+        let length = field("content-length").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
         while data.len() < head + length {
             let read = stream.read(&mut chunk).await?;
             data.extend_from_slice(&chunk[..read]);
@@ -291,6 +308,9 @@ impl Script {
         let mut request = header.split(' ');
         let (method, target) = (request.next().unwrap_or_default(), request.next().unwrap_or_default());
         let body = String::from_utf8_lossy(&data[head..head + length]).to_string();
+        if target == "/whoami" {
+            self.asked.lock().unwrap().push(field("authorization").unwrap_or_default().to_string());
+        }
         if let Some(file) = self.file(target) {
             let head = format!("HTTP/1.1 200 X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", file.len());
             stream.write_all(head.as_bytes()).await?;
@@ -495,8 +515,13 @@ struct Session {
 }
 
 async fn start_session(script: Script) -> Session {
+    start_session_with(script, Settings::default()).await
+}
+
+async fn start_session_with(script: Script, settings: Settings) -> Session {
     let dir = tempfile::tempdir().unwrap();
-    let host = Arc::new(FakeHost { dir: dir.path().to_path_buf(), ..Default::default() });
+    let settings = Mutex::new(settings);
+    let host = Arc::new(FakeHost { dir: dir.path().to_path_buf(), settings, ..Default::default() });
     let (script, url) = start_server(script).await;
     let (_input, receiver) = async_channel::unbounded();
     let ctx = LoginContext { host: host.clone(), account: ACCOUNT.into(), flow: 1, input: receiver };
@@ -1137,4 +1162,274 @@ async fn the_need_for_the_key_is_found_out_later() {
     wait_for("the report", || !host.verification.lock().unwrap().is_empty()).await;
     assert!(host.verification.lock().unwrap().iter().all(|needed| *needed));
     backend.disconnect().await;
+}
+
+/// A room of these people, given as `(id, name)`, and nothing else.
+fn room_with(people: &[(&str, &str)], state_events: &[Value]) -> Value {
+    let mut events = vec![state("m.room.create", "", json!({"creator": "@bot:test", "room_version": "10"}))];
+    events.extend(people.iter().enumerate().map(|(i, (id, name))| {
+        let mut event = state("m.room.member", id, json!({"membership": "join", "displayname": name}));
+        event["event_id"] = json!(format!("$member{i}:test"));
+        event
+    }));
+    events.extend_from_slice(state_events);
+    let heroes: Vec<&str> = people.iter().map(|(id, _)| *id).collect();
+    json!({"state": {"events": events}, "timeline": {"limited": false, "events": []},
+        "summary": {"m.heroes": heroes, "m.joined_member_count": people.len() + 1, "m.invited_member_count": 0}})
+}
+
+fn bridge_event(kind: &str, sender: &str, network: &str) -> Value {
+    let mut event = state(kind, "", json!({"bridgebot": sender, "protocol": {"id": network}}));
+    event["sender"] = json!(sender);
+    event
+}
+
+impl Session {
+    fn chat(&self, id: &str) -> Option<Chat> {
+        self.host.chats.lock().unwrap().get(id).cloned()
+    }
+
+    fn network(&self, id: &str) -> Option<String> {
+        self.chat(id).expect("the chat").network
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_beeper_only_the_bridge_tells_the_network() {
+    let rooms = || {
+        let room = |event: Value| room_with(&[("@ana:beeper.com", "Ana")], &[event]);
+        vec![
+            ("!cloud:test", room(bridge_event("m.bridge", "@instagramgobot:beeper.local", "instagramgo"))),
+            ("!device:test", room(bridge_event("m.bridge", "@_bridgebot:local-signal.localhost", "signal"))),
+            ("!pigeon:test", room(bridge_event("m.bridge", "@pigeonbot:beeper.local", "Carrier-Pigeon"))),
+            ("!forged:test", room(bridge_event("m.bridge", "@ana:beeper.com", "whatsapp"))),
+            ("!old:test", room(bridge_event("uk.half-shot.bridge", "@telegrambot:beeper.local", "telegram"))),
+        ]
+    };
+    let networks = |session: &Session| {
+        ["!cloud:test", "!device:test", "!pigeon:test", "!forged:test", "!old:test", ROOM].map(|id| session.network(id))
+    };
+    let session = start_session(Script { beeper: true, more_rooms: rooms(), ..Default::default() }).await;
+    wait_for("the live message", || stored(&session.host, "$new:test").is_some()).await;
+    let expected = [Some("instagram"), Some("signal"), Some("carrier-pigeon"), None, None, None];
+    assert_eq!(networks(&session), expected.map(|id| id.map(str::to_string)));
+    session.backend.disconnect().await;
+
+    // Any other server has bridges of its own.
+    let session = start_session(Script { more_rooms: rooms(), ..Default::default() }).await;
+    wait_for("the live message", || stored(&session.host, "$new:test").is_some()).await;
+    let expected = ["instagram", "signal", "carrier-pigeon", "whatsapp", "telegram", "whatsapp"];
+    assert_eq!(networks(&session), expected.map(|id| Some(id.to_string())));
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bridge_that_has_not_spoken_is_told_by_its_users() {
+    const CHAT: &str = "!chat:test";
+    const BOT: &str = "@whatsappbot:beeper.local";
+    // The server leaves the heroes out of a room with a name.
+    let people = [("@ana:beeper.com", "Ana"), ("@bob:beeper.com", "Bob"), ("@eva:beeper.com", "Eva"), (BOT, "Bot")];
+    let mut group = room_with(&people, &[state("m.room.name", "", json!({"name": "Trip"}))]);
+    group["summary"].as_object_mut().unwrap().remove("m.heroes");
+    let rooms = || {
+        vec![
+            (CHAT, room_with(&[("@whatsapp_5215500000000:beeper.local", "Ana"), (BOT, "WhatsApp bridge bot")], &[])),
+            ("!bot:test", room_with(&[(BOT, "WhatsApp bridge bot")], &[])),
+            ("!pigeon:test", room_with(&[("@pigeon_1:beeper.local", "Coo")], &[])),
+            ("!group:test", group.clone()),
+        ]
+    };
+    let session = start_session(Script { beeper: true, more_rooms: rooms(), ..Default::default() }).await;
+    wait_for("the live message", || stored(&session.host, "$new:test").is_some()).await;
+    let shown = |id: &str| session.chat(id).map(|chat| (chat.name, chat.kind, chat.network)).unwrap();
+    let whatsapp = || Some("whatsapp".to_string());
+    assert_eq!(shown(CHAT), ("Ana".into(), ChatKind::Direct, whatsapp()));
+    assert_eq!(shown("!bot:test"), ("WhatsApp bridge bot".into(), ChatKind::Direct, whatsapp()));
+    assert_eq!(shown("!pigeon:test"), ("Coo".into(), ChatKind::Direct, None));
+    assert_eq!(shown("!group:test"), ("Trip".into(), ChatKind::Group, whatsapp()));
+
+    // Its own word counts more, and changes when it does.
+    for (i, network) in ["telegram", "signal"].into_iter().enumerate() {
+        let mut event = bridge_event("m.bridge", BOT, network);
+        event["event_id"] = json!(format!("$bridge{i}:test"));
+        let update = match i {
+            0 => json!({"state": {"events": [event]}, "timeline": {"limited": false, "events": []}}),
+            _ => json!({"timeline": {"limited": false, "events": [event]}}),
+        };
+        session.script.updates.lock().unwrap().push(json!({CHAT: update}));
+        wait_for(network, || session.network(CHAT).as_deref() == Some(network)).await;
+    }
+    session.backend.disconnect().await;
+
+    // Such an id means nothing to other servers.
+    let session = start_session(Script { more_rooms: rooms(), ..Default::default() }).await;
+    wait_for("the live message", || stored(&session.host, "$new:test").is_some()).await;
+    assert_eq!([CHAT, "!bot:test"].map(|id| session.network(id)), [None, None]);
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_networks_of_a_beeper_account_are_shown() {
+    let answer = |text: &str| Mutex::new(serde_json::from_str(text).unwrap());
+    let script = Script { beeper: true, whoami: answer(beeper::tests::WHOAMI), ..Default::default() };
+    let session = start_session(script).await;
+    let reported = || session.host.bridges.lock().unwrap().last().map(Vec::len);
+    let change = |answer: Value| *session.script.whoami.lock().unwrap() = answer;
+    wait_for("the bridges", || reported() == Some(7)).await;
+    let first = session.host.bridges.lock().unwrap()[0].clone();
+    assert_eq!((first[0].network.as_str(), first[0].connected), ("whatsapp", true));
+    assert_eq!((first[1].network.as_str(), first[1].connected), ("telegram", false));
+    assert!(session.script.asked.lock().unwrap().iter().all(|token| token == "Bearer token"));
+
+    // Asked again from time to time. What is no list shows nothing.
+    change(json!({"user": {"bridges": {}}, "userInfo": {}}));
+    wait_for("the empty list", || reported() == Some(0)).await;
+    for broken in [Value::Null, serde_json::from_str(beeper::tests::DAMAGED).unwrap()] {
+        change(serde_json::from_str(beeper::tests::WHOAMI).unwrap());
+        wait_for("the bridges again", || reported() == Some(7)).await;
+        change(broken);
+        wait_for("nothing to show", || reported() == Some(0)).await;
+    }
+
+    // Not without a connection.
+    *session.script.revoked.lock().unwrap() = true;
+    let ended = || session.host.states.lock().unwrap().contains(&AccountState::NeedsLogin);
+    wait_for("the end of the session", ended).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let asked = session.script.asked.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(session.script.asked.lock().unwrap().len(), asked);
+    session.backend.disconnect().await;
+
+    // Nobody else is asked about bridges.
+    let session = start_session(Script { whoami: answer(beeper::tests::WHOAMI), ..Default::default() }).await;
+    wait_for("the live message", || stored(&session.host, "$new:test").is_some()).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(session.script.asked.lock().unwrap().is_empty() && session.host.bridges.lock().unwrap().is_empty());
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_is_read_without_telling() {
+    let session = start_session(Script::default()).await;
+    wait_for("the live message", || stored(&session.host, "$new:test").is_some()).await;
+    session.backend.mark_read_quietly(ROOM).await.unwrap();
+    let marks = || -> Vec<Value> {
+        let log = session.script.log.lock().unwrap();
+        let sent = log.iter().filter(|line| line.contains("/read_markers "));
+        sent.map(|line| serde_json::from_str(line.splitn(3, ' ').nth(2).unwrap()).unwrap()).collect()
+    };
+    let newest = marks()[0]["m.fully_read"].clone();
+    assert!(newest.is_string());
+    assert_eq!(marks(), [json!({"m.fully_read": newest, "m.read.private": newest})]);
+    session.backend.mark_read(ROOM).await.unwrap();
+    assert_eq!(marks()[1], json!({"m.fully_read": newest, "m.read": newest}));
+
+    // What the server refuses is told from what it wants later.
+    let refuse = |status, code: &str| {
+        let answer = json!({"errcode": code, "error": "no", "retry_after_ms": 5});
+        *session.script.unread.lock().unwrap() = Some((status, answer));
+    };
+    refuse(403, "M_FORBIDDEN");
+    let error = session.backend.mark_read_quietly(ROOM).await.unwrap_err();
+    assert_eq!(format!("{error:#}"), "could not mark the chat as read: The network refused it");
+    assert!(error.downcast_ref::<Refused>().is_some());
+    refuse(429, "M_LIMIT_EXCEEDED");
+    let error = session.backend.mark_read_quietly(ROOM).await.unwrap_err();
+    assert_eq!(error.downcast_ref::<RetryAfter>(), Some(&RetryAfter(Duration::from_millis(5))));
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_that_mention_the_user_say_so() {
+    let script = Script::default();
+    let rule = json!({"rule_id": "word", "default": false, "enabled": true, "pattern": "urgent",
+        "actions": ["notify", {"set_tweak": "highlight"}]});
+    script.set_account_data("m.push_rules", json!({"global": {"content": [rule]}}));
+    *script.changed.lock().unwrap() = false;
+    let session = start_session(script).await;
+    wait_for("the live message", || stored(&session.host, "$new:test").is_some()).await;
+
+    let mut named = message("$named:test", "@ana:test", 4000, "look at this");
+    named["content"]["m.mentions"] = json!({"user_ids": ["@me:test"]});
+    let events = json!([
+        named,
+        message("$word:test", "@ana:test", 4001, "this is urgent"),
+        message("$own:test", "@me:test", 4002, "this is urgent too"),
+        message("$plain:test", "@ana:test", 4003, "this is not"),
+    ]);
+    session.script.updates.lock().unwrap().push(arrival(events));
+    wait_for("the messages", || stored(&session.host, "$plain:test").is_some()).await;
+    let mention = |id: &str| stored(&session.host, id).unwrap().mention;
+    assert_eq!(["$named:test", "$word:test"].map(mention), [true, true]);
+    assert_eq!(["$own:test", "$plain:test", "$new:test"].map(mention), [false, false, false]);
+    session.backend.disconnect().await;
+}
+
+/// With the import off the account's packs are left alone, except for what is
+/// filed on it from here.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stickers_of_the_account_can_stay_there() {
+    let own = |id: &str| json!({"images": {"mine": {"url": format!("mxc://test/{id}")}}});
+    let script = Script { media: HashMap::from([("mine", png(1)), ("other", png(2))]), ..Default::default() };
+    script.set_account_data("im.ponies.user_emotes", own("mine"));
+    *script.changed.lock().unwrap() = false;
+    let mut settings = Settings::default();
+    settings.stickers.import = false;
+    let session = start_session_with(script, settings.clone()).await;
+    let (host, script, backend) = (&session.host, &session.script, &session.backend);
+    let brought = || host.stickers.lock().unwrap().len();
+    let change = |settings: &Settings| {
+        *host.settings.lock().unwrap() = settings.clone();
+        backend.settings_changed(settings);
+    };
+    wait_for("the live message", || stored(host, "$new:test").is_some()).await;
+
+    let file = session.dir.path().join("a.webp");
+    std::fs::write(&file, webp_file(false, 512, 512)).unwrap();
+    backend.sticker_favorite(&file, true).await.unwrap();
+    backend.mirror_sticker(&file, &[]).await.unwrap();
+    let pack = script.account_data.lock().unwrap()["im.ponies.user_emotes"].clone();
+    assert_eq!(pack["images"].as_object().unwrap().len(), 3);
+    // The server sends the pack back, and the settings change in other ways.
+    settings.privacy.read_receipts = false;
+    change(&settings);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(brought() == 0 && script.downloads.lock().unwrap().is_empty());
+
+    settings.stickers.import = true;
+    change(&settings);
+    wait_for("the sticker", || brought() == 1).await;
+    assert_eq!(host.stickers.lock().unwrap()[0].0, png(1));
+
+    settings.stickers.import = false;
+    change(&settings);
+    script.set_account_data("im.ponies.user_emotes", own("other"));
+    wait_for("the change", || !*script.changed.lock().unwrap()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!((brought(), script.downloads.lock().unwrap().len()), (1, 1));
+    assert!(host.unstarred.lock().unwrap().is_empty());
+    backend.disconnect().await;
+}
+
+/// The service has a sticker in the format of the chat's network already.
+#[tokio::test(flavor = "multi_thread")]
+async fn stickers_reach_a_bridge_as_they_are() {
+    let telegram = room_with(&[("@ana:test", "Ana")], &[bridge_event("m.bridge", "@telegrambot:test", "telegram")]);
+    let session = start_session(Script { more_rooms: vec![("!telegram:test", telegram)], ..Default::default() }).await;
+    wait_for("the live message", || stored(&session.host, "$new:test").is_some()).await;
+    assert_eq!(session.network("!telegram:test").as_deref(), Some("telegram"));
+    // Whatever type it is given as.
+    let given = || OutgoingMedia { kind: MediaKind::Sticker, mime: Some("image/webp".into()), ..Default::default() };
+    for (chat, data, mime) in
+        [(ROOM, webp_file(true, 512, 512), "image/webp"), ("!telegram:test", webm_file(512, 512), "video/webm")]
+    {
+        let sent = session.send_file(chat, "0a1b", &data, given()).await;
+        let info = json!({"mimetype": mime, "w": 512, "h": 512, "size": data.len(), "is_animated": true});
+        assert_eq!(sent["info"], info, "{chat}");
+        let log = session.script.log.lock().unwrap().clone();
+        assert!(log.iter().any(|line| line.contains("/send/m.sticker/")), "{log:?}");
+        assert!(log.iter().any(|line| line.contains("/upload") && line.contains(&*String::from_utf8_lossy(&data))));
+    }
+    session.backend.disconnect().await;
 }

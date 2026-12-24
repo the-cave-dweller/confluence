@@ -279,9 +279,18 @@ impl Session {
         }
     }
 
+    /// Whether the user wants the stickers of the account in the library.
+    /// What is filed on the account does not ask.
+    fn imports(&self) -> bool {
+        self.host.settings().stickers.import
+    }
+
     /// Fails only when it is worth trying again. `tried` has the files the
     /// server could not provide, and when.
     async fn import_packs(&self, tried: &mut HashMap<String, Instant>) -> Result<()> {
+        if !self.imports() {
+            return Ok(());
+        }
         let images = {
             let _editing = self.pack_edit.lock().await;
             let own = self.stored_data(USER_PACK).await?.unwrap_or(Value::Null);
@@ -302,6 +311,10 @@ impl Session {
         // A file that fails must not keep the ones after it out of the library.
         let mut complete = true;
         for image in images {
+            // Turned off meanwhile.
+            if !self.imports() {
+                return Ok(());
+            }
             if tried.get(&image.mxc).is_some_and(|at| at.elapsed() < SPACING) {
                 complete = false;
             } else if !self.import(&image).await? {

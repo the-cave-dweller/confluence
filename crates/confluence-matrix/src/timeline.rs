@@ -143,6 +143,8 @@ impl<'a> Batch<'a> {
             keep_local_files(&mut message.content, &old.content);
             message.played = old.played;
             message.order = old.order;
+            // Read again, an event may come without what the push rules say.
+            message.mention |= old.mention && message.content != Content::Deleted;
             if message.outgoing {
                 raise(&mut message.status, old.status);
             }
@@ -195,6 +197,7 @@ impl<'a> Batch<'a> {
             message.content = Content::Deleted;
             message.reactions.clear();
             message.edited = false;
+            message.mention = false;
             self.links.clear_reactions(self.chat, target);
             self.links.clear_edits(self.chat, target);
             self.links.remove_undecrypted(target);
@@ -338,6 +341,9 @@ pub mod tests {
         pub progress: Mutex<Vec<(String, u64, Option<u64>)>>,
         /// What was reported about the need for the recovery key.
         pub verification: Mutex<Vec<bool>>,
+        pub settings: Mutex<Settings>,
+        /// What was reported about the bridges of the account.
+        pub bridges: Mutex<Vec<Vec<BridgeState>>>,
         pub dir: PathBuf,
     }
 
@@ -380,6 +386,12 @@ pub mod tests {
         }
         fn transfer_progress(&self, _: &str, _: &str, message: &str, done: u64, total: Option<u64>) {
             self.progress.lock().unwrap().push((message.into(), done, total));
+        }
+        fn settings(&self) -> Settings {
+            self.settings.lock().unwrap().clone()
+        }
+        fn account_bridges(&self, _: &str, bridges: Vec<BridgeState>) {
+            self.bridges.lock().unwrap().push(bridges);
         }
         fn call(&self, _: CallInfo) {}
         fn login_step(&self, _: u64, _: LoginStep) {}
@@ -537,6 +549,21 @@ pub mod tests {
         run(&host, &links, true, vec![message("$2", ME, 20, text("b")), message("$0", ME, 5, text("z"))]);
         assert_eq!(stored(&host, "$2").status, Delivery::Delivered);
         assert_eq!(stored(&host, "$0").status, Delivery::Read);
+    }
+
+    #[test]
+    fn a_mention_stays_until_the_message_is_deleted() {
+        let (host, links) = (FakeHost::default(), Links::in_memory());
+        let mentioning = |mention| {
+            let Mapped::Message { mut message, edit } = message("$1", "@ana:x", 1, text("hi")) else { panic!() };
+            message.mention = mention;
+            vec![Mapped::Message { message, edit }]
+        };
+        run(&host, &links, false, mentioning(true));
+        run(&host, &links, true, mentioning(false));
+        assert!(stored(&host, "$1").mention);
+        run(&host, &links, false, vec![Mapped::Redaction { target: "$1".into() }]);
+        assert!(!stored(&host, "$1").mention);
     }
 
     fn sound(kind: MediaKind) -> Content {

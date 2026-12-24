@@ -12,6 +12,7 @@ use matrix_sdk::ruma::events::room::message::MessageType;
 use matrix_sdk::ruma::events::sticker::StickerEventContent;
 use serde_json::Value;
 use confluence_core::model::{Content, Delivery, Media, MediaKind, Message, Timestamp};
+use confluence_core::network;
 
 use crate::links::{Edit, ReactionRow};
 
@@ -132,9 +133,10 @@ pub fn map_event(ctx: &RoomContext, event: &Value, undecryptable: bool) -> Mappe
             let Some(converted) = message_content(ctx, kind, sender, content, reply_to.is_some()) else {
                 return Mapped::Ignored;
             };
-            let Mapped::Message { message, .. } = message(ctx, id, sender, ts, converted, reply_to) else {
+            let Mapped::Message { mut message, .. } = message(ctx, id, sender, ts, converted, reply_to) else {
                 return Mapped::Ignored;
             };
+            message.mention = !message.outgoing && names_user(content, ctx.me);
             let edit = event
                 .pointer("/unsigned/m.relations/m.replace")
                 .and_then(|replacement| edit(ctx, replacement))
@@ -175,6 +177,12 @@ fn message(
         }),
         edit: None,
     }
+}
+
+/// Whether the sender chose to mention a user.
+fn names_user(content: &Value, user: &str) -> bool {
+    let named = content.pointer("/m.mentions/user_ids").and_then(Value::as_array);
+    named.is_some_and(|users| users.iter().any(|named| named == user))
 }
 
 fn reply_target(relation: &Value) -> Option<String> {
@@ -480,25 +488,58 @@ pub struct Bridge {
 }
 
 pub fn bridge(content: &Value) -> Option<Bridge> {
-    let network = content.pointer("/protocol/id").and_then(Value::as_str)?;
+    let network = content.pointer("/protocol/id").and_then(Value::as_str).map(network::normalize)?;
+    if network.is_empty() {
+        return None;
+    }
     let room_type = text(content, "com.beeper.room_type.v2").or_else(|| text(content, "com.beeper.room_type"));
     Some(Bridge {
-        network: Some(network_name(network).to_string()),
+        network: Some(network),
         bot: text(content, "bridgebot").map(str::to_string),
         direct: room_type.filter(|kind| !kind.is_empty()).map(|kind| kind == "dm"),
     })
 }
 
-/// Some Beeper bridges report their program instead of the network.
-fn network_name(id: &str) -> &str {
-    match id {
-        "facebookgo" => "facebook",
-        "instagramgo" => "instagram",
-        "slackgo" => "slack",
-        "discordgo" => "discord",
-        "imessagego" | "imessagecloud" => "imessage",
-        other => other,
+/// Server name of the bridges of a Beeper account.
+const BRIDGES: &str = "beeper.local";
+
+/// Whether a user of a Beeper account's rooms is the bot of a bridge: one of
+/// Beeper's or of the user's own, or one that runs on a device. Anybody else in
+/// a room can send what a bridge sends, so what a bridge says counts only when
+/// it comes from one of these.
+pub fn is_bridge_bot(user: &str) -> bool {
+    let Some((name, server)) = user.strip_prefix('@').and_then(|user| user.split_once(':')) else { return false };
+    match name.strip_suffix("bot") {
+        Some("_bridge") => server.ends_with(&format!(".{BRIDGES}")) || server.ends_with(".localhost"),
+        Some(bridge) => server == BRIDGES && is_bridge_name(bridge),
+        None => false,
     }
+}
+
+fn is_bridge_name(name: &str) -> bool {
+    (1..=32).contains(&name.len()) && name.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+}
+
+/// The network that a bridge's bot, or somebody the bridge stands for, belongs
+/// to by its user id. Only networks known by name: any other id says nothing.
+fn network_of_user(user: &str) -> Option<String> {
+    let (name, server) = user.strip_prefix('@')?.split_once(':')?;
+    let bridge = if is_bridge_bot(user) { name.strip_suffix("bot")? } else { name.split_once('_')?.0 };
+    if server != BRIDGES || !is_bridge_name(bridge) {
+        return None;
+    }
+    let network = network::normalize(bridge);
+    network::known(&network).map(|_| network)
+}
+
+/// What the other members tell of a room of a Beeper account whose bridge has
+/// not described it yet.
+pub fn bridge_of_members<'a>(others: impl Iterator<Item = &'a str> + Clone) -> Bridge {
+    let bot = others.clone().find(|user| is_bridge_bot(user));
+    let network = bot.into_iter().chain(others.clone()).find_map(network_of_user);
+    // Alone with the user, the bot is the other side of the conversation.
+    let alone = others.count() == 1;
+    Bridge { bot: bot.filter(|_| network.is_some() && !alone).map(str::to_string), network, direct: None }
 }
 
 /// Whether Beeper's `com.beeper.mute` room data mutes the chat at a time.
@@ -822,5 +863,89 @@ mod tests {
         let group = bridge(&content).unwrap();
         assert_eq!((group.network.as_deref(), group.direct), (Some("instagram"), Some(false)));
         assert_eq!(bridge(&json!({})), None);
+        assert_eq!(bridge(&json!({"protocol": {"id": " "}})), None);
+        // One that has no name here keeps its own.
+        let other = bridge(&json!({"protocol": {"id": "sh-Carrier-Pigeon"}})).unwrap();
+        assert_eq!(other.network.as_deref(), Some("carrier-pigeon"));
+    }
+
+    #[test]
+    fn bots_of_bridges_are_told_from_everybody_else() {
+        let long = "a".repeat(32);
+        for bot in [
+            "@whatsappbot:beeper.local",
+            "@discordgobot:beeper.local",
+            "@sh-whatsapp2bot:beeper.local",
+            &format!("@{long}bot:beeper.local"),
+            "@_bridgebot:local-whatsapp.localhost",
+            "@_bridgebot:ba_x.local-signal.localhost",
+            "@_bridgebot:device.beeper.local",
+        ] {
+            assert!(is_bridge_bot(bot), "{bot}");
+        }
+        for other in [
+            "@whatsapp_5215500000000:beeper.local",
+            "@whatsapp_robot:beeper.local",
+            "@whatsappbot:beeper.com",
+            "@whatsappbot:beeper.local.example.org",
+            "@whatsappbot:example.beeper.local",
+            "@WhatsAppbot:beeper.local",
+            "@bot:beeper.local",
+            &format!("@a{long}bot:beeper.local"),
+            "@_bridgebot:beeper.local",
+            "@_bridgebot:localhost",
+            "@_bridgebot:localhost.example.org",
+            "@_bridgebot:notbeeper.local",
+            "@bridgebot:local-whatsapp.localhost",
+            "whatsappbot:beeper.local",
+            "@whatsappbot",
+            "",
+        ] {
+            assert!(!is_bridge_bot(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn members_tell_the_network_until_the_bridge_does() {
+        let of = |users: &[&str]| bridge_of_members(users.iter().copied());
+        let network = |users: &[&str]| of(users).network;
+        assert_eq!(network(&["@whatsappbot:beeper.local"]).as_deref(), Some("whatsapp"));
+        assert_eq!(network(&["@telegram_123456:beeper.local"]).as_deref(), Some("telegram"));
+        assert_eq!(network(&["@whatsapp_lid-5215500000000:beeper.local"]).as_deref(), Some("whatsapp"));
+        assert_eq!(network(&["@discordgo_33745_a=20b:beeper.local"]).as_deref(), Some("discord"));
+        assert_eq!(network(&["@sh-signalbot:beeper.local"]).as_deref(), Some("signal"));
+        // Other servers, other people, and bridges without a name here.
+        for user in [
+            "@whatsappbot:beeper.com",
+            "@telegram_123456:example.org",
+            "@ana:beeper.com",
+            "@telegram:beeper.local",
+            "@carrierpigeonbot:beeper.local",
+            "@carrierpigeon_1:beeper.local",
+            "@_whatsapp_1:beeper.local",
+            "@_bridgebot:local-whatsapp.localhost",
+        ] {
+            assert_eq!(of(&[user]), Bridge::default(), "{user}");
+        }
+        assert_eq!(of(&[]), Bridge::default());
+
+        // The bot is left out of a chat with somebody, not of its own.
+        let bot = Some("@signalbot:beeper.local".to_string());
+        assert_eq!(of(&["@signal_a1:beeper.local", "@signalbot:beeper.local"]).bot, bot);
+        assert_eq!(of(&["@signalbot:beeper.local"]).bot, None);
+        assert_eq!(of(&["@carrierpigeon_1:beeper.local", "@carrierpigeonbot:beeper.local"]).bot, None);
+    }
+
+    #[test]
+    fn mentions_of_the_user() {
+        let mention = |sender: &str, mentions: Value| {
+            let content = json!({"msgtype": "m.text", "body": "hi", "m.mentions": mentions});
+            mapped(event("m.room.message", sender, content)).mention
+        };
+        assert!(mention("@ana:x", json!({"user_ids": ["@bob:x", "@me:x"]})));
+        assert!(!mention("@ana:x", json!({"user_ids": ["@bob:x"]})));
+        assert!(!mention("@ana:x", json!({"room": true})));
+        assert!(!mention("@ana:x", json!("@me:x")));
+        assert!(!mention("@me:x", json!({"user_ids": ["@me:x"]})));
     }
 }

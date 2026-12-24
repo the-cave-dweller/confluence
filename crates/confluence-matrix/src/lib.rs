@@ -3,11 +3,15 @@
 mod auth;
 mod backend;
 mod beeper;
+mod caps;
+mod errors;
 mod links;
 mod mapping;
 mod media;
 mod packs;
+mod raw;
 mod rooms;
+mod say;
 mod sync;
 mod timeline;
 

@@ -17,7 +17,7 @@ use confluence_core::backend::{BackendRef, Host, HostRef, LoginContext};
 use confluence_core::model::LoginStart;
 
 use crate::backend::MatrixBackend;
-use crate::beeper;
+use crate::{beeper, say};
 
 pub const USER_AGENT: &str = concat!("Confluence/", env!("CARGO_PKG_VERSION"));
 
@@ -67,7 +67,7 @@ fn server_of(homeserver: &str, user: &str) -> Result<String> {
         .and_then(|user| user.split_once(':'))
         .map(|(_, server)| server.to_string())
         .filter(|server| !server.is_empty())
-        .context("enter the homeserver, or a full user id such as @name:example.org")
+        .context(say::ENTER_SERVER)
 }
 
 pub async fn login(ctx: LoginContext, start: LoginStart) -> Result<BackendRef> {
@@ -77,9 +77,9 @@ pub async fn login(ctx: LoginContext, start: LoginStart) -> Result<BackendRef> {
     let dir = store_dir(&*host, &account);
     if dir.exists() {
         // Left by an attempt that failed; its keys belong to another device.
-        tokio::fs::remove_dir_all(&dir).await.context("could not clear the previous session")?;
+        tokio::fs::remove_dir_all(&dir).await.context(say::NOT_CLEARED)?;
     }
-    tokio::fs::create_dir_all(&dir).await.context("could not create the account's directory")?;
+    tokio::fs::create_dir_all(&dir).await.context(say::NO_DIRECTORY)?;
     let passphrase: String = rand::random::<[u8; 32]>().iter().map(|byte| format!("{byte:02x}")).collect();
     let builder = builder(&*host, &account, &passphrase);
 
@@ -99,9 +99,8 @@ pub async fn login(ctx: LoginContext, start: LoginStart) -> Result<BackendRef> {
         LoginStart::Beeper { email } => {
             // The code first: it is what usually fails.
             let token = beeper::login_token(&ctx, &email).await?;
-            let client =
-                builder.homeserver_url(beeper::HOMESERVER).build().await.context("could not set up the session")?;
-            ctx.working("Signing in…");
+            let client = builder.homeserver_url(beeper::HOMESERVER).build().await.context(say::NOT_SET_UP)?;
+            ctx.working(say::SIGNING_IN);
             let data = [("token".to_string(), token.into())].into_iter().collect();
             client
                 .matrix_auth()
@@ -112,11 +111,11 @@ pub async fn login(ctx: LoginContext, start: LoginStart) -> Result<BackendRef> {
                 .map_err(login_error)?;
             client
         }
-        LoginStart::Network { .. } => bail!("connecting a network is not supported here"),
-        other => bail!("{:?} is not a Matrix login", other.protocol()),
+        LoginStart::Network { .. } => bail!(say::NO_NETWORKS),
+        _ => bail!(say::NOT_MATRIX),
     };
 
-    let session = client.matrix_auth().session().context("the server did not return a session")?;
+    let session = client.matrix_auth().session().context(say::NO_SESSION)?;
     let stored = StoredSession { homeserver: client.homeserver().to_string(), session };
     host.save_secret(&account, PASSPHRASE, &passphrase);
     host.save_secret(&account, SESSION, &serde_json::to_string(&stored)?);
@@ -128,31 +127,26 @@ pub async fn login(ctx: LoginContext, start: LoginStart) -> Result<BackendRef> {
 }
 
 pub async fn restore(host: HostRef, account: &str) -> Result<BackendRef> {
-    let secret = |key| host.load_secret(account, key).with_context(|| format!("the account has no stored {key}"));
-    let stored: StoredSession =
-        serde_json::from_str(&secret(SESSION)?).map_err(|_| anyhow!("the stored session is damaged"))?;
+    let secret = |key| host.load_secret(account, key).context(say::NOT_STORED);
+    let stored: StoredSession = serde_json::from_str(&secret(SESSION)?).map_err(|_| anyhow!(say::DAMAGED))?;
     let client = builder(&*host, account, &secret(PASSPHRASE)?)
         .homeserver_url(&stored.homeserver)
         .build()
         .await
-        .context("could not open the account's data")?;
-    client.restore_session(stored.session).await.context("could not restore the session")?;
+        .context(say::DATA_CLOSED)?;
+    client.restore_session(stored.session).await.context(say::NOT_RESTORED)?;
     MatrixBackend::create(host.clone(), account.to_string(), client)
 }
 
 async fn discover(ctx: &LoginContext, builder: ClientBuilder, server: &str) -> Result<Client> {
-    ctx.working("Looking for the server…");
-    builder
-        .server_name_or_homeserver_url(server)
-        .build()
-        .await
-        .with_context(|| format!("could not find a Matrix server at {server}"))
+    ctx.working(say::LOOKING_FOR_SERVER);
+    builder.server_name_or_homeserver_url(server).build().await.context(say::NO_SERVER)
 }
 
 async fn password_login(client: &Client, user: &str, password: &str) -> Result<()> {
-    let flows = client.matrix_auth().get_login_types().await.context("the server does not answer")?.flows;
+    let flows = client.matrix_auth().get_login_types().await.context(say::SERVER_SILENT)?.flows;
     if !flows.iter().any(|flow| matches!(flow, LoginType::Password(_))) {
-        bail!("this server has no password login; sign in with the browser");
+        bail!(say::NO_PASSWORD_LOGIN);
     }
     client
         .matrix_auth()
@@ -165,9 +159,9 @@ async fn password_login(client: &Client, user: &str, password: &str) -> Result<(
 }
 
 async fn sso_login(ctx: &LoginContext, client: &Client) -> Result<()> {
-    let flows = client.matrix_auth().get_login_types().await.context("the server does not answer")?.flows;
+    let flows = client.matrix_auth().get_login_types().await.context(say::SERVER_SILENT)?.flows;
     if !flows.iter().any(|flow| matches!(flow, LoginType::Sso(_))) {
-        bail!("this server has no browser login; use a user name and password");
+        bail!(say::NO_BROWSER_LOGIN);
     }
     let server = LocalServerBuilder::new()
         .ip_address(LocalServerIpAddress::Localhostv4)
@@ -185,16 +179,16 @@ async fn sso_login(ctx: &LoginContext, client: &Client) -> Result<()> {
     let cancelled = async { while ctx.input.recv().await.is_ok() {} };
     tokio::select! {
         result = login => result.map(drop).map_err(login_error),
-        () = cancelled => bail!("cancelled"),
+        () = cancelled => bail!(say::CANCELLED),
     }
 }
 
 fn login_error(error: matrix_sdk::Error) -> anyhow::Error {
     match error.client_api_error_kind() {
-        Some(ErrorKind::Forbidden) => anyhow!("the server rejected the user name or password"),
-        Some(ErrorKind::UserDeactivated) => anyhow!("this account has been deactivated"),
-        Some(ErrorKind::LimitExceeded(_)) => anyhow!("too many attempts; wait a few minutes"),
-        _ => anyhow!(error).context("could not sign in"),
+        Some(ErrorKind::Forbidden) => anyhow!(say::WRONG_PASSWORD),
+        Some(ErrorKind::UserDeactivated) => anyhow!(say::DEACTIVATED),
+        Some(ErrorKind::LimitExceeded(_)) => anyhow!(say::TOO_MANY_ATTEMPTS),
+        _ => anyhow!(error).context(say::NOT_SIGNED_IN),
     }
 }
 

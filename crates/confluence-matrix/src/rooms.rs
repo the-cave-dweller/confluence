@@ -12,6 +12,7 @@ use matrix_sdk::ruma::{MxcUri, OwnedMxcUri, OwnedUserId, UInt, UserId};
 use matrix_sdk::{Room, RoomDisplayName, RoomMemberships};
 use serde_json::Value;
 use confluence_core::model::{Chat, ChatKind};
+use confluence_core::network;
 
 use crate::backend::Session;
 use crate::mapping::{self, Bridge, localpart};
@@ -32,36 +33,64 @@ struct Person {
 }
 
 impl Session {
-    /// Bridge data of a room, read from the store once.
+    /// Bridge data of a room, read from the store once. On a Beeper account
+    /// only the bridge's own bot is believed, and only in the event that all
+    /// of Beeper's bridges send; until it comes, the members tell the network.
     pub async fn bridge(&self, room: &Room) -> Bridge {
         let id = room.room_id().as_str();
         if let Some(bridge) = self.bridges().get(id) {
             return bridge.clone();
         }
-        let mut found = Bridge::default();
-        for kind in ["m.bridge", "uk.half-shot.bridge"] {
+        let kinds: &[&str] = if self.beeper { &["m.bridge"] } else { &["m.bridge", "uk.half-shot.bridge"] };
+        let mut found = None;
+        for kind in kinds.iter().copied() {
             let events = match room.get_state_events(StateEventType::from(kind)).await {
                 Ok(events) => events,
                 Err(e) => {
                     log::warn!("[matrix] bridge state of {id}: {e}");
-                    return found;
+                    return Bridge::default();
                 }
             };
-            let parsed = events.iter().find_map(|event| {
+            found = events.iter().find_map(|event| {
                 use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState as State;
-                let content = match event {
-                    State::Sync(raw) => raw.get_field::<Value>("content"),
-                    State::Stripped(raw) => raw.get_field::<Value>("content"),
+                let (sender, content) = match event {
+                    State::Sync(raw) => (raw.get_field::<String>("sender"), raw.get_field::<Value>("content")),
+                    State::Stripped(raw) => (raw.get_field::<String>("sender"), raw.get_field::<Value>("content")),
                 };
+                if self.beeper && !mapping::is_bridge_bot(&sender.ok()??) {
+                    return None;
+                }
                 mapping::bridge(&content.ok()??)
             });
-            if let Some(bridge) = parsed {
-                found = bridge;
+            if found.is_some() {
                 break;
             }
         }
+        let found = match found {
+            Some(bridge) => bridge,
+            None if self.beeper => {
+                let mut others = self.other_ids(room).await;
+                // In a group with a name the server names nobody.
+                let stored = self.client.state_store().get_user_ids(room.room_id(), RoomMemberships::ACTIVE).await;
+                let stored = stored.unwrap_or_default().into_iter();
+                let more: Vec<_> = stored.filter(|id| *id != self.me && !others.contains(id)).collect();
+                others.extend(more);
+                mapping::bridge_of_members(others.iter().map(|user| user.as_str()))
+            }
+            None => Bridge::default(),
+        };
+        if let Some(network) = &found.network {
+            self.note_network(network);
+        }
         self.bridges().insert(id.to_string(), found.clone());
         found
+    }
+
+    /// Tells the log, once, of a network that has no name here.
+    pub fn note_network(&self, network: &str) {
+        if network::known(network).is_none() && self.first_attempt(&format!("network {network}")) {
+            log::info!("[matrix] unknown bridged network: {}", network.escape_debug());
+        }
     }
 
     pub fn forget_bridge(&self, room: &str) {
@@ -132,15 +161,22 @@ impl Session {
         Some(kind)
     }
 
-    /// The most relevant other members, without the bridge bot.
-    async fn others(&self, room: &Room, bot: Option<&str>) -> Vec<Person> {
+    /// The most relevant other members, the bridge bot included.
+    async fn other_ids(&self, room: &Room) -> Vec<OwnedUserId> {
         let mut ids: Vec<OwnedUserId> = room.heroes().await.into_iter().map(|hero| hero.user_id).collect();
         if ids.is_empty() && room.active_members_count() <= FEW_MEMBERS {
             // The server leaves the heroes out of rooms that have a name.
             let members = room.members_no_sync(RoomMemberships::ACTIVE).await.unwrap_or_default();
             ids = members.iter().map(|member| member.user_id().to_owned()).collect();
         }
-        ids.retain(|id| *id != self.me && bot != Some(id.as_str()));
+        ids.retain(|id| *id != self.me);
+        ids
+    }
+
+    /// The same without the bridge bot, as they are shown.
+    async fn others(&self, room: &Room, bot: Option<&str>) -> Vec<Person> {
+        let mut ids = self.other_ids(room).await;
+        ids.retain(|id| bot != Some(id.as_str()));
         let mut people = Vec::with_capacity(ids.len());
         for id in ids {
             let member = room.get_member_no_sync(&id).await.ok().flatten();

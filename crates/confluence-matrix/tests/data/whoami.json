@@ -1,0 +1,118 @@
+{
+  "user": {
+    "bridges": {
+      "androidsms": {
+        "version": "",
+        "configHash": "",
+        "otherVersions": [],
+        "bridgeState": {
+          "username": "example", "bridge": "androidsms", "stateEvent": "RUNNING", "source": "bridge",
+          "createdAt": "2026-01-02T03:04:05Z", "reason": "", "info": {}, "isSelfHosted": false, "bridgeType": ""
+        },
+        "remoteState": null
+      },
+      "discordgo": {
+        "version": "example.org/discord:1",
+        "configHash": "00",
+        "otherVersions": [],
+        "bridgeState": {
+          "username": "example", "bridge": "discordgo", "stateEvent": "RUNNING", "source": "bridge",
+          "createdAt": "2026-01-02T03:04:05Z", "reason": "", "info": {}, "isSelfHosted": false, "bridgeType": "discordgo"
+        },
+        "remoteState": {
+          "1000": {"state_event": "BACKFILLING", "timestamp": 1767323045, "ttl": 3600, "remote_id": "1000", "remote_name": "example"}
+        }
+      },
+      "facebookgo": {
+        "version": "example.org/meta:1",
+        "configHash": "00",
+        "otherVersions": [],
+        "bridgeState": {
+          "username": "example", "bridge": "facebookgo", "stateEvent": "DELETED", "source": "bridge",
+          "createdAt": "2026-01-02T03:04:05Z", "reason": "", "info": {}, "isSelfHosted": false, "bridgeType": "facebookgo"
+        },
+        "remoteState": {}
+      },
+      "sh-carrier-pigeon": {
+        "version": "?",
+        "configHash": "",
+        "otherVersions": [],
+        "bridgeState": {
+          "username": "example", "bridge": "sh-carrier-pigeon", "stateEvent": "STARTING", "source": "bridge",
+          "createdAt": "2026-01-02T03:04:05Z", "reason": "", "info": {}, "isSelfHosted": true, "bridgeType": ""
+        },
+        "remoteState": {}
+      },
+      "sh-work": {
+        "version": "?",
+        "configHash": "",
+        "otherVersions": [],
+        "bridgeState": {
+          "username": "example", "bridge": "sh-work", "stateEvent": "BRIDGE_UNREACHABLE", "source": "bridge",
+          "createdAt": "2026-01-02T03:04:05Z", "reason": "", "info": {}, "isSelfHosted": true, "bridgeType": "slackgo"
+        },
+        "remoteState": {
+          "T1": {"state_event": "CONNECTED", "timestamp": 1767323045, "ttl": 3600, "remote_id": "T1", "remote_name": "Example"}
+        }
+      },
+      "signal": {
+        "version": "example.org/signal:1",
+        "configHash": "00",
+        "otherVersions": [],
+        "bridgeState": {
+          "username": "example", "bridge": "signal", "stateEvent": "RUNNING", "source": "bridge",
+          "createdAt": "2026-01-02T03:04:05Z", "reason": "", "info": {}, "isSelfHosted": false, "bridgeType": "signal"
+        },
+        "remoteState": {}
+      },
+      "telegram": {
+        "version": "example.org/telegram:1",
+        "configHash": "00",
+        "otherVersions": [],
+        "bridgeState": {
+          "username": "example", "bridge": "telegram", "stateEvent": "RUNNING", "source": "bridge",
+          "createdAt": "2026-01-02T03:04:05Z", "reason": "", "info": {}, "isSelfHosted": false, "bridgeType": "telegram"
+        },
+        "remoteState": {
+          "2000": {
+            "state_event": "BAD_CREDENTIALS", "timestamp": 1767323045, "ttl": 3600, "error": "tg-logged-out",
+            "message": "Sign in to Telegram again", "user_action": "RELOGIN", "remote_id": "2000", "remote_name": "example"
+          }
+        }
+      },
+      "whatsapp": {
+        "version": "example.org/whatsapp:1",
+        "configHash": "00",
+        "otherVersions": [{"name": "previous", "version": "0"}],
+        "bridgeState": {
+          "username": "example", "bridge": "whatsapp", "stateEvent": "RUNNING", "source": "bridge",
+          "createdAt": "2026-01-02T03:04:05Z", "reason": "", "info": {}, "isSelfHosted": false, "bridgeType": "whatsapp"
+        },
+        "remoteState": {
+          "5215500000000": {
+            "state_event": "TRANSIENT_DISCONNECT", "timestamp": 1767323045, "ttl": 240, "message": "Reconnecting",
+            "remote_id": "5215500000000", "remote_name": "+52 155 0000 0000"
+          },
+          "5215500000001": {
+            "state_event": "CONNECTED", "timestamp": 1767323045, "ttl": 3600,
+            "remote_id": "5215500000001", "remote_name": "+52 155 0000 0001"
+          }
+        }
+      }
+    },
+    "hungryserv": {
+      "version": "example.org/hungryserv:1",
+      "configHash": "",
+      "otherVersions": [],
+      "bridgeState": {
+        "username": "example", "bridge": "hungryserv", "stateEvent": "RUNNING", "source": "bridge",
+        "createdAt": "2026-01-02T03:04:05Z", "reason": "", "info": {}, "isSelfHosted": false, "bridgeType": ""
+      },
+      "remoteState": {}
+    }
+  },
+  "userInfo": {
+    "createdAt": "2026-01-02T03:04:05Z", "username": "example", "email": "someone@example.org",
+    "fullName": "Example", "channel": "STABLE", "bridgeClusterId": "example"
+  }
+}

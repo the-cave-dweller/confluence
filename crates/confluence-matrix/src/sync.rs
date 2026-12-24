@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
@@ -30,7 +31,7 @@ use confluence_core::model::{AccountState, ChatKind, Content, MediaKind, Timesta
 
 use crate::backend::Session;
 use crate::links::{Gap, Marks};
-use crate::mapping::{self, RoomContext};
+use crate::mapping::{self, Mapped, RoomContext};
 use crate::media;
 use crate::packs;
 use crate::timeline::apply_marks;
@@ -156,10 +157,12 @@ impl Session {
                         self.host.account_state(&self.account, AccountState::Online);
                         log::info!("[matrix] {} online", self.account);
                     }
+                    self.online.store(true, Ordering::Relaxed);
                     if failures > 0 || phase != Phase::Live {
                         self.pack_wake.notify_one();
                         self.gap_wake.notify_one();
                         self.recovery_wake.notify_one();
+                        self.bridge_wake.notify_one();
                     }
                     if phase != Phase::Live {
                         self.links.set_flag(SYNCED);
@@ -171,11 +174,13 @@ impl Session {
                     tokio::time::sleep(SHORTEST_ROUND.saturating_sub(started.elapsed())).await;
                 }
                 Err(e) if session_ended(&e) => {
+                    self.online.store(false, Ordering::Relaxed);
                     log::warn!("[matrix] {}: the server ended the session", self.account);
                     self.host.account_state(&self.account, AccountState::NeedsLogin);
                     return;
                 }
                 Err(e) => {
+                    self.online.store(false, Ordering::Relaxed);
                     failures += 1;
                     log::warn!("[matrix] sync of {} failed ({failures}): {e}", self.account);
                     let state = if failures > QUIET_FAILURES {
@@ -424,7 +429,12 @@ impl Session {
                 }
                 _ => None,
             };
-            let mapped = mapping::map_event(&context, json, session.is_some());
+            let mut mapped = mapping::map_event(&context, json, session.is_some());
+            if let Mapped::Message { message, .. } = &mut mapped
+                && !matches!(message.content, Content::Notice { .. })
+            {
+                message.mention |= highlighted(event);
+            }
             batch.apply(mapped, session, notify(event));
         }
         let added = batch.finish(history);
@@ -706,6 +716,12 @@ fn announces(event: &TimelineEvent) -> bool {
     let kind = event.raw().get_field::<String>("type").ok().flatten();
     let shown = matches!(kind.as_deref(), Some("m.room.message" | "m.room.encrypted" | "m.sticker"));
     shown && event.push_actions().is_none_or(|actions| actions.iter().any(|a| a.should_notify()))
+}
+
+/// Whether the push rules ask for a message to stand out, as they do for one
+/// with the name of the user. They leave out what the user sent.
+fn highlighted(event: &TimelineEvent) -> bool {
+    event.push_actions().is_some_and(|actions| actions.iter().any(|action| action.is_highlight()))
 }
 
 /// Events up to which the account itself has read the chat. One content can

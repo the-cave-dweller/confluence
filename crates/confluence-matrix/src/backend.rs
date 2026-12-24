@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -28,15 +29,15 @@ use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedUserId, RoomId};
 use matrix_sdk::{Client, Room, SharedObservable, TransmissionProgress};
 use serde_json::Value;
 use confluence_core::backend::{Backend, BackendRef, HostRef, MediaGone};
-use confluence_core::model::{AccountState, Content, Features, MediaKind, OutgoingMedia};
+use confluence_core::model::{AccountState, Content, Features, MediaKind, OutgoingMedia, Settings};
 use tokio::sync::{Notify, OnceCell, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::links::{Links, ReactionRow};
 use crate::mapping::{self, Bridge, Mapped};
-use crate::media;
 use crate::packs::Kept;
 use crate::timeline::Batch;
+use crate::{beeper, caps, errors, media, say};
 
 /// Avatars and previews fetched at the same time.
 const BACKGROUND_DOWNLOADS: usize = 4;
@@ -57,6 +58,8 @@ pub struct Session {
     pub account: String,
     pub client: Client,
     pub me: OwnedUserId,
+    /// The account is one of Beeper, whose rooms are bridged by its own bots.
+    pub beeper: bool,
     pub links: Links,
     pub downloads: Semaphore,
     /// Cuts short the wait before the next connection attempt.
@@ -67,6 +70,13 @@ pub struct Session {
     pub gap_wake: Notify,
     /// Has the need for the recovery key worked out again.
     pub recovery_wake: Notify,
+    /// Has the networks of a Beeper account asked for again.
+    pub bridge_wake: Notify,
+    /// Whether the last sync succeeded.
+    pub online: AtomicBool,
+    /// Whether the stickers of the account are brought into the library, as
+    /// the last change of the settings left it.
+    importing: AtomicBool,
     /// Held while a sync response is handed to the daemon.
     pub handing: tokio::sync::Mutex<()>,
     /// Held while the user's sticker pack is compared or changed.
@@ -127,6 +137,16 @@ impl Session {
         Ok(cache.room(room.room_id()).await?.0)
     }
 
+    /// Moves the account's read marker to the newest event of a chat, with the
+    /// receipt that `add` puts beside it.
+    async fn read_up(&self, chat: &str, add: impl FnOnce(Receipts, OwnedEventId) -> Receipts) -> Result<()> {
+        let room = self.room(chat)?;
+        let events = self.event_cache(&room).await?.events().await?;
+        let Some(latest) = events.iter().rev().find_map(|event| event.event_id()) else { return Ok(()) };
+        let receipts = add(Receipts::new().fully_read_marker(latest.to_owned()), latest.to_owned());
+        room.send_multiple_receipts(receipts).await.map_err(errors::refused).context(say::NOT_MARKED_READ)
+    }
+
     /// Stores older events, given oldest first. Returns how many are new.
     async fn ingest_history(self: &Arc<Self>, room: &Room, events: &[TimelineEvent]) -> usize {
         let direct = self.is_direct(room);
@@ -182,13 +202,14 @@ pub struct MatrixBackend {
 
 impl MatrixBackend {
     pub fn create(host: HostRef, account: String, client: Client) -> Result<BackendRef> {
-        let me = client.user_id().context("the session has no user")?.to_owned();
-        let links = Links::open(&host.data_dir(&account).join("links.db"))
-            .context("could not open the account's message index")?;
+        let me = client.user_id().context(say::NO_SESSION)?.to_owned();
+        let links = Links::open(&host.data_dir(&account).join("links.db")).context(say::INDEX_CLOSED)?;
         let session = Session {
+            importing: AtomicBool::new(host.settings().stickers.import),
             host,
             account,
             client,
+            beeper: me.server_name() == beeper::SERVER,
             me,
             links,
             downloads: Semaphore::new(BACKGROUND_DOWNLOADS),
@@ -196,6 +217,8 @@ impl MatrixBackend {
             pack_wake: Notify::new(),
             gap_wake: Notify::new(),
             recovery_wake: Notify::new(),
+            bridge_wake: Notify::new(),
+            online: AtomicBool::new(false),
             handing: tokio::sync::Mutex::default(),
             pack_edit: tokio::sync::Mutex::default(),
             bridges: Mutex::default(),
@@ -218,6 +241,7 @@ impl MatrixBackend {
         for task in running.drain(..) {
             let _ = task.await;
         }
+        self.session.online.store(false, Ordering::Relaxed);
         let mut background = std::mem::take(&mut *lock(&self.session.tasks));
         background.shutdown().await;
     }
@@ -330,6 +354,9 @@ impl Backend for MatrixBackend {
         running.push(tokio::spawn(self.session.clone().watch_recovery()));
         running.push(tokio::spawn(self.session.clone().pack_loop()));
         running.push(tokio::spawn(self.session.clone().gap_loop()));
+        if self.session.beeper {
+            running.push(tokio::spawn(self.session.clone().bridge_loop()));
+        }
         Ok(())
     }
 
@@ -381,15 +408,7 @@ impl Backend for MatrixBackend {
     }
 
     fn features(&self) -> Features {
-        Features {
-            reply_media: true,
-            edit: true,
-            delete: true,
-            download_progress: true,
-            upload_progress: true,
-            copies_apart: true,
-            ..Default::default()
-        }
+        caps::features()
     }
 
     async fn edit_text(&self, chat: &str, message: &str, body: &str) -> Result<()> {
@@ -457,11 +476,11 @@ impl Backend for MatrixBackend {
     }
 
     async fn mark_read(&self, chat: &str) -> Result<()> {
-        let room = self.session.room(chat)?;
-        let events = self.session.event_cache(&room).await?.events().await?;
-        let Some(latest) = events.iter().rev().find_map(|event| event.event_id()) else { return Ok(()) };
-        let receipts = Receipts::new().fully_read_marker(latest.to_owned()).public_read_receipt(latest.to_owned());
-        room.send_multiple_receipts(receipts).await.context("could not mark the chat as read")
+        self.session.read_up(chat, |receipts, latest| receipts.public_read_receipt(latest)).await
+    }
+
+    async fn mark_read_quietly(&self, chat: &str) -> Result<()> {
+        self.session.read_up(chat, |receipts, latest| receipts.private_read_receipt(latest)).await
     }
 
     async fn set_typing(&self, chat: &str, active: bool) -> Result<()> {
@@ -542,6 +561,14 @@ impl Backend for MatrixBackend {
             session.host.upsert_message(current, false);
         }
         Ok(path)
+    }
+
+    fn settings_changed(&self, settings: &Settings) {
+        let import = settings.stickers.import;
+        // Any other change of the settings is no reason to look at the packs.
+        if !self.session.importing.swap(import, Ordering::Relaxed) && import {
+            self.session.pack_wake.notify_one();
+        }
     }
 
     async fn sticker_favorite(&self, file: &Path, favorite: bool) -> Result<()> {

@@ -176,7 +176,8 @@ pub async fn prepare(media: &OutgoingMedia, network: Option<&str>) -> Result<Upl
     if media.kind == MediaKind::Voice && !file_name.ends_with(".ogg") {
         file_name = "voice.ogg".to_string();
     }
-    let mime = if media.kind == MediaKind::Sticker && is_webp(&data) { webp() } else { outgoing_mime(media, network) };
+    let shown = if media.kind == MediaKind::Sticker { sticker_mime(&data) } else { None };
+    let mime = shown.unwrap_or_else(|| outgoing_mime(media, network));
     let info = attachment_info(media, network, &mime, &data);
     if media.kind == MediaKind::Sticker && !matches!(&info, AttachmentInfo::Image(image) if image.width.is_some()) {
         bail!("the sticker is not a valid image");
@@ -219,16 +220,13 @@ fn attachment_info(media: &OutgoingMedia, network: Option<&str>, mime: &Mime, da
         let waveform = Some(waveform(&media.waveform));
         return AttachmentInfo::Voice(BaseAudioInfo { duration: Some(duration), size, waveform });
     }
-    if mime.type_() == mime::IMAGE {
-        // Reads the header only.
-        let dimensions = imagesize::blob_size(data).ok();
-        let side =
-            |value: fn(imagesize::ImageSize) -> usize| dimensions.map(value).and_then(|v| UInt::try_from(v).ok());
+    if mime.type_() == mime::IMAGE || media.kind == MediaKind::Sticker {
+        let (width, height) = dimensions(data).unzip();
         return AttachmentInfo::Image(BaseImageInfo {
-            width: side(|d| d.width),
-            height: side(|d| d.height),
+            width: width.and_then(UInt::new),
+            height: height.and_then(UInt::new),
             size,
-            is_animated: is_webp(data).then(|| is_animated_webp(data)),
+            is_animated: if is_webm(data) { Some(true) } else { is_webp(data).then(|| is_animated_webp(data)) },
             ..Default::default()
         });
     }
@@ -239,6 +237,28 @@ fn attachment_info(media: &OutgoingMedia, network: Option<&str>, mime: &Mime, da
         return AttachmentInfo::Audio(BaseAudioInfo { duration, size, waveform: None });
     }
     AttachmentInfo::File(BaseFileInfo { size })
+}
+
+/// Type of a sticker by its content, which the bridges go by. The service has
+/// it in the format of the network of the chat, whatever it was given as.
+fn sticker_mime(data: &[u8]) -> Option<Mime> {
+    use imagesize::ImageType::{Gif, Jpeg, Png, Webp};
+    match imagesize::image_type(data) {
+        Ok(Webp) => Some(webp()),
+        Ok(Png) => Some(mime::IMAGE_PNG),
+        Ok(Jpeg) => Some(mime::IMAGE_JPEG),
+        Ok(Gif) => Some(mime::IMAGE_GIF),
+        _ if is_webm(data) => "video/webm".parse().ok(),
+        _ => None,
+    }
+}
+
+/// Width and height in pixels. Reads the header only.
+fn dimensions(data: &[u8]) -> Option<(u64, u64)> {
+    if is_webm(data) {
+        return webm_size(data);
+    }
+    imagesize::blob_size(data).ok().map(|size| (size.width as u64, size.height as u64))
 }
 
 fn webp() -> Mime {
@@ -254,11 +274,51 @@ fn is_animated_webp(data: &[u8]) -> bool {
     data.get(12..16) == Some(b"VP8X") && data.get(20).is_some_and(|flags| flags & 0x02 != 0)
 }
 
+fn is_webm(data: &[u8]) -> bool {
+    let header = data.get(..64).unwrap_or(data);
+    header.starts_with(b"\x1a\x45\xdf\xa3") && header.windows(4).any(|name| name == b"webm")
+}
+
+/// Size of the picture as the first track describes it.
+fn webm_size(data: &[u8]) -> Option<(u64, u64)> {
+    // The segment has the tracks, and each has a part about its picture.
+    let picture = [0x1853_8067, 0x1654_ae6b, 0xae, 0xe0].into_iter().try_fold(data, element)?;
+    let side = |id| element(picture, id).map(|value| value.iter().fold(0, |sum, byte| sum << 8 | u64::from(*byte)));
+    Some((side(0xb0)?, side(0xba)?))
+}
+
+/// What the first element with this id holds, among the ones in `data`.
+fn element(mut data: &[u8], id: u64) -> Option<&[u8]> {
+    loop {
+        let (found, _, rest) = element_number(data)?;
+        let (_, size, rest) = element_number(rest)?;
+        let size = if size == u64::MAX { rest.len() } else { usize::try_from(size).ok()? };
+        let (content, next) = rest.split_at_checked(size)?;
+        if found == id {
+            return Some(content);
+        }
+        data = next;
+    }
+}
+
+/// A number whose first byte tells how many it takes: whole, as ids are given,
+/// and without the bit that tells the length, as sizes are. A size that is not
+/// known has all its bits set.
+fn element_number(data: &[u8]) -> Option<(u64, u64, &[u8])> {
+    let length = data.first()?.leading_zeros() as usize + 1;
+    let (bytes, rest) = data.split_at_checked(length).filter(|_| length <= 8)?;
+    let whole = bytes.iter().fold(0, |sum, byte| sum << 8 | u64::from(*byte));
+    let limit = 1 << (7 * length);
+    let value = whole & (limit - 1);
+    Some((whole, if value == limit - 1 { u64::MAX } else { value }, rest))
+}
+
 /// Description of a sticker without one.
 pub const UNDESCRIBED: &str = "Sticker";
 
 /// Content of an `m.sticker` event. mautrix-whatsapp forwards the file as it is
-/// when it is `image/webp` with equal width and height; it converts others.
+/// when it is `image/webp` with equal width and height, and mautrix-telegram
+/// does so with `image/webp` and `video/webm`; they convert others.
 pub fn sticker_content(upload: &Upload, description: Option<&str>, source: MediaSource) -> StickerEventContent {
     let mut info = ImageInfo::new();
     info.mimetype = Some(upload.mime.to_string());
@@ -443,7 +503,8 @@ pub mod tests {
         // The type has to come from the content, whatever the name.
         let path = dir.path().join("0a1b");
         std::fs::write(&path, data).unwrap();
-        let media = outgoing(MediaKind::Sticker, path.to_str().unwrap());
+        let mut media = outgoing(MediaKind::Sticker, path.to_str().unwrap());
+        media.mime = Some("image/webp".into());
         serde_json::to_value(sticker_content(&prepare(&media, None).await.unwrap(), None, source)).unwrap()
     }
 
@@ -461,6 +522,48 @@ pub mod tests {
         let still = sticker(&webp_file(false, 300, 200), MediaSource::Plain("mxc://x/s".into())).await;
         assert_eq!((&still["info"]["w"], &still["info"]["h"]), (&300.into(), &200.into()));
         assert_eq!(still["info"]["is_animated"], false);
+    }
+
+    /// Header of a WebM file, with sizes of one byte and of eight.
+    pub fn webm_file(width: u16, height: u16) -> Vec<u8> {
+        let element = |id: &[u8], content: &[u8]| {
+            let size = match content.len() {
+                short @ 0..127 => vec![0x80 | short as u8],
+                long => [&[1][..], &(long as u64).to_be_bytes()[1..]].concat(),
+            };
+            [id, &size, content].concat()
+        };
+        let picture = [element(b"\xb0", &width.to_be_bytes()), element(b"\xba", &height.to_be_bytes())].concat();
+        let track = [element(b"\xd7", &[1]), element(b"\x83", &[1]), element(b"\xe0", &picture)].concat();
+        let tracks = element(b"\x16\x54\xae\x6b", &element(b"\xae", &track));
+        // What comes before the tracks is skipped, and the segment may leave
+        // its size open.
+        let before = element(b"\xec", &[0; 200]);
+        let segment = [b"\x18\x53\x80\x67\x01\xff\xff\xff\xff\xff\xff\xff", &before[..], &tracks].concat();
+        [element(b"\x1a\x45\xdf\xa3", &element(b"\x42\x82", b"webm")), segment].concat()
+    }
+
+    /// The type a sticker was given as does not count, and the size is there
+    /// for the bridges, which do not all look for it.
+    #[tokio::test]
+    async fn stickers_are_described_by_their_content() {
+        let plain = || MediaSource::Plain("mxc://x/s".into());
+        let info = sticker(&webm_file(512, 288), plain()).await["info"].clone();
+        assert_eq!((&info["mimetype"], &info["w"], &info["h"]), (&"video/webm".into(), &512.into(), &288.into()));
+        assert_eq!(info["is_animated"], true);
+        let gif = sticker(b"GIF89a\x03\x00\x02\x00\x00\x00\x00", plain()).await["info"].clone();
+        assert_eq!((&gif["mimetype"], &gif["w"], &gif["h"]), (&"image/gif".into(), &3.into(), &2.into()));
+    }
+
+    #[test]
+    fn damaged_videos_have_no_size() {
+        let whole = webm_file(512, 288);
+        assert_eq!(webm_size(&whole), Some((512, 288)));
+        for end in 0..whole.len() {
+            assert_eq!(webm_size(&whole[..end]), None, "{end}");
+        }
+        assert_eq!(webm_size(&[0; 100]), None);
+        assert_eq!(webm_size(&[0xff; 100]), None);
     }
 
     #[tokio::test]
