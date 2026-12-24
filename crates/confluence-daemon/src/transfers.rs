@@ -1180,6 +1180,20 @@ impl Hub {
         self.drop_transfers(|key| key.account == account && key.chat == chat);
     }
 
+    /// The same, over when they are.
+    pub(crate) async fn end_transfers_of_chat(&self, account: &str, chat: &str) {
+        for ended in self.drop_transfers(|key| key.account == account && key.chat == chat) {
+            let _ = ended.await;
+        }
+    }
+
+    /// And for what comes in alone.
+    pub(crate) async fn end_downloads_of_chat(&self, account: &str, chat: &str) {
+        for ended in self.drop_downloads(|key| key.account == account && key.chat == chat) {
+            let _ = ended.await;
+        }
+    }
+
     pub(crate) fn drop_transfer(&self, account: &str, chat: &str, message: &str) {
         let gone = Key::new(account, chat, message);
         self.drop_transfers(|key| *key == gone);

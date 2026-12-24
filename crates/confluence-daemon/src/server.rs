@@ -107,6 +107,7 @@ fn in_order(request: &Request) -> bool {
             | Request::UndoStickerSync
             | Request::NetworkHint { .. }
             | Request::SetChatKeepMedia { .. }
+            | Request::SetDraft { .. }
     )
 }
 

@@ -15,7 +15,9 @@ use confluence_core::backend::{Backend, BackendRef, HostRef, LoginContext, Media
 use confluence_core::model::*;
 
 use crate::demo_calls::{self, Calls, Plot};
+use crate::demo_people::{self as people, ME, People, STARGAZER};
 use crate::hub::now_ms;
+use crate::rules;
 use crate::samples::{self, Sample};
 use crate::stickers;
 
@@ -45,6 +47,8 @@ const PAGES: i64 = 3;
 /// two messages answer it, and one that never comes, which a third answers.
 const OLD: &str = "demo-old";
 const LOST: &str = "demo-lost";
+/// The conversation whose older messages never come.
+const BROKEN: &str = "broken";
 
 struct Demo {
     host: HostRef,
@@ -53,6 +57,7 @@ struct Demo {
     /// The report has failed to arrive once.
     failed: AtomicBool,
     calls: Arc<Calls>,
+    people: People,
     /// Its stickers are brought into the library.
     imports: AtomicBool,
     /// The small pictures of an account that is being linked. They are made
@@ -105,13 +110,15 @@ fn seconds(duration_ms: u64) -> u64 {
 }
 
 pub async fn login(ctx: LoginContext) -> Result<BackendRef> {
+    let (label, name) = if is_first(&ctx.account) { ("demo@localhost", "Demo") } else { ("second@localhost", "Second demo") };
+    link(ctx, label, name).await
+}
+
+/// Makes an account of this kind, once whoever links it did what it takes.
+pub async fn link(ctx: LoginContext, label: &str, name: &str) -> Result<BackendRef> {
     ctx.working("Preparing the demo account");
     tokio::time::sleep(ms(300)).await;
-    if is_first(&ctx.account) {
-        ctx.host.account_profile(&ctx.account, "demo@localhost", Some("Demo"));
-    } else {
-        ctx.host.account_profile(&ctx.account, "second@localhost", Some("Second demo"));
-    }
+    ctx.host.account_profile(&ctx.account, label, Some(name));
     let mut demo = Demo::new(ctx.host.clone(), &ctx.account);
     demo.pictures = Some(demo.small_pictures().await?);
     Ok(Arc::new(demo))
@@ -124,6 +131,11 @@ pub async fn restore(host: HostRef, account: &str) -> Result<BackendRef> {
 /// Any other demo account has conversations of its own.
 fn is_first(account: &str) -> bool {
     account == "demo-1"
+}
+
+/// One that was linked as an account of another network.
+fn is_of_a_network(account: &str) -> bool {
+    !account.starts_with("demo-")
 }
 
 fn text(body: &str) -> Content {
@@ -193,7 +205,6 @@ fn of_the_networks() -> Vec<Talk> {
 /// Messages that ask for more room than a phone has: whoever draws them must
 /// break or shorten them.
 fn wide() -> Vec<(&'static str, Message)> {
-    const LONG_NAME: &str = "🔭 Nebula Fox 🔭 - Telescopes, Comets, & Night Photos - STARGAZERS";
     let apk = Media {
         kind: MediaKind::File,
         mime: "application/vnd.android.package-archive".into(),
@@ -203,14 +214,14 @@ fn wide() -> Vec<(&'static str, Message)> {
     };
     let address = "https://downloads.observatory.example/archive/stargazers/long-exposure-pictures/ATTRIBUTION_AND_DATA_LICENSE.txt";
     let quoted = ReplyPreview {
-        sender_name: LONG_NAME.into(),
+        sender_name: STARGAZER.into(),
         text: "Bring a red lamp, a warm coat, something hot to drink and the tripod that does not shake in the wind".into(),
         ..Default::default()
     };
     let said = |id: &str, content| Message { id: id.into(), content, ..Default::default() };
     vec![
         ("Bruno", said("demo-wide-file", Content::Media(apk))),
-        (LONG_NAME, said("demo-wide-name", text(&quoted.text))),
+        (STARGAZER, said("demo-wide-name", text(&quoted.text))),
         ("Bruno", said("demo-wide-address", text(&format!("The licence of the pictures is at {address}")))),
         ("", Message { reply_to: Some("demo-wide-name".into()), reply: Some(quoted), ..said("demo-wide-quote", text("I have two lamps")) }),
     ]
@@ -240,6 +251,12 @@ fn of_another_account() -> Vec<Talk> {
     vec![office, julia, climbing, recipes, tomas]
 }
 
+/// The conversations that are only there for something that goes wrong.
+fn of_what_fails() -> Vec<Talk> {
+    let lines = [("Rosa", "I sent you everything last year"), ("", "I cannot find it any more"), ("Rosa", "Look further up")];
+    vec![talk(BROKEN, "Rosa (nothing older loads)", None, ChatKind::Direct, &lines)]
+}
+
 /// The networks behind the account, as an account that has some tells of them.
 fn bridges() -> Vec<BridgeState> {
     let bridge = |network: &str, name: &str| BridgeState {
@@ -262,12 +279,14 @@ impl Demo {
         let calls = Calls::new(host.clone());
         let (next, failed) = (AtomicU64::new(1), AtomicBool::new(false));
         let imports = AtomicBool::new(host.settings().stickers.import);
-        Demo { host, account: account.to_string(), next, failed, calls, imports, pictures: None }
+        let people = People::new(host.clone(), account);
+        Demo { host, account: account.to_string(), next, failed, calls, people, imports, pictures: None }
     }
 
     /// The small pictures of the photo and of the film.
     async fn small_pictures(&self) -> Result<(PathBuf, PathBuf)> {
-        if let Some(pictures) = &self.pictures {
+        // They go with the last message that shows them.
+        if let Some(pictures) = self.pictures.as_ref().filter(|(photo, clip)| photo.is_file() && clip.is_file()) {
             return Ok(pictures.clone());
         }
         let dir = self.host.media_dir(&self.account);
@@ -283,8 +302,8 @@ impl Demo {
             account: self.account.clone(),
             chat: chat.to_string(),
             id: self.id(),
-            sender: if outgoing { "demo@localhost".into() } else { sender.to_lowercase() },
-            sender_name: if outgoing { "Demo".into() } else { sender.to_string() },
+            sender: if outgoing { ME.0.into() } else { sender.to_lowercase() },
+            sender_name: if outgoing { ME.1.into() } else { sender.to_string() },
             outgoing,
             ts,
             content,
@@ -326,14 +345,7 @@ impl Demo {
             ("luis", "Luis", ChatKind::Direct, 0),
         ];
         for (id, name, kind, unread) in chats {
-            self.host.upsert_chat(Chat {
-                account: self.account.clone(),
-                id: id.to_string(),
-                name: name.to_string(),
-                kind,
-                unread,
-                ..Chat::default()
-            });
+            self.people.tell(Chat { id: id.to_string(), name: name.to_string(), kind, unread, ..Chat::default() });
         }
         let voice = Content::Media(Sample::VoiceA.described());
         let sticker = Content::Media(Sample::Sticker.described());
@@ -379,7 +391,7 @@ impl Demo {
         for Talk { chat, lines } in talks {
             let start = end - lines.len() as i64 * MINUTE;
             let id = chat.id.clone();
-            self.host.upsert_chat(Chat { account: self.account.clone(), ..chat });
+            self.people.tell(chat);
             let lines = lines.into_iter().zip(1..).map(|((who, line), n)| {
                 let made = self.message(&id, who, who.is_empty(), start + n * MINUTE, line.content);
                 let id = if line.id.is_empty() { made.id } else { line.id };
@@ -418,13 +430,7 @@ impl Demo {
             ("m-flaky", Sample::Report.described()),
             ("m-big", shown_by(&clip, Sample::Film.described())),
         ];
-        self.host.upsert_chat(Chat {
-            account: self.account.clone(),
-            id: MEDIA.into(),
-            name: name.into(),
-            network: Some("whatsapp".into()),
-            ..Chat::default()
-        });
+        self.people.tell(Chat { id: MEDIA.into(), name: name.into(), network: Some("whatsapp".into()), ..Chat::default() });
         let messages = messages.into_iter().zip(0..).map(|((id, media), n)| {
             Message { id: id.into(), ..self.message(MEDIA, name, false, start + n * 60_000, Content::Media(media)) }
         });
@@ -541,11 +547,21 @@ impl Demo {
         });
     }
 
+    /// The conversations an account has besides those that are made one by one.
+    fn talks(&self) -> Vec<Talk> {
+        match &self.account {
+            account if is_first(account) => of_the_networks().into_iter().chain(of_what_fails()).collect(),
+            account if is_of_a_network(account) => {
+                of_another_account().into_iter().filter(|talk| talk.chat.network.is_none()).collect()
+            }
+            _ => of_another_account(),
+        }
+    }
+
     /// The chats an account may have.
     fn chats(&self) -> Vec<String> {
-        let talks = if is_first(&self.account) { of_the_networks() } else { of_another_account() };
         let first = ["ana", "family", "luis", MEDIA].into_iter().map(str::to_string);
-        first.chain(talks.into_iter().map(|talk| talk.chat.id)).collect()
+        first.chain(self.talks().into_iter().map(|talk| talk.chat.id)).chain(self.people.made()).collect()
     }
 
     /// The network takes a mute away when its time has passed, unless the chat
@@ -599,10 +615,18 @@ impl Demo {
         let name = self.name_of(chat);
         let reply = self.message(chat, &name, false, 0, text(&format!("You said: {body}")));
         tokio::spawn(async move {
+            // Nobody answers in a chat that was left, blocked or deleted.
+            let is_open = || host.get_chat(&account, &chat_id).is_some_and(|c| c.closed.is_none());
             tokio::time::sleep(ms(700)).await;
+            if !is_open() {
+                return;
+            }
             host.typing(&account, &chat_id, vec![name]);
             tokio::time::sleep(ms(1500)).await;
             host.typing(&account, &chat_id, Vec::new());
+            if !is_open() {
+                return;
+            }
             host.upsert_message(Message { ts: now_ms(), ..reply }, true);
         });
     }
@@ -675,7 +699,8 @@ impl Backend for Demo {
         }
         // Before it is said to be connected: whoever waits for that finds
         // the chats in place.
-        let missing = |chat: &str| self.host.get_chat(&self.account, chat).is_none();
+        let missing = |chat: &str| self.host.get_chat(&self.account, chat).is_none() && !self.people.is_gone(chat);
+        let talks = self.talks().into_iter().filter(|talk| missing(&talk.chat.id)).collect();
         if is_first(&self.account) {
             if missing("ana") {
                 self.seed().await?;
@@ -683,20 +708,23 @@ impl Backend for Demo {
             if missing(MEDIA) {
                 self.seed_media().await?;
             }
-            let talks = of_the_networks().into_iter().filter(|talk| missing(&talk.chat.id)).collect();
             self.add(talks, &["ana", "family", "luis", MEDIA]);
         } else {
             if self.host.load_secret(&self.account, START).is_none() {
                 self.host.save_secret(&self.account, START, &now_ms().to_string());
             }
-            self.add(of_another_account().into_iter().filter(|talk| missing(&talk.chat.id)).collect(), &[]);
+            self.add(talks, &[]);
         }
         for chat in self.chats() {
+            // One of an account that was linked before says what it allows too.
+            let _ = self.people.change(&chat, |_| {});
             if let Some(until) = self.host.get_chat(&self.account, &chat).filter(|c| !c.muted_here).and_then(|c| c.muted_until) {
                 self.unmute_at(&chat, until);
             }
         }
-        self.host.account_bridges(&self.account, bridges());
+        if !is_of_a_network(&self.account) {
+            self.host.account_bridges(&self.account, bridges());
+        }
         if self.host.load_secret(&self.account, SIGNED_OUT).is_some_and(|signed_out| !signed_out.is_empty()) {
             self.host.account_state(&self.account, AccountState::NeedsLogin);
             return Ok(());
@@ -727,6 +755,10 @@ impl Backend for Demo {
     }
 
     async fn send(&self, chat: &str, item: &Outgoing, options: &SendOptions) -> Result<String> {
+        if let Some(closed) = self.host.get_chat(&self.account, chat).and_then(|c| c.closed) {
+            tokio::time::sleep(ms(250)).await;
+            return Err(people::refusal(&closed).into());
+        }
         let words = match item {
             Outgoing::Text { body, .. } => {
                 tokio::time::sleep(ms(250)).await;
@@ -736,7 +768,7 @@ impl Backend for Demo {
                 self.upload(chat, media).await;
                 media.caption.as_deref().unwrap_or_default().trim()
             }
-            _ => bail!("Not supported by this service"),
+            _ => bail!(rules::NOT_SERVED),
         };
         // The network tells of the message by itself, as it does to the other
         // devices of an account, and names the one that was sent.
@@ -800,8 +832,18 @@ impl Backend for Demo {
             download_progress: true,
             upload_progress: true,
             mute: true,
+            pin: true,
+            archive: true,
+            delete_chat: true,
+            contacts: true,
+            new_group: true,
+            details: true,
             ..Features::default()
         }
+    }
+
+    fn caps(&self) -> Vec<String> {
+        people::account_caps()
     }
 
     fn settings_changed(&self, settings: &Settings) {
@@ -823,6 +865,86 @@ impl Backend for Demo {
         Ok(())
     }
 
+    async fn set_pinned(&self, chat: &str, pinned: bool) -> Result<()> {
+        tokio::time::sleep(ms(250)).await;
+        self.people.change(chat, |c| c.pinned = pinned)
+    }
+
+    async fn set_archived(&self, chat: &str, archived: bool) -> Result<()> {
+        tokio::time::sleep(ms(250)).await;
+        self.people.change(chat, |c| c.archived = archived)
+    }
+
+    async fn set_unread(&self, chat: &str, unread: bool) -> Result<()> {
+        tokio::time::sleep(ms(250)).await;
+        self.people.change(chat, |c| c.marked_unread = unread)
+    }
+
+    async fn delete_chat(&self, chat: &str) -> Result<()> {
+        tokio::time::sleep(ms(250)).await;
+        self.people.delete(chat);
+        Ok(())
+    }
+
+    async fn delete_chat_for_everyone(&self, chat: &str) -> Result<()> {
+        self.delete_chat(chat).await
+    }
+
+    async fn clear_chat(&self, chat: &str, _for_everyone: bool, _keep_starred: bool) -> Result<()> {
+        tokio::time::sleep(ms(250)).await;
+        self.people.clear(chat);
+        Ok(())
+    }
+
+    async fn leave_chat(&self, chat: &str, delete: bool) -> Result<()> {
+        if delete {
+            return self.delete_chat(chat).await;
+        }
+        tokio::time::sleep(ms(250)).await;
+        self.people.leave(chat)
+    }
+
+    async fn set_blocked(&self, user: &str, blocked: bool) -> Result<()> {
+        tokio::time::sleep(ms(250)).await;
+        self.people.block(user, blocked);
+        Ok(())
+    }
+
+    async fn report(&self, chat: &str, _messages: &[String], option: Option<&str>, text: Option<&str>) -> Result<ReportStep> {
+        tokio::time::sleep(ms(250)).await;
+        self.people.report(chat, option, text)
+    }
+
+    async fn set_draft(&self, _chat: &str, _text: Option<&str>) -> Result<()> {
+        tokio::time::sleep(ms(100)).await;
+        Ok(())
+    }
+
+    async fn contacts(&self, query: Option<&str>) -> Result<Vec<Contact>> {
+        tokio::time::sleep(ms(100)).await;
+        Ok(self.people.contacts(query))
+    }
+
+    async fn start_chat(&self, contact: &str) -> Result<String> {
+        tokio::time::sleep(ms(250)).await;
+        self.people.start_chat(contact)
+    }
+
+    async fn create_group(&self, name: &str, members: &[String]) -> Result<String> {
+        tokio::time::sleep(ms(400)).await;
+        Ok(self.people.create_group(name, members))
+    }
+
+    async fn chat_details(&self, chat: &str) -> Result<ChatDetails> {
+        tokio::time::sleep(ms(150)).await;
+        self.people.details(chat)
+    }
+
+    async fn administer(&self, chat: &str, action: &AdminAction) -> Result<AdminResult> {
+        tokio::time::sleep(ms(600)).await;
+        self.people.administer(chat, action)
+    }
+
     async fn mark_played(&self, _chat: &str, _message: &str) -> Result<()> {
         Ok(())
     }
@@ -842,6 +964,13 @@ impl Backend for Demo {
     }
 
     async fn load_older(&self, chat: &str, limit: u32) -> Result<bool> {
+        if chat == BROKEN {
+            tokio::time::sleep(ms(500)).await;
+            bail!("Connection lost");
+        }
+        if !self.people.has_older(chat) {
+            return Ok(false);
+        }
         // Each conversation has its own pages, and what is stored of them says
         // which is next.
         let id = |page: i64, i: i64| format!("demo-older-{page}-{i}");
@@ -910,7 +1039,7 @@ impl Backend for Demo {
 // throughout keeps the tests apart, not the tasks of one.
 #[cfg(test)]
 #[allow(clippy::await_holding_lock)]
-mod tests {
+pub(crate) mod tests {
     use confluence_core::backend::Host;
     use confluence_core::ipc::{Event, Reply, Request};
     use tokio::sync::broadcast;
@@ -971,7 +1100,8 @@ mod tests {
             chats.into_iter().map(|c| c.id).collect::<Vec<_>>()
         };
         // The ones of the networks come after the ones there always were.
-        let expected = ["family", "ana", "luis", MEDIA, "wa-marta", "wa-neighbours", "tg-stargazers", "sg-noor", "tg-old-flat"];
+        let networks = ["wa-marta", "wa-neighbours", "tg-stargazers", "sg-noor", "tg-old-flat"];
+        let expected = [&["family", "ana", "luis", MEDIA], &networks[..], &[BROKEN]].concat();
         assert_eq!(list().await, expected);
         let chat = hub.get_chat(ACCOUNT, MEDIA).unwrap();
         assert_eq!((chat.name.as_str(), chat.kind, chat.network.as_deref()), ("Media samples", ChatKind::Direct, Some("whatsapp")));
@@ -1135,7 +1265,7 @@ mod tests {
         let (hub, _backend, _dir) = demo("demo-networks").await;
         let chats = lock(&hub.store).chats(Some(ACCOUNT)).unwrap();
         let of = |network: Option<&str>| chats.iter().filter(|c| c.network.as_deref() == network).count();
-        assert_eq!([None, Some("whatsapp"), Some("telegram"), Some("signal")].map(of), [3, 3, 2, 1]);
+        assert_eq!([None, Some("whatsapp"), Some("telegram"), Some("signal")].map(of), [4, 3, 2, 1]);
         let chat = |id: &str| chats.iter().find(|c| c.id == id).unwrap();
         assert!(chat("wa-marta").pinned && chat("tg-stargazers").muted && chat("tg-old-flat").archived);
         assert_eq!(chats.iter().map(|c| [c.pinned, c.muted, c.archived].iter().filter(|is| **is).count()).sum::<usize>(), 3);
@@ -1195,7 +1325,7 @@ mod tests {
     }
 
     /// Links a demo account and waits for its conversations.
-    async fn link(hub: &Arc<Hub>) -> String {
+    pub(crate) async fn link(hub: &Arc<Hub>) -> String {
         let mut events = hub.subscribe();
         let account = login(hub).await;
         loop {

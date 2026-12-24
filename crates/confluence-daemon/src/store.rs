@@ -235,6 +235,47 @@ impl Store {
         Ok(())
     }
 
+    /// Deletes the messages of a chat until that time and returns their ids.
+    /// Those that were not sent yet stay and, when that is wanted, the starred
+    /// ones too.
+    pub fn clear_chat(&self, account: &str, chat: &str, until: Timestamp, keep_starred: bool) -> Result<Vec<String>> {
+        // What was not sent yet is told by its id as in `unsent`.
+        let mut st = self.db.prepare(
+            "DELETE FROM messages WHERE account = ?1 AND chat = ?2 AND ts <= ?3 AND NOT (id >= 'local-' AND id < 'local.')
+             AND NOT (?4 AND CASE WHEN json_valid(data) THEN coalesce(json_extract(data, '$.starred'), 0) ELSE 0 END)
+             RETURNING id",
+        )?;
+        Ok(st.query_map(params![account, chat, until, keep_starred], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Where the files are that the messages of a chat have: what was sent, the
+    /// film of a photo, and the small pictures of these, of what is answered
+    /// and of a page on the web.
+    pub fn paths_of(&self, account: &str, chat: &str) -> Result<Vec<String>> {
+        let mut st = self.db.prepare(
+            "SELECT DISTINCT file.value FROM messages, json_each(CASE WHEN json_valid(data) THEN json_extract(data,
+                 '$.content.path', '$.content.motion_path', '$.content.thumbnail', '$.reply.thumbnail', '$.preview.image') END) AS file
+             WHERE account = ?1 AND chat = ?2 AND file.type = 'text'",
+        )?;
+        Ok(st.query_map(params![account, chat], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Goes through every text with `part` in it that the messages and the
+    /// chats hold, in whatever field it is.
+    pub fn each_text_with(&self, part: &str, mut found: impl FnMut(&str)) -> Result<()> {
+        for table in ["messages", "chats"] {
+            let mut st = self.db.prepare(&format!(
+                "SELECT field.atom FROM {table}, json_tree(CASE WHEN instr(data, ?1) AND json_valid(data) THEN data END) AS field
+                 WHERE field.type = 'text' AND instr(field.atom, ?1)",
+            ))?;
+            let mut rows = st.query(params![part])?;
+            while let Some(row) = rows.next()? {
+                found(row.get_ref(0)?.as_str()?);
+            }
+        }
+        Ok(())
+    }
+
     pub fn message(&self, account: &str, chat: &str, id: &str) -> Result<Option<Message>> {
         let data: Option<String> = self
             .db
@@ -691,6 +732,33 @@ mod tests {
         };
         assert_eq!(found[0], expected);
         assert_eq!(s.pictures().unwrap(), ["/a.jpg", "/b.jpg", "/face.jpg"]);
+    }
+
+    #[test]
+    fn every_file_of_a_chat_is_found_and_whoever_names_it() {
+        let s = Store::in_memory();
+        let named = |path: &str| Some(format!("/cache/media/a/{path}"));
+        let media = Media { path: named("a.jpg"), thumbnail: named("thumb-a.jpg"), motion_path: named("a.mp4"), ..Default::default() };
+        let reply = Some(ReplyPreview { thumbnail: named("thumb-b.jpg"), ..Default::default() });
+        s.save_message(&Message { content: Content::Media(media), reply, ..msg("m1", 1) }).unwrap();
+        let preview = Some(LinkPreview { image: named("thumb-page.jpg"), ..Default::default() });
+        s.save_message(&Message { preview, ..msg("m2", 2) }).unwrap();
+        s.save_message(&msg("m3", 3)).unwrap();
+        s.db.execute("INSERT INTO messages(account, chat, id, ts, data) VALUES('a', 'c', 'broken', 4, '{/media/')", []).unwrap();
+        let elsewhere = Content::Media(Media { thumbnail: named("thumb-a.jpg"), ..Default::default() });
+        s.save_message(&Message { chat: "d".into(), content: elsewhere, ..msg("m4", 5) }).unwrap();
+        s.save_chat(&Chat { account: "a".into(), id: "d".into(), avatar: named("face.jpg"), ..Default::default() }).unwrap();
+
+        let of = |names: &[&str]| names.iter().filter_map(|name| named(name)).collect::<Vec<_>>();
+        let mut paths = s.paths_of("a", "c").unwrap();
+        paths.sort();
+        let all = ["a.jpg", "a.mp4", "thumb-a.jpg", "thumb-b.jpg", "thumb-page.jpg"];
+        assert_eq!(paths, of(&all));
+        assert_eq!(s.paths_of("a", "d").unwrap(), of(&["thumb-a.jpg"]));
+        let mut found = Vec::new();
+        s.each_text_with("/media/", |text| found.push(text.to_string())).unwrap();
+        found.sort();
+        assert_eq!(found, of(&["a.jpg", "a.mp4", "face.jpg", "thumb-a.jpg", "thumb-a.jpg", "thumb-b.jpg", "thumb-page.jpg"]));
     }
 
     fn ids(found: &[Message]) -> Vec<&str> {

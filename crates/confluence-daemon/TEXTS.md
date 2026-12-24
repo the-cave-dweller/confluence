@@ -36,3 +36,22 @@ Not supported by this service	Este servicio no lo admite
 no such account	Esa cuenta no existe
 The account is paused	La cuenta está en pausa
 Mark as read	Marcar como leído
+Not supported in this chat	No se admite en este chat
+Not supported by this account	Esta cuenta no lo admite
+Bad request	Petición no válida
+It was reported, but blocking or leaving failed	Se reportó, pero no se pudo bloquear o salir
+You are no longer in this chat	Ya no estás en este chat
+You blocked this contact	Bloqueaste a este contacto
+You cannot send messages here	No puedes enviar mensajes aquí
+Only an administrator can do that	Solo un administrador puede hacer eso
+This person is in too many groups and channels	Esta persona está en demasiados grupos y canales
+What is wrong with it?	¿Qué tiene de malo?
+It is spam	Es spam
+Something else	Otra cosa
+Describe what is wrong	Describe qué tiene de malo
+Enter your phone number with its country code	Escribe tu número de teléfono con el prefijo del país
+Enter the code Telegram sent to your other devices	Escribe el código que Telegram envió a tus otros dispositivos
+Enter the code Beeper sent to your e-mail	Escribe el código que Beeper envió a tu correo
+Enter the address of your server	Escribe la dirección de tu servidor
+Enter your password	Escribe tu contraseña
+the demo does not link a number that ends in 0	La demostración no vincula un número que termina en 0

@@ -9,11 +9,15 @@ for the conversation that has a file of each kind: what arrives, what is sent,
 what is changed, deleted, forwarded and found again, and with and without a
 program that converts audio. Then come the conversations of several networks,
 a second account and the calls, and last what the switches of the user stop:
-muted conversations, paused accounts, and when the service runs at all.
+muted conversations, paused accounts, and when the service runs at all. Among
+them is what is done with whole conversations and with the people in them.
 
     python3 tests/daemon_smoke.py [path/to/confluenced]
 
 With `CONFLUENCE_NO_CONVERTER=1` the whole run is without such a program.
+With `CONFLUENCE_DEMO_LINKING=1` accounts of the networks are linked too, with
+nobody at the other end. That takes a daemon that was built without them
+(`--no-default-features`): any other is refused, as it would call the networks.
 Without a path it runs the daemon that was built last, release or debug, and
 says which one. `cargo test` builds neither: run `cargo build` first.
 """
@@ -627,7 +631,7 @@ def networks_and_accounts(c, account):
     networks = {name: chat.get("network") for name, chat in chats.items()}
     assert networks == {"ana": None, "family": None, "luis": None, "media": "whatsapp", "wa-marta": "whatsapp",
                         "wa-neighbours": "whatsapp", "tg-stargazers": "telegram", "tg-old-flat": "telegram",
-                        "sg-noor": "signal"}, networks
+                        "sg-noor": "signal", "broken": None}, networks
     assert chats["wa-neighbours"]["unread"] == 4 and chats["wa-neighbours"]["kind"] == "group", chats["wa-neighbours"]
     for state, name in (("pinned", "wa-marta"), ("muted", "tg-stargazers"), ("archived", "tg-old-flat")):
         assert [chat["id"] for chat in chats.values() if chat.get(state)] == [name], (state, chats)
@@ -772,6 +776,143 @@ def chats_are_muted(c, account):
     refused(c, "no such chat", "set_chat_muted", account=account, chat="nobody", until=0)
 
 
+def people_and_their_chats(c, account):
+    """What is done with a conversation as a whole, and with who is in it."""
+    def ask(method, chat, **params):
+        return c.call(method, account=account, chat=chat, **params)
+
+    def chats():
+        return {chat["id"]: chat for chat in c.call("list_chats", account=account)["chats"]}
+
+    def names_for_admins(chat):
+        return sorted(name for name in chats()[chat]["caps"] if name.startswith("admin."))
+
+    def administer(what, **params):
+        return ask("administer", "family", action={"do": what, **params})["result"]
+
+    def members():
+        return {m["id"]: m for m in ask("chat_details", "family")["details"]["members"]}
+
+    assert {"chats", "contacts", "details", "caps", "chat_actions"} <= set(c.call("hello")["features"])
+    # Who there is, and a conversation with somebody new.
+    contacts = c.call("list_contacts", account=account, query=None)["contacts"]
+    assert len(contacts) > 10 and all(contact["account"] == account for contact in contacts), contacts
+    found = c.call("list_contacts", account=account, query="mart")["contacts"]
+    assert [(contact["name"], contact.get("chat")) for contact in found] == [("Marta", "wa-marta")], found
+    chat = c.call("start_chat", account=account, contact="bruno")["chat"]
+    assert chat["name"] == "Bruno" and chats()["bruno"]["kind"] == "direct", chat
+    settles(c, ask("send_text", "bruno", body="hello", reply_to=None)["message"])
+    details = ask("chat_details", "luis")["details"]
+    assert details["last_seen"] < time.time() * 1000 and details["chat"] == "luis", details
+
+    # A group one administers, and one where one is a member.
+    assert names_for_admins("family") == ["admin.add", "admin.description", "admin.name", "admin.remove", "admin.roles"]
+    assert names_for_admins("wa-neighbours") == []
+    refused(c, "Not supported in this chat", "administer", account=account, chat="wa-neighbours", action={"do": "rename", "name": "Mine"})
+    result = administer("add", users=["olga", "vera"])
+    assert [contact["name"] for contact in result["invite"]] == ["Vera"], result
+    administer("role", user="olga", role="admin")
+    administer("remove", users=["carlos"])
+    administer("rename", name="The family")
+    people = members()
+    assert people["olga"]["admin"] is True and not {"vera", "carlos"} & set(people) and chats()["family"]["name"] == "The family", people
+    refused(c, "Not supported by this service", "administer", account=account, chat="family", action={"do": "role", "user": "olga", "role": "owner"})
+    group = c.call("create_group", account=account, name="Trip", members=["ana", "luis"])["chat"]
+    assert group["kind"] == "group" and len(ask("chat_details", group["id"])["details"]["members"]) == 3, group
+
+    # The chat list.
+    ask("set_chat_pinned", "luis", pinned=True)
+    ask("set_chat_archived", "luis", archived=True)
+    luis = chats()["luis"]
+    assert luis["pinned"] is True and luis["archived"] is True, luis
+    for chat in ("luis", "sg-noor"):
+        ask("set_chat_unread", chat, unread=True)
+        assert chats()[chat]["marked_unread"] is True, chat
+    ask("mark_read", "luis")
+    assert not chats()["luis"].get("marked_unread")
+    ask("set_chat_archived", "luis", archived=False)
+
+    c.events.clear()
+    ask("clear_chat", "wa-marta")
+    c.wait_event(lambda e: e["event"] in ("message_removed", "chat_removed") and e["chat"] == "wa-marta")
+    assert ask("get_messages", "wa-marta", before=None, limit=10)["messages"] == [] and "wa-marta" in chats()
+    ask("leave_chat", "wa-neighbours", delete=False)
+    left = chats()["wa-neighbours"]
+    assert left["membership"] == "left" and ask("get_messages", "wa-neighbours", before=None, limit=10)["messages"], left
+    ask("leave_chat", group["id"], delete=True)
+    ask("delete_chat", "tg-old-flat")
+    c.wait_event(lambda e: e["event"] == "chat_removed" and e["chat"] == "tg-old-flat")
+    assert not {group["id"], "tg-old-flat"} & set(chats())
+
+    c.call("set_blocked", account=account, user="bruno", blocked=True)
+    assert chats()["bruno"]["blocked"] is True
+    message = ask("send_text", "bruno", body="hello?", reply_to=None)["message"]
+    failed = arrives(c, "bruno", lambda m: m["id"] == message["id"] and m["status"] == "failed")
+    assert failed["error"] == "You blocked this contact", failed
+    c.call("set_blocked", account=account, user="bruno", blocked=False)
+    assert not chats()["bruno"].get("blocked")
+
+    step = ask("report", "tg-stargazers", messages=["demo-wide-file"])["step"]
+    assert not step.get("done") and [option[0] for option in step["options"]] == ["spam", "other"], step
+    step = ask("report", "tg-stargazers", messages=["demo-wide-file"], option="other")["step"]
+    assert step["ask_text"] is True, step
+    step = ask("report", "tg-stargazers", messages=["demo-wide-file"], option="other", text="It is not a telescope")["step"]
+    assert step["done"] is True, step
+    assert ask("report", "media", messages=[], block=True)["step"]["done"] is True
+    assert chats()["media"]["blocked"] is True
+    c.call("set_blocked", account=account, user="media", blocked=False)
+
+    refused(c, "Connection lost", "load_older", account=account, chat="broken")
+    ask("set_draft", "luis", text="half a sent")
+    ask("set_draft", "wa-marta", text="written here")
+    assert chats()["luis"]["draft"] == "half a sent"
+
+
+def chats_are_as_they_were_left(c, account):
+    """After a restart."""
+    chats = {chat["id"]: chat for chat in c.call("list_chats", account=account)["chats"]}
+    assert chats["luis"]["draft"] == "half a sent" and chats["wa-marta"]["draft"] == "written here", chats
+    assert chats["sg-noor"]["marked_unread"] is True and chats["luis"]["pinned"] is True, chats
+    assert chats["wa-neighbours"]["membership"] == "left" and "tg-old-flat" not in chats, chats
+
+
+def accounts_are_linked(c):
+    """The steps of linking an account of each network. Returns the accounts."""
+    def link(start, *answers):
+        c.events.clear()
+        flow = c.call("login", start=start)["flow"]
+        shown, answers = [], list(answers)
+        while True:
+            step = c.wait_event(lambda e: e["event"] == "login" and e["flow"] == flow, 20)["step"]
+            if step["step"] == "need_input":
+                shown.append(step["prompt"])
+                c.call("login_input", flow=flow, text=answers.pop(0))
+            elif step["step"] in ("show_qr", "show_pair_code"):
+                shown.append(step)
+            elif step["step"] in ("done", "failed"):
+                return shown, step
+
+    linked = []
+    shown, end = link({"kind": "whatsapp_qr"})
+    assert len(shown) == 1 and shown[0]["data"], shown
+    linked.append(end["account"])
+    shown, end = link({"kind": "whatsapp_code", "phone": "+1 555 0111"})
+    assert len(shown) == 1 and len(shown[0]["code"]) == 8 and shown[0]["valid_ms"] == 60000, shown
+    linked.append(end["account"])
+    shown, end = link({"kind": "whatsapp_code", "phone": "+1 555 0110"})
+    assert shown == [] and end["message"] == "the demo does not link a number that ends in 0", end
+    shown, end = link({"kind": "telegram", "phone": ""}, "+1 555 0112", "12345")
+    assert shown == ["Enter your phone number with its country code", "Enter the code Telegram sent to your other devices"], shown
+    linked.append(end["account"])
+    shown, end = link({"kind": "matrix_password", "homeserver": "", "user": "", "password": ""}, "example.org", "anything")
+    assert shown == ["Enter the address of your server", "Enter your password"], shown
+    linked.append(end["account"])
+    known = {a["id"]: (a["protocol"], a["label"]) for a in c.call("list_accounts")["accounts"]}
+    assert [known[account] for account in linked] == [("whatsapp", "+1 555 0142"), ("whatsapp", "+1 555 0111"),
+                                                      ("telegram", "+1 555 0112"), ("matrix", "@demo:example.org")], known
+    return linked
+
+
 def state_of_account(c, account, *states):
     """Waits for the account to go through these states, one after the other,
     and returns the last one."""
@@ -885,6 +1026,10 @@ def converting(runtime):
 
 def main():
     daemon = sys.argv[1] if len(sys.argv) > 1 else built("confluenced")
+    linking = os.environ.get("CONFLUENCE_DEMO_LINKING") == "1"
+    if linking:
+        with open(daemon, "rb") as f:
+            assert b"CONFLUENCE_DEMO_LINKING" in f.read(), "this daemon has the networks in it, and would call them"
     print("daemon smoke test: running", daemon, flush=True)
     home = tempfile.mkdtemp(prefix="confluence-smoke-", dir="/var/tmp")
     env = {
@@ -905,6 +1050,8 @@ def main():
     # As if the machine had no program that converts audio.
     if os.environ.get("CONFLUENCE_NO_CONVERTER"):
         env["CONFLUENCE_NO_CONVERTER"] = os.environ["CONFLUENCE_NO_CONVERTER"]
+    if linking:
+        env["CONFLUENCE_DEMO_LINKING"] = "1"
     os.makedirs(env["XDG_RUNTIME_DIR"], mode=0o700)
     sock = os.path.join(env["XDG_RUNTIME_DIR"], "confluence", "daemon.sock")
     proc = start(daemon, env)
@@ -1274,15 +1421,32 @@ def main():
         chats_are_muted(s.client, account)
         account_changes_its_state(s.client, account)
         own_stickers_are_wanted(s.client, account)
+        people_and_their_chats(s.client, account)
         account_is_paused(s.client, account)
         stop(proc)
         proc = start(daemon, env)
         c = Client(sock)
         assert_paused(c, account)
+        chats_are_as_they_were_left(c, account)
         c.events.clear()
         c.call("set_settings", changes={"accounts": {"connect": {account: True}}})
         state_of_account(c, account, "connecting", "online")
+        chats_are_as_they_were_left(c, account)
         settles(c, c.call("send_text", account=account, chat="ana", body="hello", reply_to=None)["message"])
+
+        # The networks, where this daemon plays them.
+        if linking:
+            linked = accounts_are_linked(c)
+            stop(proc)
+            proc = start(daemon, env)
+            c = Client(sock)
+            for other in linked:
+                deadline = time.time() + 10
+                while next(a for a in c.call("list_accounts")["accounts"] if a["id"] == other)["state"]["state"] != "online":
+                    assert time.time() < deadline, f"{other} is not connected again"
+                    time.sleep(0.05)
+                assert len(c.call("list_chats", account=other)["chats"]) == 2
+                c.call("remove_account", account=other)
 
         # When the service runs. Whoever needs it now gets it in any case.
         usage = subprocess.run([daemon, "--help"], env=env, capture_output=True, timeout=10)

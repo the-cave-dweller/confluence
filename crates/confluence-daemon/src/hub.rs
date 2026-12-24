@@ -16,7 +16,10 @@ use confluence_core::paths;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use tokio::task::AbortHandle;
 
+use crate::chats::{Drafts, Report};
 use crate::demo;
+#[cfg(not(all(feature = "matrix", feature = "whatsapp", feature = "telegram")))]
+use crate::demo_linking;
 use crate::idle::Presence;
 use crate::network::Network;
 use crate::notify::Note;
@@ -93,10 +96,54 @@ pub const FEATURES: &[&str] = &[
     feature::REPLACES,
     feature::MUTE,
     feature::SWITCHES,
+    feature::CHATS,
+    feature::CONTACTS,
+    feature::DETAILS,
+    feature::CAPS,
+    feature::CHAT_ACTIONS,
 ];
 /// The capabilities of a network (`model::cap`) whose requests this service
-/// answers. One it does not is not announced, whatever the backend says.
-pub const CAPS: &[&str] = &[];
+/// answers. One it does not is not announced, whatever the backend says, for an
+/// account or for a chat. A name goes in here with its request: a chat with a
+/// list of its own offers nothing that is not in it.
+pub const CAPS: &[&str] = &[
+    cap::SEND_TEXT,
+    cap::SEND_PHOTO,
+    cap::SEND_VIDEO,
+    cap::SEND_FILE,
+    cap::SEND_AUDIO,
+    cap::SEND_VOICE,
+    cap::SEND_STICKER,
+    cap::SEND_REPLY,
+    cap::MSG_REACT,
+    cap::MSG_REACT_ANY,
+    cap::MSG_EDIT,
+    cap::MSG_DELETE_ALL,
+    cap::MSG_FORWARD,
+    cap::MSG_REPORT,
+    cap::CALL_VOICE,
+    cap::CALL_VIDEO,
+    cap::CHAT_ARCHIVE,
+    cap::CHAT_PIN,
+    cap::CHAT_MUTE,
+    cap::CHAT_UNREAD,
+    cap::CHAT_CLEAR,
+    cap::CHAT_CLEAR_ALL,
+    cap::CHAT_DELETE,
+    cap::CHAT_DELETE_ALL,
+    cap::CHAT_LEAVE,
+    cap::CHAT_BLOCK,
+    cap::CHAT_REPORT,
+    cap::CHAT_DRAFT,
+    cap::INFO_PAGE,
+    cap::NEW_GROUP,
+    cap::ACCOUNT_BLOCKED,
+    cap::ADMIN_NAME,
+    cap::ADMIN_DESCRIPTION,
+    cap::ADMIN_ADD,
+    cap::ADMIN_REMOVE,
+    cap::ADMIN_ROLES,
+];
 
 const NOT_SAVED: &str = "Could not save the settings";
 /// The file of a message that is to be sent again is gone.
@@ -109,8 +156,8 @@ pub const NO_DELETING: &str = "This network cannot delete messages for everyone"
 pub const BEING_SENT: &str = "It is being sent right now";
 pub const PROTECTED: &str = "The sender does not allow forwarding this";
 pub const NOT_FORWARDABLE: &str = "Nothing here can be forwarded";
-const NO_CHAT: &str = "no such chat";
-const NO_ACCOUNT: &str = "no such account";
+pub const NO_CHAT: &str = "no such chat";
+pub const NO_ACCOUNT: &str = "no such account";
 /// `Settings::connects` is false.
 pub const PAUSED: &str = "The account is paused";
 
@@ -196,7 +243,7 @@ struct Link {
 }
 
 /// While it lives, something is pending that the service does not end before.
-struct Pending(Arc<Hub>);
+pub(crate) struct Pending(Arc<Hub>);
 
 impl Drop for Pending {
     fn drop(&mut self) {
@@ -343,6 +390,9 @@ pub struct Hub {
     sticker_drops: tokio::sync::Mutex<()>,
     /// A mute that ends was put on a chat here.
     mutes: Notify,
+    /// What was written and not sent, as far as a network is still to be told.
+    /// Taken with the store at hand, never the other way round.
+    pub(crate) drafts: Drafts,
     /// How many things are under way that nothing else here tells of.
     pending: AtomicUsize,
     /// Whether an interface is connected.
@@ -445,6 +495,7 @@ impl Hub {
             sync_paused: Mutex::new(HashMap::new()),
             sticker_drops: tokio::sync::Mutex::new(()),
             mutes: Notify::new(),
+            drafts: Drafts::default(),
             pending: AtomicUsize::new(0),
             presence: Presence::default(),
             shutdown: Notify::new(),
@@ -468,7 +519,7 @@ impl Hub {
         let _ = self.events.send(event);
     }
 
-    fn note(&self, note: Note) {
+    pub(crate) fn note(&self, note: Note) {
         let _ = self.notes.send(note);
     }
 
@@ -486,7 +537,7 @@ impl Hub {
         self.settings_now(|settings| !settings.connects(account))
     }
 
-    fn backend(&self, account: &str) -> Result<BackendRef> {
+    pub(crate) fn backend(&self, account: &str) -> Result<BackendRef> {
         if self.is_paused(account) && self.protocol_of(account).is_some() {
             bail!(PAUSED);
         }
@@ -495,6 +546,11 @@ impl Hub {
             .find(|e| e.account.id == account)
             .and_then(|e| e.backend.clone())
             .ok_or_else(|| anyhow!("account {account} is not connected"))
+    }
+
+    /// A linked account as it is now.
+    pub(crate) fn account(&self, account: &str) -> Option<Account> {
+        lock(&self.accounts).iter().find(|e| e.account.id == account && !e.provisional).map(|e| e.account.clone())
     }
 
     /// The backends of the accounts that are connected.
@@ -1282,6 +1338,7 @@ impl Hub {
     /// Disconnects every backend, giving each a moment to close cleanly. All of
     /// them at once: a window that opens meanwhile waits until this is over.
     pub async fn stop(&self) {
+        self.tell_drafts_now().await;
         let backends: Vec<BackendRef> = lock(&self.accounts).iter().filter_map(|e| e.backend.clone()).collect();
         let parting: Vec<_> = backends
             .into_iter()
@@ -1293,7 +1350,10 @@ impl Hub {
     }
 
     pub fn set_focus(&self, chat: Option<(String, String)>) {
-        *lock(&self.focus) = chat;
+        let before = std::mem::replace(&mut *lock(&self.focus), chat.clone());
+        if let Some(left) = before.filter(|before| chat.as_ref() != Some(before)) {
+            self.hurry_draft(&left);
+        }
     }
 
     fn new_account_id(&self, protocol: Protocol) -> String {
@@ -1312,6 +1372,7 @@ impl Hub {
     }
 
     fn drop_account_data(&self, account: &str) {
+        lock(&self.drafts).retain(|(of, _), _| of != account);
         if let Err(e) = lock(&self.store).delete_account(account) {
             log::error!("[hub] deleting account {account}: {e:#}");
         }
@@ -1480,6 +1541,7 @@ impl Hub {
         };
         self.upsert_message(pending.clone(), false);
         self.leave(pending.clone());
+        self.answered_in(account, chat);
         Ok(pending)
     }
 
@@ -1660,6 +1722,11 @@ impl Hub {
         Ok(())
     }
 
+    /// What waits for its turn to be sent to a chat does not leave any more.
+    pub(crate) fn take_back_all(&self, account: &str, chat: &str) {
+        lock(&self.sends).leaving.retain(|(of, to, _), leaving| leaving.handed || of != account || to != chat);
+    }
+
     /// Asks the network to change the text of one's own message.
     async fn edit_message(&self, account: &str, chat: &str, id: &str, body: &str, entities: Option<&[TextEntity]>) -> Result<()> {
         if body.trim().is_empty() {
@@ -1724,7 +1791,7 @@ impl Hub {
 
     /// Something is under way that nothing else here tells of, for as long as
     /// what this returns lives.
-    fn is_pending(&self) -> Pending {
+    pub(crate) fn is_pending(&self) -> Pending {
         self.pending.fetch_add(1, Ordering::SeqCst);
         Pending(self.arc())
     }
@@ -1922,21 +1989,26 @@ impl Hub {
     /// Marks a chat as read here and on its network, where the others only
     /// learn of it when the user lets them.
     async fn mark_read(&self, account: &str, chat: &str) -> Result<()> {
+        let marked = self.is_marked_on_network(account, chat);
         self.mark_read_locally(account, chat);
         if self.is_paused(account) {
             // Its history can be read, and nobody is told.
             return Ok(());
         }
         let backend = self.backend(account)?;
-        if self.settings().privacy.read_receipts { backend.mark_read(chat).await } else { backend.mark_read_quietly(chat).await }
+        let read = if self.settings().privacy.read_receipts { backend.mark_read(chat).await } else { backend.mark_read_quietly(chat).await };
+        if marked {
+            backend.set_unread(chat, false).await?;
+        }
+        read
     }
 
     fn mark_read_locally(&self, account: &str, chat: &str) {
         let changed = {
             let store = lock(&self.store);
             match store.chat(account, chat) {
-                Ok(Some(mut c)) if c.unread > 0 => {
-                    c.unread = 0;
+                Ok(Some(mut c)) if c.unread > 0 || c.marked_unread => {
+                    (c.unread, c.marked_unread) = (0, false);
                     let _ = store.save_chat(&c);
                     Some(c)
                 }
@@ -1995,7 +2067,7 @@ impl Hub {
 
     /// Changes a stored chat and tells everybody. Returns it as it is now, or
     /// nothing when it is unknown or stays as it was.
-    fn amend_chat(&self, account: &str, chat: &str, change: impl FnOnce(&mut Chat)) -> Option<Chat> {
+    pub(crate) fn amend_chat(&self, account: &str, chat: &str, change: impl FnOnce(&mut Chat)) -> Option<Chat> {
         let store = lock(&self.store);
         let stored = store.chat(account, chat).ok().flatten()?;
         let mut changed = stored.clone();
@@ -2015,7 +2087,7 @@ impl Hub {
     }
 
     /// Tells everybody of a chat as it is.
-    fn tell_chat(&self, account: &str, chat: &str) {
+    pub(crate) fn tell_chat(&self, account: &str, chat: &str) {
         let store = lock(&self.store);
         if let Ok(Some(chat)) = store.chat(account, chat) {
             self.emit(Event::Chat { chat });
@@ -2162,7 +2234,7 @@ impl Hub {
 
     /// Deletes files and tells the interfaces, which then look at those of the
     /// messages they show.
-    async fn delete_files(&self, work: impl FnOnce(&Hub, &Roots) -> Result<Removed> + Send + 'static) -> Result<Removed> {
+    pub(crate) async fn delete_files(&self, work: impl FnOnce(&Hub, &Roots) -> Result<Removed> + Send + 'static) -> Result<Removed> {
         self.blocking(move |hub| {
             let _turn = lock(&hub.cleaning);
             let removed = work(hub, &Roots::of_this_user())?;
@@ -2297,10 +2369,13 @@ impl Hub {
                 if body.trim().is_empty() {
                     bail!("empty message");
                 }
-                Reply::Sent { message: self.send(&account, &chat, Content::Text { body }, reply_to)? }
+                let message = self.send(&account, &chat, Content::Text { body }, reply_to)?;
+                self.draft_has_left(&account, &chat, None);
+                Reply::Sent { message }
             }
             Request::SendMedia { account, chat, media } => {
                 let meta = std::fs::metadata(&media.path).map_err(|e| anyhow!("{}: {e}", media.path))?;
+                let caption = media.caption.clone();
                 let content = Content::Media(Media {
                     kind: media.kind,
                     mime: media.mime.clone().unwrap_or_default(),
@@ -2318,7 +2393,11 @@ impl Hub {
                     motion_path: media.motion_path,
                     ..Default::default()
                 });
-                Reply::Sent { message: self.send_formatted(&account, &chat, content, media.entities, media.reply_to)? }
+                let message = self.send_formatted(&account, &chat, content, media.entities, media.reply_to)?;
+                if let Some(caption) = caption {
+                    self.draft_has_left(&account, &chat, Some(&caption));
+                }
+                Reply::Sent { message }
             }
             Request::Resend { account, chat, message, as_file } => {
                 Reply::Sent { message: self.resend(&account, &chat, &message, as_file)? }
@@ -2423,6 +2502,53 @@ impl Hub {
                 };
                 self.emit(Event::Chat { chat: changed });
                 Reply::Ok
+            }
+            Request::SetChatPinned { account, chat, pinned } => {
+                self.pin(&account, &chat, pinned).await?;
+                Reply::Ok
+            }
+            Request::SetChatArchived { account, chat, archived } => {
+                self.archive(&account, &chat, archived).await?;
+                Reply::Ok
+            }
+            Request::DeleteChat { account, chat, for_everyone } => {
+                self.delete_chat(&account, &chat, for_everyone).await?;
+                Reply::Ok
+            }
+            Request::SetChatUnread { account, chat, unread } => {
+                self.set_unread(&account, &chat, unread).await?;
+                Reply::Ok
+            }
+            Request::ClearChat { account, chat, for_everyone, keep_starred } => {
+                self.clear_chat(&account, &chat, for_everyone, keep_starred).await?;
+                Reply::Ok
+            }
+            Request::LeaveChat { account, chat, delete } => {
+                self.leave_chat(&account, &chat, delete).await?;
+                Reply::Ok
+            }
+            Request::SetBlocked { account, user, blocked } => {
+                self.set_blocked(&account, &user, blocked).await?;
+                Reply::Ok
+            }
+            Request::Report { account, chat, messages, option, text, block, leave } => {
+                let report = Report { messages, option, text, block, leave };
+                Reply::Report { step: self.report(&account, &chat, report).await? }
+            }
+            Request::SetDraft { account, chat, text } => {
+                self.set_draft(&account, &chat, text)?;
+                Reply::Ok
+            }
+            Request::ListContacts { account, query } => Reply::Contacts { contacts: self.contacts(&account, query.as_deref()).await? },
+            Request::StartChat { account, contact } => {
+                Reply::Chat { chat: self.start_chat(&account, &contact).await?, message: None, pack: None, draft: None }
+            }
+            Request::CreateGroup { account, name, members } => {
+                Reply::Chat { chat: self.create_group(&account, &name, &members).await?, message: None, pack: None, draft: None }
+            }
+            Request::ChatDetails { account, chat } => Reply::ChatDetails { details: self.chat_details(&account, &chat).await? },
+            Request::Administer { account, chat, action } => {
+                Reply::Admin { result: self.administer(&account, &chat, &action).await? }
             }
             Request::Focus { chat } => {
                 self.set_focus(chat);
@@ -2631,7 +2757,7 @@ impl Hub {
                 self.shutdown.notify_waiters();
                 Reply::Ok
             }
-            _ => Reply::Error { message: "Not supported by this service".into() },
+            _ => Reply::Error { message: rules::NOT_SERVED.into() },
         })
     }
 
@@ -2660,7 +2786,7 @@ impl Hub {
     }
 
     /// The same in the store alone. Returns the chat when that changed it.
-    fn follow_newest(store: &Store, account: &str, chat: &str) -> Option<Chat> {
+    pub(crate) fn follow_newest(store: &Store, account: &str, chat: &str) -> Option<Chat> {
         let before = store.chat(account, chat).ok().flatten()?;
         let mut c = before.clone();
         match store.newest_message(account, chat) {
@@ -2789,6 +2915,7 @@ impl Hub {
         if online {
             // A network just became reachable for the sticker sync.
             self.sync_kick.notify_one();
+            self.tell_failed_drafts(account);
         }
     }
 }
@@ -2807,6 +2934,8 @@ async fn login(ctx: LoginContext, start: LoginStart) -> Result<BackendRef> {
         #[cfg(feature = "telegram")]
         Protocol::Telegram => confluence_telegram::login(ctx, start).await,
         Protocol::Demo => demo::login(ctx).await,
+        #[cfg(not(all(feature = "matrix", feature = "whatsapp", feature = "telegram")))]
+        _ if demo_linking::is_wanted() => demo_linking::login(ctx, start).await,
         #[allow(unreachable_patterns)]
         other => bail!("this build has no {} support", other.as_str()),
     }
@@ -2821,6 +2950,8 @@ async fn restore(host: HostRef, protocol: Protocol, account: &str) -> Result<Bac
         #[cfg(feature = "telegram")]
         Protocol::Telegram => confluence_telegram::restore(host, account).await,
         Protocol::Demo => demo::restore(host, account).await,
+        #[cfg(not(all(feature = "matrix", feature = "whatsapp", feature = "telegram")))]
+        _ if demo_linking::is_wanted() && demo_linking::is_linked(&host, account) => demo::restore(host, account).await,
         #[allow(unreachable_patterns)]
         other => bail!("this build has no {} support", other.as_str()),
     }
@@ -2862,11 +2993,26 @@ impl Host for Hub {
     }
 
     fn upsert_chat(&self, mut chat: Chat) {
+        chat.caps = chat.caps.map(|caps| caps_among(CAPS, caps));
+        // Which of these its network keeps: the others are of this device.
+        let (marks, drafts) = {
+            let accounts = lock(&self.accounts);
+            let account = accounts.iter().find(|e| e.account.id == chat.account).map(|e| &e.account);
+            let keeps = |name| account.is_some_and(|account| rules::may(account, &chat, name));
+            (keeps(cap::CHAT_UNREAD), keeps(cap::CHAT_DRAFT))
+        };
         let (changed, stale) = {
             let store = lock(&self.store);
             let old = store.chat(&chat.account, &chat.id).ok().flatten();
             if let Some(old) = &old {
                 keep_own_of_chat(&mut chat, old);
+                if !marks {
+                    chat.marked_unread = old.marked_unread;
+                }
+                // The newest hand on the keyboard wins until the network knows.
+                if !drafts || self.is_untold(&chat.account, &chat.id) {
+                    chat.draft = old.draft.clone();
+                }
                 if chat.last_ts < old.last_ts {
                     chat.last_ts = old.last_ts;
                     chat.preview = old.preview.clone();
@@ -2901,6 +3047,7 @@ impl Host for Hub {
 
     fn remove_chat(&self, account: &str, chat: &str) {
         self.drop_transfers_of_chat(account, chat);
+        lock(&self.drafts).remove(&(account.to_string(), chat.to_string()));
         if let Err(e) = lock(&self.store).delete_chat(account, chat) {
             log::error!("[hub] deleting chat: {e:#}");
         }
@@ -3131,8 +3278,13 @@ pub(crate) mod tests {
         refuses: bool,
         /// How long a copy or an upload takes.
         slow: Duration,
-        features: Mutex<Features>,
-        caps: Mutex<Vec<String>>,
+        pub(crate) features: Mutex<Features>,
+        pub(crate) caps: Mutex<Vec<String>>,
+        /// What it is asked for about a chat or its people fails when it is
+        /// noted like this.
+        pub(crate) fails: Mutex<Option<&'static str>>,
+        /// What it asks before a report is done, the last first.
+        pub(crate) steps: Mutex<Vec<ReportStep>>,
         /// Panics when it is asked for older messages.
         breaks: bool,
         /// The downloads it was asked for, by message, that wait for the test
@@ -3196,6 +3348,11 @@ pub(crate) mod tests {
             lock(&self.asked).push(what.to_string());
         }
 
+        fn act(&self, what: String) -> Result<()> {
+            self.note(&what);
+            if lock(&self.fails).is_some_and(|fails| what.starts_with(fails)) { bail!("not now") } else { Ok(()) }
+        }
+
         pub(crate) fn asked(&self) -> Vec<String> {
             lock(&self.asked).clone()
         }
@@ -3224,6 +3381,72 @@ pub(crate) mod tests {
         async fn set_muted(&self, chat: &str, until: Option<Timestamp>) -> Result<()> {
             self.note(&format!("mute {chat} {until:?}"));
             self.mutes_nothing.map_or(Ok(()), |why| Err(anyhow!(why)))
+        }
+
+        async fn set_pinned(&self, chat: &str, pinned: bool) -> Result<()> {
+            self.act(format!("pin {chat} {pinned}"))
+        }
+
+        async fn set_archived(&self, chat: &str, archived: bool) -> Result<()> {
+            self.act(format!("archive {chat} {archived}"))
+        }
+
+        async fn set_unread(&self, chat: &str, unread: bool) -> Result<()> {
+            self.act(format!("unread {chat} {unread}"))
+        }
+
+        async fn delete_chat(&self, chat: &str) -> Result<()> {
+            self.act(format!("drop {chat}"))
+        }
+
+        async fn delete_chat_for_everyone(&self, chat: &str) -> Result<()> {
+            self.act(format!("drop {chat} for everyone"))
+        }
+
+        async fn clear_chat(&self, chat: &str, for_everyone: bool, keep_starred: bool) -> Result<()> {
+            self.act(format!("clear {chat} {for_everyone} {keep_starred}"))
+        }
+
+        async fn leave_chat(&self, chat: &str, delete: bool) -> Result<()> {
+            self.act(format!("leave {chat} {delete}"))
+        }
+
+        async fn set_blocked(&self, user: &str, blocked: bool) -> Result<()> {
+            self.act(format!("block {user} {blocked}"))
+        }
+
+        async fn report(&self, chat: &str, messages: &[String], option: Option<&str>, _text: Option<&str>) -> Result<ReportStep> {
+            self.act(format!("report {chat} {messages:?} {option:?}"))?;
+            Ok(lock(&self.steps).pop().unwrap_or(ReportStep { done: true, ..Default::default() }))
+        }
+
+        async fn set_draft(&self, chat: &str, text: Option<&str>) -> Result<()> {
+            self.act(format!("draft {chat} {text:?}"))
+        }
+
+        async fn contacts(&self, query: Option<&str>) -> Result<Vec<Contact>> {
+            self.act(format!("contacts {query:?}"))?;
+            Ok((0..600).map(|n| Contact { id: n.to_string(), ..Default::default() }).collect())
+        }
+
+        async fn start_chat(&self, contact: &str) -> Result<String> {
+            self.act(format!("start {contact}"))?;
+            Ok(contact.to_string())
+        }
+
+        async fn create_group(&self, name: &str, members: &[String]) -> Result<String> {
+            self.act(format!("group {name} {members:?}"))?;
+            Ok("c".to_string())
+        }
+
+        async fn chat_details(&self, chat: &str) -> Result<ChatDetails> {
+            self.act(format!("details {chat}"))?;
+            Ok(ChatDetails { topic: Some("a topic".into()), ..Default::default() })
+        }
+
+        async fn administer(&self, chat: &str, _action: &AdminAction) -> Result<AdminResult> {
+            self.act(format!("administer {chat}"))?;
+            Ok(AdminResult { refused: vec![("u".into(), "why".into())], ..Default::default() })
         }
 
         async fn send(&self, chat: &str, item: &Outgoing, options: &SendOptions) -> Result<String> {
@@ -3406,7 +3629,9 @@ pub(crate) mod tests {
 
     pub(crate) fn link(hub: &Hub, id: &str, protocol: Protocol, backend: Option<Arc<Fake>>) {
         let features = backend.as_ref().map(|b| b.features()).unwrap_or_default();
-        let account = Account { label: id.to_string(), state: AccountState::Online, calls: false, features, ..new_account(id, protocol) };
+        let caps = backend.as_ref().map(|b| caps_among(CAPS, b.caps())).unwrap_or_default();
+        let new = Account { state: AccountState::Online, calls: false, ..new_account(id, protocol) };
+        let account = Account { label: id.to_string(), features, caps, ..new };
         lock(&hub.accounts).push(Entry { backend: backend.map(|b| b as BackendRef), ..Entry::new(account, false) });
     }
 
@@ -4315,7 +4540,7 @@ pub(crate) mod tests {
         assert_eq!(hub.get_chat("demo-1", "c").unwrap().preview, "bring red wine");
     }
 
-    fn told_chats(events: &mut broadcast::Receiver<Event>) -> Vec<Chat> {
+    pub(crate) fn told_chats(events: &mut broadcast::Receiver<Event>) -> Vec<Chat> {
         told(events, |e| match e {
             Event::Chat { chat } => Some(chat),
             _ => None,
@@ -5647,7 +5872,9 @@ pub(crate) mod tests {
         let texts = include_str!("../TEXTS.md");
         let said =
             [FILE_GONE, NOT_FORWARDED, NOT_FAILED, NOT_EDITABLE, NO_EDITING, NO_DELETING, BEING_SENT, PROTECTED, NOT_FORWARDABLE];
-        for text in said.into_iter().chain([PAUSED, NO_CHAT, NO_ACCOUNT]) {
+        let of_chats = [crate::chats::BAD_REQUEST, crate::chats::ONLY_REPORTED];
+        let of_rules = [rules::NOT_IN_CHAT, rules::NOT_ON_ACCOUNT, rules::NOT_SERVED];
+        for text in said.into_iter().chain([PAUSED, NO_CHAT, NO_ACCOUNT]).chain(of_chats).chain(of_rules) {
             assert!(texts.contains(&format!("\n{text}\t")), "{text}");
         }
         assert!(texts.contains(&format!("\n{}\t{}\n", notify::MARK_AS_READ, notify::MARK_AS_READ_ES)));

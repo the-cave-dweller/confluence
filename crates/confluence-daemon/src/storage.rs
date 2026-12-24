@@ -3,7 +3,7 @@
 //! go; everything here blocks and runs off the async threads.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -101,7 +101,7 @@ impl Found {
 }
 
 /// The files the backends keep for themselves in the media folders, by their
-/// names. They do not fetch them again, so they are never deleted.
+/// names. They do not fetch them again, so none is deleted to make room.
 pub fn protected_name(name: &str) -> bool {
     ["sticker-", "pack-", "thumb-", "avatar-"].iter().any(|start| name.starts_with(start)) || name.ends_with("-preview")
 }
@@ -109,6 +109,12 @@ pub fn protected_name(name: &str) -> bool {
 /// A file with a name that the user gave says nothing by it.
 fn is_protected(path: &Path) -> bool {
     path.file_name().is_some_and(|name| protected_name(&name.to_string_lossy())) && own_folder(path).is_none()
+}
+
+/// One of those that came with a message. It shows what was sent, and goes with
+/// the last message that has it.
+fn is_small_picture(path: &Path) -> bool {
+    path.file_name().map(OsStr::to_string_lossy).is_some_and(|name| name.starts_with("thumb-") || name.ends_with("-preview"))
 }
 
 /// The folder that a file made to be sent has for itself, to be in it under
@@ -413,6 +419,34 @@ pub fn drop_sent(store: &Mutex<Store>, roots: &Roots, path: &str, of: (&str, &st
     }
     let about = path.metadata()?;
     remove(store, vec![Found { account: of.0.into(), bytes: about.len(), used: about.modified()?, role: Role::Media(messages), path }])
+}
+
+/// Deletes the files that messages had which are gone by now, small pictures
+/// too, unless a message or a chat still names them in any way: an answer in
+/// another chat has the picture of what it answers. Those outside the media
+/// folders are the user's, and what else a backend keeps for itself stays too.
+pub fn drop_unshown(store: &Mutex<Store>, roots: &Roots, paths: &[String]) -> Result<Removed> {
+    let files = paths.iter().filter_map(|path| inside(&roots.media, Path::new(path)));
+    let may_go = |path: &PathBuf| path.is_file() && (!is_protected(path) || is_small_picture(path));
+    let mut files: HashSet<PathBuf> = files.filter(may_go).collect();
+    if files.is_empty() {
+        return Ok(Removed::default());
+    }
+    let names: HashSet<_> = files.iter().filter_map(|path| path.file_name()).map(OsStr::to_os_string).collect();
+    let folder = format!("/{}/", roots.media.file_name().unwrap_or_default().to_string_lossy());
+    lock(store).each_text_with(&folder, |text| {
+        let named = Path::new(text);
+        if named.file_name().is_some_and(|name| names.contains(name))
+            && let Some(shown) = inside(&roots.media, named)
+        {
+            files.remove(&shown);
+        }
+    })?;
+    let found = files.into_iter().filter_map(|path| {
+        let about = path.metadata().ok()?;
+        Some(Found { account: String::new(), bytes: about.len(), used: about.modified().ok()?, role: Role::Loose, path })
+    });
+    remove(store, found.collect())
 }
 
 /// Deletes files and takes their paths off the messages.

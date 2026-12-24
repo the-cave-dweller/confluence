@@ -1,9 +1,13 @@
 //! `confluenced`: the background service. It keeps the accounts connected,
 //! stores history, raises notifications and serves the app over a socket.
 
+mod chats;
 mod converters;
 mod demo;
 mod demo_calls;
+#[cfg(not(all(feature = "matrix", feature = "whatsapp", feature = "telegram")))]
+mod demo_linking;
+mod demo_people;
 mod hub;
 mod idle;
 mod network;

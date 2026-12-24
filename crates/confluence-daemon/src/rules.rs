@@ -3,6 +3,33 @@
 //! facts.
 
 use confluence_core::model::*;
+use confluence_core::rights;
+
+/// What is answered to something that a chat, an account or this service does
+/// not allow.
+pub const NOT_IN_CHAT: &str = "Not supported in this chat";
+pub const NOT_ON_ACCOUNT: &str = "Not supported by this account";
+pub const NOT_SERVED: &str = "Not supported by this service";
+
+/// Whether a chat allows something, by its name in `model::cap`. One that lists
+/// what it allows is believed. For the others the flags of the account say it
+/// where there is one, and what every network could always do is allowed.
+pub fn may(account: &Account, chat: &Chat, name: &str) -> bool {
+    let can = &account.features;
+    match name {
+        _ if chat.caps.is_some() => rights::allows(account, chat, name),
+        cap::CHAT_ARCHIVE => can.archive,
+        cap::CHAT_PIN => can.pin,
+        cap::CHAT_MUTE => can.mute,
+        cap::CHAT_DELETE => can.delete_chat,
+        cap::MSG_EDIT => can.edit,
+        cap::MSG_DELETE_ALL => can.delete,
+        cap::INFO_PAGE => can.details,
+        cap::SEND_TEXT | cap::SEND_PHOTO | cap::SEND_VIDEO | cap::SEND_FILE | cap::SEND_AUDIO | cap::SEND_VOICE => true,
+        cap::SEND_STICKER | cap::SEND_REPLY | cap::MSG_REACT => true,
+        _ => rights::allows(account, chat, name),
+    }
+}
 
 /// How a notification is kept silent. `suppress-sound` is the hint there is for
 /// it, but it speaks of sound alone and a shell may not look at it. With this,
