@@ -53,7 +53,7 @@ pub fn start(shared: Arc<Shared>, jobs: async_channel::Receiver<Job>) -> std::io
 }
 
 impl Shared {
-    fn on_event(self: &Arc<Self>, event: &Event) {
+    pub fn on_event(self: &Arc<Self>, event: &Event) {
         match event {
             // Batches already handled through the durability hook are repeated here.
             Event::Messages(batch) if !batch.hook_committed => {
@@ -65,8 +65,7 @@ impl Shared {
             Event::Receipt(r) => self.on_receipt(r),
             Event::ChatPresence(p) => {
                 if !p.source.is_from_me {
-                    let active = p.state != ChatActivity::Idle;
-                    self.typing(&self.canonical(&p.source.chat), &self.canonical(&p.source.sender), active);
+                    self.doing(&self.canonical(&p.source.chat), &self.canonical(&p.source.sender), p.state);
                 }
             }
             Event::HistorySync(history) => self.on_history(history),
@@ -168,7 +167,7 @@ impl Shared {
                     check("saving a timer", self.store.set_timer(&chat, timer.unwrap_or(0)));
                 }
                 if !from_me {
-                    self.typing(&chat, &sender, false);
+                    self.doing(&chat, &sender, ChatActivity::Idle);
                 }
                 self.show(&chat, info, *body);
                 if from_me && let Some(sticker) = stickers::from_message(message, info.timestamp.as_millis()) {
@@ -206,6 +205,7 @@ impl Shared {
             ts: info.timestamp.as_millis(),
             unread: !from_me,
             proto: body.proto.clone(),
+            order: self.order(chat, &info.id),
         };
         let fresh = match self.store.add(std::slice::from_ref(&entry)) {
             Ok(f) => f.first() == Some(&true),
@@ -260,7 +260,7 @@ impl Shared {
             played: false,
             error: None,
             mention: false,
-            order: 0,
+            order: entry.order,
             replaces: None,
             ..Default::default()
         }
@@ -357,6 +357,7 @@ impl Shared {
             sender: jid::bare(&u.info.source.sender),
             from_me: u.info.source.is_from_me,
             ts: u.info.timestamp.as_millis(),
+            order: self.order(&chat, &u.info.id),
             ..Entry::default()
         };
         self.update_chat(&chat, |_| {});
@@ -380,6 +381,11 @@ impl Shared {
                 if let Some(until) = newest {
                     self.read_elsewhere(&chat, until);
                 }
+                if r.r#type == ReceiptType::PlayedSelf {
+                    for id in &r.message_ids {
+                        self.host.message_played(&self.account, &chat, id);
+                    }
+                }
                 return;
             }
             _ => return,
@@ -397,12 +403,13 @@ impl Shared {
                     continue;
                 }
             };
-            if let Some(mut m) = self.host.get_message(&self.account, &chat, id)
-                && m.outgoing
-                && rank(reached) > rank(m.status)
-            {
+            let Some(mut m) = self.host.get_message(&self.account, &chat, id).filter(|m| m.outgoing) else { continue };
+            if rank(reached) > rank(m.status) {
                 m.status = reached;
                 self.host.upsert_message(m, false);
+            }
+            if r.r#type == ReceiptType::Played {
+                self.host.message_played(&self.account, &chat, id);
             }
         }
     }
@@ -499,7 +506,7 @@ impl Shared {
                 played: false,
                 error: None,
                 mention: false,
-                order: 0,
+                order: self.order(chat, id),
                 replaces: None,
                 ..Default::default()
             },

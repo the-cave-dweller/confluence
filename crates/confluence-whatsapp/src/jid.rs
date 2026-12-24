@@ -4,9 +4,12 @@
 //! by an opaque id (`…@lid`). Confluence files everything under the phone number
 //! as soon as the pair is known.
 
+use anyhow::{Context, Result};
 use confluence_core::model::ChatKind;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore_binary::JidExt;
+
+use crate::store::Entry;
 
 /// The device-less address of a person or chat, as text.
 pub fn bare(jid: &Jid) -> String {
@@ -45,6 +48,30 @@ pub fn is_chat(jid: &Jid) -> bool {
         || (jid.server.is_pn_family() && jid.user != "0" && jid.user != "server")
         || jid.server.is_lid_family()
         || jid.is_bot()
+}
+
+/// A stored message as the network knows it: with the addresses it had on the
+/// wire.
+pub struct Target {
+    chat: Jid,
+    sender: Option<Jid>,
+    id: MessageId,
+    from_me: bool,
+}
+
+impl Target {
+    pub fn of(entry: &Entry) -> Result<Self> {
+        Ok(Target {
+            chat: parse(&entry.wire_chat).context("not a WhatsApp chat")?,
+            sender: parse(&entry.sender),
+            id: MessageId::new(&entry.id)?,
+            from_me: entry.from_me,
+        })
+    }
+
+    pub fn reference(&self) -> Result<MessageRef<'_>> {
+        Ok(MessageRef::new(&self.chat, self.id.clone(), self.sender.as_ref(), self.from_me)?)
+    }
 }
 
 /// What to call someone whose name is unknown.

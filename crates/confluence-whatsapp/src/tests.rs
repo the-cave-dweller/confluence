@@ -2,13 +2,16 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use confluence_core::backend::Host;
 use confluence_core::model::*;
 use tokio::sync::mpsc;
 use whatsapp_rust::prelude::{MessageInfo, *};
+use whatsapp_rust::types::events::{ChatPresenceUpdate, Receipt};
 use whatsapp_rust::types::message::{EditAttribute, MessageSource};
+use whatsapp_rust::types::presence::{ChatActivity, ReceiptType};
 use whatsapp_rust::waproto::whatsapp::message as pb;
 use whatsapp_rust::waproto::whatsapp::web_message_info::StubType;
 
@@ -18,6 +21,28 @@ use crate::convert::Action;
 use crate::login::LoginEvent;
 use crate::shared::{Shared, lock};
 use crate::store::SideStore;
+
+/// A directory that goes away with the test.
+pub struct Scratch(PathBuf);
+
+impl Scratch {
+    pub fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("confluence-whatsapp-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 #[derive(Default)]
 pub struct Daemon {
@@ -30,6 +55,21 @@ pub struct Daemon {
     unstarred: Mutex<Vec<String>>,
     /// Everything that was told about calls, in order.
     pub calls: Mutex<Vec<CallInfo>>,
+    /// The messages of each batch of history, as they were handed over.
+    batches: Mutex<Vec<Vec<String>>>,
+    typing: Mutex<Vec<Vec<String>>>,
+    recording: Mutex<Vec<Vec<String>>>,
+    /// Bytes told of the files of messages.
+    pub progress: Mutex<Vec<(String, u64, Option<u64>)>>,
+    /// Whether downloads run by themselves, not for the user.
+    pub unasked: AtomicBool,
+}
+
+impl Daemon {
+    /// One whose files go to `dir`.
+    pub fn at(dir: &Path) -> Self {
+        Daemon { dir: dir.into(), ..Daemon::default() }
+    }
 }
 
 impl Host for Daemon {
@@ -55,6 +95,7 @@ impl Host for Daemon {
         lock(&self.messages).insert((m.chat.clone(), m.id.clone()), m);
     }
     fn upsert_messages(&self, messages: Vec<Message>) {
+        lock(&self.batches).push(messages.iter().map(|m| m.id.clone()).collect());
         for m in messages {
             self.upsert_message(m, false);
         }
@@ -65,7 +106,18 @@ impl Host for Daemon {
     fn remove_message(&self, _: &str, chat: &str, id: &str) {
         lock(&self.messages).remove(&(chat.into(), id.into()));
     }
-    fn typing(&self, _: &str, _: &str, _: Vec<String>) {}
+    fn typing(&self, _: &str, _: &str, users: Vec<String>) {
+        lock(&self.typing).push(users);
+    }
+    fn recording(&self, _: &str, _: &str, users: Vec<String>) {
+        lock(&self.recording).push(users);
+    }
+    fn transfer_progress(&self, _: &str, _: &str, message: &str, done: u64, total: Option<u64>) {
+        lock(&self.progress).push((message.into(), done, total));
+    }
+    fn transfer_is_manual(&self, _: &str, _: &str, _: &str) -> bool {
+        !self.unasked.load(Ordering::Relaxed)
+    }
     fn call(&self, call: CallInfo) {
         lock(&self.calls).push(call);
     }
@@ -123,8 +175,8 @@ fn bench() -> Bench {
 }
 
 /// A bench whose files go to `dir`.
-fn bench_in(dir: PathBuf) -> Bench {
-    bench_with(dir, Calls::new())
+pub fn bench_in(dir: impl Into<PathBuf>) -> Bench {
+    bench_with(dir.into(), Calls::new())
 }
 
 /// A bench with calls set up for a test.
@@ -141,7 +193,7 @@ pub fn bench_with(dir: PathBuf, calls: Calls) -> Bench {
 }
 
 /// What the server says about a message: where it came from and when.
-fn envelope(id: &str, chat: &str, sender: &str, alt: Option<&str>) -> MessageInfo {
+pub fn envelope(id: &str, chat: &str, sender: &str, alt: Option<&str>) -> MessageInfo {
     let from_me = sender.starts_with("34999");
     let mut source = MessageSource::default();
     source.chat = chat.parse().unwrap();
@@ -313,6 +365,35 @@ async fn reactions_reach_the_message() {
     assert_eq!(b.message(ANA, "A1").reactions, [both]);
 }
 
+#[tokio::test]
+async fn the_last_reaction_of_the_history_is_the_one_that_stays() {
+    let reaction = |emoji: &str| {
+        let mut key = wa::MessageKey::default();
+        key.id = Some("H1".into());
+        let mut r = pb::ReactionMessage::default();
+        r.key = MessageField::some(key);
+        r.text = Some(emoji.into());
+        let mut m = wa::Message::default();
+        m.reaction_message = MessageField::some(r);
+        Some(m)
+    };
+    let left = |rows: &[(bool, &str)]| {
+        let b = bench();
+        let mut messages = vec![stored("H1", false, 1_700_000_000, Some(wa::Message::text("hello")))];
+        for (i, (from_me, emoji)) in rows.iter().enumerate() {
+            messages.push(stored(&format!("R{i}"), *from_me, 1_700_000_100 + i as u64, reaction(emoji)));
+        }
+        messages.reverse();
+        b.shared.on_conversation(&conversation(ANA, messages), false);
+        b.message(ANA, "H1").reactions.into_iter().map(|r| (r.emoji, r.count, r.mine)).collect::<Vec<_>>()
+    };
+    assert_eq!(left(&[(false, "👍"), (false, "❤")]), [("❤".to_string(), 1, false)]);
+    // Taken back in the end.
+    assert_eq!(left(&[(false, "👍"), (false, "")]), []);
+    // Everybody has one.
+    assert_eq!(left(&[(false, "👍"), (true, "🎉"), (false, "🎉")]), [("🎉".to_string(), 2, true)]);
+}
+
 fn stored(id: &str, from_me: bool, ts: u64, message: Option<wa::Message>) -> wa::WebMessageInfo {
     let mut key = wa::MessageKey::default();
     key.id = Some(id.into());
@@ -373,6 +454,219 @@ async fn history_fills_a_chat_quietly() {
     b.shared.on_conversation(&older, true);
     assert_eq!(lock(&b.host.messages).len(), 4);
     assert!(b.chat(ANA).pinned);
+}
+
+/// Ids of a chat as the archive lists them.
+fn listed(b: &Bench, chat: &str) -> Vec<String> {
+    let messages = lock(&b.host.messages);
+    let mut rows: Vec<_> =
+        messages.values().filter(|m| m.chat == chat).map(|m| (m.ts, m.order, m.id.clone())).collect();
+    rows.sort();
+    rows.into_iter().map(|(_, _, id)| id).collect()
+}
+
+#[tokio::test]
+async fn history_keeps_order_within_a_second() {
+    let text = |id: &str, ts: u64| stored(id, false, ts, Some(wa::Message::text(id)));
+    let second = 1_700_000_100;
+    // The phone numbers them; the list may have them in any order.
+    for ids in [["M5", "M6", "M7"], ["M7", "M6", "M5"], ["M6", "M7", "M5"]] {
+        let b = bench();
+        let mut c = conversation(ANA, ids.iter().map(|id| text(id, second)).collect());
+        for m in &mut c.messages {
+            let id = m.message.as_option().unwrap().key.as_option().unwrap().id.clone().unwrap();
+            m.msg_order_id = Some(id[1..].parse().unwrap());
+        }
+        c.unread_count = Some(1);
+        b.shared.on_conversation(&c, false);
+        assert_eq!(*lock(&b.host.batches), [["M5", "M6", "M7"]]);
+        assert_eq!(listed(&b, ANA), ["M5", "M6", "M7"]);
+        assert_eq!(b.message(ANA, "M7").order, 7);
+        // The last one is what is left to read.
+        assert!(b.shared.store.entry(ANA, "M7").unwrap().unwrap().unread);
+        assert_eq!(b.shared.store.unread_count(ANA).unwrap(), 1);
+        assert_eq!(b.shared.store.oldest(ANA).unwrap().unwrap().id, "M5");
+
+        // What arrives now goes after them, also within that second.
+        for id in ["L1", "L2"] {
+            let mut info = envelope(id, ANA, ANA, None);
+            info.timestamp = whatsapp_rust::wacore::time::from_secs(second as i64).unwrap();
+            b.shared.on_message(&wa::Message::text(id), &info, None);
+        }
+        b.shared.notice(ANA, "N1", second as i64 * 1000, false, Content::Notice { body: "a line".into() });
+        assert_eq!(listed(&b, ANA), ["M5", "M6", "M7", "L1", "L2", "N1"]);
+        assert_eq!((b.message(ANA, "L1").order, b.message(ANA, "L2").order), (8, 9));
+        // Told again, it stays where it is.
+        b.shared.notice(ANA, "M5", second as i64 * 1000, false, Content::Notice { body: "again".into() });
+        assert_eq!(b.message(ANA, "M5").order, 5);
+    }
+
+    // Without numbers the list tells, whichever end it begins at.
+    let newest_first = vec![text("D", second + 1), text("C", second), text("B", second), text("A", second - 1)];
+    let mut oldest_first = newest_first.clone();
+    oldest_first.reverse();
+    for messages in [newest_first, oldest_first] {
+        let b = bench();
+        b.shared.on_conversation(&conversation(ANA, messages), false);
+        assert_eq!(*lock(&b.host.batches), [["A", "B", "C", "D"]]);
+        assert_eq!(listed(&b, ANA), ["A", "B", "C", "D"]);
+    }
+}
+
+#[tokio::test]
+async fn a_second_split_between_two_pages_keeps_its_order() {
+    let text = |id: &str, ts: u64| stored(id, false, ts, Some(wa::Message::text(id)));
+    let second = 1_700_000_100;
+    let b = bench();
+    b.shared.on_conversation(&conversation(ANA, ["E", "D", "C"].map(|id| text(id, second)).into()), false);
+    // The older page may repeat what is known.
+    let page = vec![text("D", second), text("C", second), text("B", second), text("A", second), text("0", second - 1)];
+    b.shared.on_conversation(&conversation(ANA, page), true);
+    assert_eq!(listed(&b, ANA), ["0", "A", "B", "C", "D", "E"]);
+    let last = conversation(ANA, vec![text("00", second - 1), text("000", second - 1)]);
+    b.shared.on_conversation(&last, true);
+    assert_eq!(listed(&b, ANA), ["000", "00", "0", "A", "B", "C", "D", "E"]);
+    // The next page is asked for from the oldest one.
+    assert_eq!(b.shared.store.oldest(ANA).unwrap().unwrap().id, "000");
+    // One the archive has lost comes back to its place.
+    let place = b.message(ANA, "D").order;
+    b.host.remove_message("", ANA, "D");
+    b.shared.on_conversation(&conversation(ANA, ["E", "D"].map(|id| text(id, second)).into()), true);
+    assert_eq!(b.message(ANA, "D").order, place);
+    assert_eq!(listed(&b, ANA), ["000", "00", "0", "A", "B", "C", "D", "E"]);
+}
+
+#[tokio::test]
+async fn numbers_of_the_phone_count_only_when_all_have_one() {
+    let numbered = |rows: &[(&str, Option<u64>)]| {
+        let b = bench();
+        let rows_of = |(id, _): &(&str, Option<u64>)| stored(id, false, 1_700_000_100, Some(wa::Message::text(*id)));
+        let mut c = conversation(ANA, rows.iter().map(rows_of).collect());
+        for (m, (_, number)) in c.messages.iter_mut().zip(rows) {
+            m.msg_order_id = *number;
+        }
+        b.shared.on_conversation(&c, false);
+        let listed = listed(&b, ANA);
+        assert_eq!(lock(&b.host.batches)[0], listed);
+        listed.into_iter().map(|id| b.message(ANA, &id)).map(|m| (m.id, m.order)).collect::<Vec<_>>()
+    };
+    let places = |of: &[(&str, i64)]| of.iter().map(|(id, order)| (id.to_string(), *order)).collect::<Vec<_>>();
+    // Zero is a number like any other.
+    assert_eq!(numbered(&[("B", Some(1)), ("A", Some(0))]), places(&[("A", 0), ("B", 1)]));
+    assert_eq!(numbered(&[("A", Some(0)), ("B", Some(1))]), places(&[("A", 0), ("B", 1)]));
+    // Some without one, or with the same one: then the list tells.
+    let by_list = places(&[("A", 1), ("B", 2), ("C", 3)]);
+    assert_eq!(numbered(&[("C", Some(1)), ("B", None), ("A", Some(2))]), by_list);
+    assert_eq!(numbered(&[("C", Some(0)), ("B", Some(0)), ("A", Some(0))]), by_list);
+}
+
+#[tokio::test]
+async fn joining_two_chats_keeps_the_order_of_their_messages() {
+    let b = bench();
+    for id in ["A1", "A2", "A3"] {
+        b.receive(id, ANA_LID, ANA_LID, None, &wa::Message::text(id));
+    }
+    b.shared.learn_lid(ANA_LID, ANA);
+    assert_eq!(*lock(&b.host.batches), [["A1", "A2", "A3"]]);
+    assert_eq!(listed(&b, ANA), ["A1", "A2", "A3"]);
+    b.receive("A4", ANA, ANA, None, &wa::Message::text("A4"));
+    assert_eq!(listed(&b, ANA), ["A1", "A2", "A3", "A4"]);
+}
+
+fn sound(voice: bool) -> wa::Message {
+    let mut a = pb::AudioMessage::default();
+    a.ptt = Some(voice);
+    let mut m = wa::Message::default();
+    m.audio_message = MessageField::some(a);
+    m
+}
+
+#[tokio::test]
+async fn history_voice_notes_are_stored_as_played() {
+    let b = bench();
+    let c = conversation(
+        ANA,
+        vec![
+            stored("H4", false, 1_700_000_400, Some(wa::Message::text("four"))),
+            stored("H3", true, 1_700_000_300, Some(sound(true))),
+            stored("H2", false, 1_700_000_200, Some(sound(false))),
+            stored("H1", false, 1_700_000_100, Some(sound(true))),
+        ],
+    );
+    b.shared.on_conversation(&c, false);
+    let played = |id: &str| b.message(ANA, id).played;
+    assert_eq!(["H1", "H2", "H3", "H4"].map(played), [true, true, false, false]);
+    // One that arrives now has not been listened to.
+    b.receive("L1", ANA, ANA, None, &sound(true));
+    assert!(!played("L1"));
+}
+
+fn receipt(chat: &str, by: &str, from_me: bool, ids: &[&str], kind: ReceiptType) -> Event {
+    let mut source = envelope("", chat, by, None).source;
+    source.is_from_me = from_me;
+    let now = whatsapp_rust::wacore::time::from_secs(1_700_000_900).unwrap();
+    let ids = ids.iter().map(|id| (*id).into()).collect();
+    let receipt = Receipt::builder().source(source).message_ids(ids).timestamp(now).r#type(kind).offline(false);
+    Event::Receipt(receipt.build())
+}
+
+#[tokio::test]
+async fn played_receipt_marks_the_own_voice_note() {
+    let b = bench();
+    let me = "34999@s.whatsapp.net";
+    for id in ["V1", "V2"] {
+        b.receive(id, ANA, me, None, &sound(true));
+    }
+    b.receive("V3", ANA, ANA, None, &sound(true));
+    let state = |id: &str| (b.message(ANA, id).status, b.message(ANA, id).played);
+    // Reading is not listening.
+    b.shared.on_event(&receipt(ANA, ANA, false, &["V1"], ReceiptType::Read));
+    assert_eq!(state("V1"), (Delivery::Read, false));
+    b.shared.on_event(&receipt(ANA, ANA, false, &["V1", "V2", "V3"], ReceiptType::Played));
+    assert_eq!(state("V1"), (Delivery::Read, true));
+    // Listening is reading, though.
+    assert_eq!(state("V2"), (Delivery::Read, true));
+    // Hers is not marked by her own word.
+    assert!(!state("V3").1);
+
+    // The phone says what was listened to there.
+    b.shared.on_event(&receipt(ANA, me, true, &["V3"], ReceiptType::ReadSelf));
+    assert!(!state("V3").1);
+    b.shared.on_event(&receipt(ANA, me, true, &["V3"], ReceiptType::PlayedSelf));
+    assert!(state("V3").1);
+}
+
+#[tokio::test]
+async fn recording_is_told_apart_from_typing() {
+    let b = bench();
+    b.shared.learn_names(ANA, Some("Ana"), None);
+    b.shared.learn_names("34600999888@s.whatsapp.net", Some("Leo"), None);
+    let says = |who: &str, state: ChatActivity| {
+        let source = envelope("", GROUP, who, None).source;
+        b.shared.on_event(&Event::ChatPresence(ChatPresenceUpdate::builder().source(source).state(state).build()));
+    };
+    let told = || {
+        let take = |list: &Mutex<Vec<Vec<String>>>| std::mem::take(&mut *lock(list));
+        (take(&b.host.typing), take(&b.host.recording))
+    };
+    let ana = || vec!["Ana".to_string()];
+    says(ANA, ChatActivity::Typing);
+    says(ANA, ChatActivity::Typing);
+    assert_eq!(told(), (vec![ana()], vec![]));
+    // Both lists change when she goes from one to the other.
+    says(ANA, ChatActivity::RecordingAudio);
+    assert_eq!(told(), (vec![vec![]], vec![ana()]));
+    says("34600999888@s.whatsapp.net", ChatActivity::Typing);
+    assert_eq!(told(), (vec![vec!["Leo".into()]], vec![]));
+    // The message ends it.
+    b.receive("V1", GROUP, ANA, None, &sound(true));
+    assert_eq!(told(), (vec![], vec![vec![]]));
+    says("34600999888@s.whatsapp.net", ChatActivity::Idle);
+    says("34600999888@s.whatsapp.net", ChatActivity::Idle);
+    assert_eq!(told(), (vec![vec![]], vec![]));
+    // What the account does on another device is no news to its user.
+    says("34999@s.whatsapp.net", ChatActivity::RecordingAudio);
+    assert_eq!(told(), (vec![], vec![]));
 }
 
 #[tokio::test]

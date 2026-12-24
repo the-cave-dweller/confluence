@@ -18,3 +18,13 @@ the call was already answered	la llamada ya se contestó
 not supported here	aquí no se puede
 WhatsApp is offline	WhatsApp está sin conexión
 WhatsApp is not connected	WhatsApp no está conectado
+no such message	ese mensaje no existe
+the message has no media	el mensaje no tiene ningún archivo
+The file is no longer on the server	El archivo ya no está en el servidor
+The phone did not send the file again; it has to be online	El teléfono no volvió a enviar el archivo; tiene que estar conectado
+A voice message has to be Ogg/Opus	Un mensaje de voz tiene que ser Ogg/Opus
+Only your own messages can be edited	Solo se pueden editar tus propios mensajes
+Only text messages can be edited	Solo se pueden editar los mensajes de texto
+Only your own messages can be deleted for everyone	Solo se pueden borrar para todos tus propios mensajes
+It can no longer be edited	Ya no se puede editar
+Messages can only be deleted for everyone during 2 days and 12 hours	Los mensajes solo se pueden borrar para todos durante 2 días y 12 horas

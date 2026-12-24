@@ -2,6 +2,7 @@
 //! with the operations on chats and names all of them need.
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,6 +13,7 @@ use confluence_core::model::*;
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::types::presence::ChatActivity;
 
 use crate::background::Errand;
 use crate::calls::Calls;
@@ -20,8 +22,11 @@ use crate::login::LoginEvent;
 use crate::store::SideStore;
 use crate::worker::Job;
 
-/// How long a "typing" notice lasts without a new one.
-const TYPING_LIFETIME: Duration = Duration::from_secs(20);
+/// What each person of a chat is doing, and since when it is known.
+type Doing = HashMap<String, (ChatActivity, Instant)>;
+
+/// How long a "typing" or "recording" notice lasts without a new one.
+const ACTIVITY_LIFETIME: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Default, Debug)]
 pub struct Me {
@@ -45,7 +50,8 @@ pub struct Shared {
     me: Mutex<Me>,
     /// Serializes read-modify-write of the daemon's chats.
     chats: Mutex<()>,
-    typing: Mutex<HashMap<String, HashMap<String, Instant>>>,
+    /// What people are doing, by chat.
+    active: Mutex<HashMap<String, Doing>>,
     /// Requests for older history waiting for the phone, by request id.
     history: Mutex<HashMap<String, oneshot::Sender<bool>>>,
 }
@@ -105,7 +111,7 @@ impl Shared {
             client: Mutex::new(None),
             me: Mutex::new(Me::default()),
             chats: Mutex::new(()),
-            typing: Mutex::new(HashMap::new()),
+            active: Mutex::new(HashMap::new()),
             history: Mutex::new(HashMap::new()),
         }
     }
@@ -299,6 +305,15 @@ impl Shared {
         self.refresh_name(pn);
     }
 
+    /// `Message::order` of a message that arrives now. One that is shown
+    /// already keeps its place.
+    pub fn order(&self, chat: &str, id: &str) -> i64 {
+        match self.host.get_message(&self.account, chat, id) {
+            Some(m) if m.order != 0 => m.order,
+            _ => check("placing a message", self.store.order_of(chat, id)),
+        }
+    }
+
     /// How many people a message to this chat reaches; `u32::MAX` if unknown.
     pub fn recipients(&self, chat: &str) -> u32 {
         match jid::kind(chat) {
@@ -309,56 +324,69 @@ impl Shared {
         }
     }
 
-    // Typing
+    // Who is writing or recording
 
-    pub fn typing(self: &Arc<Self>, chat: &str, user: &str, active: bool) {
-        {
-            let mut typing = lock(&self.typing);
-            let users = typing.entry(chat.to_string()).or_default();
-            let changed = if active {
-                users.insert(user.to_string(), Instant::now()).is_none()
-            } else {
-                users.remove(user).is_some()
+    /// Notes what somebody is doing in a chat. One person does one thing at a
+    /// time: a recording takes the place of writing.
+    pub fn doing(self: &Arc<Self>, chat: &str, user: &str, what: ChatActivity) {
+        let what = Some(what).filter(|what| *what != ChatActivity::Idle);
+        let before = {
+            let mut active = lock(&self.active);
+            let users = active.entry(chat.to_string()).or_default();
+            let before = match what {
+                Some(what) => users.insert(user.to_string(), (what, Instant::now())),
+                None => users.remove(user),
             };
-            if !changed {
-                return;
+            if users.is_empty() {
+                active.remove(chat);
             }
+            before.map(|(what, _)| what)
+        };
+        if before == what {
+            return;
         }
-        self.report_typing(chat);
-        if active {
+        before.into_iter().chain(what).for_each(|what| self.report(chat, what));
+        if before.is_none() {
             // The "stopped" notice gets lost when the peer drops offline.
             let (shared, chat, user) = (self.clone(), chat.to_string(), user.to_string());
             self.runtime.spawn(async move {
-                while shared.still_typing(&chat, &user) {
-                    tokio::time::sleep(TYPING_LIFETIME).await;
+                loop {
+                    match shared.overdue(&chat, &user) {
+                        ControlFlow::Continue(()) => tokio::time::sleep(ACTIVITY_LIFETIME).await,
+                        ControlFlow::Break(Some(what)) => return shared.report(&chat, what),
+                        ControlFlow::Break(None) => return,
+                    }
                 }
-                shared.report_typing(&chat);
             });
         }
     }
 
-    /// Drops the user's typing mark once it is too old.
-    fn still_typing(&self, chat: &str, user: &str) -> bool {
-        let mut typing = lock(&self.typing);
-        let Some(users) = typing.get_mut(chat) else { return false };
-        match users.get(user) {
-            Some(last) if last.elapsed() < TYPING_LIFETIME => true,
-            _ => {
-                users.remove(user);
-                false
-            }
+    /// Drops what the user was doing, and tells it, once it is too old. Breaks
+    /// also when there is nothing any more.
+    fn overdue(&self, chat: &str, user: &str) -> ControlFlow<Option<ChatActivity>> {
+        let mut active = lock(&self.active);
+        let Some(users) = active.get_mut(chat) else { return ControlFlow::Break(None) };
+        if users.get(user).is_some_and(|(_, last)| last.elapsed() < ACTIVITY_LIFETIME) {
+            return ControlFlow::Continue(());
         }
+        let old = users.remove(user).map(|(what, _)| what);
+        if users.is_empty() {
+            active.remove(chat);
+        }
+        ControlFlow::Break(old)
     }
 
-    fn report_typing(&self, chat: &str) {
+    fn report(&self, chat: &str, what: ChatActivity) {
         let users: Vec<String> = {
-            let mut typing = lock(&self.typing);
-            let users = typing.get(chat).map(|u| u.keys().cloned().collect()).unwrap_or_default();
-            typing.retain(|_, u| !u.is_empty());
-            users
+            let active = lock(&self.active);
+            let doing = active.get(chat).into_iter().flatten().filter(|(_, (now, _))| *now == what);
+            doing.map(|(user, _)| user.clone()).collect()
         };
         let names = users.iter().map(|u| self.person(u)).collect();
-        self.host.typing(&self.account, chat, names);
+        match what {
+            ChatActivity::RecordingAudio => self.host.recording(&self.account, chat, names),
+            _ => self.host.typing(&self.account, chat, names),
+        }
     }
 
     // Requests for older history

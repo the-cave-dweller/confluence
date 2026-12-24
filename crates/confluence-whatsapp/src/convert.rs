@@ -9,7 +9,7 @@ use whatsapp_rust::waproto::whatsapp::web_message_info::{Status, StubType};
 use crate::stickers::LOTTIE;
 
 /// Most amplitude samples a voice note keeps.
-const WAVEFORM_SAMPLES: usize = 64;
+pub const WAVEFORM_SAMPLES: usize = 64;
 
 /// A message as it should appear in a chat.
 #[derive(Debug, Clone, PartialEq)]

@@ -28,6 +28,9 @@ pub struct Entry {
     pub unread: bool,
     /// Encoded message with its media keys, for media messages only.
     pub proto: Option<Vec<u8>>,
+    /// Place among the messages of the chat with the same `ts`, larger later;
+    /// zero when it is not known.
+    pub order: i64,
 }
 
 /// Unread messages that share one receipt stanza.
@@ -59,7 +62,7 @@ CREATE TABLE IF NOT EXISTS msgs(
     chat TEXT NOT NULL, id TEXT NOT NULL, wire_chat TEXT NOT NULL, sender TEXT NOT NULL,
     from_me INTEGER NOT NULL, ts INTEGER NOT NULL,
     unread INTEGER NOT NULL DEFAULT 0,
-    proto BLOB, PRIMARY KEY(chat, id));
+    proto BLOB, ord INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat, id));
 CREATE INDEX IF NOT EXISTS msgs_ts ON msgs(chat, ts);
 CREATE INDEX IF NOT EXISTS msgs_unread ON msgs(chat) WHERE unread != 0;
 CREATE TABLE IF NOT EXISTS reactions(
@@ -113,6 +116,11 @@ impl SideStore {
         if !db.column_exists(None, "stickers", "keywords")? {
             db.execute_batch("ALTER TABLE stickers ADD COLUMN keywords TEXT NOT NULL DEFAULT ''")?;
         }
+        if !db.column_exists(None, "msgs", "ord")? {
+            db.execute_batch("ALTER TABLE msgs ADD COLUMN ord INTEGER NOT NULL DEFAULT 0")?;
+        }
+        // Not part of the schema, which runs before an older store has the column.
+        db.execute_batch("CREATE INDEX IF NOT EXISTS msgs_ord ON msgs(chat, ord)")?;
         if !existed {
             // The first sync of a new account brings everything anyway.
             db.execute("INSERT OR IGNORE INTO done(what) VALUES(?1)", [FAVORITES_REPLAYED])?;
@@ -147,7 +155,7 @@ impl SideStore {
         let mut db = lock(&self.db);
         let tx = db.transaction()?;
         let ids = tx
-            .prepare("SELECT id FROM msgs WHERE chat = ?1 ORDER BY ts")?
+            .prepare("SELECT id FROM msgs WHERE chat = ?1 ORDER BY ts, ord, rowid")?
             .query_map([from], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<String>>>()?;
         for table in ["msgs", "reactions", "receipts"] {
@@ -179,11 +187,13 @@ impl SideStore {
         let mut fresh = Vec::with_capacity(entries.len());
         {
             let mut st = tx.prepare_cached(
-                "INSERT OR IGNORE INTO msgs(chat, id, wire_chat, sender, from_me, ts, unread, proto)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT OR IGNORE INTO msgs(chat, id, wire_chat, sender, from_me, ts, unread, proto, ord)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
             for e in entries {
-                let n = st.execute(params![e.chat, e.id, e.wire_chat, e.sender, e.from_me, e.ts, e.unread, e.proto])?;
+                let n = st.execute(params![
+                    e.chat, e.id, e.wire_chat, e.sender, e.from_me, e.ts, e.unread, e.proto, e.order
+                ])?;
                 fresh.push(n > 0);
             }
         }
@@ -201,13 +211,15 @@ impl SideStore {
             ts: r.get(5)?,
             unread: r.get::<_, i64>(6)? == 1,
             proto: r.get(7)?,
+            order: r.get(8)?,
         })
     }
 
     pub fn entry(&self, chat: &str, id: &str) -> Result<Option<Entry>> {
         Ok(lock(&self.db)
             .query_row(
-                "SELECT chat, id, wire_chat, sender, from_me, ts, unread, proto FROM msgs WHERE chat = ?1 AND id = ?2",
+                "SELECT chat, id, wire_chat, sender, from_me, ts, unread, proto, ord FROM msgs
+                 WHERE chat = ?1 AND id = ?2",
                 [chat, id],
                 Self::read_entry,
             )
@@ -224,12 +236,45 @@ impl SideStore {
     pub fn oldest(&self, chat: &str) -> Result<Option<Entry>> {
         Ok(lock(&self.db)
             .query_row(
-                "SELECT chat, id, wire_chat, sender, from_me, ts, unread, proto FROM msgs
-                 WHERE chat = ?1 ORDER BY ts, rowid LIMIT 1",
+                "SELECT chat, id, wire_chat, sender, from_me, ts, unread, proto, ord FROM msgs
+                 WHERE chat = ?1 ORDER BY ts, ord, rowid LIMIT 1",
                 [chat],
                 Self::read_entry,
             )
             .optional()?)
+    }
+
+    /// Numbers a page of history, oldest first, that has only the order of its
+    /// own list. A second can be split between two pages, and the one that
+    /// comes later is the older one: its messages go before those the chat has
+    /// of that second. Known ones keep their number.
+    pub fn place_before(&self, page: &mut [Entry]) -> Result<()> {
+        let db = lock(&self.db);
+        let mut stored = db.prepare_cached("SELECT id, ord FROM msgs WHERE chat = ?1 AND ts = ?2")?;
+        for second in page.chunk_by_mut(|a, b| a.ts == b.ts) {
+            let known: HashMap<String, i64> = stored
+                .query_map(params![second[0].chat, second[0].ts], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let Some(mut lowest) = known.values().min().copied() else { continue };
+            for e in second.iter_mut().rev() {
+                e.order = known.get(&e.id).copied().unwrap_or_else(|| {
+                    lowest -= 1;
+                    lowest
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// `Entry::order` of a message that arrives now: after everything the
+    /// chat has, or where it is when it was recorded before.
+    pub fn order_of(&self, chat: &str, id: &str) -> Result<i64> {
+        Ok(lock(&self.db).query_row(
+            "SELECT coalesce((SELECT ord FROM msgs WHERE chat = ?1 AND id = ?2),
+                             (SELECT max(ord) + 1 FROM msgs WHERE chat = ?1), 1)",
+            [chat, id],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn set_proto(&self, chat: &str, id: &str, proto: &[u8]) -> Result<()> {
@@ -657,6 +702,40 @@ mod tests {
         assert!(kept.unread && kept.ts == 10);
         assert_eq!(s.oldest("c").unwrap().unwrap().id, "2");
         assert!(s.oldest("other").unwrap().is_none());
+    }
+
+    #[test]
+    fn messages_of_one_time_have_an_order() {
+        let s = SideStore::in_memory();
+        assert_eq!(s.order_of("c", "2").unwrap(), 1);
+        let at = |id: &str, order| Entry { order, ..entry("c", id, "a", 10, false) };
+        s.add(&[at("2", 6), at("1", 5)]).unwrap();
+        assert_eq!(s.oldest("c").unwrap().unwrap().id, "1");
+        assert_eq!((s.order_of("c", "1").unwrap(), s.order_of("c", "3").unwrap()), (5, 7));
+        assert_eq!(s.order_of("other", "3").unwrap(), 1);
+        assert_eq!(s.rename_chat("c", "d").unwrap(), ["1", "2"]);
+        assert_eq!(s.entry("d", "2").unwrap().unwrap().order, 6);
+    }
+
+    #[test]
+    fn older_stores_learn_the_order() {
+        let old = Connection::open_in_memory().unwrap();
+        old.execute_batch(
+            "CREATE TABLE msgs(
+                 chat TEXT NOT NULL, id TEXT NOT NULL, wire_chat TEXT NOT NULL, sender TEXT NOT NULL,
+                 from_me INTEGER NOT NULL, ts INTEGER NOT NULL,
+                 unread INTEGER NOT NULL DEFAULT 0,
+                 proto BLOB, PRIMARY KEY(chat, id));
+             INSERT INTO msgs(chat, id, wire_chat, sender, from_me, ts) VALUES('c', '1', 'c', 'a', 0, 10);",
+        )
+        .unwrap();
+        let s = SideStore::with(old).unwrap();
+        assert_eq!(s.entry("c", "1").unwrap().unwrap().order, 0);
+        assert_eq!((s.order_of("c", "1").unwrap(), s.order_of("c", "2").unwrap()), (0, 1));
+        // Opening it again finds the column there.
+        let s = SideStore::with(s.db.into_inner().unwrap()).unwrap();
+        s.add(&[Entry { order: 3, ..entry("c", "2", "a", 10, false) }]).unwrap();
+        assert_eq!(s.order_of("c", "3").unwrap(), 4);
     }
 
     #[test]

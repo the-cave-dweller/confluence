@@ -1,6 +1,8 @@
 //! History sent by the phone: the first sync after linking, and older messages
 //! asked for later.
 
+use std::collections::HashSet;
+
 use confluence_core::model::*;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::types::events::LazyHistorySync;
@@ -145,11 +147,12 @@ impl Shared {
         let mut entries = Vec::new();
         let mut lines = Vec::new();
         let mut changes = Vec::new();
+        let mut reacted = HashSet::new();
         let mut incoming = 0;
         // Newest first, so the first `unread` incoming ones are the unread ones.
-        let mut infos: Vec<&wa::WebMessageInfo> = c.messages.iter().filter_map(|m| m.message.as_option()).collect();
-        infos.sort_by_key(|w| std::cmp::Reverse(w.message_timestamp.unwrap_or(0)));
-        for w in infos {
+        let (mut infos, numbered) = in_order(&c.messages);
+        infos.reverse();
+        for (order, w) in infos {
             let Some(key) = w.key.as_option() else { continue };
             let Some(id) = key.id.clone().filter(|id| !id.is_empty()) else { continue };
             let from_me = key.from_me == Some(true);
@@ -176,6 +179,7 @@ impl Shared {
                 sender,
                 from_me,
                 ts: w.message_timestamp.unwrap_or(0) as i64 * 1000,
+                order,
                 ..Entry::default()
             };
             if let Some(stub) = w.message_stub_type {
@@ -202,8 +206,11 @@ impl Shared {
                     continue;
                 }
                 Action::React { target, emoji } => {
-                    let who = if from_me { ME } else { &sender_id };
-                    check("saving a reaction", self.store.react(chat, &target, who, &emoji));
+                    let who = if from_me { ME.to_string() } else { sender_id };
+                    // Only the last one of each person counts.
+                    if reacted.insert((target.clone(), who.clone())) {
+                        check("saving a reaction", self.store.react(chat, &target, &who, &emoji));
+                    }
                     continue;
                 }
                 Action::Timer { .. } | Action::Ignore => continue,
@@ -216,6 +223,12 @@ impl Shared {
             let status = if from_me { convert::status(w.status) } else { Delivery::Read };
             entries.push(entry);
             lines.push(Line { body: *body, status, edited, service: false });
+        }
+        // The archive wants them oldest first.
+        entries.reverse();
+        lines.reverse();
+        if !numbered {
+            check("placing history", self.store.place_before(&mut entries));
         }
 
         let fresh = self.store.add(&entries).unwrap_or_else(|e| {
@@ -232,6 +245,9 @@ impl Shared {
                 let mut m = self.compose(entry, line.body, line.status);
                 m.edited = line.edited;
                 m.outgoing &= !line.service;
+                // The phone does not say what was listened to; without this
+                // every old voice message would look like a new one.
+                m.played = !m.outgoing && is_sound(&m.content);
                 m
             })
             .collect();
@@ -255,6 +271,32 @@ impl Shared {
             _ => param.to_string(),
         }
     }
+}
+
+/// The messages of a conversation, oldest first, each with its place among
+/// those of the same second. Tells whether the places are the phone's own
+/// numbers; otherwise they only hold inside this list.
+fn in_order(messages: &[wa::HistorySyncMsg]) -> (Vec<(i64, &wa::WebMessageInfo)>, bool) {
+    let time = |w: &wa::WebMessageInfo| w.message_timestamp.unwrap_or(0);
+    let mut listed: Vec<_> = messages.iter().filter_map(|m| Some((m.message.as_option()?, m.msg_order_id))).collect();
+    // The list usually comes newest first.
+    let rising = matches!(&listed[..], [(first, _), .., (last, _)] if time(first) < time(last));
+    if !rising {
+        listed.reverse();
+    }
+    // Numbers and places in a list do not compare, so it is one or the other
+    // for all of them, and numbers only when they tell the messages apart.
+    let numbers: Option<Vec<i64>> = listed.iter().map(|(_, number)| i64::try_from((*number)?).ok()).collect();
+    let numbers = numbers.filter(|all| all.iter().collect::<HashSet<_>>().len() == all.len());
+    let numbered = numbers.is_some();
+    let orders = numbers.unwrap_or_else(|| (1..=listed.len() as i64).collect());
+    let mut placed: Vec<_> = orders.into_iter().zip(listed.into_iter().map(|(w, _)| w)).collect();
+    placed.sort_by_key(|(order, w)| (time(w), *order));
+    (placed, numbered)
+}
+
+fn is_sound(content: &Content) -> bool {
+    matches!(content, Content::Media(m) if matches!(m.kind, MediaKind::Voice | MediaKind::Audio))
 }
 
 /// The end of a mute comes in seconds or milliseconds depending on the phone;

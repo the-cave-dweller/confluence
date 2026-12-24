@@ -1,11 +1,16 @@
 //! Sending and fetching files.
 
+use std::hash::{BuildHasher, RandomState};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
 use image::metadata::Orientation;
 use image::{ImageDecoder, ImageFormat};
+use confluence_core::backend::{MediaGone, Refused};
 use confluence_core::model::*;
+use whatsapp_rust::download::{ClientDownloadError, DownloadParams, DownloadWriter};
 use whatsapp_rust::media::{
     AudioOptions, DocumentOptions, ImageOptions, VideoOptions, audio_message, document_message, image_message,
     video_message,
@@ -14,11 +19,13 @@ use whatsapp_rust::prelude::*;
 use whatsapp_rust::upload::UploadOptions;
 use whatsapp_rust::wacore::download::{Downloadable, MediaType};
 use whatsapp_rust::waproto::codec;
-use whatsapp_rust::{MediaRetryResult, MediaReuploadRequest, MessageRef};
+use whatsapp_rust::{MediaRetryResult, MediaReuploadError, MediaReuploadRequest};
 
-use crate::jid;
+use crate::convert;
+use crate::jid::Target;
 use crate::shared::{Shared, message_file};
 use crate::stickers;
+use crate::store::Entry;
 
 /// Longest side of the preview sent inside a picture message.
 const THUMBNAIL_SIDE: u32 = 96;
@@ -55,6 +62,18 @@ fn set_direct_path(m: &mut wa::Message, path: &str) {
         )*};
     }
     set!(image_message, video_message, ptv_message, audio_message, document_message, sticker_message);
+}
+
+/// Takes away the hash of the encrypted file.
+fn forget_encrypted_hash(m: &mut wa::Message) {
+    macro_rules! forget {
+        ($($field:ident),*) => {$(
+            if let Some(x) = m.$field.as_option_mut() {
+                x.file_enc_sha256 = None;
+            }
+        )*};
+    }
+    forget!(image_message, video_message, ptv_message, audio_message, document_message, sticker_message);
 }
 
 /// File extension for a type, preferring the one the sender used.
@@ -251,7 +270,6 @@ pub async fn outgoing(client: &Client, media: &OutgoingMedia) -> Result<wa::Mess
     let bytes = tokio::fs::read(&path).await.with_context(|| media.path.clone())?;
     let mime = media.mime.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| guess_mime(&path, media.kind).into());
     let caption = media.caption.clone().filter(|c| !c.is_empty());
-    let seconds = media.duration_ms.map(|ms| ms.div_ceil(1000) as u32);
     let upload = |bytes: Vec<u8>, kind: MediaType| client.upload(bytes, kind, UploadOptions::default());
 
     match media.kind {
@@ -275,22 +293,13 @@ pub async fn outgoing(client: &Client, media: &OutgoingMedia) -> Result<wa::Mess
             if let Some(c) = caption {
                 options = options.with_caption(c);
             }
-            if let Some(s) = seconds {
+            if let Some(s) = seconds(media) {
                 options = options.with_duration_seconds(s);
             }
             return Ok(video_message(upload(bytes, MediaType::Video).await?, options));
         }
         MediaKind::Voice | MediaKind::Audio => {
-            let voice = media.kind == MediaKind::Voice;
-            // Phones play a voice note only when the type names the codec.
-            let mime = if voice { "audio/ogg; codecs=opus".into() } else { mime };
-            let mut options = AudioOptions::default().with_mimetype(mime).with_ptt(voice);
-            if let Some(s) = seconds {
-                options = options.with_duration_seconds(s);
-            }
-            if voice && !media.waveform.is_empty() {
-                options = options.with_waveform(crate::convert::waveform(&media.waveform));
-            }
+            let options = audio_options(media, mime)?;
             return Ok(audio_message(upload(bytes, MediaType::Audio).await?, options));
         }
         MediaKind::Sticker => {
@@ -305,6 +314,36 @@ pub async fn outgoing(client: &Client, media: &OutgoingMedia) -> Result<wa::Mess
         options = options.with_caption(c);
     }
     Ok(document_message(upload(bytes, MediaType::Document).await?, options))
+}
+
+/// Length for the network, which counts whole seconds.
+fn seconds(media: &OutgoingMedia) -> Option<u32> {
+    media.duration_ms.map(|ms| ms.div_ceil(1000) as u32)
+}
+
+/// What tells a voice message from an audio file, and how each is described.
+fn audio_options(media: &OutgoingMedia, mime: String) -> Result<AudioOptions> {
+    let voice = media.kind == MediaKind::Voice;
+    if voice && !mime.starts_with("audio/ogg") {
+        // Phones could not play it, and as a document nobody would listen.
+        return Err(Refused("A voice message has to be Ogg/Opus".into()).into());
+    }
+    // Phones play a voice note only when the type names the codec.
+    let mime = if voice { "audio/ogg; codecs=opus".into() } else { mime };
+    let mut options = AudioOptions::default().with_mimetype(mime).with_ptt(voice);
+    if let Some(s) = seconds(media) {
+        options = options.with_duration_seconds(s);
+    }
+    if voice && !media.waveform.is_empty() {
+        options = options.with_waveform(bars(&media.waveform));
+    }
+    Ok(options)
+}
+
+/// The waveform as phones draw it: always as many bars, however short.
+fn bars(samples: &[u8]) -> Vec<u8> {
+    let samples = convert::waveform(samples);
+    (0..convert::WAVEFORM_SAMPLES).map(|i| samples[i * samples.len() / convert::WAVEFORM_SAMPLES]).collect()
 }
 
 /// Uploads a sticker and builds its message, without sending it.
@@ -337,8 +376,9 @@ pub async fn fetch(shared: &Shared, chat: &str, id: &str) -> Result<String> {
     if let Some(path) = info.path.clone().filter(|p| Path::new(p).exists()) {
         return Ok(path);
     }
-    let entry = shared.store.entry(chat, id)?.context("no such message")?;
-    let proto = entry.proto.as_ref().context("the keys of this file are gone")?;
+    // Without its keys a file cannot be had from anywhere.
+    let entry = shared.store.entry(chat, id)?.ok_or(MediaGone)?;
+    let proto = entry.proto.as_ref().ok_or(MediaGone)?;
     let mut message = codec::message_decode(proto).map_err(|e| anyhow!("stored message: {e}"))?;
     let name = format!("{}.{}", message_file(chat, id), extension(&info.mime, info.file_name.as_deref()));
     let path = shared.media_dir().join(name);
@@ -349,30 +389,15 @@ pub async fn fetch(shared: &Shared, chat: &str, id: &str) -> Result<String> {
     if let Some(copy) = copy.filter(|c| Path::new(c).exists()) {
         // Copying a file onto itself would empty it.
         if Path::new(&copy) != path {
-            tokio::fs::copy(&copy, &path).await?;
+            let part = Aside::of(&path);
+            tokio::fs::copy(&copy, &part.0).await?;
+            part.finish(&path).await?;
         }
         return Ok(set_path(shared, chat, id, &path));
     }
 
     let client = shared.online()?;
-    if let Err(first) = download(&client, &message, &path).await {
-        // The server drops files after some weeks; the phone can upload again.
-        log::info!("[whatsapp] asking the phone for a file again: {first:#}");
-        let wire = jid::parse(&entry.wire_chat).context("bad chat address")?;
-        let sender = jid::parse(&entry.sender);
-        let key: [u8; 32] = downloadable(&message)
-            .and_then(|d| d.media_key())
-            .and_then(|k| k.try_into().ok())
-            .ok_or(first)?;
-        let target = MessageRef::new(&wire, MessageId::new(id)?, sender.as_ref(), entry.from_me)?;
-        let request = MediaReuploadRequest { target, media_key: &key };
-        match client.media_reupload().request(&request).await {
-            Ok(MediaRetryResult::Success { direct_path, .. }) => set_direct_path(&mut message, &direct_path),
-            _ => bail!("the file is no longer available"),
-        }
-        download(&client, &message, &path).await?;
-        shared.store.set_proto(chat, id, &codec::message_to_vec(&message))?;
-    }
+    obtain(shared, &*client, &entry, &mut message, info.size, &path).await?;
 
     if sticker.is_some()
         && let Some(sticker) = stickers::from_message(&message, 0)
@@ -381,6 +406,105 @@ pub async fn fetch(shared: &Shared, chat: &str, id: &str) -> Result<String> {
         shared.note_sticker(stickers::Record { path: Some(path.to_string_lossy().into_owned()), ..sticker });
     }
     Ok(set_path(shared, chat, id, &path))
+}
+
+/// Hears how many bytes of a file there are.
+type Told = Box<dyn FnMut(u64) + Send>;
+
+/// Where the files of messages come from.
+#[async_trait]
+trait Source: Sync {
+    async fn download(&self, message: &wa::Message, path: &Path, told: Told) -> Result<()>;
+    /// Asks the phone to upload a file again and returns its new address.
+    async fn ask_phone(&self, target: &Target, key: &[u8; 32]) -> Result<String>;
+}
+
+#[async_trait]
+impl Source for Client {
+    async fn download(&self, message: &wa::Message, path: &Path, told: Told) -> Result<()> {
+        download(self, message, path, told).await
+    }
+    async fn ask_phone(&self, target: &Target, key: &[u8; 32]) -> Result<String> {
+        let request = MediaReuploadRequest { target: target.reference()?, media_key: key };
+        uploaded_again(self.media_reupload().request(&request).await)
+    }
+}
+
+/// Downloads the file of a message and, when the user wants it, one the server
+/// no longer has.
+async fn obtain(
+    shared: &Shared,
+    from: &dyn Source,
+    entry: &Entry,
+    message: &mut wa::Message,
+    size: Option<u64>,
+    path: &Path,
+) -> Result<()> {
+    let (chat, id) = (entry.chat.as_str(), entry.id.as_str());
+    let told = || -> Told {
+        let (host, account, chat, id) = (shared.host.clone(), shared.account.clone(), chat.to_string(), id.to_string());
+        let total = size.filter(|size| *size > 0);
+        Box::new(move |done| host.transfer_progress(&account, &chat, &id, done, total))
+    };
+    let Err(first) = from.download(message, path, told()).await else { return Ok(()) };
+    if is_local(&first) {
+        return Err(first);
+    }
+    // The server drops files after some weeks; the phone can upload again.
+    // That is for the file somebody wants now, not for every old one of a page
+    // of history.
+    let manual = shared.host.transfer_is_manual(&shared.account, chat, id);
+    let key = downloadable(message).and_then(|d| d.media_key()).and_then(|k| <[u8; 32]>::try_from(k).ok());
+    let Some(key) = key.filter(|_| manual) else {
+        return Err(if is_refused(&first) { first.context(MediaGone) } else { first });
+    };
+    log::info!("[whatsapp] asking the phone for a file again: {first:#}");
+    let address = from.ask_phone(&Target::of(entry)?, &key).await?;
+    set_direct_path(message, &address);
+    if let Err(second) = from.download(message, path, told()).await {
+        if is_local(&second) {
+            return Err(second);
+        }
+        // The phone may have encrypted it anew, and then the message has the
+        // hash of another file. It is left out only when it is in the way:
+        // whoever this message is passed on to needs it.
+        log::info!("[whatsapp] trying a file sent again without its old hash: {second:#}");
+        forget_encrypted_hash(message);
+        from.download(message, path, told()).await?;
+    }
+    shared.store.set_proto(chat, id, &codec::message_to_vec(message))
+}
+
+/// Why the library gave up on a download, without what happened afterwards.
+fn reason(error: &anyhow::Error) -> Option<&ClientDownloadError> {
+    let mut error = error.downcast_ref::<ClientDownloadError>()?;
+    while let ClientDownloadError::WriterCleanup { failure, .. } = error {
+        error = failure;
+    }
+    Some(error)
+}
+
+/// Whether the server refuses the address of the file, also a renewed one.
+fn is_refused(error: &anyhow::Error) -> bool {
+    use ClientDownloadError::{NoHostsAfterRefresh, ReferenceRejected};
+    matches!(reason(error), Some(ReferenceRejected(_) | NoHostsAfterRefresh(_)))
+}
+
+/// Whether the file could not be written here, which no phone can help.
+fn is_local(error: &anyhow::Error) -> bool {
+    matches!(reason(error), Some(ClientDownloadError::WriterIo(_))) || error.is::<std::io::Error>()
+}
+
+/// What the answer of the phone means. The file is gone only when it says so:
+/// a phone that is off or without a network may still have it.
+fn uploaded_again(answer: Result<MediaRetryResult, MediaReuploadError>) -> Result<String> {
+    match answer {
+        Ok(MediaRetryResult::Success { direct_path, .. }) => return Ok(direct_path),
+        Ok(MediaRetryResult::NotFound) => return Err(MediaGone.into()),
+        Ok(other) => log::info!("[whatsapp] the phone did not upload a file again: {other:?}"),
+        Err(e) => log::info!("[whatsapp] the phone did not upload a file again: {e}"),
+    }
+    bail!("The phone did not send the file again; it has to be online")
 }
 
 /// Records where a message's file is.
@@ -396,25 +520,97 @@ fn set_path(shared: &Shared, chat: &str, id: &str, path: &Path) -> String {
     path
 }
 
-pub async fn download(client: &Client, message: &wa::Message, path: &Path) -> Result<()> {
-    let source = downloadable(message).context("the message has no media")?;
-    // Written aside so that a cut download never looks like a finished one.
-    let mut part = path.as_os_str().to_owned();
-    part.push(".part");
-    let part = PathBuf::from(part);
-    let file = std::fs::File::create(&part)?;
-    match client.download_to_writer(source, file, Default::default()).await {
-        Ok(_) => Ok(tokio::fs::rename(&part, path).await?),
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&part).await;
-            Err(e.into())
-        }
+/// A file that is not whole yet, under a name that says so. It goes away with
+/// this, also when whoever writes it is given up on, unless it got its own name.
+struct Aside(PathBuf);
+
+impl Aside {
+    /// A name next to `path` that nobody else uses.
+    fn of(path: &Path) -> Self {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".{:016x}.part", RandomState::new().hash_one(())));
+        Aside(name.into())
     }
+
+    async fn finish(self, path: &Path) -> std::io::Result<()> {
+        tokio::fs::rename(&self.0, path).await
+    }
+}
+
+impl Drop for Aside {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Counts what is written. The library empties the file to begin again with
+/// another server, and there the count starts over. Going back to the start is
+/// no such thing: that is also how a finished download ends.
+struct Counted<W> {
+    file: W,
+    done: u64,
+    told: Told,
+}
+
+impl<W: Write> Write for Counted<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.file.write(bytes)?;
+        self.done += written as u64;
+        (self.told)(self.done);
+        Ok(written)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl<W: Seek> Seek for Counted<W> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(to)
+    }
+}
+
+impl<W: DownloadWriter> DownloadWriter for Counted<W> {
+    fn truncate(&mut self, len: u64) -> std::io::Result<()> {
+        self.done = self.done.min(len);
+        self.file.truncate(len)
+    }
+}
+
+/// How to get an encrypted file without the hash it has in that state. Its key
+/// and the hash of its content still tell whether it is the right one. `None`
+/// when the message has all that is needed.
+fn without_encrypted_hash(file: &dyn Downloadable) -> Result<Option<DownloadParams>> {
+    let Some(key) = file.media_key().filter(|_| file.file_enc_sha256().is_none()) else { return Ok(None) };
+    let (path, hash) = (file.direct_path().unwrap_or_default(), file.file_sha256().unwrap_or_default());
+    Ok(Some(DownloadParams::reupload(path, key, hash, file.file_length().unwrap_or(0), file.app_info())?))
+}
+
+/// Downloads a file, written aside so that a cut download never looks like a
+/// finished one.
+pub async fn download(client: &Client, message: &wa::Message, path: &Path, told: Told) -> Result<()> {
+    let source = downloadable(message).context("the message has no media")?;
+    let bare = without_encrypted_hash(source)?;
+    let source = bare.as_ref().map_or(source, |bare| bare as &dyn Downloadable);
+    let part = Aside::of(path);
+    let file = Counted { file: std::fs::File::create(&part.0)?, done: 0, told };
+    client.download_to_writer(source, file, Default::default()).await?;
+    Ok(part.finish(path).await?)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use whatsapp_rust::download::DownloadCause;
+    use whatsapp_rust::test_support::CallFixture;
+    use whatsapp_rust::wacore::error::BoxedErrorSource;
+
     use super::*;
+    use crate::shared::lock;
+    use crate::tests::{Bench, Scratch, bench_in, envelope};
 
     #[test]
     fn extensions() {
@@ -557,6 +753,351 @@ mod tests {
         assert_eq!((p.width, p.height, p.mime), (8, 4, "image/png"));
         assert!(p.bytes == clean);
         assert!(strip_png(&clean[..clean.len() - 1]).is_none());
+    }
+
+    fn outgoing_sound(kind: MediaKind, mime: &str) -> OutgoingMedia {
+        OutgoingMedia {
+            kind,
+            path: "/notes/a.ogg".into(),
+            mime: Some(mime.into()),
+            duration_ms: Some(2_001),
+            waveform: vec![0, 40, 255, 80],
+            ..OutgoingMedia::default()
+        }
+    }
+
+    #[test]
+    fn voice_note_is_ptt_with_opus_mime_and_waveform() {
+        let note = |media: &OutgoingMedia| {
+            let mime = media.mime.clone().unwrap();
+            audio_options(media, mime).unwrap()
+        };
+        // Phones want the codec in the type, however it was given.
+        for mime in ["audio/ogg", "audio/ogg; codecs=opus"] {
+            let o = note(&outgoing_sound(MediaKind::Voice, mime));
+            assert_eq!((o.ptt, o.mimetype.as_deref()), (Some(true), Some("audio/ogg; codecs=opus")));
+            // Never shorter than it is.
+            assert_eq!(o.duration_seconds, Some(3));
+        }
+        let mut media = outgoing_sound(MediaKind::Voice, "audio/ogg");
+        // Always as many bars, and none higher than the highest.
+        let bars = note(&media).waveform.unwrap();
+        assert_eq!((bars.len(), bars[0], bars[16], bars[32], bars[63]), (64, 0, 40, 100, 80));
+        media.waveform = (0..=255).collect();
+        let bars = note(&media).waveform.unwrap();
+        assert!(bars.len() == 64 && bars.is_sorted() && bars[63] == 100);
+        media.waveform = (0..64).collect();
+        assert_eq!(note(&media).waveform.unwrap(), media.waveform);
+        media.waveform.clear();
+        assert!(note(&media).waveform.is_none());
+    }
+
+    #[test]
+    fn voice_with_another_mime_is_refused() {
+        for mime in ["audio/mpeg", "audio/mp4", "application/ogg"] {
+            let e = audio_options(&outgoing_sound(MediaKind::Voice, mime), mime.into()).unwrap_err();
+            assert_eq!(e.downcast_ref::<Refused>().unwrap().0, "A voice message has to be Ogg/Opus");
+        }
+    }
+
+    #[test]
+    fn audio_keeps_the_mime_it_was_given() {
+        for mime in ["audio/mpeg", "audio/mp4", "audio/ogg; codecs=opus"] {
+            let o = audio_options(&outgoing_sound(MediaKind::Audio, mime), mime.into()).unwrap();
+            assert_eq!((o.ptt, o.mimetype.as_deref()), (Some(false), Some(mime)));
+            assert_eq!((o.duration_seconds, o.waveform), (Some(3), None));
+        }
+    }
+
+    #[test]
+    fn counting_writer_reports_every_chunk_and_restarts_after_truncate() {
+        let (tx, told) = std::sync::mpsc::channel();
+        let told = || told.try_iter().collect::<Vec<u64>>();
+        let mut file = Counted {
+            file: std::io::Cursor::new(Vec::new()),
+            done: 0,
+            told: Box::new(move |done| tx.send(done).unwrap()),
+        };
+        // How the library begins an attempt.
+        file.truncate(0).unwrap();
+        file.rewind().unwrap();
+        file.write_all(b"half of").unwrap();
+        file.write_all(b" it").unwrap();
+        assert_eq!(told(), [7, 10]);
+        // The next server.
+        file.truncate(0).unwrap();
+        file.rewind().unwrap();
+        assert!(told().is_empty());
+        file.write_all(b"all").unwrap();
+        file.write_all(b" of it").unwrap();
+        file.flush().unwrap();
+        file.rewind().unwrap();
+        assert_eq!(told(), [3, 9]);
+        assert_eq!(file.file.into_inner(), b"all of it");
+    }
+
+    #[test]
+    fn the_phone_means_gone_only_when_it_says_not_found() {
+        let sent = MediaRetryResult::Success { direct_path: "/new".into(), message_secret: None };
+        assert_eq!(uploaded_again(Ok(sent)).unwrap(), "/new");
+        assert!(uploaded_again(Ok(MediaRetryResult::NotFound)).unwrap_err().is::<MediaGone>());
+        for answer in [
+            Ok(MediaRetryResult::GeneralError),
+            Ok(MediaRetryResult::DecryptionError),
+            Err(MediaReuploadError::NotLoggedIn),
+            Err(MediaReuploadError::ClientUnavailable),
+        ] {
+            let e = uploaded_again(answer).unwrap_err();
+            assert!(!e.is::<MediaGone>());
+            assert_eq!(format!("{e:#}"), "The phone did not send the file again; it has to be online");
+        }
+    }
+
+    /// The failures of a download that matter here.
+    fn failure(kind: &str) -> ClientDownloadError {
+        use ClientDownloadError as E;
+        let io = |kind: std::io::ErrorKind| BoxedErrorSource::new(DownloadCause::Io(kind.into()));
+        match kind {
+            "refused" => E::ReferenceRejected(BoxedErrorSource::new(DownloadCause::NoHosts)),
+            "refused twice" => E::NoHostsAfterRefresh(BoxedErrorSource::new(DownloadCause::NoHosts)),
+            "refused, not emptied" => E::WriterCleanup {
+                failure: BoxedErrorSource::new(failure("refused")),
+                cleanup: std::io::ErrorKind::PermissionDenied.into(),
+            },
+            "timeout" => E::HostsUnreachable(io(std::io::ErrorKind::TimedOut)),
+            "disk full" => E::WriterIo(io(std::io::ErrorKind::StorageFull)),
+            _ => E::NoHosts,
+        }
+    }
+
+    /// A server and a phone made up for a test.
+    #[derive(Default)]
+    struct Fake {
+        /// Why the server does not give the file, at the first and the second try.
+        fails: Vec<&'static str>,
+        /// What the phone answers.
+        answer: Option<MediaRetryResult>,
+        /// The addresses, and whether the encrypted file had to have its hash.
+        tried: Mutex<Vec<(String, bool)>>,
+        asked: Mutex<u32>,
+    }
+
+    #[async_trait]
+    impl Source for Fake {
+        async fn download(&self, message: &wa::Message, path: &Path, mut told: Told) -> Result<()> {
+            let mut tried = lock(&self.tried);
+            let file = downloadable(message).unwrap();
+            tried.push((file.direct_path().unwrap().into(), file.file_enc_sha256().is_some()));
+            if let Some(why) = self.fails.get(tried.len() - 1) {
+                return Err(failure(why).into());
+            }
+            told(4);
+            Ok(std::fs::write(path, b"file")?)
+        }
+        async fn ask_phone(&self, _: &Target, key: &[u8; 32]) -> Result<String> {
+            assert_eq!(*key, [7; 32]);
+            *lock(&self.asked) += 1;
+            uploaded_again(self.answer.clone().ok_or(MediaReuploadError::ClientUnavailable))
+        }
+    }
+
+    const ANA: &str = "34600111222@s.whatsapp.net";
+
+    fn video(address: &str) -> wa::Message {
+        let mut v = wa::message::VideoMessage::default();
+        v.direct_path = Some(address.into());
+        v.media_key = Some(vec![7; 32]);
+        v.file_sha256 = Some(vec![8; 32]);
+        v.file_enc_sha256 = Some(vec![9; 32]);
+        let mut m = wa::Message::default();
+        m.video_message = MessageField::some(v);
+        m
+    }
+
+    /// Downloads a video of Ana, asked for by the user or not.
+    async fn take(b: &Bench, from: &Fake, manual: bool) -> Result<()> {
+        b.host.unasked.store(!manual, Ordering::Relaxed);
+        let entry = Entry {
+            chat: ANA.into(),
+            id: "V1".into(),
+            wire_chat: ANA.into(),
+            sender: ANA.into(),
+            proto: Some(Vec::new()),
+            ..Entry::default()
+        };
+        b.shared.store.add(std::slice::from_ref(&entry)).unwrap();
+        obtain(&b.shared, from, &entry, &mut video("/old"), Some(4), &b.shared.media_dir().join("v.mp4")).await
+    }
+
+    #[tokio::test]
+    async fn automatic_transfers_do_not_ask_the_phone() {
+        let dir = Scratch::new("automatic");
+        let b = bench_in(dir.path());
+        for (why, gone) in [
+            ("refused", true),
+            ("refused twice", true),
+            ("refused, not emptied", true),
+            ("timeout", false),
+            ("no hosts", false),
+        ] {
+            let fake = Fake { fails: vec![why], answer: Some(MediaRetryResult::NotFound), ..Fake::default() };
+            let e = take(&b, &fake, false).await.unwrap_err();
+            assert_eq!(e.downcast_ref::<MediaGone>().is_some(), gone, "{why}: {e:#}");
+            assert!(e.downcast_ref::<ClientDownloadError>().is_some());
+            assert_eq!((*lock(&fake.asked), lock(&fake.tried).len()), (0, 1), "{why}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tap_asks_the_phone() {
+        let dir = Scratch::new("manual");
+        let b = bench_in(dir.path());
+        // Whatever the reason, a phone that has it can help.
+        for why in ["refused", "timeout"] {
+            let sent = MediaRetryResult::Success { direct_path: "/new".into(), message_secret: None };
+            let fake = Fake { fails: vec![why], answer: Some(sent), ..Fake::default() };
+            lock(&b.host.progress).clear();
+            take(&b, &fake, true).await.unwrap();
+            assert_eq!(*lock(&fake.tried), [("/old".into(), true), ("/new".into(), true)]);
+            assert_eq!(*lock(&b.host.progress), [("V1".to_string(), 4, Some(4))]);
+            // The new address is kept for the next time.
+            let kept = b.shared.store.entry(ANA, "V1").unwrap().unwrap().proto.unwrap();
+            let kept = codec::message_decode(&kept).unwrap();
+            let file = downloadable(&kept).unwrap();
+            assert_eq!((file.direct_path(), file.file_enc_sha256()), (Some("/new"), Some(&[9; 32][..])));
+        }
+        let gone = Fake { fails: vec!["timeout"], answer: Some(MediaRetryResult::NotFound), ..Fake::default() };
+        assert!(take(&b, &gone, true).await.unwrap_err().is::<MediaGone>());
+        // A phone that is off knows nothing about the file.
+        let off = Fake { fails: vec!["refused"], ..Fake::default() };
+        assert!(!take(&b, &off, true).await.unwrap_err().is::<MediaGone>());
+        assert_eq!((*lock(&off.asked), lock(&off.tried).len()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_file_encrypted_anew_is_taken_without_its_old_hash() {
+        let dir = Scratch::new("anew");
+        let b = bench_in(dir.path());
+        let sent = || Some(MediaRetryResult::Success { direct_path: "/new".into(), message_secret: None });
+        let kept = || b.shared.store.entry(ANA, "V1").unwrap().unwrap().proto.unwrap();
+        let tries =
+            |n: usize| [("/old".to_string(), true), ("/new".into(), true), ("/new".into(), false)][..n].to_vec();
+
+        // Neither a full disk nor a file that does not come changes what is kept.
+        for (fails, n) in [(vec!["refused", "disk full"], 2), (vec!["refused", "no hosts", "timeout"], 3)] {
+            let fake = Fake { fails, answer: sent(), ..Fake::default() };
+            assert!(take(&b, &fake, true).await.is_err());
+            assert_eq!(*lock(&fake.tried), tries(n));
+            assert!(kept().is_empty());
+        }
+
+        let fake = Fake { fails: vec!["refused", "no hosts"], answer: sent(), ..Fake::default() };
+        take(&b, &fake, true).await.unwrap();
+        assert_eq!((lock(&fake.tried).clone(), *lock(&fake.asked)), (tries(3), 1));
+        // Nor does the next download ask for that hash.
+        let kept = codec::message_decode(&kept()).unwrap();
+        let file = downloadable(&kept).unwrap();
+        assert_eq!((file.direct_path(), file.file_enc_sha256()), (Some("/new"), None));
+        let bare = without_encrypted_hash(file).unwrap().unwrap();
+        assert!(!bare.requires_encrypted_hash());
+        assert_eq!((bare.direct_path(), bare.media_key()), (Some("/new"), file.media_key()));
+        assert_eq!((bare.file_sha256(), bare.app_info()), (file.file_sha256(), MediaType::Video));
+    }
+
+    #[test]
+    fn a_file_with_its_hashes_is_downloaded_as_it_is() {
+        let mut m = video("/old");
+        assert!(without_encrypted_hash(downloadable(&m).unwrap()).unwrap().is_none());
+        // Channels do not encrypt theirs.
+        let v = m.video_message.as_option_mut().unwrap();
+        (v.media_key, v.file_enc_sha256) = (None, None);
+        assert!(without_encrypted_hash(downloadable(&m).unwrap()).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_full_disk_is_told_and_nobody_is_asked() {
+        let dir = Scratch::new("full");
+        let b = bench_in(dir.path());
+        let fake = Fake { fails: vec!["disk full"], ..Fake::default() };
+        let e = take(&b, &fake, true).await.unwrap_err();
+        assert_eq!(*lock(&fake.asked), 0);
+        let full = |e: &(dyn std::error::Error + 'static)| {
+            e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::StorageFull)
+        };
+        assert!(e.chain().any(full), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn a_message_without_keys_is_gone() {
+        let dir = Scratch::new("keys");
+        let b = bench_in(dir.path());
+        for (id, recorded) in [("V1", true), ("V2", false)] {
+            let info = Media { kind: MediaKind::Video, mime: "video/mp4".into(), ..Media::default() };
+            let m = Message { chat: ANA.into(), id: id.into(), content: Content::Media(info), ..Message::default() };
+            b.shared.host.upsert_message(m, false);
+            if recorded {
+                let entry = Entry { chat: ANA.into(), id: id.into(), wire_chat: ANA.into(), ..Entry::default() };
+                b.shared.store.add(&[entry]).unwrap();
+            }
+            // Without a connection too: there is nothing to try.
+            for manual in [true, false] {
+                b.host.unasked.store(!manual, Ordering::Relaxed);
+                assert!(fetch(&b.shared, ANA, id).await.unwrap_err().is::<MediaGone>());
+            }
+        }
+    }
+
+    /// The real client against the library's made-up server, which gives no
+    /// file and has no phone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_download_that_fails_leaves_nothing_behind() {
+        let dir = Scratch::new("nothing");
+        let b = bench_in(dir.path());
+        let fixture = CallFixture::new().await.unwrap();
+        b.shared.set_client(Some(fixture.client().clone()));
+        b.shared.on_message(&video("/old"), &envelope("V1", ANA, ANA, None), None);
+        b.host.unasked.store(true, Ordering::Relaxed);
+        let e = fetch(&b.shared, ANA, "V1").await.unwrap_err();
+        assert!(e.is::<ClientDownloadError>() && !e.is::<MediaGone>(), "{e:#}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        let asked = || fixture.outgoing_stanzas().unwrap().into_iter().find(|n| n.tag == "receipt");
+        assert!(asked().is_none());
+
+        // For the user the phone is asked, and may take its time.
+        b.host.unasked.store(false, Ordering::Relaxed);
+        let request = async {
+            loop {
+                match asked() {
+                    Some(request) => return request,
+                    None => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        };
+        let request = tokio::select! {
+            ended = fetch(&b.shared, ANA, "V1") => panic!("nobody was asked: {ended:?}"),
+            request = tokio::time::timeout(Duration::from_secs(20), request) => request.unwrap(),
+        };
+        let attr = |name: &str| request.attrs.get(name).map(|v| v.as_str().to_string());
+        assert_eq!((attr("type").as_deref(), attr("id").as_deref()), (Some("server-error"), Some("V1")));
+        // Given up on in the middle.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        fixture.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_file_gets_its_name_when_it_is_whole() {
+        let dir = Scratch::new("aside");
+        let path = dir.path().join("a.mp4");
+        let (one, other) = (Aside::of(&path), Aside::of(&path));
+        assert_ne!(one.0, other.0);
+        for part in [&one, &other] {
+            assert!(part.0.parent() == path.parent() && part.0.extension().is_some_and(|e| e == "part"));
+            std::fs::write(&part.0, b"whole").unwrap();
+        }
+        drop(other);
+        one.finish(&path).await.unwrap();
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|f| f.unwrap().path()).collect();
+        assert_eq!(left, [path]);
     }
 
     #[test]

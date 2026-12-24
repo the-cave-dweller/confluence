@@ -401,7 +401,7 @@ pub async fn fetch(shared: &Shared, client: &Client, hash: &str) -> Result<()> {
             shared.store.sticker_tried(hash)?;
             let path = shared.media_dir().join(format!("sticker-{}.webp", hex(hash)?));
             let message = decode(&record.proto)?;
-            tokio::time::timeout(FETCH_TIMEOUT, media::download(client, &message, &path))
+            tokio::time::timeout(FETCH_TIMEOUT, media::download(client, &message, &path, Box::new(|_| {})))
                 .await
                 .context("the download took too long")??;
             if webp_info(&tokio::fs::read(&path).await?).is_none() {
@@ -426,7 +426,7 @@ pub async fn fetch_pack(shared: &Shared, client: &Client, hash: &str) -> Result<
     let message = decode(&proto)?;
     let pack = message.sticker_pack_message.as_option().context("not a sticker pack")?;
     let archive = shared.media_dir().join(format!("pack-{}.zip", hex(hash)?));
-    tokio::time::timeout(FETCH_TIMEOUT, media::download(client, &message, &archive))
+    tokio::time::timeout(FETCH_TIMEOUT, media::download(client, &message, &archive, Box::new(|_| {})))
         .await
         .context("the download took too long")??;
     let file = archive.clone();
