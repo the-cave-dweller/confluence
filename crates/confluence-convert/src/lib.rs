@@ -5,6 +5,8 @@
 //!   VP9 with transparency).
 //! - WhatsApp and Matrix: animated WebP.
 //!
+//! [`voice`] does the same for voice notes and audio files.
+//!
 //! Every function here blocks while it works, for seconds on a phone: call
 //! them from a blocking task, never from an async one.
 
@@ -13,6 +15,7 @@ mod lottie;
 mod process;
 #[cfg(test)]
 mod tests;
+pub mod voice;
 mod vp9;
 mod webm;
 mod webp;

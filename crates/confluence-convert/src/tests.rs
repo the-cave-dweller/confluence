@@ -160,7 +160,7 @@ fn nested() -> Value {
 /// Says what is left unchecked for want of a program. Where they are all
 /// expected, as when the packages are built, that is a failure: set
 /// `CONFLUENCE_REQUIRE_TOOLS=1` there.
-fn skipped(why: &str) {
+pub(crate) fn skipped(why: &str) {
     let required = std::env::var_os("CONFLUENCE_REQUIRE_TOOLS");
     assert!(
         required.is_none_or(|value| value.is_empty() || value == "0"),

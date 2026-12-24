@@ -93,7 +93,7 @@ pub fn tools() -> &'static Tools {
 }
 
 /// A directory only this user can enter, removed when dropped.
-fn private_dir() -> Result<TempDir> {
+pub(crate) fn private_dir() -> Result<TempDir> {
     use std::os::unix::fs::PermissionsExt;
     let mut builder = tempfile::Builder::new();
     builder
