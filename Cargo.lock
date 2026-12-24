@@ -894,7 +894,6 @@ dependencies = [
  "env_logger",
  "futures-util",
  "image",
- "libc",
  "log",
  "rusqlite",
  "serde",

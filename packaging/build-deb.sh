@@ -64,7 +64,7 @@ else
     about="This package has the interface made with Qt 6 Quick, for Plasma, Plasma\n Mobile and other Qt desktops. Install confluence-gtk instead on Phosh and\n GNOME. Both keep the same accounts and settings."
 fi
 
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)~t1
 root=$(mktemp -d)
 chmod 755 "$root"
 trap 'rm -rf "$root"' EXIT
