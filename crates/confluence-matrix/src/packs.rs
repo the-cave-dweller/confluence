@@ -345,6 +345,8 @@ impl Session {
                 used_ts: 0,
                 pack: Some(image.pack.clone()),
                 keywords: image.keywords.clone(),
+                pack_id: None,
+                position: 0,
             };
             // The daemon may have to convert the picture.
             tokio::task::spawn_blocking(move || host.sync_sticker(&account, &file, info)).await?;

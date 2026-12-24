@@ -285,8 +285,14 @@ impl Shared {
                 words.push(word);
             }
         }
-        let info =
-            StickerInfo { favorite: record.favorite, used_ts: record.used_ts, pack: None, keywords: words };
+        let info = StickerInfo {
+            favorite: record.favorite,
+            used_ts: record.used_ts,
+            pack: None,
+            keywords: words,
+            pack_id: None,
+            position: 0,
+        };
         self.host.sync_sticker(&self.account, file, info);
     }
 

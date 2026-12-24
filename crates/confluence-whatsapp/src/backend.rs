@@ -11,7 +11,7 @@ use confluence_core::model::*;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use whatsapp_rust::DeregistrationOutcome;
-use whatsapp_rust::prelude::*;
+use whatsapp_rust::prelude::{SendOptions, *};
 use whatsapp_rust::wacore::proto_helpers::build_quote_context_with_info;
 use whatsapp_rust::waproto::codec;
 

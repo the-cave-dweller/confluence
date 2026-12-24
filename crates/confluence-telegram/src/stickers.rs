@@ -89,6 +89,8 @@ impl Record {
             used_ts: self.used_ts,
             pack: self.pack.clone(),
             keywords: self.keywords.clone(),
+            pack_id: None,
+            position: 0,
         }
     }
 }

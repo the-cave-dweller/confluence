@@ -6,6 +6,7 @@ pub mod ipc;
 pub mod model;
 pub mod network;
 pub mod paths;
+pub mod rights;
 pub mod video;
 
 pub const APP_ID: &str = "app.confluence.Confluence";

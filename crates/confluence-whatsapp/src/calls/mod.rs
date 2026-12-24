@@ -91,7 +91,7 @@ impl Calls {
         let missed = !call.answered && !call.info.outgoing && reason == MISSED;
         let duration_ms = talked.then(|| (now_ms() - call.info.started_ts).max(0) as u64);
         log::info!("[whatsapp] call ended: {reason}");
-        let content = Content::Call { video: call.info.video, missed, duration_ms };
+        let content = Content::Call { video: call.info.video, missed, duration_ms, result: None };
         let start = if talked { call.info.started_ts } else { now_ms() };
         log_call(shared, &call.info.chat, id, start, call.info.outgoing, content);
         call.info.state = CallState::Ended { reason: reason.into() };
@@ -111,7 +111,7 @@ impl Calls {
                 if ringing {
                     self.finish(shared, &m.call_id, MISSED);
                 } else {
-                    let content = Content::Call { video: false, missed: true, duration_ms: None };
+                    let content = Content::Call { video: false, missed: true, duration_ms: None, result: None };
                     let chat = shared.canonical(&m.from);
                     log_call(shared, &chat, &m.call_id, m.timestamp.as_millis(), false, content);
                 }
@@ -185,6 +185,7 @@ impl Calls {
             muted: false,
             camera_on: false,
             video_socket: None,
+            ..Default::default()
         };
         {
             let mut state = lock(&self.0);
@@ -361,6 +362,7 @@ impl Calls {
                 }
             }
             CallAction::Camera { call, enabled } => self.camera(shared, &call, enabled).await?,
+            _ => bail!("not supported here"),
         }
         Ok(None)
     }
@@ -420,6 +422,7 @@ impl Calls {
             muted: false,
             camera_on: video,
             video_socket: link.as_ref().map(|l| l.path()),
+            ..Default::default()
         };
         let mut call = Call::new(info.clone(), None);
         call.handle = Some(handle.clone());

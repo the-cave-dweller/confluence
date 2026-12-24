@@ -29,6 +29,12 @@ pub enum PacketKind {
     Paused = 3,
     /// Payload is one byte: clockwise rotation to apply, in quarter turns.
     Rotation = 4,
+    /// Service to interface: how many kbit/s the camera's encoder should aim
+    /// at. Payload: four bytes, big endian.
+    Bitrate = 5,
+    /// A kind this program does not know, from a later version: its payload is
+    /// read and dropped. Never written.
+    Unknown = 255,
 }
 
 impl PacketKind {
@@ -39,6 +45,7 @@ impl PacketKind {
             2 => PacketKind::KeyRequest,
             3 => PacketKind::Paused,
             4 => PacketKind::Rotation,
+            5 => PacketKind::Bitrate,
             _ => return None,
         })
     }
@@ -60,10 +67,10 @@ impl Packet {
         h
     }
 
-    /// Splits a header into kind, time and payload length.
+    /// Splits a header into kind, time and payload length. A kind that is not
+    /// known is `PacketKind::Unknown`, so that its payload can be passed over.
     pub fn parse_header(h: &[u8; HEADER_LEN]) -> io::Result<(PacketKind, u64, usize)> {
-        let kind = PacketKind::from_u8(h[0])
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unknown video packet kind"))?;
+        let kind = PacketKind::from_u8(h[0]).unwrap_or(PacketKind::Unknown);
         let pts = u64::from_be_bytes(h[1..9].try_into().unwrap());
         let len = u32::from_be_bytes(h[9..13].try_into().unwrap()) as usize;
         if len > MAX_PAYLOAD {
@@ -103,10 +110,49 @@ mod tests {
     #[test]
     fn rejects_bad_header() {
         let mut h = [0u8; HEADER_LEN];
+        h[9..13].copy_from_slice(&(MAX_PAYLOAD as u32).to_be_bytes());
+        assert!(Packet::parse_header(&h).is_ok());
+        // Too large is an error whatever the kind, known or not.
+        h[9..13].copy_from_slice(&(MAX_PAYLOAD as u32 + 1).to_be_bytes());
+        assert!(Packet::parse_header(&h).is_err());
         h[0] = 99;
         assert!(Packet::parse_header(&h).is_err());
-        h[0] = 0;
         h[9..13].copy_from_slice(&u32::MAX.to_be_bytes());
         assert!(Packet::parse_header(&h).is_err());
+
+        // So is a header, or a payload, that is cut short.
+        let whole = Packet { kind: PacketKind::Rotation, pts_ms: 1, payload: vec![2] };
+        let mut buf = Vec::new();
+        whole.write_to(&mut buf).unwrap();
+        for len in 0..buf.len() {
+            let error = Packet::read_from(&mut &buf[..len]).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{len}");
+        }
+    }
+
+    #[test]
+    fn a_video_packet_of_an_unknown_kind_is_skipped() {
+        assert_eq!(PacketKind::from_u8(99), None);
+        let key = Packet { kind: PacketKind::Key, pts_ms: 40, payload: vec![0, 0, 0, 1, 0x67] };
+        let mut buf = Vec::new();
+        Packet { kind: PacketKind::Rotation, pts_ms: 7, payload: vec![1, 2, 3] }.write_to(&mut buf).unwrap();
+        buf[0] = 99;
+        key.write_to(&mut buf).unwrap();
+
+        let mut stream = buf.as_slice();
+        let strange = Packet::read_from(&mut stream).unwrap();
+        assert_eq!((strange.kind, strange.pts_ms), (PacketKind::Unknown, 7));
+        // Its payload was read with it: the next packet starts where it should.
+        assert_eq!(Packet::read_from(&mut stream).unwrap(), key);
+        assert!(stream.is_empty());
+    }
+
+    #[test]
+    fn a_bitrate_packet_round_trips() {
+        let p = Packet { kind: PacketKind::Bitrate, pts_ms: 0, payload: 800u32.to_be_bytes().to_vec() };
+        let mut buf = Vec::new();
+        p.write_to(&mut buf).unwrap();
+        assert_eq!((buf[0], &buf[HEADER_LEN..]), (5, &[0, 0, 3, 32][..]));
+        assert_eq!(Packet::read_from(&mut buf.as_slice()).unwrap(), p);
     }
 }

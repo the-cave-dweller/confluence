@@ -754,7 +754,12 @@ impl ChatView {
     /// given the times of the loaded ones.
     fn place(&self, m: Message, slot: impl FnOnce(&[Timestamp]) -> usize) -> usize {
         if bubbles::wants_download(&m) && self.state.borrow_mut().fetched.insert(m.id.clone()) {
-            self.client.send(Request::FetchMedia { account: m.account.clone(), chat: m.chat.clone(), message: m.id.clone() });
+            self.client.send(Request::FetchMedia {
+                account: m.account.clone(),
+                chat: m.chat.clone(),
+                message: m.id.clone(),
+                part: MediaPart::Main,
+            });
         }
         let has_file = bubbles::has_file(&m);
         let existing = self.state.borrow().items.iter().position(|i| i.msg.id == m.id);
@@ -1305,6 +1310,12 @@ mod tests {
             calls,
             features: Features::default(),
             bridges: Vec::new(),
+            caps: Vec::new(),
+            limits: Default::default(),
+            send_wait: None,
+            saved_chat: None,
+            proxy: false,
+            sync: None,
         };
         let chat = |kind| Chat { account: "whatsapp-1".into(), id: "c".into(), kind, ..Chat::default() };
         assert!(can_call(Some(&account(true)), &chat(ChatKind::Direct)));

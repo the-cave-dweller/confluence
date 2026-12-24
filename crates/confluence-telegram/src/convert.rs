@@ -386,7 +386,7 @@ pub fn reactions(all: Option<&tl::enums::MessageReactions>, before: &[Reaction])
                 same.count += c.count as u32;
                 same.mine |= mine;
             }
-            None => out.push(Reaction { emoji, count: c.count as u32, mine }),
+            None => out.push(Reaction { emoji, count: c.count as u32, mine, ..Default::default() }),
         }
     }
     out
@@ -413,6 +413,7 @@ pub fn action(
                 video: c.video,
                 missed: matches!(c.reason, Some(Why::Missed | Why::Busy)),
                 duration_ms: c.duration.filter(|d| *d > 0).map(|d| d as u64 * 1000),
+                result: None,
             });
         }
         A::ConferenceCall(c) => {
@@ -420,6 +421,7 @@ pub fn action(
                 video: c.video,
                 missed: c.missed,
                 duration_ms: c.duration.filter(|d| *d > 0).map(|d| d as u64 * 1000),
+                result: None,
             });
         }
         A::ChatCreate(_) | A::ChannelCreate(_) if channel => "The channel was created".into(),
@@ -615,15 +617,16 @@ mod tests {
             let c = tl::types::MessageActionPhoneCall { video: true, call_id: 1, reason, duration };
             action(&c.into(), 2, false, "x", &names).unwrap()
         };
-        assert_eq!(call(Some(Why::Hangup), Some(9)), Content::Call { video: true, missed: false, duration_ms: Some(9000) });
-        assert_eq!(call(Some(Why::Missed), None), Content::Call { video: true, missed: true, duration_ms: None });
+        let entry = |missed, duration_ms| Content::Call { video: true, missed, duration_ms, result: None };
+        assert_eq!(call(Some(Why::Hangup), Some(9)), entry(false, Some(9000)));
+        assert_eq!(call(Some(Why::Missed), None), entry(true, None));
     }
 
     #[test]
     fn reactions_remember_whose_they_are() {
         use crate::tests::{reaction_count as count, reaction_list as all};
         let full = reactions(Some(&all(false, vec![count("❤", 2, true), count("👍", 1, false)])), &[]);
-        let expect = |e: &str, count, mine| Reaction { emoji: e.into(), count, mine };
+        let expect = |e: &str, count, mine| Reaction { emoji: e.into(), count, mine, ..Default::default() };
         assert_eq!(full, [expect("❤️", 2, true), expect("👍", 1, false)]);
         let short = reactions(Some(&all(true, vec![count("❤", 3, false), count("👍", 1, false)])), &full);
         assert_eq!(short, [expect("❤️", 3, true), expect("👍", 1, false)]);

@@ -382,7 +382,7 @@ impl MainWindow {
         });
         let (client, weak) = (self.client.clone(), self.me.clone());
         glib::spawn_future_local(async move {
-            let hello = client.request(Request::Hello).await;
+            let hello = client.request(Request::Hello { understands: Vec::new() }).await;
             let accounts = client.request(Request::ListAccounts).await;
             let chats = client.request(Request::ListChats { account: None }).await;
             let calls = client.request(Request::ListCalls).await;
@@ -404,7 +404,7 @@ impl MainWindow {
             if let Ok(Reply::Accounts { accounts }) = accounts {
                 *this.accounts.borrow_mut() = accounts;
             }
-            if let Ok(Reply::Chats { chats }) = chats {
+            if let Ok(Reply::Chats { chats, .. }) = chats {
                 this.replace_chats(chats);
             }
             if let Ok(Reply::Calls { calls }) = calls {

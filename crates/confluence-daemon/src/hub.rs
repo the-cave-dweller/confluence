@@ -563,6 +563,12 @@ impl Hub {
                 calls: !matches!(s.protocol, Protocol::Matrix | Protocol::Telegram),
                 features: Features::default(),
                 bridges: Vec::new(),
+                caps: Vec::new(),
+                limits: Default::default(),
+                send_wait: None,
+                saved_chat: None,
+                proxy: false,
+                sync: None,
             };
             lock(&self.accounts).push(Entry { account, backend: None, provisional: false });
             let hub = self.arc();
@@ -670,6 +676,12 @@ impl Hub {
                 calls: !matches!(protocol, Protocol::Matrix | Protocol::Telegram),
                 features: Features::default(),
                 bridges: Vec::new(),
+                caps: Vec::new(),
+                limits: Default::default(),
+                send_wait: None,
+                saved_chat: None,
+                proxy: false,
+                sync: None,
             },
             backend: None,
             provisional: true,
@@ -785,6 +797,7 @@ impl Hub {
             mention: false,
             order: 0,
             replaces: None,
+            ..Default::default()
         };
         self.upsert_message(pending.clone(), false);
 
@@ -939,7 +952,7 @@ impl Hub {
 
     async fn dispatch(&self, request: Request) -> Result<Reply> {
         Ok(match request {
-            Request::Hello => {
+            Request::Hello { .. } => {
                 Reply::Hello { version: PROTOCOL_VERSION, daemon: env!("CARGO_PKG_VERSION").into(), features: Vec::new() }
             }
             Request::ListAccounts => Reply::Accounts {
@@ -966,7 +979,7 @@ impl Hub {
             Request::ListChats { account } => {
                 let mut chats = lock(&self.store).chats(account.as_deref())?;
                 chats.retain(|c| !self.is_provisional(&c.account));
-                Reply::Chats { chats }
+                Reply::Chats { chats, next: None }
             }
             Request::GetMessages { account, chat, before, limit } => {
                 let (messages, more) = lock(&self.store).messages(&account, &chat, before, limit.clamp(1, 500))?;
@@ -1013,7 +1026,7 @@ impl Hub {
                 self.backend(&account)?.set_typing(&chat, active).await?;
                 Reply::Ok
             }
-            Request::FetchMedia { account, chat, message } => {
+            Request::FetchMedia { account, chat, message, .. } => {
                 self.backend(&account)?.fetch_media(&chat, &message).await?;
                 Reply::Ok
             }
@@ -1695,6 +1708,12 @@ mod tests {
                 calls: false,
                 features: Features::default(),
                 bridges: Vec::new(),
+                caps: Vec::new(),
+                limits: Default::default(),
+                send_wait: None,
+                saved_chat: None,
+                proxy: false,
+                sync: None,
             },
             backend: backend.map(|b| b as BackendRef),
             provisional: false,
@@ -1736,6 +1755,7 @@ mod tests {
             mention: false,
             order: 0,
             replaces: None,
+            ..Default::default()
         }
     }
 
@@ -1764,7 +1784,7 @@ mod tests {
 
         // A reaction to the earlier one changes that message, not the line.
         let mut reacted = message("m1", 1000, text("See you at 8"));
-        reacted.reactions.push(Reaction { emoji: "👍".into(), count: 1, mine: false });
+        reacted.reactions.push(Reaction { emoji: "👍".into(), count: 1, mine: false, ..Default::default() });
         hub.upsert_message(reacted, false);
         assert_eq!(hub.get_chat("demo-1", "c").unwrap().preview, "bring wine");
         // An edit of the last one does show.

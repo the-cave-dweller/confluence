@@ -209,7 +209,7 @@ impl Links {
                  WHERE chat = ?1 AND target = ?2 GROUP BY key ORDER BY MIN(rowid)",
             )?;
             let rows = query.query_map(params![chat, target, me], |r| {
-                Ok(Reaction { emoji: r.get(0)?, count: r.get(1)?, mine: r.get(2)? })
+                Ok(Reaction { emoji: r.get(0)?, count: r.get(1)?, mine: r.get(2)?, ..Default::default() })
             })?;
             rows.collect()
         })
@@ -433,8 +433,8 @@ mod tests {
         assert_eq!(
             links.reactions("!r", "$m", "@me:x"),
             vec![
-                Reaction { emoji: "👍".into(), count: 2, mine: true },
-                Reaction { emoji: "❤️".into(), count: 1, mine: false },
+                Reaction { emoji: "👍".into(), count: 2, mine: true, ..Default::default() },
+                Reaction { emoji: "❤️".into(), count: 1, mine: false, ..Default::default() },
             ]
         );
         assert_eq!(links.reactions_by("!r", "$m", "@me:x"), vec![("$2".to_string(), "👍".to_string())]);

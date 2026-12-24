@@ -53,6 +53,7 @@ impl Demo {
             mention: false,
             order: 0,
             replaces: None,
+            ..Default::default()
         }
     }
 
@@ -114,7 +115,7 @@ impl Demo {
             self.message("family", "Mum", false, now - 20 * minute, text("Who is bringing dessert?")),
             Message { id: "demo-sticker".into(), ..self.message("family", "Carlos", false, now - 19 * minute, sticker) },
             self.message("luis", "Luis", true, now - 300 * minute, text("Sent you the file")),
-            self.message("luis", "Luis", false, now - 290 * minute, Content::Call { video: true, missed: true, duration_ms: None }),
+            self.message("luis", "Luis", false, now - 290 * minute, Content::Call { video: true, missed: true, duration_ms: None, result: None }),
         ]);
     }
 }
@@ -167,7 +168,7 @@ impl Backend for Demo {
         let Some(mut m) = self.host.get_message(&self.account, chat, message) else { bail!("no such message") };
         m.reactions.retain(|r| !r.mine);
         if !emoji.is_empty() {
-            m.reactions.push(Reaction { emoji: emoji.to_string(), count: 1, mine: true });
+            m.reactions.push(Reaction { emoji: emoji.to_string(), count: 1, mine: true, ..Default::default() });
         }
         self.host.upsert_message(m, false);
         Ok(())
@@ -226,6 +227,7 @@ impl Backend for Demo {
                     muted: false,
                     camera_on: video,
                     video_socket: None,
+                    ..Default::default()
                 };
                 self.host.call(info.clone());
                 let host = self.host.clone();
@@ -248,10 +250,12 @@ impl Backend for Demo {
                     muted: false,
                     camera_on: false,
                     video_socket: None,
+                    ..Default::default()
                 });
                 Ok(None)
             }
-            _ => Ok(None),
+            CallAction::Accept { .. } | CallAction::Mute { .. } | CallAction::Camera { .. } => Ok(None),
+            _ => bail!("not supported here"),
         }
     }
 }

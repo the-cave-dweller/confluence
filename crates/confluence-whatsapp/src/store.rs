@@ -362,7 +362,9 @@ impl SideStore {
                 "SELECT emoji, count(*), max(sender = ?3) FROM reactions WHERE chat = ?1 AND id = ?2
                  GROUP BY emoji ORDER BY count(*) DESC, min(rowid)",
             )?
-            .query_map([chat, id, ME], |r| Ok(Reaction { emoji: r.get(0)?, count: r.get(1)?, mine: r.get(2)? }))?
+            .query_map([chat, id, ME], |r| {
+                Ok(Reaction { emoji: r.get(0)?, count: r.get(1)?, mine: r.get(2)?, ..Default::default() })
+            })?
             .collect::<rusqlite::Result<_>>()?)
     }
 
@@ -697,11 +699,12 @@ mod tests {
         s.react("c", "1", ME, "👍").unwrap();
         s.react("c", "1", "b", "🎉").unwrap();
         let got = s.reactions("c", "1").unwrap();
-        assert_eq!(got[0], Reaction { emoji: "👍".into(), count: 2, mine: true });
-        assert_eq!(got[1], Reaction { emoji: "🎉".into(), count: 1, mine: false });
+        assert_eq!(got[0], Reaction { emoji: "👍".into(), count: 2, mine: true, ..Default::default() });
+        assert_eq!(got[1], Reaction { emoji: "🎉".into(), count: 1, mine: false, ..Default::default() });
         s.react("c", "1", ME, "🎉").unwrap();
         s.react("c", "1", "a", "").unwrap();
-        assert_eq!(s.reactions("c", "1").unwrap(), [Reaction { emoji: "🎉".into(), count: 2, mine: true }]);
+        let both = Reaction { emoji: "🎉".into(), count: 2, mine: true, ..Default::default() };
+        assert_eq!(s.reactions("c", "1").unwrap(), [both]);
     }
 
     #[test]

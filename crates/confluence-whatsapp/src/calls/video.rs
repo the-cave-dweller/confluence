@@ -210,6 +210,7 @@ async fn read_camera(
             }
             // The camera is switched with `CallAction::Camera`.
             PacketKind::Paused => {}
+            _ => {}
         }
     }
 }

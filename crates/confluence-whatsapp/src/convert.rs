@@ -131,6 +131,7 @@ fn body(message: &wa::Message) -> Option<Body> {
                 Some(CallOutcome::MISSED | CallOutcome::SILENCED_BY_DND | CallOutcome::SILENCED_UNKNOWN_CALLER)
             ),
             duration_ms: c.duration_secs.filter(|s| *s > 0).map(|s| s as u64 * 1000),
+            result: None,
         });
     }
 
@@ -331,10 +332,10 @@ pub fn stub_notice(stub: StubType, who: &str, params: &[String]) -> Option<Conte
         StubType::GROUP_PARTICIPANT_PROMOTE => format!("{people} is now an admin"),
         StubType::GROUP_PARTICIPANT_DEMOTE => format!("{people} is no longer an admin"),
         StubType::CALL_MISSED_VOICE | StubType::CALL_MISSED_GROUP_VOICE => {
-            return Some(Content::Call { video: false, missed: true, duration_ms: None });
+            return Some(Content::Call { video: false, missed: true, duration_ms: None, result: None });
         }
         StubType::CALL_MISSED_VIDEO | StubType::CALL_MISSED_GROUP_VIDEO => {
-            return Some(Content::Call { video: true, missed: true, duration_ms: None });
+            return Some(Content::Call { video: true, missed: true, duration_ms: None, result: None });
         }
         _ => return None,
     };

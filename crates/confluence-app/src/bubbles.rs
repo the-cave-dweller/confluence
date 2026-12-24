@@ -146,7 +146,12 @@ fn fetch_button(ctx: &Context, m: &Message, media: &Media) -> gtk::Button {
     button.connect_clicked(move |b| {
         b.set_sensitive(false);
         let (client, on_action, b) = (client.clone(), on_action.clone(), b.clone());
-        let request = Request::FetchMedia { account: account.clone(), chat: chat.clone(), message: id.clone() };
+        let request = Request::FetchMedia {
+            account: account.clone(),
+            chat: chat.clone(),
+            message: id.clone(),
+            part: MediaPart::Main,
+        };
         glib::spawn_future_local(async move {
             // On success the message comes back with its path and the bubble
             // is rebuilt, so only failure needs handling here.
@@ -434,7 +439,7 @@ pub fn build(m: &Message, ctx: &Context, quoted: Option<&Message>) -> gtk::Widge
     // Service lines sit centred, without a bubble.
     let service = match &m.content {
         Content::Notice { body } => Some(body.clone()),
-        Content::Call { video, missed, duration_ms } => Some(match (missed, video) {
+        Content::Call { video, missed, duration_ms, .. } => Some(match (missed, video) {
             (true, true) => tr("Missed video call").to_string(),
             (true, false) => tr("Missed call").to_string(),
             (false, _) => {
@@ -512,6 +517,7 @@ pub fn build(m: &Message, ctx: &Context, quoted: Option<&Message>) -> gtk::Widge
         }
         Content::Unsupported { description } => dim_label(&crate::i18n::tr_dyn(description)).upcast(),
         Content::Notice { .. } | Content::Call { .. } => unreachable!("service lines returned above"),
+        _ => dim_label(&m.content.preview()).upcast(),
     };
     bubble.append(&body);
 
@@ -619,6 +625,7 @@ mod tests {
             mention: false,
             order: 0,
             replaces: None,
+            ..Default::default()
         }
     }
 

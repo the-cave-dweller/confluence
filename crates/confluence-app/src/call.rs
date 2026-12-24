@@ -325,6 +325,7 @@ mod tests {
             muted: false,
             camera_on: false,
             video_socket: None,
+            ..Default::default()
         }
     }
 

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use confluence_core::backend::Host;
 use confluence_core::model::*;
 use tokio::sync::mpsc;
-use whatsapp_rust::prelude::*;
+use whatsapp_rust::prelude::{MessageInfo, *};
 use whatsapp_rust::types::message::{EditAttribute, MessageSource};
 use whatsapp_rust::waproto::whatsapp::message as pb;
 use whatsapp_rust::waproto::whatsapp::web_message_info::StubType;
@@ -297,7 +297,8 @@ async fn reactions_reach_the_message() {
     assert!(matches!(crate::convert::action(&m), Action::React { .. }));
     b.receive("A2", ANA, ANA, None, &m);
     b.receive("A3", ANA, "34999@s.whatsapp.net", None, &m);
-    assert_eq!(b.message(ANA, "A1").reactions, [Reaction { emoji: "👍".into(), count: 2, mine: true }]);
+    let both = Reaction { emoji: "👍".into(), count: 2, mine: true, ..Default::default() };
+    assert_eq!(b.message(ANA, "A1").reactions, [both]);
 }
 
 fn stored(id: &str, from_me: bool, ts: u64, message: Option<wa::Message>) -> wa::WebMessageInfo {

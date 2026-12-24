@@ -357,6 +357,7 @@ pub mod tests {
                 mention: false,
                 order: 0,
                 replaces: None,
+                ..Default::default()
             }),
             edit: None,
         }
@@ -413,9 +414,10 @@ pub mod tests {
         let (host, links) = (FakeHost::default(), Links::in_memory());
         run(&host, &links, true, vec![reaction("$r1", "@bob:x")]);
         run(&host, &links, true, vec![message("$1", "@ana:x", 1, text("hi")), reaction("$r2", ME)]);
-        assert_eq!(stored(&host, "$1").reactions, vec![Reaction { emoji: "👍".into(), count: 2, mine: true }]);
+        let expect = |count, mine| Reaction { emoji: "👍".into(), count, mine, ..Default::default() };
+        assert_eq!(stored(&host, "$1").reactions, vec![expect(2, true)]);
         run(&host, &links, false, vec![Mapped::Redaction { target: "$r2".into() }]);
-        assert_eq!(stored(&host, "$1").reactions, vec![Reaction { emoji: "👍".into(), count: 1, mine: false }]);
+        assert_eq!(stored(&host, "$1").reactions, vec![expect(1, false)]);
     }
 
     #[test]

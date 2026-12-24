@@ -340,6 +340,7 @@ mod tests {
             mention: false,
             order: 0,
             replaces: None,
+            ..Default::default()
         }
     }
 

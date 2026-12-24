@@ -35,6 +35,7 @@ fn compose(shared: &Shared, message: &tl::enums::Message) -> Option<(Entry, Opti
         mention: false,
         order: 0,
         replaces: None,
+        ..Default::default()
     };
     let author = |from: &Option<tl::enums::Peer>, chat: i64, out: bool| match from {
         Some(p) => peers::of(p),

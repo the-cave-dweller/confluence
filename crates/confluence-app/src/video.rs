@@ -182,6 +182,7 @@ impl VideoLink {
                             turns.store(quarters & 3, Ordering::Relaxed);
                         }
                     }
+                    _ => {}
                 }
             }
             let _ = source.end_of_stream();

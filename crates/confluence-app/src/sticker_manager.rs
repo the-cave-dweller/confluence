@@ -858,6 +858,12 @@ mod tests {
             calls: false,
             features: Default::default(),
             bridges: Vec::new(),
+            caps: Vec::new(),
+            limits: Default::default(),
+            send_wait: None,
+            saved_chat: None,
+            proxy: false,
+            sync: None,
         };
         let accounts = [
             account(Protocol::Telegram, AccountState::Online),

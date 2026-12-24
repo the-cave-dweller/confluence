@@ -370,7 +370,8 @@ async fn edits_reactions_and_deletions_change_the_message() {
         saved_peer_id: None,
         reactions: reaction_list(false, vec![reaction_count("👍", 1, true)]),
     });
-    assert_eq!(b.message(ANA, 10).unwrap().reactions, [Reaction { emoji: "👍".into(), count: 1, mine: true }]);
+    let mine = Reaction { emoji: "👍".into(), count: 1, mine: true, ..Default::default() };
+    assert_eq!(b.message(ANA, 10).unwrap().reactions, [mine]);
 
     b.update(tl::types::UpdateDeleteMessages { messages: vec![10, 99], pts: 0, pts_count: 0 });
     assert_eq!((b.message(ANA, 10), b.chat(ANA).unwrap().unread), (None, 0));

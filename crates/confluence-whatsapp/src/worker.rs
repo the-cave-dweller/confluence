@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use confluence_core::model::*;
 use tokio::sync::oneshot;
-use whatsapp_rust::prelude::*;
+use whatsapp_rust::prelude::{MessageInfo, *};
 use whatsapp_rust::types::message::EditAttribute;
 use whatsapp_rust::types::presence::{ChatActivity, ReceiptType};
 use whatsapp_rust::wacore::stanza::groups::{GroupNotificationAction, GroupParticipantInfo};
@@ -262,6 +262,7 @@ impl Shared {
             mention: false,
             order: 0,
             replaces: None,
+            ..Default::default()
         }
     }
 
@@ -500,6 +501,7 @@ impl Shared {
                 mention: false,
                 order: 0,
                 replaces: None,
+                ..Default::default()
             },
             false,
         );

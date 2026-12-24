@@ -112,6 +112,7 @@ pub async fn login(ctx: LoginContext, start: LoginStart) -> Result<BackendRef> {
                 .map_err(login_error)?;
             client
         }
+        LoginStart::Network { .. } => bail!("connecting a network is not supported here"),
         other => bail!("{:?} is not a Matrix login", other.protocol()),
     };
 
