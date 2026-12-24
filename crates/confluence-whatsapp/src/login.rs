@@ -85,7 +85,7 @@ async fn follow(
             Some(LoginEvent::Qr(_)) => {}
             Some(LoginEvent::Code(code, valid)) => {
                 code_ends = Some(Instant::now() + valid + CODE_GRACE);
-                ctx.step(LoginStep::ShowPairCode { code, valid_ms: None });
+                ctx.step(pair_code(code, valid));
             }
             Some(LoginEvent::Paired) => {
                 attempt.paired = true;
@@ -113,6 +113,10 @@ async fn follow(
             None => bail!("the WhatsApp client is gone"),
         }
     }
+}
+
+fn pair_code(code: String, valid: Duration) -> LoginStep {
+    LoginStep::ShowPairCode { code, valid_ms: u64::try_from(valid.as_millis()).ok() }
 }
 
 /// The next thing the client reports. A pairing code that outlived
@@ -156,6 +160,14 @@ impl Drop for Attempt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_code_is_shown_with_its_time() {
+        let LoginStep::ShowPairCode { code, valid_ms } = pair_code("ABCD1234".into(), Duration::from_secs(180)) else {
+            panic!("it is a code")
+        };
+        assert_eq!((code.as_str(), valid_ms), ("ABCD1234", Some(180_000)));
+    }
 
     #[tokio::test]
     async fn a_code_past_its_time_is_renewed() {

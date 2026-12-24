@@ -15,10 +15,10 @@ use whatsapp_rust::wacore_binary::JidExt;
 
 use crate::background::Errand;
 use crate::convert::{self, Action, Body};
-use crate::jid;
-use crate::shared::{Shared, check, message_file};
+use crate::{jid, media};
+use crate::shared::{Shared, check};
 use crate::stickers;
-use crate::store::{Entry, ME, rank};
+use crate::store::{Dated, Entry, ME, rank};
 
 pub enum Job {
     Event(Arc<Event>),
@@ -54,6 +54,7 @@ pub fn start(shared: Arc<Shared>, jobs: async_channel::Receiver<Job>) -> std::io
 
 impl Shared {
     pub fn on_event(self: &Arc<Self>, event: &Event) {
+        self.settings.saw(self, event);
         match event {
             // Batches already handled through the durability hook are repeated here.
             Event::Messages(batch) if !batch.hook_committed => {
@@ -89,18 +90,21 @@ impl Shared {
             }
             Event::PinUpdate(u) => {
                 let pinned = u.action.pinned == Some(true);
-                self.update_known_chat(&self.canonical(&u.jid), |c| c.pinned = pinned);
+                let chat = self.settled(&u.jid, Some((Dated::Pin, u.timestamp.as_millis())));
+                self.update_known_chat(&chat, |c| c.pinned = pinned);
             }
             Event::MuteUpdate(u) => {
                 let muted = u.action.muted == Some(true);
-                self.update_known_chat(&self.canonical(&u.jid), |c| c.muted = muted);
+                let chat = self.settled(&u.jid, Some((Dated::Mute, u.timestamp.as_millis())));
+                self.update_known_chat(&chat, |c| c.muted = muted);
             }
             Event::ArchiveUpdate(u) => {
                 let archived = u.action.archived == Some(true);
-                self.update_known_chat(&self.canonical(&u.jid), |c| c.archived = archived);
+                let chat = self.settled(&u.jid, Some((Dated::Archive, u.timestamp.as_millis())));
+                self.update_known_chat(&chat, |c| c.archived = archived);
             }
             Event::MarkChatAsReadUpdate(u) => {
-                let chat = self.canonical(&u.jid);
+                let chat = self.settled(&u.jid, None);
                 if u.action.read == Some(true) {
                     // A replayed old action must not hide messages newer than it.
                     let until = u.action_timestamp.unwrap_or(u.timestamp).as_millis();
@@ -112,18 +116,23 @@ impl Shared {
             }
             Event::DeleteChatUpdate(u) if !u.from_full_sync => {
                 let chat = self.canonical(&u.jid);
+                for id in check("reading a chat", self.store.ids(&chat)) {
+                    self.forget_preview(&chat, &id);
+                }
                 check("deleting a chat", self.store.delete_chat(&chat));
                 self.host.remove_chat(&self.account, &chat);
             }
             Event::ClearChatUpdate(u) if !u.from_full_sync => {
-                let chat = self.canonical(&u.jid);
+                let chat = self.settled(&u.jid, None);
                 for id in check("reading a chat", self.store.ids(&chat)) {
+                    self.forget_preview(&chat, &id);
                     self.host.remove_message(&self.account, &chat, &id);
                 }
-                check("clearing a chat", self.store.delete_chat(&chat));
+                check("clearing a chat", self.store.clear_chat(&chat));
             }
             Event::DeleteMessageForMeUpdate(u) => {
-                let chat = self.canonical(&u.chat_jid);
+                let chat = self.settled(&u.chat_jid, None);
+                self.forget_preview(&chat, &u.message_id);
                 check("deleting a message", self.store.delete_message(&chat, &u.message_id));
                 self.host.remove_message(&self.account, &chat, &u.message_id);
             }
@@ -131,6 +140,17 @@ impl Shared {
             Event::RemoveRecentStickerUpdate(u) => self.on_recent_sticker_removed(u),
             _ => {}
         }
+    }
+
+    /// The chat a change of the settings is about. The address it came with is
+    /// the one the phone knows the chat by, and answers must repeat it.
+    fn settled(&self, address: &Jid, when: Option<(Dated, Timestamp)>) -> String {
+        let chat = self.canonical(address);
+        check("saving an address", self.store.saw_sync_jid(&chat, &jid::bare(address)));
+        if let Some((what, ts)) = when {
+            check("saving a chat", self.store.saw_change(&chat, what, ts));
+        }
+        chat
     }
 
     /// Learns names and addresses that come with any message and returns the
@@ -169,7 +189,7 @@ impl Shared {
                 if !from_me {
                     self.doing(&chat, &sender, ChatActivity::Idle);
                 }
-                self.show(&chat, info, *body);
+                self.show(&chat, info, *body, convert::secret(message));
                 if from_me && let Some(sticker) = stickers::from_message(message, info.timestamp.as_millis()) {
                     // Sent from another device, so it is one the user likes.
                     self.note_sticker(sticker);
@@ -179,7 +199,9 @@ impl Shared {
                     self.note_pack(message);
                 }
             }
-            Action::Edit { target, body } => self.edit(&chat, &sender, from_me, &target, *body),
+            Action::Edit { target, body } => {
+                self.edit(&chat, &sender, from_me, &target, *body, info.timestamp.as_millis());
+            }
             Action::Revoke { target } => {
                 // The server stamps what a group admin deletes; nothing in
                 // the message itself can be trusted to say so.
@@ -194,7 +216,7 @@ impl Shared {
         }
     }
 
-    fn show(&self, chat: &str, info: &MessageInfo, body: Body) {
+    fn show(&self, chat: &str, info: &MessageInfo, body: Body, secret: Option<[u8; 32]>) {
         let from_me = info.source.is_from_me;
         let entry = Entry {
             chat: chat.to_string(),
@@ -206,6 +228,10 @@ impl Shared {
             unread: !from_me,
             proto: body.proto.clone(),
             order: self.order(chat, &info.id),
+            secret,
+            kind: Some(body.kind.into()),
+            server_id: info.newsletter_server_id.and_then(|n| i64::try_from(n).ok()),
+            ..Entry::default()
         };
         let fresh = match self.store.add(std::slice::from_ref(&entry)) {
             Ok(f) => f.first() == Some(&true),
@@ -214,7 +240,7 @@ impl Shared {
                 true
             }
         };
-        if !fresh && self.host.get_message(&self.account, chat, &entry.id).is_some() {
+        if !fresh && self.is_filed(chat, &entry.id) {
             // The server repeats messages whose acknowledgement it missed.
             return;
         }
@@ -231,6 +257,19 @@ impl Shared {
             check("marking a chat read", self.store.mark_read(chat, entry.ts, false));
         }
         self.host.upsert_message(message, fresh && !from_me);
+    }
+
+    /// Whether a message that is recorded has nothing more to do: it is shown,
+    /// or it was deleted and must not come back.
+    pub fn is_filed(&self, chat: &str, id: &str) -> bool {
+        self.host.get_message(&self.account, chat, id).is_some()
+            || check("reading a message", self.store.is_gone(chat, id))
+    }
+
+    /// Whether one of these addresses, as the text spells them, is the
+    /// account's own.
+    fn names_me(&self, mentions: &[String]) -> bool {
+        mentions.iter().filter_map(|m| jid::parse(m)).any(|j| self.is_me(&jid::bare(&j)))
     }
 
     /// Builds the daemon's message out of a converted body.
@@ -253,13 +292,13 @@ impl Shared {
             outgoing: entry.from_me,
             ts: entry.ts,
             reply_to: body.reply_to.clone(),
+            mention: !entry.from_me && self.names_me(&body.mentions),
             content: self.finish(&entry.chat, &entry.id, body),
             reactions: check("reading reactions", self.store.reactions(&entry.chat, &entry.id)),
             status,
             edited: false,
             played: false,
             error: None,
-            mention: false,
             order: entry.order,
             replaces: None,
             ..Default::default()
@@ -276,7 +315,7 @@ impl Shared {
             Content::Media(mut m) => {
                 m.caption = m.caption.map(|c| convert::name_mentions(&c, &body.mentions, name));
                 if let Some(jpeg) = body.thumbnail {
-                    let path = self.media_dir().join(format!("thumb-{}.jpg", message_file(chat, id)));
+                    let path = self.preview_file(chat, id);
                     match std::fs::write(&path, jpeg) {
                         Ok(()) => m.thumbnail = Some(path.to_string_lossy().into_owned()),
                         Err(e) => log::warn!("[whatsapp] saving a preview: {e}"),
@@ -293,11 +332,16 @@ impl Shared {
         if stored.outgoing { from_me } else { !from_me && self.store.canonical(&stored.sender) == sender }
     }
 
-    pub fn edit(&self, chat: &str, sender: &str, from_me: bool, target: &str, body: Body) {
+    pub fn edit(&self, chat: &str, sender: &str, from_me: bool, target: &str, body: Body, ts: Timestamp) {
         let Some(mut m) = self.host.get_message(&self.account, chat, target) else { return };
         if !self.is_author(&m, sender, from_me) || m.content == Content::Deleted {
             return;
         }
+        // The edit of a caption may come without the keys of its file.
+        let whole = !matches!(body.content, Content::Media(_)) || body.proto.as_deref().is_some_and(media::has_keys);
+        let proto = body.proto.as_deref().filter(|_| whole);
+        check("saving an edit", self.store.edited(chat, target, proto, ts));
+        m.mention = !m.outgoing && self.names_me(&body.mentions);
         let mut content = self.finish(chat, target, body);
         if let (Content::Media(new), Content::Media(old)) = (&mut content, &m.content) {
             // Editing a caption repeats the media, not the local copies.
@@ -318,6 +362,8 @@ impl Shared {
         if !by_admin && !self.is_author(&m, sender, from_me) {
             return;
         }
+        check("emptying a message", self.store.wipe(chat, target));
+        self.forget_preview(chat, target);
         if let Content::Media(media) = &m.content {
             let ours = self.media_dir();
             for path in [&media.path, &media.thumbnail].into_iter().flatten() {
@@ -328,6 +374,7 @@ impl Shared {
         }
         m.content = Content::Deleted;
         m.reactions.clear();
+        m.mention = false;
         self.host.upsert_message(m, false);
     }
 
@@ -484,6 +531,7 @@ impl Shared {
             None => format!("notice-{}-{}", g.timestamp.as_millis(), g.action_index),
         };
         self.update_chat(&chat, |_| {});
+        check("saving a chat", self.store.saw_change(&chat, Dated::ServiceLine, g.timestamp.as_millis()));
         self.notice(&chat, &id, g.timestamp.as_millis(), false, Content::Notice { body });
     }
 

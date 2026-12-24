@@ -6,11 +6,15 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use anyhow::{Result, anyhow};
+use confluence_core::backend::Refused;
 use confluence_core::model::{Delivery, Reaction, Timestamp};
+use rusqlite::{Connection, OptionalExtension, params};
+use whatsapp_rust::prelude::wa;
+use whatsapp_rust::waproto::codec;
 
 use crate::stickers::Record;
+use crate::texts;
 
 /// Marker used for the account's own user in `reactions.sender`.
 pub const ME: &str = "me";
@@ -26,11 +30,49 @@ pub struct Entry {
     pub from_me: bool,
     pub ts: Timestamp,
     pub unread: bool,
-    /// Encoded message with its media keys, for media messages only.
+    /// Encoded message, as `convert::encode_kept` leaves it. `None` for what
+    /// cannot be kept, and for text stored by older versions.
     pub proto: Option<Vec<u8>>,
     /// Place among the messages of the chat with the same `ts`, larger later;
     /// zero when it is not known.
     pub order: i64,
+    /// What votes, answers and comments on the message are encrypted with.
+    pub secret: Option<[u8; 32]>,
+    /// What it is, as `convert::kind` names it. `None` where `proto` is
+    /// missing only because the row is an old one.
+    pub kind: Option<String>,
+    /// The number a channel gives its post.
+    pub server_id: Option<i64>,
+    pub edited_ts: Option<Timestamp>,
+    /// Deleted: the row stays, so that a late copy does not bring it back.
+    pub gone: bool,
+}
+
+/// What is known of a chat apart from its messages.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ChatRow {
+    /// Address the phone used in the last change of the chat's settings.
+    pub sync_jid: Option<String>,
+    /// Address the phone's history gave the chat.
+    pub history_jid: Option<String>,
+    /// When it was last pinned, muted or archived on any device.
+    pub pin_ts: Option<Timestamp>,
+    pub mute_ts: Option<Timestamp>,
+    pub archive_ts: Option<Timestamp>,
+    /// Time of the last service line.
+    pub last_system_ts: Option<Timestamp>,
+    /// Only the account's phone may write here.
+    pub phone_only: bool,
+}
+
+/// What `chats` keeps the last time of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dated {
+    Pin,
+    Mute,
+    Archive,
+    /// A line nobody wrote: "Ana joined".
+    ServiceLine,
 }
 
 /// Unread messages that share one receipt stanza.
@@ -88,8 +130,74 @@ CREATE TABLE IF NOT EXISTS packs(
 CREATE TABLE IF NOT EXISTS done(what TEXT PRIMARY KEY);
 ";
 
+/// Changes to the store, oldest first; `PRAGMA user_version` counts those it
+/// has. One that is here is never edited: whatever comes next goes after it.
+const STEPS: &[&str] = &[
+    // 1: every message is kept, and what the phone says about a chat.
+    "ALTER TABLE msgs ADD COLUMN secret BLOB;
+     ALTER TABLE msgs ADD COLUMN kind TEXT;
+     ALTER TABLE msgs ADD COLUMN server_id INTEGER;
+     ALTER TABLE msgs ADD COLUMN edited_ts INTEGER;
+     ALTER TABLE msgs ADD COLUMN starred INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE msgs ADD COLUMN expires INTEGER;
+     ALTER TABLE msgs ADD COLUMN failed TEXT;
+     ALTER TABLE msgs ADD COLUMN gone INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE msgs ADD COLUMN gone_by TEXT;
+     CREATE INDEX IF NOT EXISTS msgs_server ON msgs(chat, server_id);
+     CREATE TABLE IF NOT EXISTS chats(
+         jid TEXT PRIMARY KEY, sync_jid TEXT, history_jid TEXT, pin_ts INTEGER, mute_ts INTEGER,
+         archived INTEGER, archive_ts INTEGER, marked_unread INTEGER, locked INTEGER,
+         phone_only INTEGER NOT NULL DEFAULT 0, phone_only_ts INTEGER, history_end TEXT,
+         cleared_ts INTEGER, last_system_ts INTEGER, everyone_until INTEGER,
+         stranger_closed INTEGER NOT NULL DEFAULT 0, look TEXT, agent TEXT, note TEXT);
+     ALTER TABLE stickers ADD COLUMN copy INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE stickers ADD COLUMN old_star INTEGER NOT NULL DEFAULT 0;
+     UPDATE stickers SET old_star = 1 WHERE favorite AND NOT copy;
+     CREATE TABLE IF NOT EXISTS times(what TEXT PRIMARY KEY, ts INTEGER NOT NULL);
+     INSERT OR IGNORE INTO done(what) SELECT 'app state' WHERE EXISTS (SELECT 1 FROM msgs)",
+];
+
+/// Applies the steps a store does not have yet, all or none, and returns how
+/// many there were.
+fn climb(db: &mut Connection, steps: &[&str]) -> Result<usize> {
+    let version: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    // A store of a newer version has more steps than these and is left alone.
+    let new = steps.get(version as usize..).unwrap_or_default();
+    if new.is_empty() {
+        return Ok(0);
+    }
+    let tx = db.transaction()?;
+    for statement in new.iter().flat_map(|step| step.split(';')) {
+        match tx.execute_batch(statement) {
+            // SQLite has no IF NOT EXISTS for columns.
+            Err(e) if e.to_string().contains("duplicate column name") => {}
+            done => done?,
+        }
+    }
+    tx.pragma_update(None, "user_version", steps.len() as i64)?;
+    tx.commit()?;
+    Ok(new.len())
+}
+
+/// Columns of `msgs` in the order `read_entry` takes them.
+const ENTRY: &str = "chat, id, wire_chat, sender, from_me, ts, unread, proto, ord,
+                     secret, kind, server_id, edited_ts, gone";
+
+/// Columns of `chats` that hold a time, where the newest one wins.
+const CHAT_TIMES: [&str; 6] = ["pin_ts", "mute_ts", "archive_ts", "phone_only_ts", "cleared_ts", "last_system_ts"];
+/// The rest of them, where what the new address has wins.
+const CHAT_FACTS: [&str; 10] = [
+    "sync_jid", "history_jid", "archived", "marked_unread", "locked", "history_end", "everyone_until", "look", "agent",
+    "note",
+];
+/// What is so as soon as it was said under either address.
+const CHAT_FLAGS: [&str; 2] = ["phone_only", "stranger_closed"];
+
 /// Entry of `done`: favourites synced before stickers were kept came again.
 pub const FAVORITES_REPLAYED: &str = "favorites replayed";
+/// Entry of `done`: the first sync of the account's settings brought something,
+/// or there was nothing to bring.
+pub const APP_STATE: &str = "app state";
 
 /// Downloads of a sticker or pack before giving up on it.
 const STICKER_TRIES: i64 = 5;
@@ -110,7 +218,7 @@ impl SideStore {
         Self::with(Connection::open_in_memory().unwrap()).unwrap()
     }
 
-    fn with(db: Connection) -> Result<Self> {
+    fn with(mut db: Connection) -> Result<Self> {
         let existed = db.table_exists(None, "msgs")?;
         db.execute_batch(SCHEMA)?;
         if !db.column_exists(None, "stickers", "keywords")? {
@@ -125,6 +233,7 @@ impl SideStore {
             // The first sync of a new account brings everything anyway.
             db.execute("INSERT OR IGNORE INTO done(what) VALUES(?1)", [FAVORITES_REPLAYED])?;
         }
+        climb(&mut db, STEPS)?;
         let lids = db
             .prepare("SELECT lid, pn FROM lids")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -169,7 +278,17 @@ impl SideStore {
                                             push = coalesce(push, excluded.push)",
             [from, to],
         )?;
-        for table in ["names", "timers", "avatars"] {
+        let newest = CHAT_TIMES.map(|c| {
+            format!("{c} = nullif(max(coalesce({c}, -1), coalesce((SELECT {c} FROM chats WHERE jid = ?1), -1)), -1)")
+        });
+        let known = CHAT_FACTS.map(|c| format!("{c} = coalesce({c}, (SELECT {c} FROM chats WHERE jid = ?1))"));
+        let flags = CHAT_FLAGS.map(|c| format!("{c} = max({c}, (SELECT {c} FROM chats WHERE jid = ?1))"));
+        let set = newest.into_iter().chain(known).chain(flags).collect::<Vec<_>>().join(", ");
+        tx.execute(
+            &format!("UPDATE chats SET {set} WHERE jid = ?2 AND EXISTS (SELECT 1 FROM chats WHERE jid = ?1)"),
+            [from, to],
+        )?;
+        for table in ["names", "timers", "avatars", "chats"] {
             tx.execute(&format!("UPDATE OR IGNORE {table} SET jid = ?2 WHERE jid = ?1"), [from, to])?;
             tx.execute(&format!("DELETE FROM {table} WHERE jid = ?1"), [from])?;
         }
@@ -179,21 +298,31 @@ impl SideStore {
 
     // Messages
 
-    /// Records messages, leaving known ones untouched, and returns whether
-    /// each one is new.
+    /// Records messages and returns whether each one is new. Known ones only
+    /// get what they lacked: an older version did not keep it.
     pub fn add(&self, entries: &[Entry]) -> Result<Vec<bool>> {
         let mut db = lock(&self.db);
         let tx = db.transaction()?;
         let mut fresh = Vec::with_capacity(entries.len());
         {
             let mut st = tx.prepare_cached(
-                "INSERT OR IGNORE INTO msgs(chat, id, wire_chat, sender, from_me, ts, unread, proto, ord)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT OR IGNORE INTO msgs(chat, id, wire_chat, sender, from_me, ts, unread, proto, ord,
+                                            secret, kind, server_id, edited_ts)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            )?;
+            let mut complete = tx.prepare_cached(
+                "UPDATE msgs SET proto = coalesce(proto, ?3), secret = coalesce(secret, ?4),
+                                 kind = coalesce(kind, ?5), server_id = coalesce(server_id, ?6)
+                 WHERE chat = ?1 AND id = ?2 AND NOT gone",
             )?;
             for e in entries {
                 let n = st.execute(params![
-                    e.chat, e.id, e.wire_chat, e.sender, e.from_me, e.ts, e.unread, e.proto, e.order
+                    e.chat, e.id, e.wire_chat, e.sender, e.from_me, e.ts, e.unread, e.proto, e.order, e.secret, e.kind,
+                    e.server_id, e.edited_ts
                 ])?;
+                if n == 0 {
+                    complete.execute(params![e.chat, e.id, e.proto, e.secret, e.kind, e.server_id])?;
+                }
                 fresh.push(n > 0);
             }
         }
@@ -212,18 +341,55 @@ impl SideStore {
             unread: r.get::<_, i64>(6)? == 1,
             proto: r.get(7)?,
             order: r.get(8)?,
+            secret: r.get(9)?,
+            kind: r.get(10)?,
+            server_id: r.get(11)?,
+            edited_ts: r.get(12)?,
+            gone: r.get(13)?,
         })
     }
 
     pub fn entry(&self, chat: &str, id: &str) -> Result<Option<Entry>> {
         Ok(lock(&self.db)
             .query_row(
-                "SELECT chat, id, wire_chat, sender, from_me, ts, unread, proto, ord FROM msgs
-                 WHERE chat = ?1 AND id = ?2",
+                &format!("SELECT {ENTRY} FROM msgs WHERE chat = ?1 AND id = ?2"),
                 [chat, id],
                 Self::read_entry,
             )
             .optional()?)
+    }
+
+    /// The message itself, to quote it, pass it on or answer it. `None` when
+    /// it is unknown, deleted or of a kind that is not kept.
+    pub fn message(&self, chat: &str, id: &str) -> Result<Option<wa::Message>> {
+        let Some(entry) = self.entry(chat, id)?.filter(|e| !e.gone) else { return Ok(None) };
+        match (entry.proto, entry.kind) {
+            (Some(proto), _) => codec::message_decode(&proto).map(Some).map_err(|e| anyhow!("stored message: {e}")),
+            (None, None) => Err(Refused(texts::TOO_OLD.into()).into()),
+            (None, Some(_)) => Ok(None),
+        }
+    }
+
+    /// The messages of the chat's newest second, up to `most`. Service lines
+    /// are none.
+    pub fn newest(&self, chat: &str, most: u32) -> Result<Vec<Entry>> {
+        Ok(lock(&self.db)
+            .prepare(&format!(
+                "SELECT {ENTRY} FROM msgs
+                 WHERE chat = ?1 AND kind IS NOT 'notice' AND ts >= (
+                     SELECT max(ts) / 1000 * 1000 FROM msgs WHERE chat = ?1 AND kind IS NOT 'notice')
+                 ORDER BY ts DESC, ord DESC, rowid DESC LIMIT ?2"
+            ))?
+            .query_map(params![chat, most], Self::read_entry)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Files a row of an older version, which did not say what it is, as the
+    /// service line it turned out to be.
+    pub fn found_line(&self, chat: &str, id: &str) -> Result<()> {
+        lock(&self.db)
+            .execute("UPDATE msgs SET kind = 'notice' WHERE chat = ?1 AND id = ?2 AND kind IS NULL", [chat, id])?;
+        Ok(())
     }
 
     pub fn has(&self, chat: &str, id: &str) -> Result<bool> {
@@ -236,8 +402,7 @@ impl SideStore {
     pub fn oldest(&self, chat: &str) -> Result<Option<Entry>> {
         Ok(lock(&self.db)
             .query_row(
-                "SELECT chat, id, wire_chat, sender, from_me, ts, unread, proto, ord FROM msgs
-                 WHERE chat = ?1 ORDER BY ts, ord, rowid LIMIT 1",
+                &format!("SELECT {ENTRY} FROM msgs WHERE chat = ?1 ORDER BY ts, ord, rowid LIMIT 1"),
                 [chat],
                 Self::read_entry,
             )
@@ -282,6 +447,31 @@ impl SideStore {
         Ok(())
     }
 
+    /// Files the new form of an edited message. `None` for one that says less
+    /// than what is kept.
+    pub fn edited(&self, chat: &str, id: &str, proto: Option<&[u8]>, ts: Timestamp) -> Result<()> {
+        lock(&self.db).execute(
+            "UPDATE msgs SET proto = coalesce(?3, proto), edited_ts = ?4 WHERE chat = ?1 AND id = ?2 AND NOT gone",
+            params![chat, id, proto, ts],
+        )?;
+        Ok(())
+    }
+
+    /// Empties a deleted message. What stays names nothing it said: the id,
+    /// who sent it and when, for its place and against a late copy of it.
+    pub fn wipe(&self, chat: &str, id: &str) -> Result<()> {
+        let mut db = lock(&self.db);
+        let tx = db.transaction()?;
+        tx.execute("UPDATE msgs SET proto = NULL, secret = NULL, gone = 1 WHERE chat = ?1 AND id = ?2", [chat, id])?;
+        tx.execute("DELETE FROM reactions WHERE chat = ?1 AND id = ?2", [chat, id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn is_gone(&self, chat: &str, id: &str) -> Result<bool> {
+        Ok(self.entry(chat, id)?.is_some_and(|e| e.gone))
+    }
+
     pub fn ids(&self, chat: &str) -> Result<Vec<String>> {
         Ok(lock(&self.db)
             .prepare("SELECT id FROM msgs WHERE chat = ?1")?
@@ -297,11 +487,81 @@ impl SideStore {
         Ok(())
     }
 
-    pub fn delete_chat(&self, chat: &str) -> Result<()> {
-        let db = lock(&self.db);
+    /// Forgets the messages of a chat and keeps the chat.
+    pub fn clear_chat(&self, chat: &str) -> Result<()> {
+        let mut db = lock(&self.db);
+        let tx = db.transaction()?;
         for table in ["msgs", "reactions", "receipts"] {
-            db.execute(&format!("DELETE FROM {table} WHERE chat = ?1"), [chat])?;
+            tx.execute(&format!("DELETE FROM {table} WHERE chat = ?1"), [chat])?;
         }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_chat(&self, chat: &str) -> Result<()> {
+        self.clear_chat(chat)?;
+        lock(&self.db).execute("DELETE FROM chats WHERE jid = ?1", [chat])?;
+        Ok(())
+    }
+
+    // Chats
+
+    pub fn chat(&self, chat: &str) -> Result<ChatRow> {
+        Ok(lock(&self.db)
+            .query_row(
+                "SELECT sync_jid, history_jid, pin_ts, mute_ts, archive_ts, last_system_ts, phone_only
+                 FROM chats WHERE jid = ?1",
+                [chat],
+                |r| {
+                    Ok(ChatRow {
+                        sync_jid: r.get(0)?,
+                        history_jid: r.get(1)?,
+                        pin_ts: r.get(2)?,
+                        mute_ts: r.get(3)?,
+                        archive_ts: r.get(4)?,
+                        last_system_ts: r.get(5)?,
+                        phone_only: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// Records the address the phone used for a chat in its settings.
+    pub fn saw_sync_jid(&self, chat: &str, address: &str) -> Result<()> {
+        lock(&self.db).execute(
+            "INSERT INTO chats(jid, sync_jid) VALUES(?1, ?2) ON CONFLICT(jid) DO UPDATE SET sync_jid = ?2",
+            [chat, address],
+        )?;
+        Ok(())
+    }
+
+    /// Records the address the phone's history has a chat under.
+    pub fn saw_history_jid(&self, chat: &str, address: &str) -> Result<()> {
+        lock(&self.db).execute(
+            "INSERT INTO chats(jid, history_jid) VALUES(?1, ?2) ON CONFLICT(jid) DO UPDATE SET history_jid = ?2",
+            [chat, address],
+        )?;
+        Ok(())
+    }
+
+    /// Records when something of the chat last happened. Older news, which a
+    /// full sync repeats, does not move it back.
+    pub fn saw_change(&self, chat: &str, what: Dated, ts: Timestamp) -> Result<()> {
+        let column = match what {
+            Dated::Pin => "pin_ts",
+            Dated::Mute => "mute_ts",
+            Dated::Archive => "archive_ts",
+            Dated::ServiceLine => "last_system_ts",
+        };
+        lock(&self.db).execute(
+            &format!(
+                "INSERT INTO chats(jid, {column}) VALUES(?1, ?2)
+                 ON CONFLICT(jid) DO UPDATE SET {column} = max(coalesce({column}, 0), ?2)"
+            ),
+            params![chat, ts],
+        )?;
         Ok(())
     }
 
@@ -313,6 +573,15 @@ impl SideStore {
         lock(&self.db).execute(
             "UPDATE msgs SET unread = ?3 WHERE chat = ?1 AND unread = 1 AND ts <= ?2",
             params![chat, until, if receipts { RECEIPT_PENDING } else { 0 }],
+        )?;
+        Ok(())
+    }
+
+    /// Drops the receipts that wait to leave, of one chat or of all of them.
+    pub fn forget_receipts(&self, chat: Option<&str>) -> Result<()> {
+        lock(&self.db).execute(
+            "UPDATE msgs SET unread = 0 WHERE unread = ?2 AND (?1 IS NULL OR chat = ?1)",
+            params![chat, RECEIPT_PENDING],
         )?;
         Ok(())
     }
@@ -518,6 +787,9 @@ impl SideStore {
     /// whether the sticker got a star, a later use or a keyword.
     pub fn note_sticker(&self, r: &Record) -> Result<bool> {
         let known = self.sticker(&r.hash)?.unwrap_or_default();
+        // The star of a copy the sticker sync made comes back from the phone
+        // like any other. It says nothing about what the user likes.
+        let favorite = r.favorite && (known.favorite || !known.copy);
         let mut keywords = known.keywords.clone();
         for word in &r.keywords {
             if !keywords.contains(word) {
@@ -529,15 +801,16 @@ impl SideStore {
              ON CONFLICT(hash) DO UPDATE SET
                  tries = CASE WHEN proto = excluded.proto THEN tries ELSE 0 END,
                  proto = excluded.proto, favorite = max(favorite, excluded.favorite),
+                 old_star = old_star AND NOT excluded.favorite,
                  used_ts = max(used_ts, excluded.used_ts), path = coalesce(excluded.path, path), keywords = excluded.keywords",
-            params![r.hash, r.proto, r.favorite, r.used_ts, r.path, keywords.join("\n")],
+            params![r.hash, r.proto, favorite, r.used_ts, r.path, keywords.join("\n")],
         )?;
-        Ok((r.favorite && !known.favorite) || r.used_ts > known.used_ts || keywords.len() > known.keywords.len())
+        Ok((favorite && !known.favorite) || r.used_ts > known.used_ts || keywords.len() > known.keywords.len())
     }
 
     pub fn sticker(&self, hash: &str) -> Result<Option<Record>> {
         Ok(lock(&self.db)
-            .query_row("SELECT hash, proto, favorite, used_ts, path, keywords FROM stickers WHERE hash = ?1", [hash], |r| {
+            .query_row("SELECT hash, proto, favorite, used_ts, path, keywords, copy FROM stickers WHERE hash = ?1", [hash], |r| {
                 Ok(Record {
                     hash: r.get(0)?,
                     proto: r.get(1)?,
@@ -545,6 +818,7 @@ impl SideStore {
                     used_ts: r.get(3)?,
                     path: r.get(4)?,
                     keywords: r.get::<_, String>(5)?.lines().map(str::to_string).collect(),
+                    copy: r.get(6)?,
                 })
             })
             .optional()?)
@@ -552,6 +826,14 @@ impl SideStore {
 
     pub fn set_sticker_path(&self, hash: &str, path: &str) -> Result<()> {
         lock(&self.db).execute("UPDATE stickers SET path = ?2, tries = 0 WHERE hash = ?1", [hash, path])?;
+        Ok(())
+    }
+
+    /// Counts a sticker as not here yet, so that it comes when the user wants
+    /// those of the account in the library. One WhatsApp does not know has
+    /// only its file.
+    pub fn hold_sticker(&self, hash: &str) -> Result<()> {
+        lock(&self.db).execute("UPDATE stickers SET path = NULL, tries = 0 WHERE hash = ?1 AND proto != x''", [hash])?;
         Ok(())
     }
 
@@ -574,18 +856,51 @@ impl SideStore {
     /// Stars or unstars a known sticker, with `unsent` when the server has yet
     /// to be told. Returns whether the sticker is known.
     pub fn star_sticker(&self, hash: &str, favorite: bool, unsent: bool) -> Result<bool> {
+        // A copy of the sticker sync keeps the star it has on the server.
         let n = lock(&self.db).execute(
-            "UPDATE stickers SET favorite = ?2, unsent = ?3 WHERE hash = ?1",
+            "UPDATE stickers SET favorite = ?2, old_star = 0,
+                                 unsent = CASE WHEN ?3 AND copy AND NOT ?2 THEN unsent ELSE ?3 END
+             WHERE hash = ?1",
             params![hash, favorite, unsent],
         )?;
         Ok(n > 0)
     }
 
-    /// Stars a file WhatsApp has never seen. Its keys come with the upload.
-    pub fn star_unknown_sticker(&self, hash: &str, path: &str) -> Result<()> {
+    /// Marks a known sticker as a copy made by the sticker sync, or takes the
+    /// mark away. The server only hears of it when that changes the star,
+    /// which a favourite keeps. Returns whether the sticker is known.
+    pub fn copy_sticker(&self, hash: &str, copy: bool) -> Result<bool> {
+        let mut db = lock(&self.db);
+        let tx = db.transaction()?;
+        if !copy {
+            // Version 0.1.0 took its copies for favourites. A star that is
+            // still the one it left is the copy the sync asks back; one set
+            // since, here or on the phone, is the user's.
+            tx.execute("UPDATE stickers SET favorite = 0, copy = 1 WHERE hash = ?1 AND old_star AND NOT copy", [hash])?;
+        }
+        let n = tx.execute(
+            "UPDATE stickers SET copy = ?2, old_star = 0,
+                                 unsent = CASE WHEN favorite OR copy = ?2 THEN unsent ELSE 1 END
+             WHERE hash = ?1",
+            params![hash, copy],
+        )?;
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    /// The star went away on the phone, whoever had set it.
+    pub fn unstarred(&self, hash: &str) -> Result<()> {
+        lock(&self.db)
+            .execute("UPDATE stickers SET favorite = 0, copy = 0, old_star = 0, unsent = 0 WHERE hash = ?1", [hash])?;
+        Ok(())
+    }
+
+    /// Stars a file WhatsApp has never seen, for the user or as a `copy` of
+    /// the sticker sync. Its keys come with the upload.
+    pub fn star_unknown_sticker(&self, hash: &str, path: &str, copy: bool) -> Result<()> {
         lock(&self.db).execute(
-            "INSERT OR IGNORE INTO stickers(hash, proto, favorite, path, unsent) VALUES(?1, x'', 1, ?2, 1)",
-            [hash, path],
+            "INSERT OR IGNORE INTO stickers(hash, proto, favorite, copy, path, unsent) VALUES(?1, x'', ?2, ?3, ?4, 1)",
+            params![hash, !copy, copy, path],
         )?;
         Ok(())
     }
@@ -603,9 +918,11 @@ impl SideStore {
     }
 
     /// Records that the server knows about this state of the star.
-    pub fn star_sent(&self, hash: &str, favorite: bool) -> Result<()> {
-        lock(&self.db)
-            .execute("UPDATE stickers SET unsent = 0 WHERE hash = ?1 AND favorite = ?2", params![hash, favorite])?;
+    pub fn star_sent(&self, hash: &str, starred: bool) -> Result<()> {
+        lock(&self.db).execute(
+            "UPDATE stickers SET unsent = 0 WHERE hash = ?1 AND (favorite OR copy) = ?2",
+            params![hash, starred],
+        )?;
         Ok(())
     }
 
@@ -658,6 +975,29 @@ impl SideStore {
         Ok(())
     }
 
+    pub fn undo(&self, what: &str) -> Result<()> {
+        lock(&self.db).execute("DELETE FROM done WHERE what = ?1", [what])?;
+        Ok(())
+    }
+
+    /// When something that must not be done too often was last done.
+    pub fn last_time(&self, what: &str) -> Result<Option<Timestamp>> {
+        Ok(lock(&self.db).query_row("SELECT ts FROM times WHERE what = ?1", [what], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_last_time(&self, what: &str, ts: Timestamp) -> Result<()> {
+        lock(&self.db).execute("INSERT OR REPLACE INTO times(what, ts) VALUES(?1, ?2)", params![what, ts])?;
+        Ok(())
+    }
+
+    /// Stickers sent some time, the last one first.
+    pub fn recent_stickers(&self) -> Result<Vec<String>> {
+        Ok(lock(&self.db)
+            .prepare("SELECT hash FROM stickers WHERE used_ts > 0 ORDER BY used_ts DESC")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Takes a sticker off the recents unless it was used after `until`.
     pub fn forget_sticker_use(&self, hash: &str, until: Timestamp) -> Result<()> {
         lock(&self.db)
@@ -679,6 +1019,8 @@ pub fn rank(d: Delivery) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use whatsapp_rust::prelude::MessageBuilderExt;
+
     use super::*;
 
     fn entry(chat: &str, id: &str, sender: &str, ts: i64, unread: bool) -> Entry {
@@ -738,6 +1080,185 @@ mod tests {
         assert_eq!(s.order_of("c", "3").unwrap(), 4);
     }
 
+    /// Columns of a table, by name.
+    fn columns(db: &Connection, table: &str) -> Vec<String> {
+        let mut st = db.prepare(&format!("SELECT name FROM pragma_table_info('{table}')")).unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    fn version(db: &Connection) -> usize {
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap() as usize
+    }
+
+    #[test]
+    fn ladder_runs_once() {
+        let s = SideStore::in_memory();
+        let mut db = s.db.into_inner().unwrap();
+        assert_eq!((version(&db), climb(&mut db, STEPS).unwrap()), (STEPS.len(), 0));
+        // Opened again, there is nothing to do and nothing is said twice.
+        let before = columns(&db, "msgs");
+        let s = SideStore::with(db).unwrap();
+        let mut db = s.db.into_inner().unwrap();
+        assert_eq!((version(&db), columns(&db, "msgs")), (STEPS.len(), before));
+
+        // A step that finds its column there already does the rest.
+        let more = [STEPS, &["ALTER TABLE msgs ADD COLUMN kind TEXT; ALTER TABLE msgs ADD COLUMN extra TEXT"]].concat();
+        assert_eq!(climb(&mut db, &more).unwrap(), 1);
+        assert!(columns(&db, "msgs").contains(&"extra".to_string()));
+        // An older version leaves a newer store as it is.
+        assert_eq!(climb(&mut db, STEPS).unwrap(), 0);
+        assert_eq!(version(&db), more.len());
+        // One that fails leaves nothing behind.
+        let broken = [&more[..], &["ALTER TABLE msgs ADD COLUMN half TEXT; NOT A STATEMENT"]].concat();
+        assert!(climb(&mut db, &broken).is_err());
+        assert!(!columns(&db, "msgs").contains(&"half".to_string()));
+        assert_eq!(version(&db), more.len());
+    }
+
+    #[test]
+    fn ladder_keeps_rows() {
+        let old = Connection::open_in_memory().unwrap();
+        old.execute_batch(SCHEMA).unwrap();
+        old.execute_batch(
+            "INSERT INTO msgs(chat, id, wire_chat, sender, from_me, ts, proto) VALUES('c', '1', 'w', 'a', 0, 10, x'0A');
+             INSERT INTO stickers(hash, proto, favorite) VALUES('s', x'01', 1);",
+        )
+        .unwrap();
+        let s = SideStore::with(old).unwrap();
+        let row = s.entry("c", "1").unwrap().unwrap();
+        assert_eq!((row.wire_chat.as_str(), row.ts, row.proto.as_deref()), ("w", 10, Some(&[10u8][..])));
+        assert_eq!((row.kind, row.secret, row.server_id, row.gone), (None, None, None, false));
+        let sticker = s.sticker("s").unwrap().unwrap();
+        assert!(sticker.favorite && !sticker.copy);
+        // It was linked by an older version, so its settings came long ago.
+        assert!(s.is_done(APP_STATE).unwrap());
+        assert!(!SideStore::in_memory().is_done(APP_STATE).unwrap());
+    }
+
+    #[test]
+    fn only_a_star_of_an_older_version_goes_with_its_copy() {
+        let old = Connection::open_in_memory().unwrap();
+        old.execute_batch(SCHEMA).unwrap();
+        old.execute_batch(
+            "INSERT INTO stickers(hash, proto, favorite) VALUES
+                 ('left', x'01', 1), ('here', x'01', 1), ('phone', x'01', 1), ('again', x'01', 1), ('copied', x'01', 1),
+                 ('gone', x'01', 1), ('used', x'01', 0);",
+        )
+        .unwrap();
+        let s = SideStore::with(old).unwrap();
+        let state = |hash: &str| {
+            let r = s.sticker(hash).unwrap().unwrap();
+            (r.favorite, r.copy, s.sticker_unsent(hash).unwrap())
+        };
+        let starred = |hash: &str| Record { hash: hash.into(), proto: vec![1], favorite: true, ..Record::default() };
+        // It may have been a copy: the sync asks for it back and gets it.
+        s.copy_sticker("left", false).unwrap();
+        assert_eq!(state("left"), (false, false, true));
+        // Starred since, here or there, it is the user's.
+        s.star_sticker("here", true, false).unwrap();
+        s.note_sticker(&starred("phone")).unwrap();
+        s.unstarred("again").unwrap();
+        s.note_sticker(&starred("again")).unwrap();
+        for hash in ["here", "phone", "again"] {
+            s.copy_sticker(hash, false).unwrap();
+            assert_eq!(state(hash), (true, false, false), "{hash}");
+        }
+        // Copied once more, nobody can tell any longer: the star stays.
+        s.copy_sticker("copied", true).unwrap();
+        assert_eq!(state("copied"), (true, true, false));
+        for _ in 0..2 {
+            s.copy_sticker("copied", false).unwrap();
+            assert_eq!(state("copied"), (true, false, false));
+        }
+        // One without a star, or no longer with one, has nothing to give back.
+        s.unstarred("gone").unwrap();
+        for hash in ["gone", "used"] {
+            s.copy_sticker(hash, false).unwrap();
+            assert_eq!(state(hash), (false, false, false), "{hash}");
+        }
+    }
+
+    #[test]
+    fn old_rows_answer_a_sentence() {
+        let s = SideStore::in_memory();
+        let text = codec::message_to_vec(&wa::Message::text("hello"));
+        s.add(&[
+            entry("c", "old", "a", 1, false),
+            Entry { kind: Some("text".into()), proto: Some(text.clone()), ..entry("c", "new", "a", 2, false) },
+            // What is not kept on purpose is not old.
+            Entry { kind: Some("notice".into()), ..entry("c", "line", "a", 3, false) },
+        ])
+        .unwrap();
+        let why = s.message("c", "old").unwrap_err().downcast::<Refused>().unwrap();
+        assert_eq!(why.0, "This message is too old to do that here; use the phone");
+        assert_eq!(s.message("c", "new").unwrap().unwrap().conversation.as_deref(), Some("hello"));
+        assert!(s.message("c", "line").unwrap().is_none() && s.message("c", "none").unwrap().is_none());
+        // The phone's history can still bring what was missing.
+        let again = Entry { kind: Some("text".into()), proto: Some(text), ..entry("c", "old", "a", 9, true) };
+        assert_eq!(s.add(&[again]).unwrap(), [false]);
+        assert!(s.message("c", "old").unwrap().is_some());
+        let row = s.entry("c", "old").unwrap().unwrap();
+        assert_eq!((row.ts, row.unread), (1, false));
+    }
+
+    #[test]
+    fn a_wiped_message_keeps_its_place_only() {
+        let s = SideStore::in_memory();
+        let whole = Entry {
+            proto: Some(vec![1]),
+            secret: Some([7; 32]),
+            kind: Some("text".into()),
+            order: 4,
+            ..entry("c", "1", "a", 10, true)
+        };
+        s.add(std::slice::from_ref(&whole)).unwrap();
+        s.react("c", "1", "b", "👍").unwrap();
+        s.wipe("c", "1").unwrap();
+        let left = s.entry("c", "1").unwrap().unwrap();
+        assert_eq!(left, Entry { proto: None, secret: None, gone: true, ..whole.clone() });
+        assert!(s.reactions("c", "1").unwrap().is_empty() && s.is_gone("c", "1").unwrap());
+        // Neither a copy that comes late nor an edit brings it back.
+        s.add(&[whole]).unwrap();
+        s.edited("c", "1", Some(&[2]), 20).unwrap();
+        assert_eq!(s.entry("c", "1").unwrap().unwrap(), left);
+        assert!(s.message("c", "1").unwrap().is_none());
+    }
+
+    #[test]
+    fn rename_moves_the_chat_row() {
+        let s = SideStore::in_memory();
+        s.saw_sync_jid("9@lid", "9@lid").unwrap();
+        s.saw_change("9@lid", Dated::Pin, 50).unwrap();
+        s.rename_chat("9@lid", "34@pn").unwrap();
+        let moved = ChatRow { sync_jid: Some("9@lid".into()), pin_ts: Some(50), ..ChatRow::default() };
+        assert_eq!((s.chat("34@pn").unwrap(), s.chat("9@lid").unwrap()), (moved, ChatRow::default()));
+
+        // With a row on both sides, what the new address has stays, and the
+        // newest of the times.
+        s.saw_history_jid("8@lid", "8@lid").unwrap();
+        s.saw_sync_jid("8@lid", "8@lid").unwrap();
+        s.saw_change("8@lid", Dated::Pin, 70).unwrap();
+        s.saw_change("8@lid", Dated::Archive, 5).unwrap();
+        s.saw_change("34@pn", Dated::Mute, 3).unwrap();
+        lock(&s.db).execute_batch("UPDATE chats SET phone_only = 1, note = 'n' WHERE jid = '8@lid'").unwrap();
+        s.rename_chat("8@lid", "34@pn").unwrap();
+        let joined = ChatRow {
+            sync_jid: Some("9@lid".into()),
+            history_jid: Some("8@lid".into()),
+            pin_ts: Some(70),
+            mute_ts: Some(3),
+            archive_ts: Some(5),
+            last_system_ts: None,
+            phone_only: true,
+        };
+        assert_eq!(s.chat("34@pn").unwrap(), joined);
+        // Emptying a chat is not deleting it.
+        s.clear_chat("34@pn").unwrap();
+        assert_eq!(s.chat("34@pn").unwrap(), joined);
+        s.delete_chat("34@pn").unwrap();
+        assert_eq!(s.chat("34@pn").unwrap(), ChatRow::default());
+    }
+
     #[test]
     fn receipts_are_grouped_and_survive_until_sent() {
         let s = SideStore::in_memory();
@@ -759,6 +1280,11 @@ mod tests {
         s.mark_read("g", i64::MAX, false).unwrap();
         assert_eq!(s.pending_receipts().unwrap().len(), 1);
         assert_eq!(s.unread_count("g").unwrap(), 0);
+        // Of another chat, it is not touched.
+        s.forget_receipts(Some("other")).unwrap();
+        assert_eq!(s.pending_receipts().unwrap().len(), 1);
+        s.forget_receipts(None).unwrap();
+        assert!(s.pending_receipts().unwrap().is_empty());
     }
 
     #[test]
@@ -845,7 +1371,7 @@ mod tests {
     #[test]
     fn unknown_stickers_wait_for_their_upload() {
         let s = SideStore::in_memory();
-        s.star_unknown_sticker("a", "/library/a.webp").unwrap();
+        s.star_unknown_sticker("a", "/library/a.webp", false).unwrap();
         assert_eq!(s.unsent_stars().unwrap(), ["a"]);
         // The file is here already.
         assert!(s.stickers_to_fetch().unwrap().is_empty());

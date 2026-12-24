@@ -72,6 +72,12 @@ impl Target {
     pub fn reference(&self) -> Result<MessageRef<'_>> {
         Ok(MessageRef::new(&self.chat, self.id.clone(), self.sender.as_ref(), self.from_me)?)
     }
+
+    /// The same for a list of messages, where an own one names nobody.
+    pub fn listed(&self) -> Result<MessageRef<'_>> {
+        let sender = self.sender.as_ref().filter(|_| !self.from_me);
+        Ok(MessageRef::new(&self.chat, self.id.clone(), sender, self.from_me)?)
+    }
 }
 
 /// What to call someone whose name is unknown.

@@ -6,18 +6,21 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use confluence_core::model::AccountState;
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, Notify, oneshot};
 use tokio::task::JoinHandle;
+use whatsapp_rust::http::{HttpClient, UreqHttpClient};
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::transport::{TokioWebSocketTransportFactory, TransportFactory};
 use whatsapp_rust::types::events::ConnectFailureReason;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::{InboundDurabilityHook, PresencePolicy};
 
 use crate::login::LoginEvent;
-use crate::shared::{Shared, lock};
+use crate::proxy::Proxy;
+use crate::shared::{Shared, check, lock};
 use crate::worker::Job;
-use crate::{background, calls, jid};
+use crate::{background, calls, gates, jid};
 
 /// How often the clock is checked for a suspend.
 const CLOCK_CHECK: Duration = Duration::from_secs(5);
@@ -36,8 +39,16 @@ struct Run {
 pub struct Session {
     shared: Arc<Shared>,
     run: Mutex<Option<Run>>,
+    active: Arc<Active>,
+}
+
+#[derive(Default)]
+struct Active {
     /// When the user last did something, while shown as online.
-    active: Arc<std::sync::Mutex<Option<Instant>>>,
+    last: std::sync::Mutex<Option<Instant>>,
+    /// Wakes whoever shows the account as online: the user may not want it
+    /// any more.
+    look: Notify,
 }
 
 /// What ended a client.
@@ -86,8 +97,12 @@ impl Session {
     /// Shows the account as online while the user is busy here. Otherwise it
     /// stays offline, or the phone would stop getting notifications.
     pub fn user_active(&self) {
+        let host = self.shared.host.clone();
+        if !host.settings().privacy.online {
+            return;
+        }
         let Ok(client) = self.shared.online() else { return };
-        if lock(&self.active).replace(Instant::now()).is_some() {
+        if lock(&self.active.last).replace(Instant::now()).is_some() {
             return;
         }
         let active = self.active.clone();
@@ -96,9 +111,13 @@ impl Session {
                 log::debug!("[whatsapp] presence: {e}");
             }
             loop {
-                tokio::time::sleep(ONLINE_FOR / 4).await;
-                let mut last = lock(&active);
-                if last.is_none_or(|t| t.elapsed() >= ONLINE_FOR) {
+                tokio::select! {
+                    _ = tokio::time::sleep(ONLINE_FOR / 4) => {}
+                    _ = active.look.notified() => {}
+                }
+                let hidden = !host.settings().privacy.online;
+                let mut last = lock(&active.last);
+                if hidden || last.is_none_or(|t| t.elapsed() >= ONLINE_FOR) {
                     *last = None;
                     break;
                 }
@@ -106,9 +125,34 @@ impl Session {
             let _ = client.presence().set_unavailable().await;
         });
     }
+
+    /// The user may have asked not to be shown as online any more.
+    pub fn settings_changed(&self) {
+        if lock(&self.active.last).is_some() {
+            self.active.look.notify_one();
+        }
+    }
+}
+
+/// How the client reaches the network: directly, or through the proxy of the
+/// account and in no other way.
+fn way_out(shared: &Arc<Shared>) -> Result<(Arc<dyn TransportFactory>, Arc<dyn HttpClient>)> {
+    let transport = TokioWebSocketTransportFactory::new();
+    let address = shared.host.load_secret(&shared.account, "proxy").filter(|a| !a.trim().is_empty());
+    let Some(address) = address else { return Ok((Arc::new(transport), Arc::new(UreqHttpClient::new()))) };
+    let proxy = Proxy::parse(&address)?;
+    let files = proxy.files()?;
+    let weak = Arc::downgrade(shared);
+    let dialer = proxy.dialer(move |why| {
+        if let Some(shared) = weak.upgrade() {
+            shared.state(error(why));
+        }
+    });
+    Ok((Arc::new(transport.with_dialer(dialer)), Arc::new(files)))
 }
 
 async fn build(shared: &Arc<Shared>, fatal: &Arc<AtomicBool>, phone: Option<String>) -> Result<Bot> {
+    let (transport, files) = way_out(shared)?;
     let dir = shared.host.data_dir(&shared.account);
     std::fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
     let path = dir.join("whatsapp.db");
@@ -123,6 +167,9 @@ async fn build(shared: &Arc<Shared>, fatal: &Arc<AtomicBool>, phone: Option<Stri
                 .with_os("Confluence")
                 .with_platform_type(wa::device_props::PlatformType::DESKTOP),
         )
+        .with_transport_factory_arc(transport)
+        .with_http_client_arc(files)
+        .with_watched_ab_props(gates::WATCHED)
         .with_presence_policy(PresencePolicy::Manual)
         .with_event_handler(Events { shared: Arc::downgrade(shared), fatal: fatal.clone() })
         .with_inbound_durability_hook(Keeper(Arc::downgrade(shared)));
@@ -298,6 +345,7 @@ impl EventHandler for Events {
             }
             Event::PairSuccess(p) => {
                 shared.learn_own_address(&p.id, &p.lid);
+                shared.settings.linked(&shared.store);
                 login(LoginEvent::Paired);
             }
             Event::LoggedOut(l) => {
@@ -339,12 +387,19 @@ async fn on_connected(shared: Arc<Shared>) {
         // Offline until the user does something here.
         let _ = client.presence().set_unavailable().await;
     }
+    shared.settings.connected(&shared);
+    tokio::spawn(gates::settle(Arc::downgrade(&shared)));
     flush_receipts(&shared).await;
     background::resume(&shared);
 }
 
-/// Sends the read receipts still owed.
+/// Sends the read receipts still owed, or forgets them when the user does not
+/// want any sent.
 pub async fn flush_receipts(shared: &Shared) {
+    if !shared.host.settings().privacy.read_receipts {
+        check("forgetting receipts", shared.store.forget_receipts(None));
+        return;
+    }
     let Ok(client) = shared.online() else { return };
     let groups = shared.store.pending_receipts().unwrap_or_else(|e| {
         log::error!("[whatsapp] reading receipts: {e:#}");
@@ -377,7 +432,24 @@ pub fn deliver(shared: &Arc<Shared>, event: Event) {
 
 #[cfg(test)]
 mod tests {
+    use whatsapp_rust::http::HttpRequest;
+
     use super::*;
+    use crate::tests::bench_in;
+
+    #[tokio::test]
+    async fn a_silent_proxy_is_told_and_not_gone_around() {
+        let b = bench_in("");
+        // Somewhere nobody listens.
+        let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        lock(&b.host.secrets).insert("proxy".into(), format!("socks5://ana:secret@127.0.0.1:{port}"));
+        let (transport, files) = way_out(&b.shared).unwrap();
+        let why = transport.create_transport().await.err().unwrap();
+        assert!(!format!("{why:?} {why}").contains("secret"));
+        assert_eq!(b.host.states(), [error("The proxy does not answer")]);
+        let why = files.execute(HttpRequest::get("http://files.invalid/")).await.err().unwrap();
+        assert!(!format!("{why:?} {why}").contains("secret"));
+    }
 
     #[test]
     fn a_suspend_shows_as_a_clock_gap() {

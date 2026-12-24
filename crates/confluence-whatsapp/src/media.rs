@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use image::metadata::Orientation;
 use image::{ImageDecoder, ImageFormat};
-use confluence_core::backend::{MediaGone, Refused};
+use confluence_core::backend::{MediaGone, Refused, SendFailed};
 use confluence_core::model::*;
 use whatsapp_rust::download::{ClientDownloadError, DownloadParams, DownloadWriter};
 use whatsapp_rust::media::{
@@ -16,16 +16,16 @@ use whatsapp_rust::media::{
     video_message,
 };
 use whatsapp_rust::prelude::*;
-use whatsapp_rust::upload::UploadOptions;
+use whatsapp_rust::upload::{UploadOptions, UploadResponse};
 use whatsapp_rust::wacore::download::{Downloadable, MediaType};
 use whatsapp_rust::waproto::codec;
 use whatsapp_rust::{MediaRetryResult, MediaReuploadError, MediaReuploadRequest};
 
-use crate::convert;
+use crate::errors::Failure;
 use crate::jid::Target;
 use crate::shared::{Shared, message_file};
-use crate::stickers;
 use crate::store::Entry;
+use crate::{convert, stickers, texts};
 
 /// Longest side of the preview sent inside a picture message.
 const THUMBNAIL_SIDE: u32 = 96;
@@ -50,6 +50,12 @@ fn downloadable(m: &wa::Message) -> Option<&dyn Downloadable> {
         return Some(x);
     }
     base.sticker_message.as_option().map(|x| x as &dyn Downloadable)
+}
+
+/// Whether an encoded message has all a download needs.
+pub fn has_keys(proto: &[u8]) -> bool {
+    let message = codec::message_decode(proto).ok();
+    message.as_ref().and_then(downloadable).is_some_and(|file| file.media_key().is_some_and(|key| !key.is_empty()))
 }
 
 fn set_direct_path(m: &mut wa::Message, path: &str) {
@@ -260,17 +266,30 @@ fn strip_png(bytes: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Why a file was not sent, as the service files it.
+fn not_sent(why: impl Into<Failure>) -> anyhow::Error {
+    SendFailed::from(why.into()).into()
+}
+
+fn unreadable(e: std::io::Error) -> anyhow::Error {
+    log::warn!("[whatsapp] a file to send cannot be read: {e}");
+    not_sent(Failure::new(fail::FILE_MISSING, texts::FILE_MISSING))
+}
+
+async fn upload(client: &Client, bytes: Vec<u8>, kind: MediaType) -> Result<UploadResponse> {
+    client.upload(bytes, kind, UploadOptions::default()).await.map_err(not_sent)
+}
+
 /// Uploads a file and builds the message that carries it.
 pub async fn outgoing(client: &Client, media: &OutgoingMedia) -> Result<wa::Message> {
     let path = PathBuf::from(&media.path);
-    let size = tokio::fs::metadata(&path).await.with_context(|| media.path.clone())?.len();
-    if size > MAX_UPLOAD {
-        bail!("the file is too large to send ({} MB)", size / 1024 / 1024);
+    if tokio::fs::metadata(&path).await.map_err(unreadable)?.len() > MAX_UPLOAD {
+        return Err(not_sent(Failure::new(fail::TOO_LARGE, texts::TOO_LARGE)));
     }
-    let bytes = tokio::fs::read(&path).await.with_context(|| media.path.clone())?;
+    let bytes = tokio::fs::read(&path).await.map_err(unreadable)?;
     let mime = media.mime.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| guess_mime(&path, media.kind).into());
     let caption = media.caption.clone().filter(|c| !c.is_empty());
-    let upload = |bytes: Vec<u8>, kind: MediaType| client.upload(bytes, kind, UploadOptions::default());
+    let upload = |bytes: Vec<u8>, kind: MediaType| upload(client, bytes, kind);
 
     match media.kind {
         MediaKind::Image => {
@@ -348,8 +367,12 @@ fn bars(samples: &[u8]) -> Vec<u8> {
 
 /// Uploads a sticker and builds its message, without sending it.
 pub async fn sticker(client: &Client, bytes: Vec<u8>) -> Result<wa::Message> {
-    let (bytes, info) = tokio::task::spawn_blocking(move || stickers::prepare(bytes)).await??;
-    let uploaded = client.upload(bytes, MediaType::Sticker, UploadOptions::default()).await?;
+    let prepared = tokio::task::spawn_blocking(move || stickers::prepare(bytes)).await?;
+    let (bytes, info) = prepared.map_err(|e| {
+        log::warn!("[whatsapp] a sticker cannot be sent: {e:#}");
+        not_sent(Failure::new(fail::BAD_MEDIA, texts::BAD_MEDIA))
+    })?;
+    let uploaded = upload(client, bytes, MediaType::Sticker).await?;
     // There is no builder for stickers; a picture has the same fields.
     let mut m = image_message(uploaded, ImageOptions::default());
     let i = m.image_message.take().context("no upload")?;

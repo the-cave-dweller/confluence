@@ -4,20 +4,26 @@
 //! messages, `backend` carries out what the UI asks for and `calls` runs voice
 //! and video calls.
 
+mod appstate;
 mod background;
 mod backend;
 mod calls;
 mod convert;
+mod errors;
+mod gates;
 mod history;
 mod jid;
 mod login;
 mod media;
+mod outgoing;
+mod proxy;
 mod session;
 mod shared;
 mod stickers;
 mod store;
 #[cfg(test)]
 mod tests;
+mod texts;
 mod worker;
 
 use std::sync::Arc;

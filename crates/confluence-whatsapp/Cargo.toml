@@ -21,6 +21,8 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 # Same versions as the WhatsApp library.
 base64 = "0.23"
 sha2 = "0.11"
+# The client it uses for files, with the way through a SOCKS proxy.
+ureq = { version = "3", default-features = false, features = ["socks-proxy"] }
 # Same as the daemon.
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }

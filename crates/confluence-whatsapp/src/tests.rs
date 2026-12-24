@@ -63,12 +63,23 @@ pub struct Daemon {
     pub progress: Mutex<Vec<(String, u64, Option<u64>)>>,
     /// Whether downloads run by themselves, not for the user.
     pub unasked: AtomicBool,
+    pub settings: Mutex<Settings>,
+    /// The secrets of the account, by name.
+    pub secrets: Mutex<HashMap<String, String>>,
 }
 
 impl Daemon {
     /// One whose files go to `dir`.
     pub fn at(dir: &Path) -> Self {
         Daemon { dir: dir.into(), ..Daemon::default() }
+    }
+
+    pub fn states(&self) -> Vec<AccountState> {
+        lock(&self.states).clone()
+    }
+
+    pub fn set(&self, change: impl FnOnce(&mut Settings)) {
+        change(&mut lock(&self.settings));
     }
 }
 
@@ -139,8 +150,11 @@ impl Host for Daemon {
         self.dir.clone()
     }
     fn save_secret(&self, _: &str, _: &str, _: &str) {}
-    fn load_secret(&self, _: &str, _: &str) -> Option<String> {
-        None
+    fn load_secret(&self, _: &str, key: &str) -> Option<String> {
+        lock(&self.secrets).get(key).cloned()
+    }
+    fn settings(&self) -> Settings {
+        lock(&self.settings).clone()
     }
 }
 
@@ -685,6 +699,37 @@ async fn group_history_names_people() {
 }
 
 #[tokio::test]
+async fn service_lines_of_the_history_are_told_apart_in_the_range() {
+    let line = |id: &str, ts: u64| {
+        let mut w = stored(id, false, ts, None);
+        w.message_stub_type = Some(StubType::GROUP_PARTICIPANT_LEAVE);
+        w.participant = Some(ANA.into());
+        w
+    };
+    let mut text = stored("T1", false, 1_700_000_100, Some(wa::Message::text("hi")));
+    text.participant = Some(ANA.into());
+    let range = |b: &Bench| {
+        let r = crate::appstate::range(&b.shared, GROUP).unwrap().unwrap();
+        (r.messages.len(), r.last_message_timestamp, r.last_system_message_timestamp)
+    };
+    let expected = (1, Some(1_700_000_100), Some(1_700_000_300));
+
+    let b = bench();
+    let lines = [line("S2", 1_700_000_300), line("S1", 1_700_000_200)];
+    b.shared.on_conversation(&conversation(GROUP, [&lines[..], &[text]].concat()), false);
+    assert_eq!(range(&b), expected);
+
+    // As version 0.1.0 left them: only the service knows what they are.
+    let old = bench();
+    for id in ["T1", "S1", "S2"] {
+        let kept = b.shared.store.entry(GROUP, id).unwrap().unwrap();
+        old.shared.store.add(&[crate::store::Entry { kind: None, proto: None, ..kept }]).unwrap();
+        old.host.upsert_message(b.message(GROUP, id), false);
+    }
+    assert_eq!(range(&old), expected);
+}
+
+#[tokio::test]
 async fn stickers_of_the_phone_reach_the_library_once() {
     use crate::stickers::{self, tests::metadata};
     let mut b = bench();
@@ -799,4 +844,321 @@ async fn starring_a_file_from_elsewhere_queues_its_upload() {
     // The library has it already.
     assert!(lock(&b.host.stickers).is_empty());
     let _ = std::fs::remove_file(file);
+}
+
+// What is kept of messages
+
+/// A context that calls these people.
+fn calling(text: &str, people: &[&str]) -> wa::Message {
+    let mut context = wa::ContextInfo::default();
+    context.mentioned_jid = people.iter().map(|p| p.to_string()).collect();
+    let mut m = pb::ExtendedTextMessage::default();
+    m.text = Some(text.into());
+    m.context_info = MessageField::some(context);
+    let mut message = wa::Message::default();
+    message.extended_text_message = MessageField::some(m);
+    message
+}
+
+#[tokio::test]
+async fn a_received_text_is_kept_with_its_secret() {
+    let b = bench();
+    let message = crate::outgoing::with_secret(wa::Message::text("hello"), [7; 32]);
+    b.receive("T1", ANA, ANA_LID, Some(ANA), &message);
+    let entry = b.shared.store.entry(ANA, "T1").unwrap().unwrap();
+    assert_eq!((entry.secret, entry.kind.as_deref()), (Some([7; 32]), Some("text")));
+    let kept = b.shared.store.message(ANA, "T1").unwrap().unwrap();
+    assert_eq!(kept.text_content(), Some("hello"));
+    // It has its own place, and is in the message no more.
+    assert!(crate::convert::secret(&kept).is_none());
+}
+
+#[tokio::test]
+async fn history_secret_comes_from_the_envelope() {
+    let b = bench();
+    let inside = |fill| crate::outgoing::with_secret(wa::Message::text("a poll"), [fill; 32]);
+    let mut outer = stored("H1", false, 1_700_000_100, Some(inside(1)));
+    outer.message_secret = Some(vec![9; 32]);
+    let mut short = stored("H2", false, 1_700_000_200, Some(inside(2)));
+    short.message_secret = Some(vec![9; 5]);
+    let plain = stored("H3", false, 1_700_000_300, Some(wa::Message::text("none")));
+    b.shared.on_conversation(&conversation(ANA, vec![plain, short, outer]), false);
+    let secret = |id: &str| b.shared.store.entry(ANA, id).unwrap().unwrap().secret;
+    assert_eq!((secret("H1"), secret("H2"), secret("H3")), (Some([9; 32]), Some([2; 32]), None));
+}
+
+#[tokio::test]
+async fn a_revoked_message_leaves_nothing_in_the_side_store() {
+    let dir = Scratch::new("revoke");
+    let b = bench_in(dir.path());
+    let mut picture = pb::ImageMessage::default();
+    picture.caption = Some("look".into());
+    picture.jpeg_thumbnail = Some(vec![1, 2, 3]);
+    picture.media_key = Some(vec![3; 32]);
+    let mut m = wa::Message::default();
+    m.image_message = MessageField::some(picture);
+    b.receive("P1", ANA, ANA, None, &crate::outgoing::with_secret(m, [7; 32]));
+    b.shared.reaction(ANA, "P1", ANA, "👍");
+    let preview = b.shared.preview_file(ANA, "P1");
+    assert!(preview.exists());
+    assert!(b.shared.store.entry(ANA, "P1").unwrap().unwrap().proto.is_some());
+
+    b.receive("P2", ANA, ANA, None, &protocol(pb::protocol_message::Type::REVOKE, "P1", None));
+    assert_eq!(b.message(ANA, "P1").content, Content::Deleted);
+    let entry = b.shared.store.entry(ANA, "P1").unwrap().unwrap();
+    assert_eq!((entry.proto, entry.secret, entry.gone), (None, None, true));
+    assert!(b.shared.store.reactions(ANA, "P1").unwrap().is_empty());
+    assert!(b.shared.store.message(ANA, "P1").unwrap().is_none());
+    assert!(!preview.exists());
+
+    // A page of the history that still has it does not bring it back.
+    let old = stored("P1", false, 1_700_000_000, Some(wa::Message::text("look")));
+    b.shared.on_conversation(&conversation(ANA, vec![old]), false);
+    assert_eq!(b.message(ANA, "P1").content, Content::Deleted);
+    assert!(b.shared.store.entry(ANA, "P1").unwrap().unwrap().proto.is_none());
+}
+
+#[tokio::test]
+async fn an_edit_takes_the_place_of_what_is_kept() {
+    let b = bench();
+    b.receive("E1", GROUP, ANA_LID, Some(ANA), &wa::Message::text("helo"));
+    let edited = calling("hello @5555", &["5555@lid"]);
+    b.receive("E2", GROUP, ANA_LID, Some(ANA), &protocol(pb::protocol_message::Type::MESSAGE_EDIT, "E1", Some(edited)));
+    let kept = b.shared.store.message(GROUP, "E1").unwrap().unwrap();
+    assert_eq!(kept.text_content(), Some("hello @5555"));
+    let m = b.message(GROUP, "E1");
+    assert!(m.edited && m.mention);
+}
+
+#[tokio::test]
+async fn a_message_that_calls_me_says_so() {
+    let b = bench();
+    // By either of my addresses, and by a device of mine.
+    for (id, people, me) in [
+        ("C1", &["34999@s.whatsapp.net"][..], true),
+        ("C2", &[ANA_LID, "5555@lid"], true),
+        ("C3", &["34999:7@s.whatsapp.net"], true),
+        ("C4", &[ANA_LID], false),
+        ("C5", &[], false),
+    ] {
+        b.receive(id, GROUP, ANA_LID, Some(ANA), &calling("hey", people));
+        assert_eq!(b.message(GROUP, id).mention, me, "{id}");
+    }
+    // Calling oneself is no news.
+    b.receive("C6", GROUP, "34999@s.whatsapp.net", None, &calling("me", &["34999@s.whatsapp.net"]));
+    assert!(!b.message(GROUP, "C6").mention);
+    // The history tells it too.
+    let old = stored("C7", false, 1_700_000_000, Some(calling("then", &["5555@lid"])));
+    b.shared.on_conversation(&conversation(GROUP, vec![old]), false);
+    assert!(b.message(GROUP, "C7").mention);
+}
+
+// The address the settings of a chat go by
+
+fn archived(chat: &str) -> Event {
+    let update = whatsapp_rust::types::events::ArchiveUpdate::builder()
+        .jid(chat.parse().unwrap())
+        .timestamp(whatsapp_rust::wacore::time::from_secs(1_700_000_000).unwrap())
+        .action(Box::new(wa::sync_action_value::ArchiveChatAction::default()))
+        .from_full_sync(false);
+    Event::ArchiveUpdate(update.build())
+}
+
+#[tokio::test]
+async fn sync_address_prefers_the_phones_own() {
+    let b = bench();
+    b.shared.learn_lid(ANA_LID, ANA);
+    // Nothing is known: the address it is filed under.
+    assert_eq!(b.shared.sync_jid(ANA).await.unwrap().to_string(), ANA);
+    // The one its history came with.
+    b.shared.on_conversation(&conversation(ANA_LID, vec![stored("H1", false, 1, Some(wa::Message::text("hi")))]), false);
+    assert_eq!(b.shared.sync_jid(ANA).await.unwrap().to_string(), ANA_LID);
+    // What the phone used for the last change wins.
+    b.shared.on_event(&archived(ANA));
+    assert_eq!(b.shared.sync_jid(ANA).await.unwrap().to_string(), ANA);
+    // A group has one address.
+    assert_eq!(b.shared.sync_jid(GROUP).await.unwrap().to_string(), GROUP);
+    assert!(b.shared.sync_jid("nobody").await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_address_falls_back_to_the_lid_when_migrated() {
+    use whatsapp_rust::store::commands::DeviceCommand;
+    use whatsapp_rust::test_support::CallFixture;
+    let b = bench();
+    let fixture = CallFixture::new().await.unwrap();
+    let phone = fixture.cache_peer_phone("34600111222").await.to_string();
+    b.shared.set_client(Some(fixture.client().clone()));
+    assert_eq!(b.shared.sync_jid(&phone).await.unwrap().to_string(), phone);
+    fixture.client().persistence_manager().process_command(DeviceCommand::SetLidMigrated(true)).await;
+    assert_eq!(b.shared.sync_jid(&phone).await.unwrap().to_string(), fixture.peer().to_string());
+    // Somebody whose other address is not known keeps this one.
+    let other = "34600999888@s.whatsapp.net";
+    assert_eq!(b.shared.sync_jid(other).await.unwrap().to_string(), other);
+    fixture.shutdown().await.unwrap();
+}
+
+// Stickers
+
+fn wanted(b: &Bench, on: bool) {
+    b.host.set(|s| s.stickers.import = on);
+}
+
+#[tokio::test]
+async fn stickers_stay_out_while_they_are_not_wanted() {
+    use crate::stickers::{self, tests::metadata};
+    let mut b = bench();
+    let dir = Scratch::new("import");
+    wanted(&b, false);
+    let mut rest = wa::HistorySync::default();
+    rest.recent_stickers = vec![metadata(1)];
+    rest.favorite_stickers = vec![metadata(2)];
+    // One was sent from here: its file is known already.
+    let sent = stickers::from_metadata(&metadata(1), false).unwrap();
+    let file = dir.path().join("sent.webp");
+    std::fs::write(&file, b"x").unwrap();
+    let path = Some(file.to_string_lossy().into_owned());
+    b.shared.store.note_sticker(&stickers::Record { used_ts: 1, path, ..sent }).unwrap();
+    b.shared.on_sticker_lists(&rest);
+    b.shared.learn_names(ANA, Some("Ana"), None);
+    let mut pack = pb::StickerPackMessage::default();
+    pack.file_sha256 = Some(vec![5; 32]);
+    let mut m = wa::Message::default();
+    m.sticker_pack_message = MessageField::some(pack);
+    b.receive("P1", ANA, ANA, None, &m);
+    crate::background::resume_stickers(&b.shared);
+    let imports = |b: &mut Bench| {
+        std::iter::from_fn(|| b.errands.try_recv().ok())
+            .filter(|e| matches!(e, Errand::Sticker(_) | Errand::Pack(_) | Errand::ReplayFavorites))
+            .count()
+    };
+    assert_eq!(imports(&mut b), 0);
+    assert!(lock(&b.host.stickers).is_empty());
+
+    // Wanted again, nothing of it was lost: both, the pack and what the phone
+    // knew before stickers were kept.
+    b.shared.store.undo(crate::store::FAVORITES_REPLAYED).unwrap();
+    crate::background::resume_stickers(&b.shared);
+    assert_eq!(imports(&mut b), 0);
+    wanted(&b, true);
+    crate::background::resume_stickers(&b.shared);
+    assert_eq!(imports(&mut b), 4);
+}
+
+#[tokio::test]
+async fn what_the_user_stars_leaves_without_the_import() {
+    let mut b = bench();
+    let dir = Scratch::new("star");
+    wanted(&b, false);
+    let file = dir.path().join("a.webp");
+    std::fs::write(&file, b"mine").unwrap();
+    b.shared.star_sticker(&file, true).await.unwrap();
+    assert!(matches!(b.errands.try_recv(), Ok(Errand::Star(_))));
+}
+
+/// The star of a sticker on the phone, as the account tells it.
+fn star(b: &Bench, hash: &str, on: bool, full_sync: bool) {
+    let mut action = wa::sync_action_value::StickerAction::default();
+    let keys = crate::stickers::from_metadata(&crate::stickers::tests::metadata(1), false).unwrap().proto;
+    let keys = whatsapp_rust::waproto::codec::message_decode(&keys).unwrap();
+    let s = keys.sticker_message.as_option().unwrap();
+    action.is_favorite = Some(on);
+    action.direct_path = s.direct_path.clone();
+    action.media_key = s.media_key.clone();
+    action.file_enc_sha256 = s.file_enc_sha256.clone();
+    let update = whatsapp_rust::types::events::FavoriteStickerUpdate::builder()
+        .filehash(hash.to_string())
+        .timestamp(whatsapp_rust::wacore::time::from_secs(1_700_000_000).unwrap())
+        .action(Box::new(action))
+        .from_full_sync(full_sync);
+    b.shared.on_favorite_sticker(&update.build());
+}
+
+#[tokio::test]
+async fn a_copy_is_told_from_a_favourite() {
+    let mut b = bench();
+    let dir = Scratch::new("copy");
+    let file = dir.path().join("a.webp");
+    std::fs::write(&file, b"from another network").unwrap();
+    let hash = crate::stickers::file_hash(b"from another network");
+    let state = |b: &Bench| {
+        let s = b.shared.store.sticker(&hash).unwrap().unwrap();
+        (s.favorite, s.copy, b.shared.store.sticker_unsent(&hash).unwrap())
+    };
+    let sent = |b: &mut Bench| {
+        let errands = std::iter::from_fn(|| b.errands.try_recv().ok()).filter(|e| *e == Errand::Star(hash.clone())).count();
+        let starred = b.shared.store.sticker(&hash).unwrap().unwrap().starred();
+        b.shared.store.star_sent(&hash, starred).unwrap();
+        errands
+    };
+    // Never copied: there is nothing to take back.
+    b.shared.copy_sticker(&file, false).await.unwrap();
+    assert!(b.shared.store.sticker(&hash).unwrap().is_none());
+
+    b.shared.copy_sticker(&file, true).await.unwrap();
+    assert_eq!((state(&b), sent(&mut b)), ((false, true, true), 1));
+    // Its star comes back with a full sync, and is no favourite for that.
+    star(&b, &hash, true, true);
+    assert_eq!(state(&b), (false, true, false));
+    assert!(lock(&b.host.stickers).is_empty() && b.shared.store.stickers_to_fetch().unwrap().is_empty());
+
+    // The user likes it as well, and later no more: the copy stays all along.
+    b.shared.star_sticker(&file, true).await.unwrap();
+    assert_eq!((state(&b).0, sent(&mut b)), (true, 1));
+    b.shared.star_sticker(&file, false).await.unwrap();
+    assert_eq!(state(&b), (false, true, false));
+    assert!(b.shared.store.sticker(&hash).unwrap().unwrap().starred());
+    let _ = sent(&mut b);
+
+    // Taken back, the phone loses it; a favourite it would keep.
+    b.shared.copy_sticker(&file, false).await.unwrap();
+    assert_eq!((state(&b), sent(&mut b)), ((false, false, true), 1));
+    b.shared.star_sticker(&file, true).await.unwrap();
+    b.shared.copy_sticker(&file, true).await.unwrap();
+    let _ = sent(&mut b);
+    b.shared.copy_sticker(&file, false).await.unwrap();
+    assert_eq!((state(&b), sent(&mut b)), ((true, false, false), 0));
+}
+
+#[tokio::test]
+async fn a_copy_taken_away_on_the_phone_is_no_change_of_heart() {
+    let b = bench();
+    let dir = Scratch::new("copy-gone");
+    let file = dir.path().join("a.webp");
+    std::fs::write(&file, b"copied").unwrap();
+    let hash = crate::stickers::file_hash(b"copied");
+    b.shared.copy_sticker(&file, true).await.unwrap();
+    b.shared.store.star_sent(&hash, true).unwrap();
+    star(&b, &hash, false, false);
+    assert!(!b.shared.store.sticker(&hash).unwrap().unwrap().copy);
+    assert!(lock(&b.host.unstarred).is_empty());
+    // As a favourite it is.
+    b.shared.star_sticker(&file, true).await.unwrap();
+    b.shared.store.star_sent(&hash, true).unwrap();
+    star(&b, &hash, false, false);
+    assert_eq!(lock(&b.host.unstarred).len(), 1);
+}
+
+#[tokio::test]
+async fn a_favourite_of_the_phone_outlives_the_copies() {
+    let mut b = bench();
+    let dir = Scratch::new("copy-mine");
+    let file = dir.path().join("a.webp");
+    std::fs::write(&file, b"copied").unwrap();
+    let hash = crate::stickers::file_hash(b"copied");
+    let state = |b: &Bench| {
+        let s = b.shared.store.sticker(&hash).unwrap().unwrap();
+        (s.favorite, s.copy, b.shared.store.sticker_unsent(&hash).unwrap())
+    };
+    b.shared.copy_sticker(&file, true).await.unwrap();
+    b.shared.store.star_sent(&hash, true).unwrap();
+    // The phone takes the star of the copy off, and later the user puts one there.
+    star(&b, &hash, false, false);
+    star(&b, &hash, true, false);
+    assert_eq!(state(&b), (true, false, false));
+    let _ = std::iter::from_fn(|| b.errands.try_recv().ok()).count();
+    // Whoever still counts it among the copies takes nothing of the user's away.
+    b.shared.copy_sticker(&file, false).await.unwrap();
+    assert_eq!(state(&b), (true, false, false));
+    assert!(b.errands.try_recv().is_err());
 }

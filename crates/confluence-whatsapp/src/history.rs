@@ -11,7 +11,7 @@ use whatsapp_rust::waproto::whatsapp::conversation::EndOfHistoryTransferType as 
 use crate::convert::{self, Action, Body};
 use crate::jid;
 use crate::shared::{Shared, check, now_ms};
-use crate::store::{Entry, ME};
+use crate::store::{Dated, Entry, ME};
 
 /// What a chunk contained.
 #[derive(Default)]
@@ -31,7 +31,7 @@ struct Line {
 
 /// Something that changes a message elsewhere in the chunk.
 enum Change {
-    Edit { sender: String, from_me: bool, target: String, body: Box<Body> },
+    Edit { sender: String, from_me: bool, target: String, body: Box<Body>, ts: Timestamp },
     Revoke { sender: String, from_me: bool, target: String },
 }
 
@@ -92,6 +92,7 @@ impl Shared {
             }
         }
         let chat = self.canonical(&wire);
+        check("saving an address", self.store.saw_history_jid(&chat, &jid::bare(&wire)));
         let name = c.name.as_deref().or(c.display_name.as_deref());
         if jid::kind(&chat) == ChatKind::Direct {
             self.learn_names(&chat, name, None);
@@ -133,7 +134,9 @@ impl Shared {
         // last edit is the one that stays.
         for change in changes.into_iter().rev() {
             match change {
-                Change::Edit { sender, from_me, target, body } => self.edit(&chat, &sender, from_me, &target, *body),
+                Change::Edit { sender, from_me, target, body, ts } => {
+                    self.edit(&chat, &sender, from_me, &target, *body, ts);
+                }
                 // The phone only keeps the deletions it accepted itself, and
                 // its copy does not say which of them an admin made.
                 Change::Revoke { sender, from_me, target } => self.revoke(&chat, &sender, from_me, &target, true),
@@ -148,6 +151,7 @@ impl Shared {
         let mut lines = Vec::new();
         let mut changes = Vec::new();
         let mut reacted = HashSet::new();
+        let mut last_line = None;
         let mut incoming = 0;
         // Newest first, so the first `unread` incoming ones are the unread ones.
         let (mut infos, numbered) = in_order(&c.messages);
@@ -186,6 +190,8 @@ impl Shared {
                 let who = if from_me { "You".to_string() } else { self.person(&sender_id) };
                 let params: Vec<String> = w.message_stub_parameters.iter().map(|p| self.stub_param(p)).collect();
                 if let Some(content) = convert::stub_notice(stub, &who, &params) {
+                    entry.kind = Some("notice".into());
+                    last_line.get_or_insert(entry.ts);
                     entries.push(entry);
                     lines.push(Line { body: content.into(), status: Delivery::Read, edited: false, service: true });
                     continue;
@@ -198,7 +204,7 @@ impl Shared {
                 // the original id.
                 Action::Edit { target, body } if target == entry.id => (body, true),
                 Action::Edit { target, body } => {
-                    changes.push(Change::Edit { sender: sender_id, from_me, target, body });
+                    changes.push(Change::Edit { sender: sender_id, from_me, target, body, ts: entry.ts });
                     continue;
                 }
                 Action::Revoke { target } => {
@@ -220,9 +226,15 @@ impl Shared {
                 entry.unread = incoming <= unread;
             }
             entry.proto = body.proto.clone();
+            entry.kind = Some(body.kind.into());
+            entry.secret = convert::as_secret(w.message_secret.as_deref()).or_else(|| convert::secret(message));
+            entry.edited_ts = edited.then_some(entry.ts);
             let status = if from_me { convert::status(w.status) } else { Delivery::Read };
             entries.push(entry);
             lines.push(Line { body: *body, status, edited, service: false });
+        }
+        if let Some(ts) = last_line {
+            check("saving a chat", self.store.saw_change(chat, Dated::ServiceLine, ts));
         }
         // The archive wants them oldest first.
         entries.reverse();
@@ -240,7 +252,7 @@ impl Shared {
             .zip(lines)
             .zip(fresh)
             // A live copy is at least as good as the phone's.
-            .filter(|((e, _), fresh)| *fresh || self.host.get_message(&self.account, chat, &e.id).is_none())
+            .filter(|((e, _), fresh)| *fresh || !self.is_filed(chat, &e.id))
             .map(|((entry, line), _)| {
                 let mut m = self.compose(entry, line.body, line.status);
                 m.edited = line.edited;

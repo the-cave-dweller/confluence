@@ -15,12 +15,14 @@ use tokio::sync::{mpsc, oneshot};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::types::presence::ChatActivity;
 
+use crate::appstate::AccountSettings;
 use crate::background::Errand;
 use crate::calls::Calls;
-use crate::jid;
+use crate::gates::Gates;
 use crate::login::LoginEvent;
 use crate::store::SideStore;
 use crate::worker::Job;
+use crate::{jid, texts};
 
 /// What each person of a chat is doing, and since when it is known.
 type Doing = HashMap<String, (ChatActivity, Instant)>;
@@ -46,6 +48,10 @@ pub struct Shared {
     pub login: Mutex<Option<mpsc::UnboundedSender<LoginEvent>>>,
     pub calls: Calls,
     pub runtime: tokio::runtime::Handle,
+    /// What the account's devices keep in common, and how far it is here.
+    pub settings: AccountSettings,
+    /// What the server lets this account do.
+    pub gates: Mutex<Gates>,
     client: Mutex<Option<Arc<Client>>>,
     me: Mutex<Me>,
     /// Serializes read-modify-write of the daemon's chats.
@@ -108,6 +114,8 @@ impl Shared {
             errands,
             login: Mutex::new(None),
             runtime: tokio::runtime::Handle::current(),
+            settings: AccountSettings::default(),
+            gates: Mutex::new(Gates::default()),
             client: Mutex::new(None),
             me: Mutex::new(Me::default()),
             chats: Mutex::new(()),
@@ -119,16 +127,25 @@ impl Shared {
     // Connection
 
     pub fn client(&self) -> Result<Arc<Client>> {
-        lock(&self.client).clone().ok_or_else(|| anyhow!("WhatsApp is not connected"))
+        lock(&self.client).clone().ok_or_else(|| anyhow!(texts::NO_CLIENT))
     }
 
     /// The client, only while messages can go out.
     pub fn online(&self) -> Result<Arc<Client>> {
-        self.client().and_then(|c| if c.is_session_ready() { Ok(c) } else { Err(anyhow!("WhatsApp is offline")) })
+        self.client().and_then(|c| if c.is_session_ready() { Ok(c) } else { Err(anyhow!(texts::OFFLINE)) })
     }
 
     pub fn set_client(&self, client: Option<Arc<Client>>) {
         *lock(&self.client) = client;
+    }
+
+    /// Where the inline preview of a message is kept.
+    pub fn preview_file(&self, chat: &str, id: &str) -> PathBuf {
+        self.media_dir().join(format!("thumb-{}.jpg", message_file(chat, id)))
+    }
+
+    pub fn forget_preview(&self, chat: &str, id: &str) {
+        let _ = std::fs::remove_file(self.preview_file(chat, id));
     }
 
     pub fn state(&self, state: AccountState) {
@@ -181,6 +198,27 @@ impl Shared {
     /// Identifier Confluence files a person or chat under.
     pub fn canonical(&self, jid: &Jid) -> String {
         self.store.canonical(&jid::bare(jid))
+    }
+
+    /// The address a change of this chat's settings has to name. The phone
+    /// ignores one it does not know the chat by, and that can be either of a
+    /// person's two.
+    #[allow(dead_code)] // For whatever changes the settings of a chat.
+    pub async fn sync_jid(&self, chat: &str) -> Result<Jid> {
+        let own = jid::parse(chat).ok_or_else(|| anyhow!("not a WhatsApp chat"))?;
+        if jid::kind(chat) != ChatKind::Direct {
+            return Ok(own);
+        }
+        let known = self.store.chat(chat)?;
+        if let Some(seen) = known.sync_jid.or(known.history_jid).as_deref().and_then(jid::parse) {
+            return Ok(seen);
+        }
+        let Ok(client) = self.client() else { return Ok(own) };
+        if !client.is_lid_migrated().await {
+            return Ok(own);
+        }
+        let pair = client.get_lid_pn_entry(&own).await?;
+        Ok(pair.map_or(own, |p| Jid::lid(&*p.lid)))
     }
 
     /// Name of a person, or their number when nothing better is known.

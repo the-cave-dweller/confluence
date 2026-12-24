@@ -28,3 +28,24 @@ Only text messages can be edited	Solo se pueden editar los mensajes de texto
 Only your own messages can be deleted for everyone	Solo se pueden borrar para todos tus propios mensajes
 It can no longer be edited	Ya no se puede editar
 Messages can only be deleted for everyone during 2 days and 12 hours	Los mensajes solo se pueden borrar para todos durante 2 días y 12 horas
+The network did not confirm it. It may have arrived	La red no lo confirmó. Puede que haya llegado
+Could not encrypt it for every device	No se pudo cifrar para todos los dispositivos
+This number is not on WhatsApp	Este número no está en WhatsApp
+The network asks to wait before sending more	La red pide esperar antes de enviar más
+The network refused it	La red lo rechazó
+You cannot send messages here	No puedes enviar mensajes aquí
+You are no longer in this chat	Ya no estás en este chat
+This chat no longer exists	Este chat ya no existe
+The other side does not accept this message	La otra persona no acepta este mensaje
+The file is too large for this network	El archivo es demasiado grande para esta red
+The file could not be uploaded	No se pudo subir el archivo
+The file is no longer on this device	El archivo ya no está en este dispositivo
+The network did not accept this file as media	La red no aceptó este archivo como multimedia
+To send and receive new messages in this chat, use your primary phone.	Para enviar y recibir mensajes nuevos en este chat, usa tu teléfono principal.
+It could not be confirmed. Look at your chats before trying again	No se pudo confirmar. Mira tus chats antes de volver a intentarlo
+This message is too old to do that here; use the phone	Este mensaje es demasiado antiguo para hacerlo aquí; usa el teléfono
+WhatsApp is still loading the account; try again in a moment	WhatsApp todavía está cargando la cuenta; prueba en un momento
+This proxy address is not valid	Esta dirección de proxy no es válida
+The proxy does not answer	El proxy no responde
+The proxy refused the connection	El proxy rechazó la conexión
+Calls do not use the proxy	Las llamadas no usan el proxy

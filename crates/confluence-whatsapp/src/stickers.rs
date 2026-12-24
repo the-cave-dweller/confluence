@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -22,7 +23,7 @@ use whatsapp_rust::waproto::codec;
 use whatsapp_rust::{AppStateResyncMode, WAPatchName, schemas, webp};
 
 use crate::background::Errand;
-use crate::media;
+use crate::{appstate, background, media};
 use crate::shared::{Shared, check, now_ms};
 use crate::store::FAVORITES_REPLAYED;
 
@@ -141,9 +142,18 @@ pub struct Record {
     pub path: Option<String>,
     /// Emojis and descriptions it came with.
     pub keywords: Vec<String>,
+    /// Put among the favourites of the account by the sticker sync. WhatsApp
+    /// has one list for them and for what the user likes: only this tells
+    /// them apart.
+    pub copy: bool,
 }
 
 impl Record {
+    /// Whether the other devices show it among their favourites.
+    pub fn starred(&self) -> bool {
+        self.favorite || self.copy
+    }
+
     /// Whether it belongs in the user's library.
     pub fn wanted(&self) -> bool {
         self.favorite || self.used_ts > 0
@@ -176,7 +186,7 @@ fn encode(mut s: wa::message::StickerMessage) -> Vec<u8> {
     s.is_lottie = None;
     let mut m = wa::Message::default();
     m.sticker_message = MessageField::some(s);
-    crate::convert::encode_media(&m)
+    crate::convert::encode_kept(&m)
 }
 
 /// A sticker message of a chat.
@@ -241,7 +251,7 @@ pub fn to_action(record: &Record, now: Timestamp) -> Result<wa::SyncActionValue>
     a.height = s.height;
     a.is_lottie = Some(false);
     a.is_avatar_sticker = s.is_avatar;
-    a.is_favorite = Some(record.favorite);
+    a.is_favorite = Some(record.starred());
     let mut value = wa::SyncActionValue::default();
     value.sticker_action = MessageField::some(a);
     value.timestamp = Some(now);
@@ -257,6 +267,11 @@ fn decode(proto: &[u8]) -> Result<wa::Message> {
 }
 
 impl Shared {
+    /// Whether the stickers of the account come to the library by themselves.
+    pub fn imports_stickers(&self) -> bool {
+        self.host.settings().stickers.import
+    }
+
     /// Records what was learned about a sticker and puts it in the library,
     /// right away when its file is here and after a download otherwise.
     pub fn note_sticker(&self, record: Record) {
@@ -267,6 +282,11 @@ impl Shared {
             return;
         }
         let Some(known) = check("reading a sticker", self.store.sticker(&hash)).filter(Record::wanted) else { return };
+        if !self.imports_stickers() {
+            // Kept in mind for when the user wants them here.
+            check("saving a sticker", self.store.hold_sticker(&hash));
+            return;
+        }
         match &known.path {
             Some(path) if Path::new(path).exists() => {
                 self.report_sticker(Path::new(path), &known);
@@ -310,11 +330,12 @@ impl Shared {
             return;
         }
         if u.action.is_favorite != Some(true) {
-            let starred = check("reading a sticker", self.store.sticker(&u.filehash)).is_some_and(|s| s.favorite);
-            check("saving a sticker", self.store.star_sticker(&u.filehash, false, false));
+            let known = check("reading a sticker", self.store.sticker(&u.filehash)).unwrap_or_default();
+            check("saving a sticker", self.store.unstarred(&u.filehash));
             // A full sync repeats old removals, which say nothing about a
-            // sticker starred here only.
-            if starred || !u.from_full_sync {
+            // sticker starred here only. A copy going away says nothing about
+            // what the user likes.
+            if self.imports_stickers() && (known.favorite || !(known.copy || u.from_full_sync)) {
                 match hex(&u.filehash) {
                     Ok(id) => self.host.unstar_sticker(&id),
                     Err(e) => log::warn!("[whatsapp] unreadable sticker name: {e:#}"),
@@ -336,11 +357,14 @@ impl Shared {
             log::warn!("[whatsapp] a sticker pack is too large");
             return;
         }
-        if check("saving a sticker pack", self.store.note_pack(&hash, &crate::convert::encode_media(base))) {
+        let news = check("saving a sticker pack", self.store.note_pack(&hash, &crate::convert::encode_kept(base)));
+        if news && self.imports_stickers() {
             let _ = self.errands.send(Errand::Pack(hash));
         }
     }
 
+    /// The phone took a sticker off the recents. The library of the service
+    /// keeps its last use: nothing tells it of this yet.
     pub fn on_recent_sticker_removed(&self, u: &RemoveRecentStickerUpdate) {
         let until = u.action.last_sticker_sent_ts.map_or(Timestamp::MAX, |ts| millis(Some(ts)));
         check("saving a sticker", self.store.forget_sticker_use(&u.filehash, until));
@@ -356,11 +380,65 @@ impl Shared {
                 // WhatsApp never had it.
                 return Ok(());
             }
-            self.store.star_unknown_sticker(&hash, &file.to_string_lossy())?;
+            self.store.star_unknown_sticker(&hash, &file.to_string_lossy(), false)?;
         }
         let _ = self.errands.send(Errand::Star(hash));
         Ok(())
     }
+
+    /// Puts a copy of a file of the library on the account for the sticker
+    /// sync, or takes it away again. A favourite of the user's stays one.
+    pub async fn copy_sticker(&self, file: &Path, copy: bool) -> Result<()> {
+        let bytes = tokio::fs::read(file).await.with_context(|| file.display().to_string())?;
+        let hash = file_hash(&bytes);
+        if !self.store.copy_sticker(&hash, copy)? {
+            if !copy {
+                // WhatsApp never had it.
+                return Ok(());
+            }
+            self.store.star_unknown_sticker(&hash, &file.to_string_lossy(), true)?;
+        }
+        if self.store.sticker_unsent(&hash)? {
+            let _ = self.errands.send(Errand::Star(hash));
+        }
+        Ok(())
+    }
+
+    /// Takes a sticker off the recents of the account, on every device of it.
+    pub async fn remove_recent_sticker(&self, hash: &str, used_ts: Timestamp) -> Result<()> {
+        let known = self.store.sticker(hash)?.map_or(0, |s| s.used_ts);
+        let until = known.max(used_ts);
+        let value = no_longer_recent(until, now_ms());
+        let send = |client: Arc<Client>| async move {
+            client.send_app_state_action(&schemas::REMOVE_RECENT_STICKER, &[hash], &value).await
+        };
+        appstate::write(self, schemas::REMOVE_RECENT_STICKER.collection, send, |()| {
+            check("saving a sticker", self.store.forget_sticker_use(hash, until));
+        })
+        .await
+    }
+
+    /// The same for all of them, slowly: a list of them is long.
+    pub async fn remove_recent_stickers(&self) -> Result<()> {
+        for (n, hash) in self.store.recent_stickers()?.iter().enumerate() {
+            if n > 0 {
+                tokio::time::sleep(background::PAUSE).await;
+            }
+            self.remove_recent_sticker(hash, 0).await?;
+        }
+        Ok(())
+    }
+}
+
+/// How the other devices hear that a sticker used until then is no longer
+/// among the recents.
+fn no_longer_recent(until: Timestamp, now: Timestamp) -> wa::SyncActionValue {
+    let mut a = wa::sync_action_value::RemoveRecentStickerAction::default();
+    a.last_sticker_sent_ts = Some(until);
+    let mut value = wa::SyncActionValue::default();
+    value.remove_recent_sticker_action = MessageField::some(a);
+    value.timestamp = Some(now);
+    value
 }
 
 /// Tells the server about a star set here.
@@ -370,7 +448,7 @@ pub async fn send_star(shared: &Shared, client: &Client, hash: &str) -> Result<(
     }
     let Some(mut record) = shared.store.sticker(hash)? else { return Ok(()) };
     if record.proto.is_empty() {
-        if !record.favorite {
+        if !record.starred() {
             // Unstarred again before WhatsApp got to know it.
             return shared.store.star_sent(hash, false);
         }
@@ -383,12 +461,18 @@ pub async fn send_star(shared: &Shared, client: &Client, hash: &str) -> Result<(
         record.proto = encode_message(&media::sticker(client, bytes).await?)?;
         // Kept, so that a failure below does not upload it again.
         shared.store.set_sticker_proto(hash, &record.proto)?;
-        record.favorite = shared.store.sticker(hash)?.is_some_and(|now| now.favorite);
+        let now = shared.store.sticker(hash)?.unwrap_or_default();
+        (record.favorite, record.copy) = (now.favorite, now.copy);
     }
     let value = to_action(&record, now_ms())?;
-    client.send_app_state_action(&schemas::FAVORITE_STICKER, &[hash], &value).await?;
-    // Still to be sent if the user changed their mind meanwhile.
-    shared.store.star_sent(hash, record.favorite)
+    let send = |client: Arc<Client>| async move {
+        client.send_app_state_action(&schemas::FAVORITE_STICKER, &[hash], &value).await
+    };
+    appstate::write_raw(shared, schemas::FAVORITE_STICKER.collection, send, |()| {
+        // Still to be sent if the user changed their mind meanwhile.
+        check("saving a sticker", shared.store.star_sent(hash, record.starred()));
+    })
+    .await
 }
 
 /// Downloads a sticker the phone told about and adds it to the library.
@@ -412,6 +496,10 @@ pub async fn fetch(shared: &Shared, client: &Client, hash: &str) -> Result<()> {
             path
         }
     };
+    if !shared.imports_stickers() {
+        // Turned off meanwhile.
+        return shared.store.hold_sticker(hash);
+    }
     // Read again: it may have been starred or removed during the download.
     if let Some(now) = shared.store.sticker(hash)?.filter(Record::wanted) {
         shared.report_sticker(&path, &now);
@@ -438,6 +526,9 @@ pub async fn fetch_pack(shared: &Shared, client: &Client, hash: &str) -> Result<
         stickers
     })
     .await??;
+    if !shared.imports_stickers() {
+        return Ok(());
+    }
     shared.keep_pack(pack.name.as_deref().unwrap_or_default(), &stickers)?;
     shared.store.pack_done(hash)
 }
@@ -511,6 +602,13 @@ pub async fn replay_favorites(shared: &Shared, client: &Client) -> Result<()> {
 /// Hashes contain slashes in base64.
 fn hex(hash: &str) -> Result<String> {
     Ok(BASE64.decode(hash)?.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The reverse.
+pub fn from_hex(id: &str) -> Result<String> {
+    let byte = |at: usize| id.get(at..at + 2).and_then(|b| u8::from_str_radix(b, 16).ok());
+    let bytes: Option<Vec<u8>> = (0..id.len()).step_by(2).map(byte).collect();
+    Ok(BASE64.encode(bytes.filter(|b| b.len() == 32).context("not a sticker")?))
 }
 
 #[cfg(test)]
@@ -619,6 +717,8 @@ pub mod tests {
     fn hashes_are_spelled_like_whatsapp_does() {
         assert_eq!(file_hash(b""), "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=");
         assert!(hex(&file_hash(b"")).unwrap().starts_with("e3b0c442"));
+        assert_eq!(from_hex(&hex(&file_hash(b"")).unwrap()).unwrap(), file_hash(b""));
+        assert!(from_hex("e3b0c442").is_err() && from_hex(&"x".repeat(64)).is_err() && from_hex("eñ").is_err());
     }
 
     #[test]
@@ -650,5 +750,20 @@ pub mod tests {
         let back = from_action(&sent.hash, action).unwrap();
         assert_eq!((back.hash, back.proto, back.favorite, back.used_ts), (sent.hash, sent.proto, true, 0));
         assert!(from_action("not base64!", action).is_none());
+
+        // A copy of the sticker sync has its star on the phone as well.
+        let copy = Record { favorite: false, copy: true, ..from_metadata(&metadata(7), false).unwrap() };
+        assert_eq!(to_action(&copy, 5).unwrap().sticker_action.as_option().unwrap().is_favorite, Some(true));
+        let gone = Record { copy: false, ..copy };
+        assert_eq!(to_action(&gone, 5).unwrap().sticker_action.as_option().unwrap().is_favorite, Some(false));
+    }
+
+    #[test]
+    fn a_removed_recent_names_its_last_use() {
+        let value = no_longer_recent(1_700_000_000_123, 5);
+        assert_eq!(value.timestamp, Some(5));
+        let action = value.remove_recent_sticker_action.as_option().unwrap();
+        // In milliseconds, as the phone writes it.
+        assert_eq!(action.last_sticker_sent_ts, Some(1_700_000_000_123));
     }
 }

@@ -1,7 +1,8 @@
 //! Lookups that decorate chats: profile pictures and group details, and the
 //! synchronization of stickers. They run
 //! one at a time so that a first sync with hundreds of chats does not flood
-//! the server, and never hold back messages.
+//! the server, stand still when it says that this was too much all the same,
+//! and never hold back messages.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
@@ -10,17 +11,20 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use confluence_core::model::ChatKind;
 use tokio::sync::mpsc;
-use whatsapp_rust::http::HttpRequest;
+use whatsapp_rust::http::{HttpRequest, HttpStatusError};
 use whatsapp_rust::prelude::*;
-use whatsapp_rust::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
+use whatsapp_rust::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType, schemas};
 
-use crate::jid;
+use crate::{errors, jid};
 use crate::shared::{Shared, check, now_ms, safe_name};
 use crate::stickers;
 use crate::store::FAVORITES_REPLAYED;
 use crate::worker::Job;
 
-const PAUSE: Duration = Duration::from_millis(250);
+pub const PAUSE: Duration = Duration::from_millis(250);
+/// Rest after the server refused for being asked too much without saying for
+/// how long.
+const REST: Duration = Duration::from_secs(5 * 60);
 /// Pictures are looked up again after this long, in case a change was missed.
 const AVATAR_LIFETIME_MS: i64 = 14 * 24 * 3600 * 1000;
 
@@ -40,6 +44,66 @@ pub enum Errand {
     ReplayFavorites,
 }
 
+impl Errand {
+    /// Whether it brings stickers of the account to the library.
+    fn imports(&self) -> bool {
+        matches!(self, Errand::Sticker(_) | Errand::Pack(_) | Errand::ReplayFavorites)
+    }
+}
+
+/// What to do now, if anything can be done.
+fn next(waiting: &mut VecDeque<Errand>, stars: bool) -> Option<Errand> {
+    let can = |e: &Errand| stars || !matches!(e, Errand::Star(_));
+    // Nobody waits for a sticker, and a first sync brings a lot of them.
+    let last = |e: &Errand| matches!(e, Errand::Sticker(_) | Errand::Pack(_));
+    let at = waiting.iter().position(|e| can(e) && !last(e)).or_else(|| waiting.iter().position(can))?;
+    waiting.remove(at)
+}
+
+/// Puts an errand among those that wait, once.
+fn queue(waiting: &mut VecDeque<Errand>, e: Errand) {
+    if waiting.contains(&e) {
+        return;
+    }
+    // A group's name matters more than anybody's picture.
+    match e {
+        Errand::Group(_) | Errand::Star(_) => waiting.push_front(e),
+        _ => waiting.push_back(e),
+    }
+}
+
+/// How long to rest after an errand. One the server refused only because it
+/// was asked too much goes back to be the next.
+fn rest_after(waiting: &mut VecDeque<Errand>, errand: Errand, result: Result<()>) -> Duration {
+    let Err(e) = result else { return PAUSE };
+    if let Some(rest) = errors::pause(&e, REST) {
+        log::warn!("[whatsapp] asked the server too much, no more lookups for {} s", rest.as_secs());
+        waiting.push_front(errand);
+        return rest.max(PAUSE);
+    }
+    if matches!(errand, Errand::Star(_)) {
+        log::warn!("[whatsapp] a favourite sticker is not synced yet: {e:#}");
+    } else {
+        log::debug!("[whatsapp] lookup failed: {e:#}");
+    }
+    PAUSE
+}
+
+/// Does nothing for a while but take what is asked for. Returns whether there
+/// is still somebody to ask.
+async fn stand_still(
+    waiting: &mut VecDeque<Errand>,
+    errands: &mut mpsc::UnboundedReceiver<Errand>,
+    rest: Duration,
+) -> bool {
+    let until_closed = async {
+        while let Some(e) = errands.recv().await {
+            queue(waiting, e);
+        }
+    };
+    tokio::time::timeout(rest, until_closed).await.is_err()
+}
+
 pub async fn run(shared: Weak<Shared>, mut errands: mpsc::UnboundedReceiver<Errand>) {
     let mut waiting: VecDeque<Errand> = VecDeque::new();
     loop {
@@ -50,13 +114,7 @@ pub async fn run(shared: Weak<Shared>, mut errands: mpsc::UnboundedReceiver<Erra
             }
         }
         while let Ok(e) = errands.try_recv() {
-            if !waiting.contains(&e) {
-                // A group's name matters more than anybody's picture.
-                match e {
-                    Errand::Group(_) | Errand::Star(_) => waiting.push_front(e),
-                    _ => waiting.push_back(e),
-                }
-            }
+            queue(&mut waiting, e);
         }
         let Some(shared) = shared.upgrade() else { return };
         let Ok(client) = shared.online() else {
@@ -64,9 +122,17 @@ pub async fn run(shared: Weak<Shared>, mut errands: mpsc::UnboundedReceiver<Erra
             tokio::time::sleep(Duration::from_secs(3)).await;
             continue;
         };
-        // Nobody waits for a sticker, and a first sync brings a lot of them.
-        let next = waiting.iter().position(|e| !matches!(e, Errand::Sticker(_) | Errand::Pack(_))).unwrap_or(0);
-        let Some(errand) = waiting.remove(next) else { continue };
+        // A star has to wait for the first sync of the account.
+        let ready = shared.settings.is_ready(schemas::FAVORITE_STICKER.collection);
+        let Some(errand) = next(&mut waiting, ready) else {
+            drop(shared);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            continue;
+        };
+        // The user may have turned the import off since it was queued.
+        if errand.imports() && !shared.imports_stickers() {
+            continue;
+        }
         let result = match &errand {
             Errand::Group(id) => group(&shared, &client, id).await,
             Errand::Avatar { id, changed } => avatar(&shared, &client, id, *changed).await,
@@ -75,15 +141,11 @@ pub async fn run(shared: Weak<Shared>, mut errands: mpsc::UnboundedReceiver<Erra
             Errand::Pack(hash) => stickers::fetch_pack(&shared, &client, hash).await,
             Errand::ReplayFavorites => stickers::replay_favorites(&shared, &client).await,
         };
-        if let Err(e) = result {
-            if matches!(errand, Errand::Star(_)) {
-                log::warn!("[whatsapp] a favourite sticker is not synced yet: {e:#}");
-            } else {
-                log::debug!("[whatsapp] lookup failed: {e:#}");
-            }
-        }
         drop(shared);
-        tokio::time::sleep(PAUSE).await;
+        let rest = rest_after(&mut waiting, errand, result);
+        if !stand_still(&mut waiting, &mut errands, rest).await {
+            return;
+        }
     }
 }
 
@@ -128,8 +190,11 @@ async fn avatar(shared: &Shared, client: &Arc<Client>, id: &str, changed: bool) 
     let path = shared.media_dir().join(format!("avatar-{}-{}.jpg", safe_name(id), safe_name(&picture.id)));
     if !path.exists() {
         let response = client.http_client().execute(HttpRequest::get(&picture.url)).await?;
-        if response.status_code != 200 || response.body.is_empty() {
-            bail!("picture download answered {}", response.status_code);
+        if response.status_code != 200 {
+            return Err(HttpStatusError { status: response.status_code }).context("downloading a picture");
+        }
+        if response.body.is_empty() {
+            bail!("a picture came empty");
         }
         tokio::fs::write(&path, &response.body).await?;
     }
@@ -151,6 +216,14 @@ pub fn resume(shared: &Shared) {
     for hash in check("reading stickers", shared.store.unsent_stars()) {
         let _ = shared.errands.send(Errand::Star(hash));
     }
+    resume_stickers(shared);
+}
+
+/// Queues what is still to come of the account's stickers, if they are wanted.
+pub fn resume_stickers(shared: &Shared) {
+    if !shared.imports_stickers() {
+        return;
+    }
     for hash in check("reading stickers", shared.store.stickers_to_fetch()) {
         let _ = shared.errands.send(Errand::Sticker(hash));
     }
@@ -160,5 +233,58 @@ pub fn resume(shared: &Shared) {
     // On a failed read, better to replay once too often than never.
     if !shared.store.is_done(FAVORITES_REPLAYED).unwrap_or(false) {
         let _ = shared.errands.send(Errand::ReplayFavorites);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use whatsapp_rust::GroupError;
+
+    use super::*;
+
+    #[test]
+    fn stars_wait_for_the_sync_and_stickers_for_the_rest() {
+        let group = Errand::Group("g".into());
+        let (star, sticker) = (Errand::Star("a".into()), Errand::Sticker("b".into()));
+        let mut waiting = VecDeque::from([sticker.clone(), star.clone(), group.clone()]);
+        assert_eq!(next(&mut waiting, false), Some(group));
+        assert_eq!(next(&mut waiting, false), Some(sticker));
+        assert_eq!(next(&mut waiting, false), None);
+        assert_eq!(next(&mut waiting, true), Some(star));
+    }
+
+    #[test]
+    fn a_refusal_for_asking_too_much_stops_the_lane() {
+        let (group, avatar) = (Errand::Group("g".into()), Errand::Avatar { id: "g".into(), changed: false });
+        let after = |code, backoff| {
+            let mut waiting = VecDeque::from([avatar.clone()]);
+            let refused = GroupError::Iq(errors::tests::server(code, backoff));
+            let rest = rest_after(&mut waiting, group.clone(), Err(refused.into()));
+            (rest, Vec::from(waiting))
+        };
+        let both = vec![group.clone(), avatar.clone()];
+        assert_eq!(after(429, Some(40)), (Duration::from_secs(40), both.clone()));
+        assert_eq!(after(429, None), (Duration::from_secs(300), both.clone()));
+        assert_eq!(after(503, Some(0)), (PAUSE, both));
+        // Any other refusal is final for the errand and for nothing else.
+        assert_eq!(after(403, None), (PAUSE, vec![avatar.clone()]));
+        let mut waiting = VecDeque::from([avatar.clone()]);
+        assert_eq!((rest_after(&mut waiting, group, Ok(())), waiting.len()), (PAUSE, 1));
+    }
+
+    #[tokio::test]
+    async fn what_is_asked_for_meanwhile_waits_too() {
+        let (ask, mut errands) = mpsc::unbounded_channel();
+        let (group, sticker) = (Errand::Group("g".into()), Errand::Sticker("b".into()));
+        let mut waiting = VecDeque::from([sticker.clone()]);
+        for e in [&group, &sticker] {
+            ask.send(e.clone()).unwrap();
+        }
+        assert!(stand_still(&mut waiting, &mut errands, Duration::from_millis(20)).await);
+        assert_eq!(waiting, [group, sticker]);
+        // Nobody waits out the rest of an account that is gone.
+        drop(ask);
+        let gone = stand_still(&mut waiting, &mut errands, Duration::from_secs(3600));
+        assert!(!tokio::time::timeout(Duration::from_secs(5), gone).await.unwrap());
     }
 }

@@ -10,6 +10,8 @@ use crate::stickers::LOTTIE;
 
 /// Most amplitude samples a voice note keeps.
 pub const WAVEFORM_SAMPLES: usize = 64;
+/// Largest quoted message kept inside the one that quotes it.
+const MAX_QUOTED: usize = 64 * 1024;
 
 /// A message as it should appear in a chat.
 #[derive(Debug, Clone, PartialEq)]
@@ -20,8 +22,11 @@ pub struct Body {
     pub mentions: Vec<String>,
     /// JPEG preview shipped inside the message.
     pub thumbnail: Option<Vec<u8>>,
-    /// Encoded message with the media keys, for media only.
+    /// Encoded message, as `encode_kept` leaves it, unless it is not to be
+    /// kept.
     pub proto: Option<Vec<u8>>,
+    /// What it is, as `kind` names it.
+    pub kind: &'static str,
 }
 
 /// What an incoming protobuf message asks for.
@@ -137,14 +142,63 @@ fn body(message: &wa::Message) -> Option<Body> {
 
     let content = content.or_else(|| other(base))?;
     let context = message.context_info();
-    let proto = matches!(content, Content::Media(_)).then(|| encode_media(base));
     Some(Body {
         content,
         reply_to: context.and_then(|c| c.stanza_id.clone()).filter(|id| !id.is_empty()),
         mentions: context.map(|c| c.mentioned_jid.clone()).unwrap_or_default(),
         thumbnail: thumbnail.filter(|t| !t.is_empty()),
-        proto,
+        proto: Some(encode_kept(base)),
+        kind: kind(base),
     })
+}
+
+/// A word for what a message is, for the side store.
+fn kind(base: &wa::Message) -> &'static str {
+    let polls = [
+        &base.poll_creation_message,
+        &base.poll_creation_message_v2,
+        &base.poll_creation_message_v3,
+        &base.poll_creation_message_v5,
+    ];
+    let kinds = [
+        (base.text_content().is_some(), "text"),
+        (
+            base.image_message.is_set()
+                || base.video_message.is_set()
+                || base.ptv_message.is_set()
+                || base.audio_message.is_set()
+                || base.document_message.is_set()
+                || base.sticker_message.is_set(),
+            "media",
+        ),
+        (polls.iter().any(|p| p.is_set()), "poll"),
+        (base.event_message.is_set(), "event"),
+        (base.location_message.is_set() || base.live_location_message.is_set(), "location"),
+        (base.contact_message.is_set() || base.contacts_array_message.is_set(), "contact"),
+        (base.sticker_pack_message.is_set(), "pack"),
+        (base.group_invite_message.is_set() || base.newsletter_admin_invite_message.is_set(), "invite"),
+        (base.call_log_messsage.is_set(), "call"),
+        (
+            base.template_message.is_set()
+                || base.buttons_message.is_set()
+                || base.list_message.is_set()
+                || base.interactive_message.is_set(),
+            "buttons",
+        ),
+        (base.product_message.is_set() || base.order_message.is_set(), "product"),
+    ];
+    kinds.into_iter().find(|(set, _)| *set).map_or("other", |(_, kind)| kind)
+}
+
+/// What votes, answers and comments on a message are encrypted with. It
+/// travels beside the message, in the outermost of its wrappers.
+pub fn secret(message: &wa::Message) -> Option<[u8; 32]> {
+    let of = |m: &wa::Message| as_secret(m.message_context_info.as_option()?.message_secret.as_deref());
+    of(message).or_else(|| of(message.get_base_message()))
+}
+
+pub fn as_secret(bytes: Option<&[u8]>) -> Option<[u8; 32]> {
+    bytes?.try_into().ok()
 }
 
 /// Messages shown as a description, and those with nothing to show.
@@ -205,7 +259,7 @@ fn other(base: &wa::Message) -> Option<Content> {
 
 impl From<Content> for Body {
     fn from(content: Content) -> Self {
-        Body { content, reply_to: None, mentions: Vec::new(), thumbnail: None, proto: None }
+        Body { content, reply_to: None, mentions: Vec::new(), thumbnail: None, proto: None, kind: "other" }
     }
 }
 
@@ -251,9 +305,10 @@ fn contact_card(name: Option<&str>, vcard: Option<&str>) -> String {
     if phones.is_empty() { format!("👤 {name}") } else { format!("👤 {name}: {}", phones.join(", ")) }
 }
 
-/// Encodes the parts of a media message needed to download, quote or resend
-/// it, leaving out the inline picture and whatever it replied to.
-pub fn encode_media(base: &wa::Message) -> Vec<u8> {
+/// Encodes what is needed to download, quote, answer or resend a message. A
+/// file goes without its inline picture and what it replied to, and any other
+/// message without a quoted one that is too large.
+pub fn encode_kept(base: &wa::Message) -> Vec<u8> {
     let mut m = base.clone();
     macro_rules! slim {
         ($($field:ident),*) => {$(
@@ -273,6 +328,13 @@ pub fn encode_media(base: &wa::Message) -> Vec<u8> {
     }
     if let Some(x) = m.sticker_pack_message.as_option_mut() {
         x.context_info = MessageField::none();
+    }
+    let quotes_much = |c: &&wa::ContextInfo| {
+        c.quoted_message.as_option().is_some_and(|q| codec::message_to_vec(q).len() > MAX_QUOTED)
+    };
+    if let Some(mut context) = m.context_info().filter(quotes_much).cloned() {
+        context.quoted_message = MessageField::none();
+        m.set_context_info(context);
     }
     m.message_context_info = MessageField::none();
     codec::message_to_vec(&m)
@@ -374,7 +436,66 @@ mod tests {
         let b = shown(&wa::Message::text_with_context("hi @99887766", c));
         assert_eq!(b.reply_to.as_deref(), Some("ABC"));
         assert_eq!(name_mentions("hi @99887766", &b.mentions, |_| "Ana".into()), "hi @Ana");
-        assert!(b.proto.is_none());
+    }
+
+    #[test]
+    fn kept_proto_decodes() {
+        let quoting = |size: usize| {
+            let mut c = wa::ContextInfo::default();
+            c.stanza_id = Some("ABC".into());
+            c.quoted_message = MessageField::some(wa::Message::text("x".repeat(size)));
+            let mut m = wa::Message::text_with_context("yes", c);
+            let mut beside = wa::MessageContextInfo::default();
+            beside.message_secret = Some(vec![7; 32]);
+            m.message_context_info = MessageField::some(beside);
+            m
+        };
+        let kept = |m: &wa::Message| codec::message_decode(&shown(m).proto.unwrap()).unwrap();
+        let short = kept(&quoting(100));
+        assert_eq!(short.text_content(), Some("yes"));
+        let quoted = |m: &wa::Message| {
+            let c = m.context_info().unwrap();
+            (c.stanza_id.clone(), c.quoted_message.as_option().is_some())
+        };
+        assert_eq!(quoted(&short), (Some("ABC".into()), true));
+        // What travels beside the message has a place of its own.
+        assert!(!short.message_context_info.is_set());
+        // Only the id is left of something this large.
+        assert_eq!(quoted(&kept(&quoting(70 * 1024))), (Some("ABC".into()), false));
+
+        let mut p = pb::PollCreationMessage::default();
+        p.name = Some("Lunch?".into());
+        p.enc_key = Some(vec![9; 32]);
+        let mut m = wa::Message::default();
+        m.poll_creation_message_v3 = MessageField::some(p);
+        let poll = kept(&m);
+        assert_eq!(poll.poll_creation_message_v3.as_option().unwrap().enc_key.as_deref(), Some(&[9u8; 32][..]));
+        assert_eq!((shown(&m).kind, shown(&quoting(1)).kind), ("poll", "text"));
+
+        // A view-once file is for the phone alone.
+        let mut i = pb::ImageMessage::default();
+        i.view_once = Some(true);
+        let mut m = wa::Message::default();
+        m.image_message = MessageField::some(i);
+        assert!(shown(&m).proto.is_none());
+    }
+
+    #[test]
+    fn the_secret_is_read_from_the_envelope() {
+        let with = |mut m: wa::Message, fill: u8| {
+            let mut c = wa::MessageContextInfo::default();
+            c.message_secret = Some(vec![fill; 32]);
+            m.message_context_info = MessageField::some(c);
+            m
+        };
+        let mut w = pb::FutureProofMessage::default();
+        w.message = MessageField::some(with(wa::Message::text("hi"), 2));
+        let mut wrapped = wa::Message::default();
+        wrapped.ephemeral_message = MessageField::some(w);
+        assert_eq!(secret(&wrapped), Some([2; 32]));
+        assert_eq!(secret(&with(wrapped, 1)), Some([1; 32]));
+        assert_eq!(secret(&wa::Message::text("hi")), None);
+        assert_eq!(as_secret(Some(&[1; 31])), None);
     }
 
     #[test]
