@@ -34,6 +34,7 @@ mod sheet;
 mod stage;
 mod sticker_manager;
 mod sticker_panel;
+mod sticker_sync;
 mod tab_bar;
 mod tabs;
 mod toasts;
@@ -109,7 +110,7 @@ fn main() -> glib::ExitCode {
         let theme = appearance::Theme::load();
 
         let client = Client::new();
-        let main = MainWindow::new(app, client.clone());
+        let main = MainWindow::new(app, client.clone(), theme);
         let weak = Rc::downgrade(&main);
         client.on_event(move |event| {
             if let Some(main) = weak.upgrade() {
@@ -131,37 +132,26 @@ fn main() -> glib::ExitCode {
                 main.show_login();
             }
         });
-        let accounts = gio::SimpleAction::new("accounts", None);
-        let weak = Rc::downgrade(&main);
-        accounts.connect_activate(move |_, _| {
-            if let Some(main) = weak.upgrade() {
-                main.show_accounts();
-            }
-        });
-        // The settings: from their first page, or at one of them.
-        let show_settings: Rc<dyn Fn(Page)> = {
-            let (weak, client) = (Rc::downgrade(&main), client.clone());
+        // The settings: from their index, or at one of their pages.
+        let show_settings: Rc<dyn Fn(Option<Page>)> = {
+            let weak = Rc::downgrade(&main);
             Rc::new(move |page| {
                 if let Some(main) = weak.upgrade() {
-                    settings::show(&main.window, &client, &theme, page);
+                    main.show_settings(page);
                 }
             })
         };
         let all_settings = gio::SimpleAction::new("settings", None);
         let look = gio::SimpleAction::new("appearance", None);
-        for action in [&all_settings, &look] {
+        let accounts = gio::SimpleAction::new("accounts", None);
+        for (action, page) in [(&all_settings, None), (&look, Some(Page::Appearance)), (&accounts, Some(Page::Accounts))] {
             let show = show_settings.clone();
-            action.connect_activate(move |_, _| show(Page::Appearance));
+            action.connect_activate(move |_, _| show(page));
         }
         let settings_page = gio::SimpleAction::new("settings-page", Some(&String::static_variant_type()));
         settings_page.connect_activate(move |_, parameter| {
-            let name = parameter.and_then(|p| p.get::<String>()).unwrap_or_default();
-            show_settings(match name.as_str() {
-                "media" => Page::Media,
-                "storage" => Page::Storage,
-                "privacy" => Page::Privacy,
-                _ => Page::Appearance,
-            });
+            let id = parameter.and_then(|p| p.get::<String>()).unwrap_or_default();
+            show_settings(Page::by_id(&id));
         });
         let stickers = gio::SimpleAction::new("stickers", None);
         let weak = Rc::downgrade(&main);
@@ -202,6 +192,7 @@ fn main() -> glib::ExitCode {
             app.add_action(action);
         }
         app.set_accels_for_action("app.quit", &["<Control>q"]);
+        app.set_accels_for_action("app.settings", &["<Control>comma"]);
 
         *holder.borrow_mut() = Some(main);
     });

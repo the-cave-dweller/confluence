@@ -431,8 +431,10 @@ impl Theme {
 
         // Shows the stored value: the colour, or the default's description.
         let show: Rc<dyn Fn()> = {
-            let (theme, row, button, reset, subtitle) = (self.clone(), row.clone(), button.clone(), reset.clone(), subtitle.to_string());
+            let (theme, subtitle) = (self.clone(), subtitle.to_string());
+            let (row, button, reset) = (row.downgrade(), button.downgrade(), reset.downgrade());
             Rc::new(move || {
+                let (Some(row), Some(button), Some(reset)) = (row.upgrade(), button.upgrade(), reset.upgrade()) else { return };
                 let value = get(&theme.look.borrow()).clone();
                 theme.filling.set(true);
                 #[allow(deprecated)]
@@ -566,10 +568,12 @@ impl Theme {
         (group, show)
     }
 
-    pub fn show_dialog(self: &Rc<Self>, parent: &impl IsA<gtk::Widget>) {
-        let dialog = adw::PreferencesDialog::new();
-        dialog.set_title(tr("Appearance"));
+    /// The page of the settings with all of it. It follows the choices for as
+    /// long as it is there.
+    pub fn page(self: &Rc<Self>) -> adw::PreferencesPage {
         let page = adw::PreferencesPage::new();
+        page.set_title(tr("Appearance"));
+        page.set_icon_name(Some("applications-graphics-symbolic"));
 
         // Light or dark.
         let scheme_group = adw::PreferencesGroup::new();
@@ -616,8 +620,9 @@ impl Theme {
         wallpaper.add_suffix(&clear);
         wallpaper.add_suffix(&choose);
         let show_wallpaper: Rc<dyn Fn()> = {
-            let (theme, row, clear) = (self.clone(), wallpaper.clone(), clear.clone());
+            let (theme, row, clear) = (self.clone(), wallpaper.downgrade(), clear.downgrade());
             Rc::new(move || {
+                let (Some(row), Some(clear)) = (row.upgrade(), clear.upgrade()) else { return };
                 let path = theme.look.borrow().wallpaper.clone();
                 clear.set_visible(path.is_some());
                 let name = path.as_deref().and_then(|p| std::path::Path::new(p).file_name()).map(|n| n.to_string_lossy().into_owned());
@@ -625,7 +630,7 @@ impl Theme {
             })
         };
         show_wallpaper();
-        let (theme, shown, anchor) = (self.clone(), show_wallpaper.clone(), dialog.clone());
+        let (theme, shown, anchor) = (self.clone(), show_wallpaper.clone(), page.downgrade());
         choose.connect_clicked(move |_| {
             let filter = gtk::FileFilter::new();
             filter.set_name(Some(tr("Pictures")));
@@ -634,7 +639,7 @@ impl Theme {
             filters.append(&filter);
             let picker = gtk::FileDialog::new();
             picker.set_filters(Some(&filters));
-            let window = anchor.root().and_downcast::<gtk::Window>();
+            let window = anchor.upgrade().and_then(|page| page.root()).and_downcast::<gtk::Window>();
             let (theme, shown) = (theme.clone(), shown.clone());
             picker.open(window.as_ref(), gio::Cancellable::NONE, move |result| {
                 if let Some(path) = result.ok().and_then(|f| f.path()) {
@@ -744,11 +749,13 @@ impl Theme {
             show_motion();
         });
         fill();
+        let (weak, own) = (Rc::downgrade(self), Rc::downgrade(&fill));
         *self.refresh.borrow_mut() = Some(fill);
-        let weak = Rc::downgrade(self);
-        dialog.connect_closed(move |_| {
-            if let Some(theme) = weak.upgrade() {
-                theme.refresh.borrow_mut().take();
+        page.connect_destroy(move |_| {
+            // Another page may have taken its place already.
+            let Some((theme, own)) = weak.upgrade().zip(own.upgrade()) else { return };
+            if theme.refresh.borrow().as_ref().is_some_and(|other| Rc::ptr_eq(other, &own)) {
+                theme.refresh.take();
             }
         });
 
@@ -758,8 +765,7 @@ impl Theme {
         page.add(&messages);
         page.add(&chat_list);
         page.add(&motion);
-        dialog.add(&page);
-        dialog.present(Some(parent));
+        page
     }
 }
 

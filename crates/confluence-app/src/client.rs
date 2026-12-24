@@ -30,6 +30,7 @@ const UNDERSTANDS: &[&str] = &[
     feature::SEARCH,
     feature::RECORDING,
     feature::REPLACES,
+    feature::SWITCHES,
 ];
 
 /// Where the package puts the programs. Only from there is the systemd unit
@@ -110,8 +111,8 @@ struct Inner {
     writer: RefCell<Option<UnixStream>>,
     pending: RefCell<HashMap<u64, async_channel::Sender<Reply>>>,
     next: Cell<u64>,
-    /// What the connected daemon says it can do; empty until it answered.
-    features: RefCell<Vec<String>>,
+    /// What the connected daemon says it can do; nothing until it answered.
+    features: RefCell<Option<Vec<String>>>,
     /// Set once a daemon of another version was asked to quit. Another one
     /// would be no better.
     replaced: Cell<bool>,
@@ -137,7 +138,7 @@ impl Client {
             writer: RefCell::new(None),
             pending: RefCell::new(HashMap::new()),
             next: Cell::new(1),
-            features: RefCell::new(Vec::new()),
+            features: RefCell::new(None),
             replaced: Cell::new(false),
             started: Cell::new(false),
             keep,
@@ -164,7 +165,13 @@ impl Client {
     /// Whether the connected daemon has something, by its name in
     /// `ipc::feature`. What it lacks is not asked of it, nor shown.
     pub fn has(&self, feature: &str) -> bool {
-        self.0.features.borrow().iter().any(|f| f == feature)
+        self.0.features.borrow().iter().flatten().any(|f| f == feature)
+    }
+
+    /// All that the connected daemon has. Nothing while there is none, or it
+    /// did not answer yet.
+    pub fn features(&self) -> Option<Vec<String>> {
+        self.0.features.borrow().clone()
     }
 
     /// What to do about the daemon that answered `hello`, with `calls` under
@@ -261,7 +268,7 @@ impl Client {
         }
 
         *self.0.writer.borrow_mut() = None;
-        self.0.features.borrow_mut().clear();
+        self.0.features.take();
         // Dropping the senders fails the requests still waiting.
         self.0.pending.borrow_mut().clear();
         self.link(false);
@@ -270,7 +277,7 @@ impl Client {
     /// Remembers what the daemon can do, from its answer to `hello`.
     fn learn(&self, reply: &Reply) {
         if let Reply::Hello { features, .. } = reply {
-            *self.0.features.borrow_mut() = features.clone();
+            *self.0.features.borrow_mut() = Some(features.clone());
         }
     }
 

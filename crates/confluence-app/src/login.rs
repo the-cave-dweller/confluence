@@ -7,11 +7,11 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::{gio, glib};
 use confluence_core::ipc::{Reply, Request};
-use confluence_core::model::{LoginStart, LoginStep, Protocol};
+use confluence_core::model::{Account, LoginStart, LoginStep, Protocol};
 
 use crate::client::Client;
 use crate::i18n::{tr, tr_dyn};
-use crate::motion;
+use crate::{motion, network};
 use crate::toasts::{self, Toast};
 
 /// Where the window forwards `Event::Login` while a dialog is open.
@@ -366,11 +366,25 @@ impl Dialog {
     }
 }
 
-/// Opens the dialog and returns the listener the window must feed with login
+/// The page of the network of an account that is linked again. The demo has
+/// none.
+fn page_of(account: &Account) -> Option<&'static str> {
+    match account.protocol {
+        Protocol::Matrix if network::is_beeper(account) => Some("beeper"),
+        Protocol::Matrix => Some("matrix"),
+        Protocol::Whatsapp => Some("whatsapp"),
+        Protocol::Telegram => Some("telegram"),
+        Protocol::Demo => None,
+    }
+}
+
+/// Opens the dialog, at the network of the account that is linked `again` when
+/// there is one, and returns the listener the window must feed with login
 /// events until the dialog closes (`on_closed` tells when).
 pub fn present(
     parent: &impl IsA<gtk::Widget>,
     client: Client,
+    again: Option<&Account>,
     behind: Toast,
     on_closed: impl Fn() + 'static,
 ) -> LoginListener {
@@ -602,6 +616,9 @@ pub fn present(
         dialog.cancel();
         on_closed();
     });
+    if let Some(tag) = again.and_then(page_of) {
+        this.nav.replace_with_tags(&["protocols", tag]);
+    }
     this.dialog.present(Some(parent));
 
     Rc::new(move |flow, step| this.step(flow, step))
@@ -627,5 +644,14 @@ mod tests {
 
         // The page was left and nothing was started since.
         assert!(adopt(&mut None, 2, 11).is_none());
+    }
+
+    #[test]
+    fn an_account_is_linked_again_on_the_page_of_its_network() {
+        let account = |protocol| crate::network::tests::account("a", protocol);
+        assert_eq!(page_of(&account(Protocol::Matrix)), Some("matrix"));
+        assert_eq!(page_of(&Account { label: "@a:beeper.com".into(), ..account(Protocol::Matrix) }), Some("beeper"));
+        assert_eq!(page_of(&account(Protocol::Telegram)), Some("telegram"));
+        assert_eq!(page_of(&account(Protocol::Demo)), None);
     }
 }

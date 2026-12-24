@@ -14,8 +14,8 @@ was built last, release or debug. `cargo test` builds neither: run
 --older-service is for a `confluenced` made before the interface next to it:
 the interface keeps it instead of replacing it with the one installed. Such a
 service has no samples and tells nothing of its downloads; what is tried then
-is that a file it lacks comes at a tap, and that the menu of a message offers
-only what that service can do.
+is that a file it lacks comes at a tap, that the menu of a message offers only
+what that service can do, and that the settings say how to get a newer one.
 CONFLUENCE_SHOTS_MOTION=off|on sets the animations; without it they follow the
 system.
 
@@ -755,14 +755,37 @@ def main():
         xdo("key", "Escape")
         time.sleep(0.8)
 
+        # The settings: where their dialog starts, and in it the middle of a
+        # row and the control at its end. Down from there everything is at the
+        # same place on a phone and beside the index.
+        settings_top = height - 645 if narrow else (height - 640) // 2
+        row_middle, row_end = (150, width - 43) if narrow else (width // 2 + 50, width // 2 + 335)
+
+        def settings_page(name):
+            action("settings-page", f"'{name}'")
+
+        def press(x, down):
+            click(x, settings_top + down)
+
+        def to_the_end():
+            """Down to the end of a page, from its margin: over a number the
+            wheel changes it."""
+            x = 12 if narrow else width // 2 - 160
+            xdo("mousemove", str(x), str(height // 2), "click", "--repeat", "40", "--delay", "20", "5")
+            time.sleep(0.8)
+
+        def leave_settings():
+            """On a phone the first Escape goes back to the index."""
+            for _ in range(2 if narrow else 1):
+                xdo("key", "Escape")
+                time.sleep(0.8)
+
         # Appearance.
         action("appearance")
         shot("14-appearance")
-        # Down to the end, from the margin: over a number the wheel changes it.
-        xdo("mousemove", str(10 if narrow else width // 2 - 308), str(height // 2), "click", "--repeat", "40", "--delay", "20", "5")
+        to_the_end()
         shot("14b-motion")
-        xdo("key", "Escape")
-        time.sleep(0.8)
+        leave_settings()
 
         pane = 0 if narrow else min(max(width // 4, 280), 380)  # where the conversation starts
         middle = pane + (width - pane) // 2
@@ -1091,6 +1114,198 @@ def main():
             procs.remove(window)
             assert not playing("PlaybackStatus")
 
+        def the_settings():
+            """Every page. What is changed leaves at once and by itself, what
+            the service tells is shown and not sent back, and nothing is
+            deleted before it was asked about."""
+            kept = lambda: client.call("get_settings")["settings"]
+            sent = lambda: [asked["changes"] for asked in relay.requests("set_settings")]
+
+            def changes(what, x, down):
+                """Presses a control, which has to send this and no more."""
+                before, now = sent(), kept()
+                press(x, down)
+                until(f"{what} was sent", lambda: len(sent()) > len(before))
+                time.sleep(0.5)
+                assert sent()[len(before):] == [what], sent()[len(before):]
+                for group, values in what.items():
+                    now[group].update(values)
+                assert kept() == now, f"{what} changed more than that"
+
+            def escape_closes(after):
+                """The keys still go to the dialog when the row that was
+                pressed is gone: Escape takes the toast away, on a phone goes
+                back to the index, and closes it. One that is opened asks for
+                the settings, one that was still there does not."""
+                asked = lambda: len(relay.requests("get_settings"))
+                before = asked()
+                for _ in range(3 if narrow else 2):
+                    xdo("key", "Escape")
+                    time.sleep(0.8)
+                settings_page("storage")
+                assert asked() > before, f"Escape did not close the settings after {after}"
+
+            action("settings")
+            shot("46-settings")
+            settings_page("general")
+            shot("46b-general")
+            changes({"service": {"background": False}}, row_end, 137)
+            shot("46c-general-off")
+            settings_page("notifications")
+            shot("46d-only-while-open")
+            settings_page("general")
+            changes({"service": {"background": True}}, row_end, 137)
+
+            settings_page("notifications")
+            shot("46e-notifications")
+            changes({"notifications": {"enabled": False}}, row_end, 97)
+            shot("46f-notifications-off")
+            changes({"notifications": {"enabled": True}}, row_end, 97)
+
+            settings_page("media")
+            shot("21-settings-media")
+            press(row_middle, 222)  # the lower one first: the upper one moves it
+            press(row_middle, 160)
+            shot("21b-both-connections")
+            to_the_end()
+            shot("21c-stickers")
+            press(row_end, 589)
+            shot("21d-sync-question")
+            xdo("key", "Tab", "Return")
+            until("the sync is on", lambda: client.call("sticker_sync_status")["status"]["enabled"])
+            until("it has copied", lambda: not client.call("sticker_sync_status")["status"]["running"])
+            to_the_end()
+            shot("21e-copies")
+
+            settings_page("storage")
+            shot("22-settings-storage")
+            usage = lambda: client.call("storage_usage")["usage"]
+            files = lambda: [item for item in usage()["items"] if item["files"]]
+            press(row_middle, 237 + 55 * len(files()))  # after them and the free space
+            shot("23-clear-dialog")
+            xdo("key", "Tab", "Return")
+            until("they are cleared", lambda: not [item for item in files() if item["clearable"] and item["class"] != "other"])
+            shot("23b-cleared")
+            escape_closes("clearing the files")
+            # Some come again, for what is next.
+            for m in ("m-photo", "m-voice-1"):
+                client.call("fetch_media", account=account, chat="media", message=m)
+            until("they came", lambda: [chat for chat in usage()["chats"] if chat["files"] > 1])
+            settings_page("storage")
+            to_the_end()
+            pictures = 196  # the row of the pictures, now that the end is in sight
+            press(row_end, pictures)
+            xdo("key", "Down", "Down", "Down", "Return")  # from never to a week
+            time.sleep(0.8)
+            shot("22b-delete-confirm")
+            assert kept()["storage"]["images_days"] == 0, "it was sent before the answer"
+            xdo("key", "Return")  # what is chosen already is to leave it
+            time.sleep(0.8)
+            shot("22c-not-deleted")
+            assert kept()["storage"]["images_days"] == 0, "the question was answered by itself"
+
+            # The conversation with the fewest files, the last one.
+            fewest = usage()["chats"][-1]
+            press(row_middle, 589)
+            to_the_end()
+            shot("22d-by-conversation")
+            press(row_middle, 589)
+            shot("22e-delete-its-files")
+            xdo("key", "Tab", "Return")
+            until("its files are gone", lambda: all(chat["chat"] != fewest["chat"] for chat in usage()["chats"]))
+            shot("22f-its-files-deleted")
+            escape_closes("deleting those of a conversation")
+
+            before, now = len(sent()), kept()
+            client.call("set_settings", changes={"storage": {"videos_days": 30}})
+            time.sleep(1)
+            to_the_end()
+            shot("24b-settings-live")
+            now["storage"]["videos_days"] = 30
+            assert kept() == now, "something else changed with it"
+            assert len(sent()) == before, "what the service told was sent back"
+
+            settings_page("privacy")
+            shot("24-settings-privacy")
+
+            # One account that is connected, one that failed, one that was
+            # signed out, and one that is not wanted connected.
+            failed, out_there, paused = (link_account() for _ in range(3))
+            why = "The server at example.org does not answer: connection refused (os error 111)"
+            client.call("send_text", account=failed, chat="ana", body="/error " + why)
+            client.call("send_text", account=out_there, chat="ana", body="/logout")
+            settings_page("accounts")
+            row = lambda n: 107 + 77 * n
+            press(row_end, row(3))
+            until("it is paused", lambda: kept()["accounts"]["connect"] == {paused: False})
+            time.sleep(1)
+            shot("47-accounts")
+            press(row_middle, row(1))
+            shot("47b-account-failed")
+            settings_page("accounts")
+            press(row_middle, row(2))
+            shot("47c-account-signed-out")
+            settings_page("accounts")
+            press(row_middle, row(3))
+            shot("47d-account-paused")
+            to_the_end()
+            press(200 if narrow else width // 2 + 118, 594 if narrow else 589)
+            shot("47e-remove-account")
+            xdo("key", "Tab", "Return")
+            until("it is gone", lambda: all(a["id"] != paused for a in client.call("list_accounts")["accounts"]))
+            shot("47f-account-removed")
+            settings_page("notifications")
+            shot("47g-notifying-accounts")
+            action("settings")
+            shot("47h-need-attention")
+            for one in (failed, out_there):
+                client.call("remove_account", account=one)
+            leave_settings()
+
+        def leave_program():
+            window = procs[-1]
+            close_window(env["DISPLAY"], windows()[0])
+            assert window.wait(timeout=25) == 0
+            procs.remove(window)
+
+        def settings_of_others():
+            """The rows that need an account of another network, and what is
+            left with a service that knows fewer settings."""
+            nonlocal client
+            leave_program()
+            service_there = next(p for p in procs if p.args == [daemon])
+            procs.remove(service_there)
+            service_there.terminate()
+            service_there.wait(timeout=10)
+            procs.append(subprocess.Popen([daemon], env={**env, "CONFLUENCE_HIDE_FEATURES": "switches"}))
+            client = Client(service)
+            start_program(CONFLUENCE_KEEP_SERVICE="1")
+            action("settings")
+            shot("48-without-switches")
+            settings_page("media")
+            to_the_end()
+            shot("48b-media-without-switches")
+            settings_page("accounts")
+            shot("48c-accounts-without-switches")
+            leave_settings()
+            leave_program()
+            procs[-1].terminate()
+            procs.pop().wait(timeout=10)
+            procs.append(subprocess.Popen([daemon], env=env))
+            client = Client(service)
+            start_program(CONFLUENCE_SHOW_ALL_ROWS="1")
+            settings_page("privacy")
+            shot("24c-privacy-every-row")
+
+        def settings_of_an_older_service():
+            action("settings")
+            shot("49-older-service")
+            settings_page("storage")
+            shot("49b-older-service-page")
+            settings_page("appearance")
+            shot("49c-older-service-look")
+            leave_settings()
+
         def come_back():
             """The next time it starts where it was left, with the tab in
             sight: the last one of the row, which has no room for all of them.
@@ -1106,6 +1321,7 @@ def main():
                 shot("45c-list-behind-it")
 
         if args.older_service:
+            settings_of_an_older_service()
             sticker_of_an_older_service()
             open_chat("luis")
             open_chat("ana")
@@ -1149,6 +1365,8 @@ def main():
         if not args.older_service:
             play_unseen()
             come_back()
+            the_settings()
+            settings_of_others()
         client.call("hello")
         ok = all(p.poll() is None for p in procs)
         print("ui shots:", "ok" if ok else "A PROCESS DIED", "->", out)

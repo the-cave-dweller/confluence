@@ -26,7 +26,7 @@ pub fn name_for(protocol: Protocol, accounts: &[Account]) -> &'static str {
     if beeper { tr("Beeper") } else { name(protocol) }
 }
 
-fn is_beeper(account: &Account) -> bool {
+pub fn is_beeper(account: &Account) -> bool {
     account.protocol == Protocol::Matrix && account.label.to_lowercase().ends_with(":beeper.com")
 }
 

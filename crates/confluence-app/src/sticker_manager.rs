@@ -13,6 +13,7 @@ use confluence_core::model::{Account, AccountState, Protocol, Sticker, StickerSy
 
 use crate::client::Client;
 use crate::i18n::{tr, trf, trn};
+use crate::sticker_sync::SyncRow;
 use crate::toasts::{self, Toast};
 use crate::{network, pictures};
 
@@ -38,13 +39,11 @@ struct State {
     packs: Vec<String>,
     selected: HashSet<String>,
     thumbs: HashMap<String, gdk::Texture>,
-    status: StickerSyncStatus,
 }
 
 pub struct StickerManager {
     dialog: adw::Dialog,
-    sync_row: adw::SwitchRow,
-    undo: gtk::Button,
+    sync: Rc<SyncRow>,
     sources: gtk::Box,
     packs: gtk::DropDown,
     grid: gtk::FlowBox,
@@ -60,18 +59,7 @@ pub struct StickerManager {
     filling: Cell<bool>,
     reloading: Cell<bool>,
     stale: Cell<bool>,
-    /// The sync was switched off here while it was copying: what it still
-    /// does is finish that copy.
-    stopping: Cell<bool>,
     me: Weak<StickerManager>,
-}
-
-/// Whether the sync is taking its copies back rather than making them. It
-/// works with the switch off in two cases: while it removes the copies,
-/// and while it ends the copy it was making when the switch was turned
-/// off, which `stopped_here` tells apart when that was done in this window.
-fn removing(status: &StickerSyncStatus, stopped_here: bool) -> bool {
-    status.running && !status.enabled && !stopped_here
 }
 
 /// Whether a network has an account that can take a sticker in right now.
@@ -117,17 +105,9 @@ impl StickerManager {
     /// `behind` shows a text in the window, for what ends after the dialog was
     /// closed.
     pub fn new(client: Client, accounts: &[Account], behind: Toast) -> Rc<StickerManager> {
-        // Keeping the networks alike.
-        let sync_row = adw::SwitchRow::new();
-        sync_row.set_title(tr("Keep all networks alike"));
-        let undo = gtk::Button::with_label(tr("Remove the copies"));
-        undo.set_valign(gtk::Align::Center);
-        undo.add_css_class("flat");
-        sync_row.add_suffix(&undo);
         let sync_list = gtk::ListBox::new();
         sync_list.set_selection_mode(gtk::SelectionMode::None);
         sync_list.add_css_class("boxed-list");
-        sync_list.append(&sync_row);
 
         // What is shown.
         let sources = gtk::Box::new(gtk::Orientation::Horizontal, 2);
@@ -203,11 +183,15 @@ impl StickerManager {
         overlay.set_child(Some(&view));
         dialog.set_child(Some(&overlay));
         let toast = toasts::over(&overlay, toasts::USUAL, behind);
+        let sync = SyncRow::new(client.clone(), accounts, toast.clone());
+        sync.undo.set_valign(gtk::Align::Center);
+        sync.undo.add_css_class("flat");
+        sync.row.add_suffix(&sync.undo);
+        sync_list.append(&sync.row);
 
         let this = Rc::new_cyclic(|me| StickerManager {
             dialog,
-            sync_row,
-            undo,
+            sync,
             sources,
             packs,
             grid,
@@ -221,29 +205,10 @@ impl StickerManager {
             state: RefCell::new(State { accounts: accounts.to_vec(), ..State::default() }),
             filling: Cell::new(false),
             reloading: Cell::new(false),
-            stopping: Cell::new(false),
             stale: Cell::new(false),
             me: me.clone(),
         });
 
-        let weak = this.me.clone();
-        this.sync_row.connect_active_notify(move |row| {
-            let Some(this) = weak.upgrade() else { return };
-            if this.filling.get() {
-                return;
-            }
-            if row.is_active() {
-                this.confirm_sync();
-            } else {
-                this.set_sync(false);
-            }
-        });
-        let weak = this.me.clone();
-        this.undo.connect_clicked(move |_| {
-            if let Some(this) = weak.upgrade() {
-                this.confirm_undo();
-            }
-        });
         let weak = this.me.clone();
         this.packs.connect_selected_notify(move |list| {
             let Some(this) = weak.upgrade() else { return };
@@ -290,12 +255,6 @@ impl StickerManager {
         });
 
         this.reload();
-        let (client, weak) = (this.client.clone(), this.me.clone());
-        glib::spawn_future_local(async move {
-            if let (Ok(Reply::StickerSync { status }), Some(this)) = (client.request(Request::StickerSyncStatus).await, weak.upgrade()) {
-                this.status(status);
-            }
-        });
         this
     }
 
@@ -392,133 +351,13 @@ impl StickerManager {
 
     pub fn set_accounts(&self, accounts: &[Account]) {
         self.state.borrow_mut().accounts = accounts.to_vec();
+        self.sync.set_accounts(accounts);
         self.rebuild();
     }
 
     /// The daemon reported the state of the sticker sync.
     pub fn status(&self, status: StickerSyncStatus) {
-        let accounts = self.state.borrow().accounts.clone();
-        let left: u32 = status.pending.iter().map(|p| p.count).sum();
-        let removing = removing(&status, self.stopping.get());
-        if !status.running {
-            self.stopping.set(false);
-        }
-        let mut text = if removing {
-            // The copies still in place are the ones left to remove.
-            trf("Removing the copies… {} left", &status.copied.to_string())
-        } else if status.running {
-            trf("Copying… {} left", &left.to_string())
-        } else if left == 0 {
-            if status.enabled { tr("Up to date").to_string() } else { tr("Every network already has every sticker").to_string() }
-        } else {
-            let parts: Vec<String> = status
-                .pending
-                .iter()
-                .filter(|p| p.count > 0)
-                .map(|p| format!("{} {}", network::name_for(p.network, &accounts), p.count))
-                .collect();
-            trf("Missing: {}", &parts.join(", "))
-        };
-        if status.failed > 0 {
-            text = format!("{text} · {}", trf("{} could not be copied", &status.failed.to_string()));
-        }
-        self.sync_row.set_subtitle(&text);
-        self.undo.set_visible(status.copied > 0 && !status.running);
-        self.filling.set(true);
-        self.sync_row.set_active(status.enabled);
-        self.filling.set(false);
-        self.state.borrow_mut().status = status;
-    }
-
-    fn set_sync(&self, enabled: bool) {
-        if !enabled && self.state.borrow().status.running {
-            self.stopping.set(true);
-        }
-        let (client, weak, toast) = (self.client.clone(), self.me.clone(), self.toast.clone());
-        glib::spawn_future_local(async move {
-            match client.request(Request::SetStickerSync { enabled }).await {
-                Ok(Reply::StickerSync { status }) => {
-                    if let Some(this) = weak.upgrade() {
-                        this.status(status);
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => toast(format!("{e:#}")),
-            }
-        });
-    }
-
-    /// Says what turning the sync on will copy and where, and asks.
-    fn confirm_sync(&self) {
-        let (status, accounts) = {
-            let st = self.state.borrow();
-            (st.status.clone(), st.accounts.clone())
-        };
-        let lines: Vec<String> = status
-            .pending
-            .iter()
-            .filter(|p| p.count > 0)
-            .map(|p| format!("{}: {}", network::name_for(p.network, &accounts), p.count))
-            .collect();
-        let mut body = if lines.is_empty() {
-            tr("Nothing is missing right now.").to_string()
-        } else {
-            format!("{}\n{}", tr("Stickers that will be copied:"), lines.join("\n"))
-        };
-        body = format!(
-            "{body}\n\n{}",
-            tr("From then on new stickers are copied on their own, each only once. On networks without packs of your own the copies show among your favourites.")
-        );
-        let alert = adw::AlertDialog::new(Some(tr("Keep all networks alike?")), Some(&body));
-        alert.add_response("cancel", tr("Cancel"));
-        alert.add_response("sync", tr("Synchronise"));
-        alert.set_response_appearance("sync", adw::ResponseAppearance::Suggested);
-        alert.set_close_response("cancel");
-        let weak = self.me.clone();
-        alert.connect_response(None, move |_, response| {
-            let Some(this) = weak.upgrade() else { return };
-            if response == "sync" {
-                this.set_sync(true);
-            } else {
-                this.filling.set(true);
-                this.sync_row.set_active(false);
-                this.filling.set(false);
-            }
-        });
-        alert.present(Some(&self.dialog));
-    }
-
-    fn confirm_undo(&self) {
-        let copied = self.state.borrow().status.copied;
-        let body = trn(
-            "The copy made by the sync will be removed from the networks. The stickers stay in the library.",
-            "The {} copies made by the sync will be removed from the networks. The stickers stay in the library.",
-            copied as usize,
-        );
-        let alert = adw::AlertDialog::new(Some(tr("Remove the copies?")), Some(&body));
-        alert.add_response("cancel", tr("Cancel"));
-        alert.add_response("undo", tr("Remove the copies"));
-        alert.set_response_appearance("undo", adw::ResponseAppearance::Destructive);
-        alert.set_close_response("cancel");
-        let (client, weak, toast) = (self.client.clone(), self.me.clone(), self.toast.clone());
-        alert.connect_response(Some("undo"), move |_, _| {
-            if let Some(this) = weak.upgrade() {
-                this.stopping.set(false);
-            }
-            let (client, weak, toast) = (client.clone(), weak.clone(), toast.clone());
-            glib::spawn_future_local(async move {
-                match client.request(Request::UndoStickerSync).await {
-                    Ok(Reply::StickerSync { status }) => {
-                        if let Some(this) = weak.upgrade() {
-                            this.status(status);
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(e) => toast(format!("{e:#}")),
-                }
-            });
-        });
-        alert.present(Some(&self.dialog));
+        self.sync.show(status);
     }
 
     fn confirm_delete(&self) {
@@ -574,7 +413,6 @@ impl StickerManager {
         let (client, weak) = (self.client.clone(), self.me.clone());
         glib::spawn_future_local(async move {
             let reply = client.request(Request::ListStickers).await;
-            let status = client.request(Request::StickerSyncStatus).await;
             let Some(this) = weak.upgrade() else { return };
             this.reloading.set(false);
             if this.stale.replace(false) {
@@ -590,9 +428,7 @@ impl StickerManager {
                 }
                 this.rebuild();
             }
-            if let Ok(Reply::StickerSync { status }) = status {
-                this.status(status);
-            }
+            this.sync.ask();
         });
     }
 
@@ -885,19 +721,5 @@ mod tests {
         let both = [account(Protocol::Whatsapp, AccountState::Connecting), account(Protocol::Whatsapp, AccountState::Online)];
         assert!(reachable(&both, Protocol::Whatsapp));
         assert!(!reachable(&both[..1], Protocol::Whatsapp));
-    }
-
-    #[test]
-    fn taking_the_copies_back_is_told_from_making_them() {
-        let status = |enabled, running| StickerSyncStatus { enabled, running, copied: 3, ..StickerSyncStatus::default() };
-        // Copying, with the sync on.
-        assert!(!removing(&status(true, true), false));
-        // "Remove the copies" switches the sync off and works on.
-        assert!(removing(&status(false, true), false));
-        // The switch was turned off here in the middle of a copy.
-        assert!(!removing(&status(false, true), true));
-        // Nothing going on.
-        assert!(!removing(&status(false, false), false));
-        assert!(!removing(&status(true, false), false));
     }
 }

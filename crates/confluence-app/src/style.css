@@ -544,3 +544,50 @@ button.sticker-pick {
 button.sticker-pick:checked {
   background-color: alpha(@accent_bg_color, 0.35);
 }
+
+/* Settings */
+.settings-entry {
+  padding: 8px 6px;
+  min-height: 32px;
+}
+.settings-footer {
+  margin: 8px 4px 0 4px;
+}
+.settings-button {
+  margin-top: 12px;
+}
+.storage-bar {
+  margin: 14px 12px;
+}
+row.missing .subtitle {
+  color: @warning_color;
+  opacity: 1;
+}
+
+/* An account: its network, and a dot for how it is doing. */
+row.account-row {
+  min-height: 72px;
+}
+.network-circle {
+  min-width: 40px;
+  min-height: 40px;
+  border-radius: 20px;
+  color: white;
+  -gtk-icon-size: 20px;
+}
+.network-circle.small {
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 16px;
+  -gtk-icon-size: 16px;
+}
+.state-dot {
+  min-width: 10px;
+  min-height: 10px;
+  border-radius: 5px;
+  background-color: currentColor;
+}
+
+window.narrow popover.menu modelbutton {
+  min-height: 44px;
+}
