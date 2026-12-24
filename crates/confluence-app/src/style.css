@@ -359,6 +359,117 @@ button.media-cell .media-tile {
 .unread-badge.muted {
   background-color: alpha(currentColor, 0.3);
 }
+/* How the connections are, under the title of the list. What comes in two parts
+ * reads as one, and takes the room up to the buttons, which are flat. */
+.connections {
+  margin: 0 -4px;
+}
+.connections .subtitle {
+  padding: 0;
+}
+
+/* The network of a chat, on its picture. The ring is what lies behind it. */
+.network-badge {
+  min-width: 18px;
+  min-height: 18px;
+  border-radius: 9px;
+  color: white;
+  box-shadow: 0 0 0 2px @sidebar_bg_color;
+}
+.network-badge:backdrop {
+  box-shadow: 0 0 0 2px @sidebar_backdrop_color;
+}
+row:hover .network-badge {
+  box-shadow: 0 0 0 2px mix(@sidebar_bg_color, @sidebar_fg_color, 0.07);
+}
+row:selected .network-badge {
+  box-shadow: 0 0 0 2px mix(@sidebar_bg_color, @sidebar_fg_color, 0.1);
+}
+.narrow .network-badge {
+  box-shadow: 0 0 0 2px @window_bg_color;
+}
+.narrow row:hover .network-badge {
+  box-shadow: 0 0 0 2px mix(@window_bg_color, @window_fg_color, 0.07);
+}
+.narrow row:selected .network-badge {
+  box-shadow: 0 0 0 2px mix(@window_bg_color, @window_fg_color, 0.1);
+}
+/* The same at the side of the row. The look the user chose shows one of the
+ * two. */
+.network-edge {
+  min-width: 3px;
+  margin: 6px 0;
+  transform: translateX(-7px);
+  border-radius: 2px;
+  opacity: 0;
+}
+
+/* The tabs of the chat list. A button takes the height of the row, and what is
+ * seen of it is less. */
+.network-tabs button {
+  min-width: 44px;
+  min-height: 44px;
+  margin: 0;
+  padding: 0;
+  border-radius: 0;
+  font-weight: normal;
+}
+.network-tabs button,
+.network-tabs button:hover,
+.network-tabs button:active,
+.network-tabs button:checked {
+  background: none;
+}
+.network-tabs button .face {
+  min-height: 32px;
+  margin: 0 2px;
+  padding: 0 10px;
+  border-radius: 16px;
+}
+.network-tabs button:hover .face {
+  background-color: alpha(currentColor, 0.07);
+}
+.network-tabs button:active .face {
+  background-color: alpha(currentColor, 0.16);
+}
+.network-tabs button:checked .face {
+  background-color: alpha(@accent_bg_color, 0.22);
+}
+.network-tabs button:checked:hover .face {
+  background-color: alpha(@accent_bg_color, 0.3);
+}
+.network-tabs separator {
+  margin: 12px 4px;
+}
+.network-tabs .accounts button {
+  min-height: 32px;
+  font-size: 0.9em;
+}
+.network-tabs .accounts button .face {
+  min-height: 26px;
+}
+.narrow .network-tabs .accounts button {
+  min-height: 44px;
+}
+
+/* The chat list before there is one */
+.placeholders {
+  padding: 4px 10px 0 14px;
+}
+.placeholders > box {
+  min-height: 44px;
+  margin: 9px 0;
+}
+.placeholders .face,
+.placeholders .line {
+  background-color: alpha(@window_fg_color, 0.08);
+}
+.placeholders .face {
+  border-radius: 22px;
+}
+.placeholders .line {
+  border-radius: 5px;
+}
 
 /* Composer */
 .composer {

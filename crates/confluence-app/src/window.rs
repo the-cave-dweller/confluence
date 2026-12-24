@@ -9,17 +9,20 @@ use adw::prelude::*;
 use gtk::{gdk, gio, glib, pango};
 use confluence_core::ipc::{Event, Reply, Request, feature};
 use confluence_core::model::*;
+use confluence_core::network::GENERIC_ICON;
 
 use crate::audio::{PlayState, Player};
 use crate::call::CallScreen;
 use crate::chat_view::ChatView;
 use crate::client::{Client, Standing};
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 use crate::login::{self, LoginListener};
+use crate::tab_bar::{Pick, TabBar};
+use crate::tabs::{self, Choice, Overview, Trouble};
 use crate::toasts::{self, Toast};
 use crate::transfers::Transfers;
 use crate::viewer::Viewer;
-use crate::{fit, forward, mpris, player_bar, settings, stage};
+use crate::{fit, forward, mpris, network, player_bar, settings, stage};
 
 type Key = (String, String);
 
@@ -31,6 +34,12 @@ const HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// How long the program stays for something paused after its window was
 /// closed. The controls of the shell can still have it go on.
 const PAUSED_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// How long the daemon has to come up before the list says that it is not
+/// there.
+const REACH_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long the first lists wait for the settings, which say what is shown of
+/// them. The daemon looks for programs before it tells those.
+const SETTINGS_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 struct ChatRow {
     row: gtk::ListBoxRow,
@@ -39,7 +48,79 @@ struct ChatRow {
     preview: gtk::Label,
     time: gtk::Label,
     badge: gtk::Label,
+    /// Through which account it comes, where that is not plain to see.
+    via: gtk::Label,
+    /// The network it belongs to, on its picture and at the edge of the row:
+    /// the look the user chose shows one of the two.
+    mark: gtk::Image,
+    edge: gtk::Box,
+    marked: RefCell<Option<String>>,
     avatar_path: RefCell<Option<String>>,
+}
+
+impl ChatRow {
+    /// Shows the network of its chat, or none.
+    fn mark(&self, network: Option<&str>) {
+        self.mark.set_visible(network.is_some());
+        self.edge.set_visible(network.is_some());
+        let Some(id) = network else { return };
+        let before = self.marked.replace(Some(id.to_string()));
+        if before.as_deref() == Some(id) {
+            return;
+        }
+        self.mark.set_icon_name(Some(network::icon_of(id)));
+        for widget in [self.mark.upcast_ref::<gtk::Widget>(), self.edge.upcast_ref()] {
+            if let Some(before) = &before {
+                widget.remove_css_class(&network::class_of(before));
+            }
+            widget.add_css_class(&network::class_of(id));
+        }
+    }
+}
+
+/// The name of the program in the header, and under it how the connections
+/// are. Of that, the names are cut when there is no room, and never the word
+/// that says what is wrong with them.
+struct Heading {
+    root: gtk::Box,
+    line: gtk::Box,
+    names: gtk::Label,
+    state: gtk::Label,
+}
+
+impl Heading {
+    fn new() -> Heading {
+        let label = |text: &str, class: &str| {
+            let label = gtk::Label::new(Some(text));
+            label.add_css_class(class);
+            label.set_single_line_mode(true);
+            label
+        };
+        let title = label("Confluence", "title");
+        title.set_ellipsize(pango::EllipsizeMode::End);
+        let (names, state) = (label("", "subtitle"), label("", "subtitle"));
+        names.set_ellipsize(pango::EllipsizeMode::End);
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        line.add_css_class("connections");
+        line.set_halign(gtk::Align::Center);
+        line.set_visible(false);
+        line.append(&names);
+        line.append(&state);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.set_valign(gtk::Align::Center);
+        root.append(&title);
+        root.append(&line);
+        Heading { root, line, names, state }
+    }
+
+    fn show(&self, trouble: &Trouble) {
+        let all = trouble.names.is_empty();
+        self.names.set_text(&format!("{}:", trouble.names));
+        self.names.set_visible(!all);
+        self.state.set_text(&if all { trouble.state.to_string() } else { format!(" {}", trouble.state) });
+        self.line.set_visible(!trouble.state.is_empty());
+        self.line.set_tooltip_text(Some(trouble.text().as_str()).filter(|text| !text.is_empty()));
+    }
 }
 
 pub struct MainWindow {
@@ -48,10 +129,30 @@ pub struct MainWindow {
     /// none on screen.
     toast: Toast,
     split: adw::NavigationSplitView,
+    heading: Heading,
+    sidebar_view: adw::ToolbarView,
     sidebar: gtk::Stack,
     empty: adw::StatusPage,
+    /// What the list says when a toggle leaves nothing in it.
+    nothing: adw::StatusPage,
     list: gtk::ListBox,
+    list_scroll: gtk::ScrolledWindow,
+    tab_bar: Rc<TabBar>,
+    /// The networks that have chats.
+    overview: RefCell<Overview>,
+    /// Which of the chats the list shows.
+    choice: RefCell<Choice>,
+    /// Whether it is no longer the one the program starts with: the one
+    /// remembered is there, or the user chose already.
+    chosen: Cell<bool>,
+    /// The one the settings hold, once that is known. The one on screen can
+    /// be another, where the program went by itself.
+    kept: RefCell<Option<Choice>>,
+    /// The chat that was opened last. It stays among the unread ones when it
+    /// is read by that, until the user chooses what to see again.
+    stays: RefCell<Option<Key>>,
     search: gtk::SearchEntry,
+    search_bar: gtk::SearchBar,
     banner: adw::Banner,
     chat_view: Rc<ChatView>,
     call_screen: Rc<CallScreen>,
@@ -70,6 +171,14 @@ pub struct MainWindow {
     chats: Rc<RefCell<HashMap<Key, Chat>>>,
     rows: RefCell<HashMap<Key, ChatRow>>,
     linked: Cell<bool>,
+    /// Whether the accounts and the chats were told once.
+    loaded: Cell<bool>,
+    /// The daemon has had time enough to come up, and did not.
+    out_of_reach: Cell<bool>,
+    /// Counts the times it was waited for.
+    waits: Cell<u64>,
+    /// Whether what the sidebar shows is about to be worked out again.
+    stale: Cell<bool>,
     login_listener: RefCell<Option<LoginListener>>,
     /// Rebuilds the accounts dialog while it is open.
     accounts_refresh: RefCell<Option<Rc<dyn Fn()>>>,
@@ -134,6 +243,95 @@ fn unseen(state: &PlayState) -> Unseen {
         (Some(_), true) => Unseen::Stays,
         (Some(_), false) => Unseen::Waits,
     }
+}
+
+/// What the sidebar shows under its header.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Side {
+    Loading,
+    OutOfReach,
+    NoAccounts,
+    NoChats,
+    /// There are chats, and a toggle hides all of them.
+    Nothing,
+    List,
+}
+
+/// What that depends on.
+#[derive(Clone, Copy, Default)]
+struct Known {
+    chats: bool,
+    accounts: bool,
+    loaded: bool,
+    out_of_reach: bool,
+    hidden: bool,
+}
+
+fn side(known: Known) -> Side {
+    match known {
+        Known { chats: true, hidden: true, .. } => Side::Nothing,
+        // What was told once stays, also while the daemon is away.
+        Known { chats: true, .. } => Side::List,
+        Known { out_of_reach: true, .. } => Side::OutOfReach,
+        Known { loaded: false, .. } => Side::Loading,
+        Known { accounts: true, .. } => Side::NoChats,
+        _ => Side::NoAccounts,
+    }
+}
+
+/// Where a key takes the tabs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Turn {
+    /// To the one at this place, from zero.
+    To(usize),
+    /// To the one after this one, or the one before.
+    Beside { forward: bool },
+}
+
+fn turn(key: gdk::Key, modifiers: gdk::ModifierType) -> Option<Turn> {
+    use gdk::ModifierType as M;
+    let held = modifiers & (M::CONTROL_MASK | M::SHIFT_MASK | M::ALT_MASK | M::SUPER_MASK | M::HYPER_MASK | M::META_MASK);
+    let shift = held.contains(M::SHIFT_MASK);
+    if held - M::SHIFT_MASK != M::CONTROL_MASK {
+        return None;
+    }
+    match key {
+        gdk::Key::Tab | gdk::Key::ISO_Left_Tab | gdk::Key::KP_Tab => Some(Turn::Beside { forward: !shift }),
+        _ => {
+            let digit = key.to_unicode()?.to_digit(10).filter(|digit| *digit > 0 && !shift)?;
+            Some(Turn::To(digit as usize - 1))
+        }
+    }
+}
+
+/// Rows without anything in them yet, for as long as there is nothing to say.
+fn placeholders() -> gtk::ScrolledWindow {
+    let part = |class: &str, width, height| {
+        let part = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        part.add_css_class(class);
+        part.set_size_request(width, height);
+        part.set_halign(gtk::Align::Start);
+        part.set_valign(gtk::Align::Center);
+        part
+    };
+    let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    list.add_css_class("placeholders");
+    for _ in 0..5 {
+        let lines = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        lines.set_valign(gtk::Align::Center);
+        lines.append(&part("line", 120, 10));
+        lines.append(&part("line", 200, 10));
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        row.append(&part("face", 44, 44));
+        row.append(&lines);
+        list.append(&row);
+    }
+    // They ask for no room: what a low window has none for is cut off.
+    let cut = gtk::ScrolledWindow::new();
+    cut.set_policy(gtk::PolicyType::External, gtk::PolicyType::External);
+    cut.set_can_target(false);
+    cut.set_child(Some(&list));
+    cut
 }
 
 fn row_key(row: &gtk::ListBoxRow) -> Option<Key> {
@@ -209,7 +407,9 @@ impl MainWindow {
         let search_button = gtk::ToggleButton::new();
         search_button.set_icon_name("system-search-symbolic");
         search_button.set_tooltip_text(Some(tr("Search")));
+        let heading = Heading::new();
         let header = adw::HeaderBar::new();
+        header.set_title_widget(Some(&heading.root));
         header.pack_start(&search_button);
         header.pack_end(&menu_button);
 
@@ -241,8 +441,28 @@ impl MainWindow {
         add.set_action_name(Some("app.add-account"));
         empty.set_child(Some(&add));
 
+        let nothing = adw::StatusPage::new();
+        nothing.add_css_class("compact");
+        let show_all = gtk::Button::with_label(tr("Show all"));
+        show_all.add_css_class("pill");
+        show_all.set_halign(gtk::Align::Center);
+        nothing.set_child(Some(&show_all));
+
+        let away = adw::StatusPage::new();
+        away.add_css_class("compact");
+        away.set_icon_name(Some("network-offline-symbolic"));
+        away.set_title(tr("Confluence is not running"));
+        let try_again = gtk::Button::with_label(tr("Try again"));
+        try_again.add_css_class("pill");
+        try_again.set_halign(gtk::Align::Center);
+        away.set_child(Some(&try_again));
+
         let sidebar = gtk::Stack::new();
+        // The first one is what it starts with.
+        sidebar.add_named(&placeholders(), Some("loading"));
+        sidebar.add_named(&away, Some("away"));
         sidebar.add_named(&empty, Some("empty"));
+        sidebar.add_named(&nothing, Some("nothing"));
         sidebar.add_named(&scroll, Some("list"));
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         body.append(&banner);
@@ -279,14 +499,36 @@ impl MainWindow {
         ));
         narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
 
-        let this = Rc::new_cyclic(|me| MainWindow {
+        let this = Rc::new_cyclic(|me: &Weak<MainWindow>| MainWindow {
             window,
             toast,
             split,
+            heading,
+            sidebar_view,
             sidebar,
             empty,
+            nothing,
             list,
+            list_scroll: scroll,
+            tab_bar: {
+                let weak = me.clone();
+                TabBar::new(move |pick| {
+                    let Some(this) = weak.upgrade() else { return };
+                    this.choose(|choice| match pick {
+                        Pick::Tab(tab) => (choice.tab, choice.account) = (tab, None),
+                        Pick::Account(account) => choice.account = account,
+                        Pick::Unread(on) => choice.unread = on,
+                        Pick::Groups(on) => choice.groups = on,
+                    });
+                })
+            },
+            overview: RefCell::new(Overview::default()),
+            choice: RefCell::new(Choice::default()),
+            chosen: Cell::new(false),
+            kept: RefCell::new(None),
+            stays: RefCell::new(None),
             search,
+            search_bar,
             banner,
             chat_view,
             call_screen,
@@ -301,6 +543,10 @@ impl MainWindow {
             chats: Rc::new(RefCell::new(HashMap::new())),
             rows: RefCell::new(HashMap::new()),
             linked: Cell::new(false),
+            loaded: Cell::new(false),
+            out_of_reach: Cell::new(false),
+            waits: Cell::new(0),
+            stale: Cell::new(false),
             login_listener: RefCell::new(None),
             accounts_refresh: RefCell::new(None),
             pending_open: RefCell::new(None),
@@ -323,6 +569,22 @@ impl MainWindow {
             }
         });
         this.window.add_breakpoint(narrow);
+        this.place_tabs(true);
+        this.listen_to_keys();
+        let weak = this.me.clone();
+        show_all.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.choose(|choice| (choice.unread, choice.groups) = (false, false));
+            }
+        });
+        let weak = this.me.clone();
+        try_again.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.client.try_again();
+                this.await_service();
+                this.refresh_status();
+            }
+        });
         this.play_along(app, &content);
         let weak = this.me.clone();
         this.chat_view.on_forward(move |message| {
@@ -341,20 +603,14 @@ impl MainWindow {
             };
             rank(b).cmp(&rank(a)).into()
         });
-        let (chats, search) = (this.chats.clone(), this.search.clone());
-        this.list.set_filter_func(move |row| {
-            let chats = chats.borrow();
-            let Some(chat) = row_key(row).and_then(|k| chats.get(&k).cloned()) else { return false };
-            let query = search.text().to_lowercase();
-            if query.is_empty() {
-                // Archived chats only show up when searched for.
-                !chat.archived
-            } else {
-                chat.name.to_lowercase().contains(&query)
+        let weak = this.me.clone();
+        this.list.set_filter_func(move |row| weak.upgrade().is_some_and(|this| this.is_listed(row)));
+        let weak = this.me.clone();
+        this.search.connect_search_changed(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.refresh_list();
             }
         });
-        let list = this.list.clone();
-        this.search.connect_search_changed(move |_| list.invalidate_filter());
 
         let weak = this.me.clone();
         this.list.connect_row_activated(move |_, row| {
@@ -402,6 +658,7 @@ impl MainWindow {
                 this.hint_network();
             }
         });
+        this.await_service();
         this.refresh_status();
         this
     }
@@ -415,8 +672,121 @@ impl MainWindow {
             self.window.add_css_class("narrow");
         }
         fit::set_wide(wide);
+        self.place_tabs(wide);
         self.chat_view.refit();
         self.viewer.refit();
+    }
+
+    /// The tabs are under the header on a desktop, and on a phone at the
+    /// bottom, where the thumb is.
+    fn place_tabs(&self, wide: bool) {
+        let bar = &self.tab_bar.root;
+        if bar.parent().is_some() {
+            self.sidebar_view.remove(bar);
+        }
+        if wide {
+            self.sidebar_view.add_top_bar(bar);
+        } else {
+            self.sidebar_view.add_bottom_bar(bar);
+        }
+        self.tab_bar.moved();
+    }
+
+    /// The keys that go from tab to tab. They come before the field with the
+    /// focus, which would take some of them.
+    fn listen_to_keys(&self) {
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = self.me.clone();
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            let (Some(this), Some(turn)) = (weak.upgrade(), turn(key, modifiers)) else { return glib::Propagation::Proceed };
+            let on_screen = !this.split.is_collapsed() || !this.split.shows_content();
+            if !on_screen || this.viewer.is_open() || this.window.visible_dialog().is_some() || !this.overview.borrow().has_tabs() {
+                return glib::Propagation::Proceed;
+            }
+            let to = {
+                let (overview, choice) = (this.overview.borrow(), this.choice.borrow());
+                match turn {
+                    Turn::To(place) => overview.at(place),
+                    Turn::Beside { forward } => Some(overview.beside(choice.tab.as_deref(), forward)),
+                }
+            };
+            if let Some(tab) = to {
+                // A search looks in every tab.
+                this.search_bar.set_search_mode(false);
+                this.choose(|choice| if choice.tab != tab { (choice.tab, choice.account) = (tab, None) });
+            }
+            glib::Propagation::Stop
+        });
+        self.window.add_controller(keys);
+    }
+
+    /// Whether the list shows a row now.
+    fn is_listed(&self, row: &gtk::ListBoxRow) -> bool {
+        let chats = self.chats.borrow();
+        let Some(key) = row_key(row) else { return false };
+        let Some(chat) = chats.get(&key) else { return false };
+        let query = self.search.text().to_lowercase();
+        if !query.is_empty() {
+            // It looks in every network, and among the archived ones.
+            return chat.name.to_lowercase().contains(&query);
+        }
+        let network = tabs::network_of(chat, &self.accounts.borrow());
+        self.choice.borrow().shows(chat, network.as_deref(), self.stays(&key))
+    }
+
+    fn stays(&self, key: &Key) -> bool {
+        self.stays.borrow().as_ref() == Some(key)
+    }
+
+    /// The user chose which chats to see. That is what is remembered, and not
+    /// where the program went by itself.
+    fn choose(&self, change: impl FnOnce(&mut Choice)) {
+        self.chosen.set(true);
+        let before = self.choice.borrow().clone();
+        let mut next = before.clone();
+        change(&mut next);
+        if next != before {
+            self.stays.take();
+            *self.choice.borrow_mut() = next.clone();
+            self.refresh_list();
+            self.list_scroll.vadjustment().set_value(0.0);
+        }
+        if !self.client.has(feature::SETTINGS) {
+            return;
+        }
+        let changes = next.changes(&before, self.kept.borrow().as_ref());
+        if let Some(changes) = changes {
+            *self.kept.borrow_mut() = Some(next);
+            self.client.send(Request::SetSettings { changes });
+        }
+    }
+
+    /// Shows the chats that were chosen the last time, once.
+    fn restore(&self, settings: &InterfaceSettings) {
+        if self.chosen.replace(true) {
+            return;
+        }
+        *self.choice.borrow_mut() = Choice::remembered(settings);
+        // One that a notification opened has to be in the list.
+        if let Some(key) = self.chat_view.key() {
+            self.reveal(&key);
+        }
+        self.refresh_list();
+    }
+
+    /// Has the list show a chat that is opened from outside of it.
+    fn reveal(&self, key: &Key) {
+        let next = {
+            let chats = self.chats.borrow();
+            let Some(chat) = chats.get(key) else { return };
+            let network = tabs::network_of(chat, &self.accounts.borrow());
+            self.choice.borrow().clone().revealing(chat, network.as_deref(), self.stays(key))
+        };
+        if *self.choice.borrow() != next {
+            *self.choice.borrow_mut() = next;
+            self.refresh_list();
+        }
     }
 
     /// Everything around the player: its bar on top of `content`, the
@@ -426,6 +796,7 @@ impl MainWindow {
         let bar = player_bar::build(&self.player, move |(account, chat, message)| {
             let Some(this) = weak.upgrade() else { return };
             let key = (account, chat);
+            this.reveal(&key);
             this.open_chat(&key);
             if this.chat_view.key() == Some(key) {
                 this.chat_view.scroll_to(&message);
@@ -530,11 +901,31 @@ impl MainWindow {
         }
     }
 
+    /// Gives the daemon some time to come up, from now on.
+    fn await_service(&self) {
+        self.out_of_reach.set(false);
+        let turn = self.waits.get() + 1;
+        self.waits.set(turn);
+        let weak = self.me.clone();
+        glib::timeout_add_local_once(REACH_LIMIT, move || {
+            if let Some(this) = weak.upgrade()
+                && this.waits.get() == turn
+                && !this.linked.get()
+            {
+                log::info!("[ui] nobody answers as the service");
+                this.out_of_reach.set(true);
+                this.refresh_status();
+            }
+        });
+    }
+
     /// Called when the connection to the daemon comes up or goes down.
     pub fn link_changed(&self, up: bool) {
         self.linked.set(up);
+        self.out_of_reach.set(false);
         if !up {
             self.mismatch.set(false);
+            self.await_service();
             self.refresh_status();
             // Nothing controls a call from here until the daemon is back,
             // and its screen cannot be closed by hand.
@@ -558,8 +949,34 @@ impl MainWindow {
         let (client, weak) = (self.client.clone(), self.me.clone());
         glib::spawn_future_local(async move {
             let hello = client.request(Client::hello()).await;
+            let mut settings = None;
+            if let Some(this) = weak.upgrade()
+                && this.fetch.get() == fetch
+            {
+                // Lists that are on screen already do not wait for them.
+                settings = this.ask_settings().filter(|_| !this.loaded.get());
+            }
             let accounts = client.request(Request::ListAccounts).await;
             let chats = client.request(Request::ListChats { account: None }).await;
+            // So that they come up as they were left the last time.
+            if let Some(settings) = settings
+                && glib::future_with_timeout(SETTINGS_LIMIT, settings).await.is_err()
+            {
+                log::info!("[ui] the lists do not wait any longer for the settings");
+            }
+            if let Some(this) = weak.upgrade()
+                && this.fetch.get() == fetch
+            {
+                // At once: what is still to be asked may take its time.
+                if let Ok(Reply::Accounts { accounts }) = accounts {
+                    *this.accounts.borrow_mut() = accounts;
+                }
+                if let Ok(Reply::Chats { chats, .. }) = chats {
+                    this.replace_chats(chats);
+                }
+                this.loaded.set(this.loaded.get() || this.linked.get());
+                this.refresh_status();
+            }
             let calls = client.request(Request::ListCalls).await;
             // What an earlier connection told of downloads is over, also
             // with a daemon that does not know of them.
@@ -594,12 +1011,6 @@ impl MainWindow {
                 }
                 Err(e) => log::warn!("[client] asking the daemon for its version: {e:#}"),
             }
-            if let Ok(Reply::Accounts { accounts }) = accounts {
-                *this.accounts.borrow_mut() = accounts;
-            }
-            if let Ok(Reply::Chats { chats, .. }) = chats {
-                this.replace_chats(chats);
-            }
             if let Ok(Reply::Calls { calls }) = calls {
                 this.call_screen.replace(&this.window, calls);
             }
@@ -611,7 +1022,6 @@ impl MainWindow {
                 return;
             }
             this.hint_network();
-            this.ask_settings();
             // What was on screen may have changed while the daemon was out
             // of reach, and none of it was reported.
             this.chat_view.reload();
@@ -622,30 +1032,37 @@ impl MainWindow {
             this.refresh_accounts_dialog();
             let pending = this.pending_open.borrow_mut().take();
             if let Some(key) = pending {
+                this.reveal(&key);
                 this.open_chat(&key);
             }
             this.report_focus();
         });
     }
 
-    /// Asks for the settings that count here. The lists do not wait for
-    /// them: the daemon looks for programs before it answers.
-    fn ask_settings(&self) {
+    /// Asks for the settings that count here. Gives what ends once they are
+    /// in place, with a daemon that has any.
+    fn ask_settings(&self) -> Option<glib::JoinHandle<()>> {
         if !self.client.has(feature::SETTINGS) {
-            return;
+            return None;
         }
         let (client, weak) = (self.client.clone(), self.me.clone());
-        glib::spawn_future_local(async move {
+        Some(glib::spawn_future_local(async move {
             match client.request(Request::GetSettings).await {
                 Ok(Reply::Settings { settings, .. }) => {
                     if let Some(this) = weak.upgrade() {
-                        this.player.settings(&settings.playback);
+                        this.settings_are(&settings);
+                        this.restore(&settings.interface);
                     }
                 }
                 Ok(_) => {}
                 Err(e) => log::warn!("[ui] asking for the settings: {e:#}"),
             }
-        });
+        }))
+    }
+
+    fn settings_are(&self, settings: &Settings) {
+        self.player.settings(&settings.playback);
+        *self.kept.borrow_mut() = Some(Choice::remembered(&settings.interface));
     }
 
     /// Shows what the daemon told and has it end, so that the one installed
@@ -683,6 +1100,15 @@ impl MainWindow {
         let mut rows = self.rows.borrow_mut();
         let row = rows.entry(key.clone()).or_insert_with(|| {
             let avatar = adw::Avatar::new(44, None, true);
+            let mark = gtk::Image::new();
+            mark.set_pixel_size(11);
+            mark.set_halign(gtk::Align::End);
+            mark.set_valign(gtk::Align::End);
+            mark.add_css_class("network-badge");
+            let face = gtk::Overlay::new();
+            face.set_valign(gtk::Align::Center);
+            face.set_child(Some(&avatar));
+            face.add_overlay(&mark);
             let name = gtk::Label::new(None);
             name.set_xalign(0.0);
             name.set_hexpand(true);
@@ -692,8 +1118,14 @@ impl MainWindow {
             time.add_css_class("caption");
             time.add_css_class("dim-label");
             let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let via = gtk::Label::new(None);
+            via.set_ellipsize(pango::EllipsizeMode::End);
+            via.set_max_width_chars(16);
+            via.add_css_class("caption");
+            via.add_css_class("dim-label");
             top.append(&name);
             top.append(&time);
+            top.append(&via);
             let preview = gtk::Label::new(None);
             preview.set_xalign(0.0);
             preview.set_hexpand(true);
@@ -713,13 +1145,20 @@ impl MainWindow {
             let content = gtk::Box::new(gtk::Orientation::Horizontal, 12);
             content.set_margin_top(8);
             content.set_margin_bottom(8);
-            content.append(&avatar);
+            content.append(&face);
             content.append(&text);
+            let edge = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            edge.set_halign(gtk::Align::Start);
+            edge.add_css_class("network-edge");
+            let whole = gtk::Overlay::new();
+            whole.set_child(Some(&content));
+            whole.add_overlay(&edge);
             let row = gtk::ListBoxRow::new();
             row.set_widget_name(&format!("{}{KEY_SEPARATOR}{}", key.0, key.1));
-            row.set_child(Some(&content));
+            row.set_child(Some(&whole));
             self.list.append(&row);
-            ChatRow { row, avatar, name, preview, time, badge, avatar_path: RefCell::new(None) }
+            let (marked, avatar_path) = (RefCell::new(None), RefCell::new(None));
+            ChatRow { row, avatar, name, preview, time, badge, via, mark, edge, marked, avatar_path }
         });
         row.name.set_text(&chat.name);
         row.avatar.set_text(Some(&chat.name));
@@ -748,6 +1187,9 @@ impl MainWindow {
         if let Some(row) = self.rows.borrow_mut().remove(key) {
             self.list.remove(&row.row);
         }
+        if self.stays(key) {
+            self.stays.take();
+        }
         if self.chat_view.key().as_ref() == Some(key) {
             self.chat_view.close();
             self.split.set_show_content(false);
@@ -761,6 +1203,7 @@ impl MainWindow {
         // chat only to bring the app up: the conversation under the screen
         // stays the one the user was in.
         if !self.call_screen.is_for(&key.0, &key.1) {
+            self.reveal(key);
             self.open_chat(key);
         }
         self.window.present();
@@ -774,6 +1217,10 @@ impl MainWindow {
         };
         // The last chat asked for is the one that counts.
         self.pending_open.borrow_mut().take();
+        if self.stays.replace(Some(key.clone())).as_ref() != Some(key) {
+            // The one before may have been there for that alone.
+            self.refresh_status();
+        }
         self.viewer.close();
         if self.chat_view.key().as_ref() != Some(key) {
             let accounts = self.accounts.borrow();
@@ -788,14 +1235,75 @@ impl MainWindow {
         self.report_focus();
     }
 
-    /// Picks what the sidebar and the banner show for the current state.
+    /// Shows the current state everywhere. The sidebar follows in a moment,
+    /// and once for all that is told until then.
     fn refresh_status(&self) {
         self.chat_view.set_accounts(&self.accounts.borrow());
         if let Some(manager) = self.sticker_manager.borrow().as_ref() {
             manager.set_accounts(&self.accounts.borrow());
         }
-        let accounts = self.accounts.borrow();
-        if self.rows.borrow().is_empty() {
+        if self.stale.replace(true) {
+            return;
+        }
+        let weak = self.me.clone();
+        // Before anything is drawn.
+        glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
+            if let Some(this) = weak.upgrade()
+                && this.stale.get()
+            {
+                this.refresh_list();
+            }
+            glib::ControlFlow::Break
+        });
+    }
+
+    /// Works out what there is to choose from in the list, and shows what is
+    /// chosen of it.
+    fn refresh_list(&self) {
+        self.stale.set(false);
+        let (accounts, chats) = (self.accounts.borrow(), self.chats.borrow());
+        let overview = Overview::of(&accounts, chats.values());
+        let mut choice = self.choice.borrow().clone();
+        if self.loaded.get() {
+            choice = overview.settle(choice);
+        }
+        *self.choice.borrow_mut() = choice.clone();
+        let searching = !self.search.text().is_empty();
+
+        self.tab_bar.root.set_visible(overview.has_toggles() && !searching);
+        self.tab_bar.show(&overview, &choice, &accounts);
+        let marks = overview.marks(&choice, searching);
+        let shared = !searching && !overview.sharing(choice.tab.as_deref()).is_empty();
+        let mut hidden = !searching && (choice.unread || choice.groups);
+        for (key, row) in self.rows.borrow().iter() {
+            let Some(chat) = chats.get(key) else { continue };
+            let network = tabs::network_of(chat, &accounts);
+            hidden &= !choice.shows(chat, network.as_deref(), self.stays(key));
+            row.mark(network.as_deref().filter(|_| marks));
+            let through = accounts.iter().find(|a| shared && a.id == key.0 && tabs::is_bridged(chat, &accounts));
+            if let Some(account) = through {
+                row.via.set_text(&trf("via {}", &network::short_label(account, &accounts)));
+            }
+            row.via.set_visible(through.is_some());
+        }
+        self.list.invalidate_filter();
+
+        self.nothing.set_icon_name(Some(choice.tab.as_deref().map_or(GENERIC_ICON, network::icon_of)));
+        self.nothing.set_title(&glib::markup_escape_text(&choice.nothing()));
+        let side = side(Known {
+            chats: !chats.is_empty(),
+            accounts: !accounts.is_empty(),
+            loaded: self.loaded.get(),
+            out_of_reach: self.out_of_reach.get(),
+            hidden,
+        });
+        *self.overview.borrow_mut() = overview;
+        self.show_side(side, &accounts);
+    }
+
+    /// Shows a page of the sidebar, and what the header and the banner say.
+    fn show_side(&self, side: Side, accounts: &[Account]) {
+        if matches!(side, Side::NoAccounts | Side::NoChats) {
             if accounts.is_empty() {
                 self.empty.set_title(tr("No accounts yet"));
                 self.empty.set_description(Some(tr("Link a Matrix or WhatsApp account to start.")));
@@ -806,13 +1314,21 @@ impl MainWindow {
             if let Some(button) = self.empty.child() {
                 button.set_visible(accounts.is_empty());
             }
-            self.sidebar.set_visible_child_name("empty");
-        } else {
-            self.sidebar.set_visible_child_name("list");
         }
+        self.turn_to(match side {
+            Side::Loading => "loading",
+            Side::OutOfReach => "away",
+            Side::NoAccounts | Side::NoChats => "empty",
+            Side::Nothing => "nothing",
+            Side::List => "list",
+        });
+        // What is known of the accounts is of when the daemon was there.
+        self.heading.show(&if self.linked.get() { tabs::trouble(accounts) } else { Trouble::default() });
 
         let (title, button) = if !self.linked.get() {
-            (tr("Background service not reachable").to_string(), None)
+            // The page says it, or it is still early to say so.
+            let told = matches!(side, Side::Loading | Side::OutOfReach);
+            (if told { String::new() } else { tr("Background service not reachable").to_string() }, None)
         } else if self.mismatch.get() {
             (tr("The background service is from another version of Confluence. Restart it or the device.").to_string(), None)
         } else if let Some(a) = accounts.iter().find(|a| a.state == AccountState::NeedsLogin) {
@@ -827,6 +1343,25 @@ impl MainWindow {
         self.banner.set_title(&title);
         self.banner.set_button_label(button);
         self.banner.set_revealed(!title.is_empty());
+    }
+
+    /// Turns the sidebar to a page. The focus goes to it from the one before:
+    /// left alone it would go on to the first tab, and the row of tabs with it,
+    /// away from the one that is on.
+    fn turn_to(&self, page: &str) {
+        if self.sidebar.visible_child_name().as_deref() == Some(page) {
+            return;
+        }
+        let focus = gtk::prelude::RootExt::focus(&self.window);
+        let had_focus = focus.is_some_and(|focus| focus.is_ancestor(&self.sidebar));
+        self.sidebar.set_visible_child_name(page);
+        if let Some(page) = self.sidebar.visible_child().filter(|_| had_focus) {
+            page.child_focus(gtk::DirectionType::TabForward);
+            // A row that gets it is selected with it, and only the chat that is
+            // open is to be.
+            let open = self.chat_view.key().and_then(|key| self.rows.borrow().get(&key).map(|row| row.row.clone()));
+            self.list.select_row(open.as_ref());
+        }
     }
 
     pub fn handle(&self, event: Event) {
@@ -877,7 +1412,7 @@ impl MainWindow {
             }
             Event::Transfer { transfer } => self.transfers.update(transfer),
             Event::MediaRemoved { .. } => self.chat_view.media_removed(),
-            Event::Settings { settings, .. } => self.player.settings(&settings.playback),
+            Event::Settings { settings, .. } => self.settings_are(&settings),
             Event::Typing { account, chat, users } => self.chat_view.typing(&account, &chat, users),
             Event::Recording { account, chat, users } => self.chat_view.recording(&account, &chat, users),
             Event::Login { flow, step } => {
@@ -984,7 +1519,7 @@ impl MainWindow {
                 row.set_title(account.display_name.as_deref().filter(|n| !n.is_empty()).unwrap_or(&account.label));
                 row.set_subtitle(&format!(
                     "{} · {} · {}",
-                    crate::network::name(account.protocol),
+                    network::name(account.protocol),
                     account.label,
                     state_text(&account.state)
                 ));
@@ -1126,6 +1661,38 @@ mod tests {
         assert_eq!(unseen(&state), Unseen::Stays);
         state.playing = false;
         assert_eq!(unseen(&state), Unseen::Waits);
+    }
+
+    #[test]
+    fn the_list_says_what_is_known_so_far() {
+        let known = Known::default();
+        assert_eq!(side(known), Side::Loading);
+        // Accounts may be told of before the lists are in.
+        assert_eq!(side(Known { accounts: true, ..known }), Side::Loading);
+        assert_eq!(side(Known { out_of_reach: true, ..known }), Side::OutOfReach);
+        let known = Known { loaded: true, ..known };
+        assert_eq!(side(known), Side::NoAccounts);
+        assert_eq!(side(Known { accounts: true, ..known }), Side::NoChats);
+        assert_eq!(side(Known { out_of_reach: true, ..known }), Side::OutOfReach);
+        // With chats to show, these stay whatever happens to the daemon.
+        let known = Known { chats: true, accounts: true, ..known };
+        assert_eq!(side(known), Side::List);
+        assert_eq!(side(Known { out_of_reach: true, ..known }), Side::List);
+        assert_eq!(side(Known { hidden: true, ..known }), Side::Nothing);
+    }
+
+    #[test]
+    fn keys_go_from_tab_to_tab() {
+        use gdk::{Key as K, ModifierType as M};
+        let (control, both) = (M::CONTROL_MASK, M::CONTROL_MASK | M::SHIFT_MASK);
+        assert_eq!(turn(K::_1, control), Some(Turn::To(0)));
+        assert_eq!(turn(K::_9, control | M::LOCK_MASK), Some(Turn::To(8)));
+        assert_eq!(turn(K::KP_2, control), Some(Turn::To(1)));
+        assert_eq!(turn(K::Tab, control), Some(Turn::Beside { forward: true }));
+        assert_eq!(turn(K::ISO_Left_Tab, both), Some(Turn::Beside { forward: false }));
+        for (key, held) in [(K::_0, control), (K::_1, M::empty()), (K::_1, both), (K::_1, control | M::ALT_MASK), (K::Tab, M::empty()), (K::q, control)] {
+            assert_eq!(turn(key, held), None, "{key:?} {held:?}");
+        }
     }
 
     #[test]

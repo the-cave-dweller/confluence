@@ -4,10 +4,11 @@ use adw::prelude::*;
 use gtk::{gdk, glib};
 use confluence_core::ipc::Request;
 use confluence_core::model::*;
-use confluence_core::network;
+use confluence_core::network::effective_network;
 
 use crate::client::Client;
 use crate::i18n::{tr, tr_dyn};
+use crate::network;
 use crate::toasts::Toast;
 use crate::transfers::Key;
 
@@ -27,8 +28,7 @@ fn places(accounts: &[Account], chats: Vec<Chat>) -> Vec<Place> {
         .into_iter()
         .filter_map(|chat| {
             let account = accounts.iter().find(|a| a.id == chat.account)?;
-            let id = network::effective_network(account.protocol, &chat);
-            let icon = network::known(&id).map_or(network::GENERIC_ICON, |network| network.icon);
+            let icon = network::icon_of(&effective_network(account.protocol, &chat));
             Some(Place { chat, account: if accounts.len() > 1 { account.label.clone() } else { String::new() }, icon })
         })
         .collect();
@@ -195,7 +195,7 @@ mod tests {
             "confluence-whatsapp-symbolic",
             "confluence-signal-symbolic",
             "confluence-matrix-symbolic",
-            network::GENERIC_ICON,
+            confluence_core::network::GENERIC_ICON,
         ]);
         assert_eq!(found[0].account, "b@example");
         // With one account there is nothing to tell apart.

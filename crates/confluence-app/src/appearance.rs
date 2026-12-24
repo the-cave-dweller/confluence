@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use confluence_core::paths;
 
 use crate::i18n::tr;
@@ -25,6 +25,28 @@ pub enum Scheme {
     System,
     Light,
     Dark,
+}
+
+/// How a chat shows its network in the list.
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkMark {
+    /// A small round mark on its picture.
+    #[default]
+    Badge,
+    /// A strip of colour at the side of the row.
+    Edge,
+}
+
+// Read by hand, as the choice about motion is: a word not known here must not
+// make the whole file unreadable.
+impl<'de> Deserialize<'de> for NetworkMark {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(match serde_json::Value::deserialize(d)?.as_str() {
+            Some("edge") => NetworkMark::Edge,
+            _ => NetworkMark::Badge,
+        })
+    }
 }
 
 /// Colours are `#rrggbb`; `None` keeps the default.
@@ -47,6 +69,7 @@ pub struct Appearance {
     /// How animated stickers play; `None` follows `motion`.
     #[serde(deserialize_with = "motion::read_media")]
     pub media_motion: Option<MediaMotion>,
+    pub network_mark: NetworkMark,
     /// What only the other interface, or a newer version, knows of: the file
     /// is one for all of them, so it is written back as it was.
     #[serde(flatten)]
@@ -215,6 +238,10 @@ pub fn css(look: &Appearance, dark: bool, system_accent: (u8, u8, u8)) -> String
     }
     if let Some(radius) = look.radius {
         out += &format!(".bubble {{ border-radius: {}px; }}\n", radius.min(28));
+    }
+    if look.network_mark == NetworkMark::Edge {
+        // A row has both, and one of them is seen.
+        out += ".network-badge { opacity: 0; }\n.network-edge { opacity: 1; }\n";
     }
     out
 }
@@ -507,6 +534,38 @@ impl Theme {
         (group, show)
     }
 
+    /// The rows about the chat list, and what shows the choices in them.
+    pub fn chat_list_group(self: &Rc<Self>) -> (adw::PreferencesGroup, Rc<dyn Fn()>) {
+        let group = adw::PreferencesGroup::new();
+        group.set_title(tr("Chat list"));
+        let mark = adw::ComboRow::new();
+        mark.set_title(tr("Network mark"));
+        mark.set_model(Some(&gtk::StringList::new(&[tr("Badge"), tr("Coloured edge")])));
+
+        let show: Rc<dyn Fn()> = {
+            let (theme, mark) = (Rc::downgrade(self), mark.downgrade());
+            Rc::new(move || {
+                let (Some(theme), Some(mark)) = (theme.upgrade(), mark.upgrade()) else { return };
+                let choice = theme.look.borrow().network_mark;
+                theme.filling.set(true);
+                mark.set_selected(match choice {
+                    NetworkMark::Badge => 0,
+                    NetworkMark::Edge => 1,
+                });
+                theme.filling.set(false);
+            })
+        };
+        show();
+
+        let theme = self.clone();
+        mark.connect_selected_notify(move |row| {
+            let chosen = if row.selected() == 1 { NetworkMark::Edge } else { NetworkMark::Badge };
+            theme.change(|look| look.network_mark = chosen);
+        });
+        group.add(&mark);
+        (group, show)
+    }
+
     pub fn show_dialog(self: &Rc<Self>, parent: &impl IsA<gtk::Widget>) {
         let dialog = adw::PreferencesDialog::new();
         dialog.set_title(tr("Appearance"));
@@ -661,6 +720,7 @@ impl Theme {
             theme.change(|look| look.radius = if value == 16 { None } else { Some(value) });
         });
         messages.add(&radius);
+        let (chat_list, show_chat_list) = self.chat_list_group();
         let (motion, show_motion) = self.motion_group();
 
         // The choices, in every control.
@@ -680,6 +740,7 @@ impl Theme {
                 show();
             }
             show_wallpaper();
+            show_chat_list();
             show_motion();
         });
         fill();
@@ -695,6 +756,7 @@ impl Theme {
         page.add(&presets);
         page.add(&colors);
         page.add(&messages);
+        page.add(&chat_list);
         page.add(&motion);
         dialog.add(&page);
         dialog.present(Some(parent));
@@ -792,6 +854,18 @@ mod tests {
     fn defaults_add_no_rules() {
         assert_eq!(css(&Appearance::default(), true), "");
         assert_eq!(css(&Appearance { text_percent: 100, ..Appearance::default() }, false), "");
+    }
+
+    #[test]
+    fn one_mark_of_the_network_is_seen() {
+        let look = Appearance { network_mark: NetworkMark::Edge, ..Appearance::default() };
+        assert_eq!(css(&look, true), ".network-badge { opacity: 0; }\n.network-edge { opacity: 1; }\n");
+        assert!(serde_json::to_string(&look).unwrap().contains(r#""network_mark":"edge""#));
+        let read = |text: &str| serde_json::from_str::<Appearance>(text).unwrap().network_mark;
+        assert_eq!(read(r#"{"network_mark":"edge"}"#), NetworkMark::Edge);
+        for text in ["{}", r#"{"network_mark":"badge"}"#, r#"{"network_mark":"sparkle"}"#, r#"{"network_mark":7}"#] {
+            assert_eq!(read(text), NetworkMark::Badge, "{text}");
+        }
     }
 
     #[test]

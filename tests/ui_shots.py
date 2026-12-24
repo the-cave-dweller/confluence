@@ -90,6 +90,13 @@ QUOTES = {
 # The last message when it is a line of the other side, and the line of ours
 # above it: from the left edge, and up from the bottom edge.
 THEIRS = {"narrow": (60, 124), "wide": (400, 120)}
+# The row of tabs of the chat list: how far up from the bottom edge it is, or
+# down from the top one, and where its buttons are. The toggles are where they
+# come to once the row is scrolled to its end. An account is in the row below.
+TABS = {
+    "narrow": {"row": -28, "whatsapp": 185, "unread": 276, "groups": 353, "accounts": -28, "second": 270, "show all": (200, 452)},
+    "wide": {"row": 70, "whatsapp": 185, "unread": 171, "groups": 247, "accounts": 108, "second": 240, "show all": (145, 500)},
+}
 MINE = {"narrow": (360, 183), "wide": (990, 179)}
 MPRIS = "org.mpris.MediaPlayer2.confluence"
 
@@ -431,29 +438,57 @@ def main():
         procs.append(subprocess.Popen([daemon], env=env))
         service = os.path.join(env["XDG_RUNTIME_DIR"], "confluence", "daemon.sock")
         client = Client(service)
+        # It names what it asks of the service, and says how wide the messages
+        # are.
+        told = {**env, "CONFLUENCE_LOG": "info,confluence=debug", "XDG_RUNTIME_DIR": os.path.join(home, "relay")}
+
+        def start_program(**other):
+            """Starts the program and waits for its window."""
+            with open(app_log, "a") as log:
+                procs.append(subprocess.Popen([app], env={**told, **other}, stderr=log))
+            subprocess.run(
+                ["xdotool", "search", "--sync", "--onlyvisible", "--class", "confluence"],
+                env=env, check=True, timeout=30, stdout=subprocess.DEVNULL,
+            )
+            time.sleep(1)
+            # No window manager to maximize it: size the window to the screen.
+            xdo("search", "--onlyvisible", "--class", "confluence", "windowsize", str(width), str(height))
+            return procs[-1]
+
+        def without_a_service():
+            """What the list says once it is clear that nobody answers, and
+            while that is not known."""
+            nowhere = os.path.join(home, "nowhere")
+            os.makedirs(nowhere, mode=0o700)
+            alone = start_program(XDG_RUNTIME_DIR=nowhere, CONFLUENCE_KEEP_SERVICE="1")
+            gave_up = lambda: len(logged("nobody answers as the service"))
+            until("it gave up", gave_up)
+            shot("00-not-running")
+            click(200 if narrow else 145, 482 if narrow else 480)  # the button
+            assert logged("looking for the daemon once more"), "the button does not try again"
+            shot("00b-loading")
+            assert gave_up() == 1, "too slow a machine for this picture"
+            procs.remove(alone)
+            alone.terminate()
+            alone.wait(timeout=10)
+
+        narrow = width < 700
+        if not args.older_service:
+            without_a_service()
         relay = Relay(service, os.path.join(home, "relay", "confluence", "daemon.sock"))
 
-        with open(app_log, "w") as log:
-            # It names what it asks of the service, and says how wide the
-            # messages are.
-            told = {**env, "CONFLUENCE_LOG": "info,confluence=debug", "XDG_RUNTIME_DIR": os.path.join(home, "relay")}
-            procs.append(subprocess.Popen([app], env=told, stderr=log))
-        window = procs[-1]
-        subprocess.run(
-            ["xdotool", "search", "--sync", "--onlyvisible", "--class", "confluence"],
-            env=env, check=True, timeout=30, stdout=subprocess.DEVNULL,
-        )
-        time.sleep(1)
-        # No window manager to maximize it: size the window to the screen.
-        xdo("search", "--onlyvisible", "--class", "confluence", "windowsize", str(width), str(height))
+        window = start_program()
         time.sleep(1)
         shot("01-empty")
-        narrow = width < 700
 
-        flow = client.call("login", start={"kind": "demo"})["flow"]
-        client.wait_event(lambda e: e["event"] == "login" and e["flow"] == flow and e["step"]["step"] == "done")
-        account = client.call("list_accounts")["accounts"][0]["id"]
-        time.sleep(1)
+        def link_account():
+            """Links one more demo account and gives its id."""
+            flow = client.call("login", start={"kind": "demo"})["flow"]
+            client.wait_event(lambda e: e["event"] == "login" and e["flow"] == flow and e["step"]["step"] == "done")
+            time.sleep(1)
+            return client.call("list_accounts")["accounts"][-1]["id"]
+
+        account = link_account()
         shot("02-list")
 
         def held_by(chat):
@@ -491,6 +526,129 @@ def main():
                 open_chat("luis")
                 open_chat("ana")
 
+        def interface():
+            return client.call("get_settings")["settings"]["interface"]
+
+        def restyle(**changes):
+            """Changes the look as the other interface does: in the file."""
+            file = os.path.join(env["XDG_CONFIG_HOME"], "confluence", "appearance.json")
+            look = {}
+            if os.path.exists(file):
+                with open(file) as f:
+                    look = json.load(f)
+            with open(file + ".new", "w") as f:
+                json.dump({**look, **changes}, f)
+            os.rename(file + ".new", file)
+            time.sleep(1)
+
+        def tabs():
+            """The tabs of the list, the toggles beside them, the accounts of
+            a tab, and what is left when there is little to choose from."""
+            place = TABS["narrow" if narrow else "wide"]
+            row, below = (place[name] % height for name in ("row", "accounts"))
+
+            def toggle(name):
+                xdo("mousemove", "150", str(row), "click", "--repeat", "20", "--delay", "15", "5")
+                time.sleep(0.5)
+                click(place[name], row)
+
+            def back_to_list():
+                if narrow:
+                    click(24, 24)
+
+            for key, tab in enumerate(("whatsapp", "telegram", "matrix", "signal"), 2):
+                xdo("key", f"ctrl+{key}")
+                shot(f"40-tab-{tab}")
+                assert interface()["tab"] == tab, interface()
+            xdo("key", "ctrl+Tab")  # after the last one comes the first
+            time.sleep(0.5)
+            assert interface()["tab"] == "all", interface()
+            xdo("key", "ctrl+shift+Tab")
+            time.sleep(0.5)
+            assert interface()["tab"] == "signal", interface()
+            xdo("key", "ctrl+1")
+            time.sleep(0.5)
+            click(place["whatsapp"], row)
+            assert interface()["tab"] == "whatsapp", interface()
+
+            toggle("unread")
+            assert interface()["unread_only"], interface()
+            shot("41-unread")
+            client.call("mark_read", account=account, chat="wa-neighbours")
+            shot("41b-nothing-unread")
+            click(*place["show all"])
+            assert not interface()["unread_only"], interface()
+            xdo("key", "ctrl+1")
+            toggle("groups")
+            assert interface()["groups_only"], interface()
+            shot("41c-groups")
+            toggle("groups")
+            # One that is read by being opened stays among the unread ones,
+            # until another choice.
+            toggle("unread")
+            open_chat("tg-stargazers")
+            back_to_list()
+            chats = client.call("list_chats")["chats"]
+            assert not next(c for c in chats if c["id"] == "tg-stargazers")["unread"], "it was not read"
+            shot("41d-opened-and-read")
+            toggle("unread")
+
+            # One more account in some of the networks, and with it a row to
+            # tell them apart.
+            second = link_account()
+            xdo("key", "ctrl+2")
+            shot("42-accounts")
+            click(place["second"], below)
+            shot("42b-one-account")
+            # What the tab does not have opens all the same, and is in the list.
+            open_chat("sg-noor")
+            back_to_list()
+            shot("42c-opened-from-outside")
+            assert interface()["tab"] == "whatsapp", "where the program went by itself is not what the user chose"
+            toggle("groups")
+            assert interface()["tab"] == "all" and interface()["groups_only"], "what is kept was never on screen"
+            toggle("groups")
+            client.call("remove_account", account=second)
+
+            # Bridges that are down, of an account of Beeper: whatever the
+            # names take, the header says what is wrong with them.
+            me = client.call("list_accounts")["accounts"][0]
+            for name, down in (("42d-a-bridge-down", ["whatsapp"]), ("42e-bridges-down", ["whatsapp", "telegram"])):
+                bridges = [{"network": network, "connected": False} for network in down]
+                relay.tell("account", account={**me, "protocol": "matrix", "label": "@demo:beeper.com", "bridges": bridges})
+                shot(name)
+            relay.tell("account", account=me)
+
+            # The network of each chat at the edge, and in a search.
+            xdo("mousemove", "150", str(row))
+            restyle(network_mark="edge")
+            shot("43-edge")
+            restyle(network_mark="badge")
+            click(24, 24)
+            xdo("type", "--delay", "20", "a")
+            time.sleep(0.8)
+            shot("43b-search")
+
+            # With one network there is nothing to choose from, up to a point.
+            xdo("key", "ctrl+5")
+            time.sleep(0.5)
+            chats = client.call("list_chats")["chats"]
+            others = [c for c in chats if c["network"]]
+            for c in others:
+                relay.tell("chat_removed", account=account, chat=c["id"])
+            shot("44-one-network")
+            more = [{**next(c for c in chats if c["id"] == "luis"), "id": f"told-{i}", "name": f"Chat {i}"} for i in range(12)]
+            for c in more:
+                relay.tell("chat", chat=c)
+            shot("44b-many-chats")
+            for c in more:
+                relay.tell("chat_removed", account=account, chat=c["id"])
+            for c in others:
+                relay.tell("chat", chat=c)
+            time.sleep(0.5)
+
+        if not args.older_service:
+            tabs()
         open_chat("ana")
         shot("03-chat")
         if not args.older_service:
@@ -804,6 +962,10 @@ def main():
                     ("Para luego", {"code": "scheduled", "at": now + 7_200_000}),
                 ))
             ]
+            # Above them, one with a reaction that is a picture of the network.
+            given = [{"emoji": "👍", "count": 2, "mine": False}, {"emoji": "emoji:77", "count": 3, "mine": True}, {"emoji": "emoji:78", "count": 1, "mine": False}]
+            words = {"type": "text", "body": "Con una cara propia"}
+            waits.insert(0, {**row, "id": "told-reactions", "ts": now - 1, "status": "read", "content": words, "reactions": given})
             relay.tell("messages", account=account, chat="luis", messages=waits)
             time.sleep(1)
             shot("35-waiting")
@@ -929,6 +1091,20 @@ def main():
             procs.remove(window)
             assert not playing("PlaybackStatus")
 
+        def come_back():
+            """The next time it starts where it was left, with the tab in
+            sight: the last one of the row, which has no room for all of them.
+            A chat that is not there opens with the list that has it."""
+            client.call("set_settings", changes={"interface": {"tab": "signal"}})
+            start_program()
+            time.sleep(1)
+            shot("45-remembered")
+            open_chat("wa-marta")
+            shot("45b-opened-from-outside")
+            if narrow:
+                click(24, 24)
+                shot("45c-list-behind-it")
+
         if args.older_service:
             sticker_of_an_older_service()
             open_chat("luis")
@@ -972,6 +1148,7 @@ def main():
 
         if not args.older_service:
             play_unseen()
+            come_back()
         client.call("hello")
         ok = all(p.poll() is None for p in procs)
         print("ui shots:", "ok" if ok else "A PROCESS DIED", "->", out)

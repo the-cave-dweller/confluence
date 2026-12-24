@@ -696,6 +696,23 @@ const ES: &[(&str, &str)] = &[
     ("Delivered", "Entregado"),
     ("Read", "Leído"),
     ("More reactions", "Más reacciones"),
+    ("All", "Todos"),
+    ("Unread", "Sin leer"),
+    ("via {}", "por {}"),
+    ("No unread chats", "No hay chats sin leer"),
+    ("No unread chats in {}", "No hay chats sin leer en {}"),
+    ("No groups", "No hay grupos"),
+    ("No groups in {}", "No hay grupos en {}"),
+    ("No unread groups", "No hay grupos sin leer"),
+    ("No unread groups in {}", "No hay grupos sin leer en {}"),
+    ("Show all", "Ver todos"),
+    ("Confluence is not running", "Confluence no está en marcha"),
+    ("offline", "sin conexión"),
+    ("Chat list", "Lista de chats"),
+    ("Network mark", "Marca de la red"),
+    ("Badge", "Insignia"),
+    ("Coloured edge", "Borde de color"),
+    ("Custom emoji", "Emoji personalizado"),
 ];
 
 fn spanish() -> bool {

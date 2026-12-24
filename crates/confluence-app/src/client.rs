@@ -115,6 +115,9 @@ struct Inner {
     /// Set once a daemon of another version was asked to quit. Another one
     /// would be no better.
     replaced: Cell<bool>,
+    /// Whether one was started since the last connection, or the last time
+    /// the user asked for it. Another at every look would only be in the way.
+    started: Cell<bool>,
     /// The daemon that is there is neither replaced nor started. For tests.
     keep: bool,
     on_event: RefCell<Option<EventHandler>>,
@@ -136,6 +139,7 @@ impl Client {
             next: Cell::new(1),
             features: RefCell::new(Vec::new()),
             replaced: Cell::new(false),
+            started: Cell::new(false),
             keep,
             on_event: RefCell::new(None),
             on_link: RefCell::new(None),
@@ -183,11 +187,9 @@ impl Client {
     pub fn start(&self) {
         let this = self.clone();
         glib::spawn_future_local(async move {
-            let mut asked = false;
             loop {
                 let mut stream = UnixStream::connect(paths::socket_path()).ok();
-                if stream.is_none() && !asked && !this.0.keep {
-                    asked = true;
+                if stream.is_none() && !this.0.keep && !this.0.started.replace(true) {
                     stream = start_daemon().await;
                 }
                 let Some(stream) = stream else {
@@ -196,10 +198,16 @@ impl Client {
                 };
                 this.run(stream).await;
                 // The daemon went away; a new one may need starting.
-                asked = false;
+                this.0.started.set(false);
                 glib::timeout_future(Duration::from_secs(1)).await;
             }
         });
+    }
+
+    /// Has a daemon that does not come up started once more.
+    pub fn try_again(&self) {
+        log::info!("[client] looking for the daemon once more");
+        self.0.started.set(false);
     }
 
     async fn run(&self, stream: UnixStream) {

@@ -491,6 +491,27 @@ fn opens_menu(widget: &impl IsA<gtk::Widget>, ctx: &Context, m: &Message) {
     widget.add_controller(right_click);
 }
 
+/// One reaction and how many gave it.
+fn reaction(r: &Reaction) -> gtk::Widget {
+    let count = if r.count > 1 { format!(" {}", r.count) } else { String::new() };
+    if r.emoji.starts_with("emoji:") {
+        // One of the network's own pictures, which are not shown here: a sign
+        // stands for it, and not its name.
+        let chip = gtk::Box::builder().spacing(4).accessible_role(gtk::AccessibleRole::Img).build();
+        chip.update_property(&[gtk::accessible::Property::Label(&format!("{}{count}", tr("Custom emoji")))]);
+        chip.append(&gtk::Image::from_icon_name("face-smile-symbolic"));
+        if !count.is_empty() {
+            chip.append(&gtk::Label::new(Some(count.trim_start())));
+        }
+        return chip.upcast();
+    }
+    let chip = gtk::Label::new(Some(&format!("{}{count}", r.emoji)));
+    // On some networks a reaction is any text.
+    chip.set_ellipsize(pango::EllipsizeMode::End);
+    chip.set_max_width_chars(16);
+    chip.upcast()
+}
+
 /// Builds the row for a message. `quoted` is the message it replies to, when
 /// that one is loaded.
 pub fn build(m: &Message, ctx: &Rc<Context>, quoted: Option<&Message>) -> gtk::Widget {
@@ -577,10 +598,7 @@ pub fn build(m: &Message, ctx: &Rc<Context>, quoted: Option<&Message>) -> gtk::W
     footer.add_css_class("bubble-footer");
     footer.set_halign(gtk::Align::End);
     for r in &m.reactions {
-        let chip = gtk::Label::new(Some(&if r.count > 1 { format!("{} {}", r.emoji, r.count) } else { r.emoji.clone() }));
-        // On some networks a reaction is any text.
-        chip.set_ellipsize(pango::EllipsizeMode::End);
-        chip.set_max_width_chars(16);
+        let chip = reaction(r);
         chip.add_css_class("reaction");
         if r.mine {
             chip.add_css_class("mine");
