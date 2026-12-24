@@ -21,7 +21,7 @@ use tokio::sync::{Notify, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
-use crate::hub::{Hub, lock, now_ms};
+use crate::hub::{Hub, PAUSED, lock, now_ms};
 use crate::storage;
 
 const MIB: u64 = 1 << 20;
@@ -288,7 +288,8 @@ fn may_come(m: &Message, shown: bool) -> bool {
     };
     // What did not leave this device is nowhere else.
     let unsent = m.outgoing && matches!(m.status, Delivery::Pending | Delivery::Failed);
-    state && !unsent && !is_here(media)
+    // What is seen once is not even fetched before it is.
+    state && !unsent && !media.view_once && !is_here(media)
 }
 
 fn is_here(media: &Media) -> bool {
@@ -544,6 +545,7 @@ impl Hub {
     /// The answer to somebody who asks for a file while its account is not
     /// connected. One that is to come by itself still does.
     fn refuse_offline(&self, key: &Key) -> anyhow::Error {
+        let why = if self.is_paused(&key.account) { PAUSED } else { OFFLINE };
         if !lock(&self.transfers.queue).items.contains_key(key) {
             // It is not remembered as a failure of the download: the file may
             // come by itself the next time the message is shown.
@@ -561,11 +563,11 @@ impl Hub {
                     state: TransferState::Failed,
                     done: 0,
                     total: size,
-                    error: Some(OFFLINE.into()),
+                    error: Some(why.into()),
                 },
             });
         }
-        anyhow!(OFFLINE)
+        anyhow!(why)
     }
 
     /// Fetches in the background what the settings let come by itself of
@@ -574,7 +576,7 @@ impl Hub {
         let news = |m: &Message| shown || now_ms() - m.ts < NEWS;
         let wanted: Vec<Key> = messages.iter().filter(|m| news(m) && may_come(m, shown)).map(Key::of).collect();
         let Some(first) = wanted.first() else { return };
-        if self.is_provisional(&first.account) {
+        if self.is_provisional(&first.account) || self.is_paused(&first.account) {
             return;
         }
         let hub = self.arc();
@@ -1122,9 +1124,8 @@ impl Hub {
     /// Ends the transfers of messages that are going away. Each is over when
     /// its end of what is returned is told.
     fn drop_transfers(&self, which: impl Fn(&Key) -> bool) -> Vec<oneshot::Receiver<Result<(), String>>> {
-        let (mut waiting, mut ends) = (Vec::new(), Vec::new());
-        let mut queue = lock(&self.transfers.queue);
-        for (_, upload) in queue.uploads.iter_mut().filter(|(key, _)| which(key)) {
+        let mut ends = Vec::new();
+        for (_, upload) in lock(&self.transfers.queue).uploads.iter_mut().filter(|(key, _)| which(key)) {
             let (waiter, ended) = oneshot::channel();
             upload.waiters.push(waiter);
             ends.push(ended);
@@ -1132,6 +1133,14 @@ impl Hub {
             upload.stop = Some(Stop::Dropped);
             upload.signal.notify_one();
         }
+        ends.extend(self.drop_downloads(which));
+        ends
+    }
+
+    /// The same for what comes in alone.
+    fn drop_downloads(&self, which: impl Fn(&Key) -> bool) -> Vec<oneshot::Receiver<Result<(), String>>> {
+        let (mut waiting, mut ends) = (Vec::new(), Vec::new());
+        let mut queue = lock(&self.transfers.queue);
         for (key, item) in &mut queue.items {
             if !which(key) {
                 continue;
@@ -1159,6 +1168,12 @@ impl Hub {
         for ended in self.drop_transfers(|key| key.account == account) {
             let _ = ended.await;
         }
+    }
+
+    /// Nothing comes in any more for an account that was paused. What was on its
+    /// way out ends with its connection, and its messages say so.
+    pub(crate) fn drop_downloads_of(&self, account: &str) {
+        self.drop_downloads(|key| key.account == account);
     }
 
     pub(crate) fn drop_transfers_of_chat(&self, account: &str, chat: &str) {
@@ -1461,6 +1476,12 @@ mod tests {
         let mut downloads = lock(net.downloads.as_ref().unwrap());
         let at = downloads.iter().position(|(message, a)| message == id && !a.is_closed()).expect(id);
         let _ = downloads.remove(at).1.send(result);
+    }
+
+    #[test]
+    fn what_is_seen_once_waits_to_be_asked_for() {
+        let photo = |view_once| message("m", 1, Content::Media(Media { kind: MediaKind::Image, view_once, ..Default::default() }));
+        assert!(may_come(&photo(false), true) && !may_come(&photo(true), true));
     }
 
     #[test]

@@ -17,6 +17,7 @@ use confluence_core::model::*;
 use crate::demo_calls::{self, Calls, Plot};
 use crate::hub::now_ms;
 use crate::samples::{self, Sample};
+use crate::stickers;
 
 /// The conversation with a file of each kind. Only there does the other side
 /// say what it was sent, and do what it is told with `/voice` and `/played`.
@@ -25,6 +26,14 @@ const MEDIA: &str = "media";
 const RECORDED: &str = "demo-voice-";
 /// Where the id of the last voice note sent to `MEDIA` is kept.
 const LAST_NOTE: &str = "demo-last-voice-note";
+/// Kept while the account is one that has to be linked again.
+const SIGNED_OUT: &str = "demo-signed-out";
+/// Kept while the account has stickers of its own on its network.
+const HAS_STICKERS: &str = "demo-has-stickers";
+/// Where the run of the service is kept in which it was last disconnected.
+const PARTED: &str = "demo-parted";
+/// The stickers of its own: the name of the file, and the colour.
+const STICKERS: [(&str, [u8; 3]); 2] = [("sticker-own-blue.webp", [98, 160, 234]), ("sticker-own-green.webp", [87, 227, 137])];
 /// Where the time is kept at which the account got its conversations.
 const START: &str = "demo-start";
 const DAY: i64 = 86_400_000;
@@ -44,6 +53,8 @@ struct Demo {
     /// The report has failed to arrive once.
     failed: AtomicBool,
     calls: Arc<Calls>,
+    /// Its stickers are brought into the library.
+    imports: AtomicBool,
     /// The small pictures of an account that is being linked. They are made
     /// before it is, so that it has its conversations from the first moment.
     pictures: Option<(PathBuf, PathBuf)>,
@@ -250,7 +261,8 @@ impl Demo {
     fn new(host: HostRef, account: &str) -> Self {
         let calls = Calls::new(host.clone());
         let (next, failed) = (AtomicU64::new(1), AtomicBool::new(false));
-        Demo { host, account: account.to_string(), next, failed, calls, pictures: None }
+        let imports = AtomicBool::new(host.settings().stickers.import);
+        Demo { host, account: account.to_string(), next, failed, calls, imports, pictures: None }
     }
 
     /// The small pictures of the photo and of the film.
@@ -503,10 +515,67 @@ impl Demo {
         CallInfo { id: self.id(), account, chat, peer_name, video, ..Default::default() }
     }
 
+    /// Puts the account in another state a moment later.
+    fn turns(&self, state: AccountState) {
+        let account = self.account.clone();
+        self.later(300, move |host| host.account_state(&account, state));
+    }
+
+    /// Brings the stickers the account has on its network into the library,
+    /// when it has any and they are wanted there. Nothing is looked at
+    /// otherwise.
+    fn bring_stickers(&self) {
+        if !self.imports.load(Ordering::Relaxed) || self.host.load_secret(&self.account, HAS_STICKERS).is_none() {
+            return;
+        }
+        let (host, account) = (self.host.clone(), self.account.clone());
+        tokio::task::spawn_blocking(move || {
+            let info = StickerInfo { pack: Some("Demo faces".into()), ..Default::default() };
+            for (name, colour) in STICKERS {
+                let file = host.media_dir(&account).join(name);
+                match stickers::face(colour).and_then(|bytes| Ok(std::fs::write(&file, bytes)?)) {
+                    Ok(()) => host.sync_sticker(&account, &file, info.clone()),
+                    Err(e) => log::warn!("[demo] making a sticker: {e:#}"),
+                }
+            }
+        });
+    }
+
+    /// The chats an account may have.
+    fn chats(&self) -> Vec<String> {
+        let talks = if is_first(&self.account) { of_the_networks() } else { of_another_account() };
+        let first = ["ana", "family", "luis", MEDIA].into_iter().map(str::to_string);
+        first.chain(talks.into_iter().map(|talk| talk.chat.id)).collect()
+    }
+
+    /// The network takes a mute away when its time has passed, unless the chat
+    /// was muted otherwise meanwhile.
+    fn unmute_at(&self, chat: &str, until: Timestamp) {
+        let (host, account, chat) = (self.host.clone(), self.account.clone(), chat.to_string());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis((until - now_ms()).max(0) as u64)).await;
+            if let Some(stored) = host.get_chat(&account, &chat).filter(|c| c.muted_until == Some(until)) {
+                host.upsert_chat(Chat { muted: false, muted_until: None, ..stored });
+            }
+        });
+    }
+
     /// Does what a text asks for that is a command, or answers as a contact
     /// would: typing first, then the same words.
     fn answer(&self, chat: &str, body: &str) {
         match body.trim() {
+            "/logout" => {
+                self.host.save_secret(&self.account, SIGNED_OUT, "1");
+                return self.turns(AccountState::NeedsLogin);
+            }
+            "/online" => {
+                self.host.save_secret(&self.account, SIGNED_OUT, "");
+                return self.turns(AccountState::Online);
+            }
+            "/stickers" => {
+                self.host.save_secret(&self.account, HAS_STICKERS, "1");
+                return self.bring_stickers();
+            }
             "/voice" if chat == MEDIA => return self.answer_with_voice(),
             "/played" if chat == MEDIA => {
                 if let Some(note) = self.host.load_secret(&self.account, LAST_NOTE) {
@@ -514,6 +583,11 @@ impl Demo {
                     self.later(300, move |host| host.message_played(&account, MEDIA, &note));
                 }
                 return;
+            }
+            body if body.split_whitespace().next() == Some("/error") => {
+                let message = body["/error".len()..].trim();
+                let message = if message.is_empty() { ASKED_TO_FAIL } else { message };
+                return self.turns(AccountState::Error { message: message.into() });
             }
             body => match demo_calls::asked_for(body) {
                 Some((video, Plot::Rings)) => return self.calls.ring_back(self.call_with(chat, video)),
@@ -562,6 +636,7 @@ impl Demo {
     }
 }
 
+const ASKED_TO_FAIL: &str = "the demo was asked to fail";
 /// What is told of the photo that comes with the older messages.
 const VIEW: &str = "The view from our window, on the first morning";
 
@@ -592,6 +667,12 @@ async fn seen(media: &OutgoingMedia) -> Option<String> {
 #[async_trait]
 impl Backend for Demo {
     async fn connect(&self) -> Result<()> {
+        // It was connected a moment ago: the network takes its time, which can
+        // be seen.
+        if self.host.load_secret(&self.account, PARTED) == Some(std::process::id().to_string()) {
+            self.host.account_state(&self.account, AccountState::Connecting);
+            tokio::time::sleep(ms(1000)).await;
+        }
         // Before it is said to be connected: whoever waits for that finds
         // the chats in place.
         let missing = |chat: &str| self.host.get_chat(&self.account, chat).is_none();
@@ -610,13 +691,24 @@ impl Backend for Demo {
             }
             self.add(of_another_account().into_iter().filter(|talk| missing(&talk.chat.id)).collect(), &[]);
         }
+        for chat in self.chats() {
+            if let Some(until) = self.host.get_chat(&self.account, &chat).filter(|c| !c.muted_here).and_then(|c| c.muted_until) {
+                self.unmute_at(&chat, until);
+            }
+        }
         self.host.account_bridges(&self.account, bridges());
+        if self.host.load_secret(&self.account, SIGNED_OUT).is_some_and(|signed_out| !signed_out.is_empty()) {
+            self.host.account_state(&self.account, AccountState::NeedsLogin);
+            return Ok(());
+        }
         self.host.account_state(&self.account, AccountState::Online);
+        self.bring_stickers();
         Ok(())
     }
 
     async fn disconnect(&self) {
         self.calls.end_all("connection_lost");
+        self.host.save_secret(&self.account, PARTED, &std::process::id().to_string());
         self.host.account_state(&self.account, AccountState::Offline);
     }
 
@@ -667,7 +759,7 @@ impl Backend for Demo {
                 self.later(1000, move |host| host.upsert_message(told, false));
                 bail!("the demo lost the answer of its network");
             }
-            _ if words.contains("/fail") => bail!("the demo was asked to fail"),
+            _ if words.contains("/fail") => bail!(ASKED_TO_FAIL),
             _ => {}
         }
         match item {
@@ -707,8 +799,28 @@ impl Backend for Demo {
             recording: true,
             download_progress: true,
             upload_progress: true,
+            mute: true,
             ..Features::default()
         }
+    }
+
+    fn settings_changed(&self, settings: &Settings) {
+        let imports = settings.stickers.import;
+        if imports && !self.imports.swap(imports, Ordering::Relaxed) {
+            self.bring_stickers();
+        }
+        self.imports.store(imports, Ordering::Relaxed);
+    }
+
+    async fn set_muted(&self, chat: &str, until: Option<Timestamp>) -> Result<()> {
+        tokio::time::sleep(ms(250)).await;
+        let Some(stored) = self.host.get_chat(&self.account, chat) else { bail!("no such chat") };
+        let muted_until = until.filter(|until| *until > 0);
+        self.host.upsert_chat(Chat { muted: until.is_some(), muted_until, ..stored });
+        if let Some(until) = muted_until {
+            self.unmute_at(chat, until);
+        }
+        Ok(())
     }
 
     async fn mark_played(&self, _chat: &str, _message: &str) -> Result<()> {
@@ -804,7 +916,7 @@ mod tests {
     use tokio::sync::broadcast;
 
     use super::*;
-    use crate::hub::tests::{hub, login, told, until};
+    use crate::hub::tests::{hub, login, set, told, until};
     use crate::hub::{Hub, lock};
     use crate::stickers::tests::{ENV, Folder};
 
@@ -1169,6 +1281,120 @@ mod tests {
         let media = OutgoingMedia { caption: Some("/fail".into()), ..Default::default() };
         let result = restore(hub.clone(), ACCOUNT).await.unwrap().send_media("luis", media).await;
         assert_eq!(result.unwrap_err().to_string(), "the demo was asked to fail");
+    }
+
+    /// The states an account went through, once it has come to that one.
+    async fn states_until(events: &mut broadcast::Receiver<Event>, last: AccountState) -> Vec<AccountState> {
+        let mut states: Vec<AccountState> = Vec::new();
+        while states.last() != Some(&last) {
+            let event = tokio::time::timeout(Duration::from_secs(10), events.recv()).await.expect("a state").unwrap();
+            if let Event::Account { account } = event {
+                states.push(account.state);
+                states.dedup();
+            }
+        }
+        states
+    }
+
+    #[tokio::test]
+    async fn the_demo_can_be_put_in_any_state() {
+        use AccountState::*;
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("demo-states");
+        link(&hub).await;
+        let mut events = hub.subscribe();
+        let error = |message: &str| Error { message: message.into() };
+        for (command, state) in [
+            ("/error The server is asleep", error("The server is asleep")),
+            ("/online", Online),
+            ("/error", error(ASKED_TO_FAIL)),
+            ("/logout", NeedsLogin),
+        ] {
+            say(&hub, "luis", command).await;
+            assert_eq!(states_until(&mut events, state.clone()).await, [state], "{command}");
+        }
+        let anew = async || {
+            let reply = hub.handle(Request::ReconnectAccount { account: ACCOUNT.into() }).await;
+            assert!(matches!(reply, Reply::Ok), "{reply:?}");
+        };
+        // One that has to be linked again stays so.
+        anew().await;
+        assert_eq!(states_until(&mut events, NeedsLogin).await, [Connecting, NeedsLogin]);
+        say(&hub, "luis", "/online").await;
+        assert_eq!(states_until(&mut events, Online).await, [Online]);
+        let start = std::time::Instant::now();
+        anew().await;
+        assert_eq!(states_until(&mut events, Online).await, [Connecting, Online]);
+        assert!(start.elapsed() >= ms(1000));
+        // An error is over with the connection it came from.
+        say(&hub, "luis", "/error x").await;
+        states_until(&mut events, error("x")).await;
+        anew().await;
+        assert_eq!(states_until(&mut events, Online).await, [Connecting, Online]);
+    }
+
+    #[tokio::test]
+    async fn the_demo_mutes_a_chat_like_a_network() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("demo-mute");
+        link(&hub).await;
+        let Reply::Accounts { accounts } = hub.handle(Request::ListAccounts).await else { panic!() };
+        assert!(accounts[0].features.mute);
+        let of = |chat: &str| hub.get_chat(ACCOUNT, chat).map(|c| (c.muted, c.muted_until, c.muted_here)).unwrap();
+        let mute = async |chat: &str, until| {
+            let request = Request::SetChatMuted { account: ACCOUNT.into(), chat: chat.into(), until, everyone: false };
+            assert!(matches!(hub.handle(request).await, Reply::Ok));
+        };
+        mute("ana", Some(0)).await;
+        assert_eq!(of("ana"), (true, None, false));
+        mute("ana", None).await;
+        assert_eq!(of("ana"), (false, None, false));
+        // It takes it away when its time has passed, and only that one.
+        let soon = now_ms() + 100;
+        mute("ana", Some(soon)).await;
+        mute("luis", Some(soon)).await;
+        assert_eq!((of("ana"), of("luis")), ((true, Some(soon), false), (true, Some(soon), false)));
+        mute("luis", Some(0)).await;
+        until("the mute to end", || !of("ana").0).await;
+        assert!(now_ms() >= soon && of("ana").1.is_none());
+        assert_eq!(of("luis"), (true, None, false));
+        // Also one whose end came while it was not connected.
+        mute("ana", Some(now_ms() + 60_000)).await;
+        let ended = Chat { muted_until: Some(now_ms() - 1), ..hub.get_chat(ACCOUNT, "ana").unwrap() };
+        hub.upsert_chat(ended);
+        assert!(of("ana").0);
+        assert!(matches!(hub.handle(Request::ReconnectAccount { account: ACCOUNT.into() }).await, Reply::Ok));
+        until("the old mute to end", || !of("ana").0).await;
+    }
+
+    #[tokio::test]
+    async fn the_stickers_of_the_demo_come_only_when_they_are_wanted() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("demo-stickers");
+        link(&hub).await;
+        let all = || lock(&hub.store).stickers().unwrap().len();
+        let drawn = || files(&hub).iter().filter(|name| name.starts_with("sticker-own-")).count();
+        set(&hub, serde_json::json!({"stickers": {"import": false}})).await.unwrap();
+        say(&hub, "ana", "/stickers").await;
+        let mut events = hub.subscribe();
+        assert!(matches!(hub.handle(Request::ReconnectAccount { account: ACCOUNT.into() }).await, Reply::Ok));
+        states_until(&mut events, AccountState::Online).await;
+        tokio::time::sleep(ms(1000)).await;
+        // Nothing of them was even read.
+        assert_eq!((all(), drawn()), (0, 0));
+        // One the user saves comes all the same.
+        let sticker = Media { kind: MediaKind::Sticker, ..Default::default() };
+        let theirs = Message { account: ACCOUNT.into(), chat: "ana".into(), id: "s".into(), ..Default::default() };
+        hub.upsert_message(Message { content: Content::Media(sticker), ..theirs }, false);
+        let save = Request::SaveSticker { account: ACCOUNT.into(), chat: "ana".into(), message: "s".into(), network: None };
+        let reply = hub.handle(save).await;
+        assert!(!matches!(reply, Reply::Error { .. }), "{reply:?}");
+        assert_eq!((all(), drawn()), (1, 0));
+        set(&hub, serde_json::json!({"stickers": {"import": true}})).await.unwrap();
+        until("the stickers of the account", || all() == 1 + STICKERS.len()).await;
+        // Off again, those that are here stay.
+        set(&hub, serde_json::json!({"stickers": {"import": false}})).await.unwrap();
+        assert_eq!(all(), 1 + STICKERS.len());
     }
 
     #[tokio::test]

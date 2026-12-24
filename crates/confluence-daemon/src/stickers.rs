@@ -432,8 +432,14 @@ pub fn remove(store: &Mutex<Store>, id: &str) -> Result<Option<Sticker>> {
     Ok(removed)
 }
 
-/// A drawn sticker for the demo account: a face on a transparent square.
+/// A drawn sticker for the demo account.
 pub fn sample() -> Result<Vec<u8>> {
+    face([255, 204, 51])
+}
+
+/// A face of that colour on a transparent square.
+pub fn face(colour: [u8; 3]) -> Result<Vec<u8>> {
+    let [red, green, blue] = colour;
     let mut canvas = image::RgbaImage::new(SIDE, SIDE);
     let center = SIDE as f32 / 2.0;
     for (x, y, pixel) in canvas.enumerate_pixels_mut() {
@@ -446,7 +452,7 @@ pub fn sample() -> Result<Vec<u8>> {
         } else if distance > 224.0 || eye(-80.0) || eye(80.0) || smile {
             image::Rgba([60, 40, 10, 255])
         } else {
-            image::Rgba([255, 204, 51, 255])
+            image::Rgba([red, green, blue, 255])
         };
     }
     let mut out = Vec::new();

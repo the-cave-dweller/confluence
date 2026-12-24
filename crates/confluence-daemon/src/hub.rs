@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -11,15 +11,17 @@ use anyhow::{Result, anyhow, bail};
 use confluence_core::backend::{BackendRef, Host, HostRef, LoginContext, SendFailed};
 use confluence_core::ipc::{Event, PROTOCOL_VERSION, Reply, Request, feature};
 use confluence_core::model::*;
-use confluence_core::network::effective_network;
+use confluence_core::network::{display_name, effective_network};
 use confluence_core::paths;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use tokio::task::AbortHandle;
 
 use crate::demo;
+use crate::idle::Presence;
 use crate::network::Network;
 use crate::notify::Note;
 use crate::outgoing::{self, Converter};
+use crate::rules::{self, Facts, Source};
 use crate::settings::{self, SettingsFile};
 use crate::stickers;
 use crate::storage::{self, Order, Removed, Roots};
@@ -63,6 +65,17 @@ const CONVERTER_PATIENCE: Duration = Duration::from_secs(2);
 /// the start, and how often from then on.
 const FIRST_CLEANING: Duration = Duration::from_secs(120);
 const CLEANING: Duration = Duration::from_secs(6 * 3600);
+/// How long a backend has to disconnect, and to end its session.
+const GOODBYE: Duration = Duration::from_secs(5);
+const LOGOUT: Duration = Duration::from_secs(15);
+/// How often a session that has to be connected to be ended is asked to end.
+const LOGOUT_PAUSE: Duration = Duration::from_millis(500);
+/// Longest time between two looks at the mutes kept here. The clock of a timer
+/// stands still while the device sleeps.
+const MUTES: Duration = Duration::from_secs(60);
+/// A login does not keep the service running for longer than this when no
+/// interface is left that could bring it to its end.
+const LOGIN_PATIENCE: Duration = Duration::from_secs(600);
 
 /// What this service can do (`ipc::feature`), for the answer to `Hello`. A
 /// name is here once all of its requests work.
@@ -78,6 +91,8 @@ pub const FEATURES: &[&str] = &[
     feature::SEARCH,
     feature::RECORDING,
     feature::REPLACES,
+    feature::MUTE,
+    feature::SWITCHES,
 ];
 /// The capabilities of a network (`model::cap`) whose requests this service
 /// answers. One it does not is not announced, whatever the backend says.
@@ -94,6 +109,10 @@ pub const NO_DELETING: &str = "This network cannot delete messages for everyone"
 pub const BEING_SENT: &str = "It is being sent right now";
 pub const PROTECTED: &str = "The sender does not allow forwarding this";
 pub const NOT_FORWARDABLE: &str = "Nothing here can be forwarded";
+const NO_CHAT: &str = "no such chat";
+const NO_ACCOUNT: &str = "no such account";
+/// `Settings::connects` is false.
+pub const PAUSED: &str = "The account is paused";
 
 /// `FEATURES`, without those named in `hidden`, separated by commas: for
 /// trying an interface as it looks next to an older service.
@@ -146,6 +165,44 @@ struct Entry {
     backend: Option<BackendRef>,
     /// Being linked: not stored, not listed, no events.
     provisional: bool,
+    link: Arc<Link>,
+}
+
+impl Entry {
+    fn new(account: Account, provisional: bool) -> Self {
+        Entry { account, backend: None, provisional, link: Arc::default() }
+    }
+
+    /// Takes the backend away: the account does without it from now on. It is
+    /// disconnected by whoever has the next turn (`Hub::settle`).
+    fn let_go(&mut self) {
+        lock(&self.link.left).extend(self.backend.take());
+    }
+}
+
+/// What an account needs to be connected and disconnected in order.
+#[derive(Default)]
+struct Link {
+    /// Of whoever opens, connects or disconnects it: there are never two
+    /// connections of one session.
+    turn: tokio::sync::Mutex<()>,
+    /// Backends that were taken away and are still to be disconnected.
+    left: Mutex<Vec<BackendRef>>,
+    /// They are being disconnected, and what they say of the account's state
+    /// is over.
+    parting: AtomicBool,
+    /// The account was removed and its session was ended.
+    ended: AtomicBool,
+}
+
+/// While it lives, something is pending that the service does not end before.
+struct Pending(Arc<Hub>);
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.0.pending.fetch_sub(1, Ordering::SeqCst);
+        self.0.presence.look_again();
+    }
 }
 
 /// The last message being sent to a chat: its number, and what tells the
@@ -271,6 +328,8 @@ pub struct Hub {
     /// The user asked for the copies of the sticker sync to be removed, and
     /// that has not started yet.
     sync_undo: AtomicBool,
+    /// They are being removed.
+    sync_undoing: AtomicBool,
     /// Wakes the sticker sync: something may need copying or removing.
     sync_kick: Notify,
     sync_running: AtomicBool,
@@ -282,6 +341,12 @@ pub struct Hub {
     sync_paused: Mutex<HashMap<Protocol, (Instant, u32)>>,
     /// Stickers being removed are taken off the networks one at a time.
     sticker_drops: tokio::sync::Mutex<()>,
+    /// A mute that ends was put on a chat here.
+    mutes: Notify,
+    /// How many things are under way that nothing else here tells of.
+    pending: AtomicUsize,
+    /// Whether an interface is connected.
+    pub presence: Presence,
     pub shutdown: Notify,
 }
 
@@ -373,11 +438,15 @@ impl Hub {
             sends: Mutex::default(),
             sticker_sync: AtomicBool::new(sticker_sync),
             sync_undo: AtomicBool::new(false),
+            sync_undoing: AtomicBool::new(false),
             sync_kick: Notify::new(),
             sync_running: AtomicBool::new(false),
             sync_failed: Mutex::new(HashMap::new()),
             sync_paused: Mutex::new(HashMap::new()),
             sticker_drops: tokio::sync::Mutex::new(()),
+            mutes: Notify::new(),
+            pending: AtomicUsize::new(0),
+            presence: Presence::default(),
             shutdown: Notify::new(),
         })
     }
@@ -407,7 +476,20 @@ impl Hub {
         lock(&self.accounts).iter().any(|e| e.account.id == account && e.provisional)
     }
 
+    /// Looks at the settings as they are now, without a copy of all of them.
+    pub(crate) fn settings_now<T>(&self, look: impl FnOnce(&Settings) -> T) -> T {
+        look(&lock(&self.settings))
+    }
+
+    /// Whether the user wants an account to stay disconnected.
+    pub(crate) fn is_paused(&self, account: &str) -> bool {
+        self.settings_now(|settings| !settings.connects(account))
+    }
+
     fn backend(&self, account: &str) -> Result<BackendRef> {
+        if self.is_paused(account) && self.protocol_of(account).is_some() {
+            bail!(PAUSED);
+        }
         lock(&self.accounts)
             .iter()
             .find(|e| e.account.id == account)
@@ -549,7 +631,7 @@ impl Hub {
             bail!(NOT_SAVED);
         }
         let cleaned_otherwise = new.storage != old.storage;
-        let reply = self.apply_settings(new);
+        let reply = self.apply_settings(&old, new);
         if cleaned_otherwise {
             let hub = self.arc();
             tokio::spawn(async move { hub.clean().await });
@@ -564,8 +646,15 @@ impl Hub {
         Reply::Settings { settings: self.settings(), status: self.status() }
     }
 
-    fn apply_settings(&self, settings: Settings) -> Reply {
+    /// Puts settings in place of the old ones, and has everything follow them.
+    fn apply_settings(&self, old: &Settings, settings: Settings) -> Reply {
         let status = self.tell(Some(settings.clone()));
+        if (&old.notifications, &old.accounts) != (&settings.notifications, &settings.accounts) {
+            self.note(Note::Recheck { settings: Box::new(settings.clone()) });
+        }
+        self.pause_and_go_on(old, &settings);
+        // It may be that the service is not to run any more once it is alone.
+        self.presence.look_again();
         let backends: Vec<BackendRef> = lock(&self.accounts).iter().filter_map(|e| e.backend.clone()).collect();
         for backend in backends {
             backend.settings_changed(&settings);
@@ -582,11 +671,12 @@ impl Hub {
             // account: it may, if it could not be written the last time. And
             // the account goes whether or not it can be written now.
             let written = hub.settings_file.forget_account(&id);
-            let mut settings = hub.settings();
+            let old = hub.settings();
+            let mut settings = old.clone();
             let notified = settings.notifications.accounts.remove(&id).is_some();
             let connected = settings.accounts.connect.remove(&id).is_some();
             if notified || connected {
-                hub.apply_settings(settings);
+                hub.apply_settings(&old, settings);
             }
             Ok(written?)
         });
@@ -612,12 +702,13 @@ impl Hub {
     /// The networks the sticker sync can copy to right now: those with an
     /// account connected and none still on its way. What a network holds is
     /// kept per network, so a copy has to reach all of its accounts; those
-    /// that have to be linked again, or failed, are not waited for and get
-    /// their copies later (`catch_up`).
+    /// that have to be linked again, failed or are paused are not waited for
+    /// and get their copies later (`catch_up`).
     fn online_networks(&self) -> Vec<Protocol> {
+        let settings = self.settings();
         let mut out = Vec::new();
         let mut waiting = Vec::new();
-        for e in lock(&self.accounts).iter().filter(|e| !e.provisional) {
+        for e in lock(&self.accounts).iter().filter(|e| !e.provisional && settings.connects(&e.account.id)) {
             match e.account.state {
                 AccountState::Online if e.backend.is_some() => {
                     if !out.contains(&e.account.protocol) {
@@ -678,8 +769,8 @@ impl Hub {
     /// True when all of them did.
     async fn mirror(&self, sticker: &Sticker, network: Protocol, keep: bool) -> bool {
         let file = PathBuf::from(&sticker.path);
-        // An account that has to be linked again, or failed, cannot take a
-        // copy and must not make the copy fail for the others.
+        // An account that has to be linked again, failed or is paused cannot
+        // take a copy and must not make the copy fail for the others.
         let (backends, left_out) = if keep { self.copy_targets(network) } else { (self.backends(&[network]), Vec::new()) };
         // With nobody to ask, nothing was copied.
         let mut done = !(keep && backends.is_empty());
@@ -773,8 +864,15 @@ impl Hub {
             self.sync_running.store(true, Ordering::Relaxed);
             loop {
                 // Asked for during a copy, the undo starts when that copy ends.
-                if self.sync_undo.swap(false, Ordering::Relaxed) {
+                // One of the two says so at every moment until it is over.
+                self.sync_undoing.store(true, Ordering::SeqCst);
+                let undo = self.sync_undo.swap(false, Ordering::SeqCst);
+                if undo {
                     self.undo_sync().await;
+                }
+                self.sync_undoing.store(false, Ordering::SeqCst);
+                if undo {
+                    self.presence.look_again();
                 } else if !self.sticker_sync.load(Ordering::Relaxed) || !(self.catch_up().await || self.copy_next().await) {
                     break;
                 }
@@ -894,8 +992,21 @@ impl Hub {
         });
     }
 
+    /// Whether a network has accounts that cannot be asked for anything now
+    /// but will be back: they are paused, or being connected.
+    fn has_away(&self, network: Protocol) -> bool {
+        lock(&self.accounts).iter().any(|e| {
+            let down = matches!(e.account.state, AccountState::NeedsLogin | AccountState::Error { .. });
+            !e.provisional && e.account.protocol == network && e.backend.is_none() && !down
+        })
+    }
+
     /// Removes from the networks every copy the sticker sync made. Stops
     /// when the user turns the sync on again.
+    ///
+    /// An account that is away keeps its copies. They stay recorded for its
+    /// network, so that they are still counted and go when the user asks for
+    /// it again once the account is back.
     async fn undo_sync(&self) {
         self.emit_sync_status();
         let all = lock(&self.store).stickers().unwrap_or_default();
@@ -911,17 +1022,30 @@ impl Hub {
                 // Where the copy is an entry among the favourites and the
                 // user made the sticker a favourite, the entry is theirs now.
                 let theirs = current.favorite && stickers::mirror_is_favorite(network);
+                let mut kept = false;
                 if !theirs {
+                    // Looked at on both sides of the wait: it may go or come back
+                    // meanwhile.
+                    kept = self.has_away(network);
                     // A copy that could not be removed is forgotten all the same:
                     // the user asked for the networks to be told apart again.
                     self.mirror(&current, network, false).await;
+                    kept |= self.has_away(network);
                 }
-                self.update_sticker(&sticker.id, |s| {
-                    s.mirrored.retain(|n| *n != network);
-                    if !theirs {
-                        s.networks.retain(|n| *n != network);
+                if kept {
+                    // The others lack from now on what is recorded, and get it
+                    // when the sync is turned on again.
+                    for account in self.connected_to(network) {
+                        self.owe_copies(&account);
                     }
-                });
+                } else {
+                    self.update_sticker(&sticker.id, |s| {
+                        s.mirrored.retain(|n| *n != network);
+                        if !theirs {
+                            s.networks.retain(|n| *n != network);
+                        }
+                    });
+                }
                 self.emit_sync_status();
                 if !theirs && network != Protocol::Demo {
                     tokio::time::sleep(COPY_PAUSE).await;
@@ -935,6 +1059,7 @@ impl Hub {
         tokio::spawn(self.arc().sync_worker());
         let at_start = std::env::var("CONFLUENCE_CLEAN_START").ok().as_deref() != Some("0");
         tokio::spawn(self.arc().clean_from_time_to_time(at_start));
+        tokio::spawn(self.arc().lift_mutes());
         self.give_up_unsent();
         let stored = match lock(&self.store).accounts() {
             Ok(s) => s,
@@ -944,19 +1069,100 @@ impl Hub {
             }
         };
         for s in stored {
-            let account = Account { label: s.label, display_name: s.display_name, ..new_account(&s.id, s.protocol) };
-            lock(&self.accounts).push(Entry { account, backend: None, provisional: false });
-            let hub = self.arc();
-            tokio::spawn(async move {
-                match restore(hub.host(), s.protocol, &s.id).await {
-                    Ok(backend) => hub.restored(&s.id, backend).await,
-                    Err(e) => {
-                        log::error!("[hub] restoring {}: {e:#}", s.id);
-                        hub.account_state(&s.id, AccountState::Error { message: format!("{e:#}") });
-                    }
-                }
-            });
+            let mut account = Account { label: s.label, display_name: s.display_name, ..new_account(&s.id, s.protocol) };
+            if self.is_paused(&s.id) {
+                log::info!("[hub] {} is paused", s.id);
+                account.state = AccountState::Offline;
+            }
+            let entry = Entry::new(account, false);
+            let link = entry.link.clone();
+            lock(&self.accounts).push(entry);
+            tokio::spawn(self.arc().settle(s.id, link));
         }
+    }
+
+    /// Brings the connection of an account to what the settings say, after
+    /// whoever is at it: what it does without from now on is disconnected, and
+    /// one that is not paused and has no backend is opened and connected.
+    async fn settle(self: Arc<Hub>, account: String, link: Arc<Link>) {
+        let _turn = link.turn.lock().await;
+        if let Some(entry) = lock(&self.accounts).iter_mut().find(|e| Arc::ptr_eq(&e.link, &link) && self.is_paused(&account)) {
+            entry.let_go();
+        }
+        let left = std::mem::take(&mut *lock(&link.left));
+        if !left.is_empty() {
+            link.parting.store(true, Ordering::Relaxed);
+            for backend in left {
+                let _ = tokio::time::timeout(GOODBYE, backend.disconnect()).await;
+            }
+            self.end_calls_of(&account);
+            link.parting.store(false, Ordering::Relaxed);
+        }
+        let known = lock(&self.accounts)
+            .iter()
+            .find(|e| Arc::ptr_eq(&e.link, &link) && e.backend.is_none())
+            .map(|e| e.account.protocol);
+        // Gone, connected by now, or paused.
+        let Some(protocol) = known.filter(|_| !self.is_paused(&account)) else { return };
+        match restore(self.host(), protocol, &account).await {
+            Ok(backend) => {
+                if !self.restored(&account, backend).await {
+                    link.ended.store(true, Ordering::Relaxed);
+                }
+            }
+            Err(e) => {
+                log::error!("[hub] restoring {account}: {e:#}");
+                self.account_state(&account, AccountState::Error { message: format!("{e:#}") });
+            }
+        }
+    }
+
+    /// Has the accounts follow their switches: one that was paused stops at
+    /// once, and one that is not any more is connected as at the start.
+    fn pause_and_go_on(&self, old: &Settings, new: &Settings) {
+        let moved: Vec<(String, bool, Arc<Link>)> = lock(&self.accounts)
+            .iter_mut()
+            .filter(|e| !e.provisional && old.connects(&e.account.id) != new.connects(&e.account.id))
+            .map(|e| {
+                let goes_on = new.connects(&e.account.id);
+                if !goes_on {
+                    e.let_go();
+                }
+                (e.account.id.clone(), goes_on, e.link.clone())
+            })
+            .collect();
+        if moved.is_empty() {
+            return;
+        }
+        for (account, goes_on, link) in moved {
+            log::info!("[hub] {account} {}", if goes_on { "goes on" } else { "is paused" });
+            if !goes_on {
+                self.drop_downloads_of(&account);
+            }
+            self.set_state(&account, if goes_on { AccountState::Connecting } else { AccountState::Offline });
+            tokio::spawn(self.arc().settle(account, link));
+        }
+        // The networks of the sticker sync are others now.
+        self.sync_kick.notify_one();
+    }
+
+    /// Drops the connection of an account and opens it again, as if the
+    /// service had just started.
+    fn reconnect(&self, account: &str) -> Result<()> {
+        let link = {
+            let mut accounts = lock(&self.accounts);
+            let entry = accounts.iter_mut().find(|e| e.account.id == account && !e.provisional);
+            let entry = entry.ok_or_else(|| anyhow!(NO_ACCOUNT))?;
+            if self.is_paused(account) {
+                bail!(PAUSED);
+            }
+            entry.let_go();
+            entry.link.clone()
+        };
+        log::info!("[hub] {account} is connected anew");
+        self.set_state(account, AccountState::Connecting);
+        tokio::spawn(self.arc().settle(account.to_string(), link));
+        Ok(())
     }
 
     /// Whatever the last run was still sending when it ended is not on its way
@@ -980,11 +1186,17 @@ impl Hub {
     }
 
     /// Takes over the backend of a stored account, once its session is
-    /// open, and connects it.
-    async fn restored(&self, account: &str, backend: BackendRef) {
+    /// open, and connects it. No, when the account is gone: its session was
+    /// ended then.
+    async fn restored(&self, account: &str, backend: BackendRef) -> bool {
         let able = able(&backend);
+        let mut paused = false;
         let known = lock(&self.accounts).iter_mut().find(|e| e.account.id == account).map(|e| {
-            e.backend = Some(backend.clone());
+            // Since its session began to be opened.
+            paused = self.is_paused(account);
+            if !paused {
+                e.backend = Some(backend.clone());
+            }
             able(&mut e.account);
             e.account.clone()
         });
@@ -996,6 +1208,21 @@ impl Hub {
             log::info!("[hub] {account} was removed while it was starting");
             self.sign_out(account, &backend).await;
             self.drop_account_data(account);
+            return false;
+        }
+        if paused {
+            let _ = tokio::time::timeout(GOODBYE, backend.disconnect()).await;
+        } else {
+            self.connect(account, &backend).await;
+        }
+        true
+    }
+
+    /// Connects an account with the backend it has got, unless that was taken
+    /// away meanwhile. Only for who has the turn of the account.
+    async fn connect(&self, account: &str, backend: &BackendRef) {
+        let has_it = |e: &Entry| e.account.id == account && e.backend.as_ref().is_some_and(|b| Arc::ptr_eq(b, backend));
+        if self.is_paused(account) || !lock(&self.accounts).iter().any(has_it) {
             return;
         }
         if let Err(e) = backend.connect().await {
@@ -1009,19 +1236,59 @@ impl Hub {
     async fn sign_out(&self, account: &str, backend: &BackendRef) {
         // Without network the server-side logout cannot happen; the local
         // data still goes away.
-        match tokio::time::timeout(Duration::from_secs(15), backend.logout()).await {
+        match tokio::time::timeout(LOGOUT, backend.logout()).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => log::warn!("[hub] logout of {account}: {e:#}"),
             Err(_) => log::warn!("[hub] logout of {account} timed out"),
         }
-        let _ = tokio::time::timeout(Duration::from_secs(5), backend.disconnect()).await;
+        let _ = tokio::time::timeout(GOODBYE, backend.disconnect()).await;
     }
 
-    /// Disconnects every backend, giving each a moment to close cleanly.
+    /// The same for an account that is not connected. Some networks take it only
+    /// over the connection, which is made for that alone.
+    async fn sign_out_unconnected(&self, account: &str, backend: &BackendRef) {
+        let work = async {
+            if backend.logout().await.is_ok() {
+                return Ok(());
+            }
+            backend.connect().await?;
+            while backend.logout().await.is_err() {
+                tokio::time::sleep(LOGOUT_PAUSE).await;
+            }
+            anyhow::Ok(())
+        };
+        match tokio::time::timeout(LOGOUT, work).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => log::warn!("[hub] logout of {account}: {e:#}"),
+            Err(_) => log::warn!("[hub] logout of {account} timed out"),
+        }
+        let _ = tokio::time::timeout(GOODBYE, backend.disconnect()).await;
+    }
+
+    /// Ends the session of an account that was removed while it had no backend:
+    /// it was paused, or being opened, and who opens it then ends it.
+    async fn end_session(&self, account: &str, protocol: Protocol, link: &Link) {
+        let Ok(_turn) = tokio::time::timeout(LOGOUT, link.turn.lock()).await else { return };
+        if link.ended.load(Ordering::Relaxed) {
+            return;
+        }
+        match tokio::time::timeout(LOGOUT, restore(self.host(), protocol, account)).await {
+            Ok(Ok(backend)) => self.sign_out_unconnected(account, &backend).await,
+            Ok(Err(e)) => log::warn!("[hub] opening {account} to log out: {e:#}"),
+            Err(_) => log::warn!("[hub] opening {account} to log out timed out"),
+        }
+    }
+
+    /// Disconnects every backend, giving each a moment to close cleanly. All of
+    /// them at once: a window that opens meanwhile waits until this is over.
     pub async fn stop(&self) {
         let backends: Vec<BackendRef> = lock(&self.accounts).iter().filter_map(|e| e.backend.clone()).collect();
-        for b in backends {
-            let _ = tokio::time::timeout(Duration::from_secs(5), b.disconnect()).await;
+        let parting: Vec<_> = backends
+            .into_iter()
+            .map(|backend| tokio::spawn(async move { tokio::time::timeout(GOODBYE, backend.disconnect()).await }))
+            .collect();
+        for one in parting {
+            let _ = one.await;
         }
     }
 
@@ -1061,7 +1328,7 @@ impl Hub {
         let protocol = start.protocol();
         let flow = self.next_flow.fetch_add(1, Ordering::Relaxed);
         let account = self.new_account_id(protocol);
-        lock(&self.accounts).push(Entry { account: new_account(&account, protocol), backend: None, provisional: true });
+        lock(&self.accounts).push(Entry::new(new_account(&account, protocol), true));
         let (tx, rx) = async_channel::unbounded();
         lock(&self.flows).insert(flow, Flow { account: account.clone(), input: tx, task: None });
 
@@ -1072,9 +1339,13 @@ impl Hub {
             hub.forget_switches(&account).await;
             let result = login(ctx, start).await;
             lock(&hub.flows).remove(&flow);
+            hub.presence.look_again();
             match result {
                 Ok(backend) => {
                     let able = able(&backend);
+                    let link = lock(&hub.accounts).iter().find(|e| e.account.id == account).map(|e| e.link.clone());
+                    let Some(link) = link else { return };
+                    let _turn = link.turn.lock().await;
                     let linked = {
                         let mut accounts = lock(&hub.accounts);
                         accounts.iter_mut().find(|e| e.account.id == account).map(|e| {
@@ -1097,9 +1368,10 @@ impl Hub {
                     hub.owe_copies(&account);
                     hub.emit(Event::Account { account: linked });
                     hub.login_step(flow, LoginStep::Done { account: account.clone() });
-                    if let Err(e) = backend.connect().await {
-                        log::error!("[hub] connecting {account}: {e:#}");
-                        hub.account_state(&account, AccountState::Error { message: format!("{e:#}") });
+                    hub.connect(&account, &backend).await;
+                    if hub.is_paused(&account) {
+                        hub.set_state(&account, AccountState::Offline);
+                        tokio::spawn(hub.clone().settle(account, link.clone()));
                     }
                 }
                 Err(e) => {
@@ -1121,16 +1393,18 @@ impl Hub {
         if let Some(task) = f.task {
             task.abort();
         }
+        self.presence.look_again();
         lock(&self.accounts).retain(|e| !(e.account.id == f.account && e.provisional));
         self.drop_account_data(&f.account);
         self.login_step(flow, LoginStep::Failed { message: "cancelled".into() });
     }
 
     async fn remove_account(&self, account: &str) -> Result<()> {
+        let _pending = self.is_pending();
         let (removed, last) = {
             let mut accounts = lock(&self.accounts);
             let Some(pos) = accounts.iter().position(|e| e.account.id == account && !e.provisional) else {
-                bail!("no such account");
+                bail!(NO_ACCOUNT);
             };
             let removed = accounts.remove(pos);
             let last = !accounts.iter().any(|e| !e.provisional && e.account.protocol == removed.account.protocol);
@@ -1138,9 +1412,13 @@ impl Hub {
         };
         // What is still being downloaded would come back after its data went.
         self.drop_transfers_of_account(account).await;
-        if let Some(b) = &removed.backend {
-            self.sign_out(account, b).await;
+        // One that is about to be connected anew still has its old one.
+        let backend = removed.backend.or_else(|| lock(&removed.link.left).pop());
+        match backend {
+            Some(b) => self.sign_out(account, &b).await,
+            None => self.end_session(account, removed.account.protocol, &removed.link).await,
         }
+        self.end_calls_of(account);
         // Before its id is free again, which it is without its data.
         self.forget_switches(account).await;
         self.drop_account_data(account);
@@ -1171,7 +1449,7 @@ impl Hub {
         entities: Vec<TextEntity>,
         reply_to: Option<String>,
     ) -> Result<Message> {
-        let backend = self.backend(account)?;
+        self.backend(account)?;
         // Not every network can quote with a file, which then leaves without.
         let quotes = !matches!(content, Content::Media(_)) || self.features_of(account).reply_media;
         let sender = lock(&self.accounts)
@@ -1201,12 +1479,12 @@ impl Hub {
             ..Default::default()
         };
         self.upsert_message(pending.clone(), false);
-        self.leave(backend, pending.clone());
+        self.leave(pending.clone());
         Ok(pending)
     }
 
     /// Sends a message that is stored as pending, in the background.
-    fn leave(&self, backend: BackendRef, mut message: Message) {
+    fn leave(&self, mut message: Message) {
         let (account, chat) = (&message.account, &message.chat);
         let number = self.next_local.fetch_add(1, Ordering::Relaxed);
         lock(&self.sends).leaving.insert(which(&message), Leaving::default());
@@ -1238,7 +1516,7 @@ impl Hub {
             let mut done = Some(done);
             let mut result = None;
             if waited {
-                let sending = hub.hand_over(backend, &mut message, media.zip(upload.as_ref()));
+                let sending = hub.hand_over(&mut message, media.zip(upload.as_ref()));
                 tokio::pin!(sending);
                 result = match tokio::time::timeout(SEND_TURN, &mut sending).await {
                     Ok(result) => result,
@@ -1267,7 +1545,7 @@ impl Hub {
     /// got it the first time after all, it does not get it twice. As a file, it
     /// is another message, and takes its place.
     fn resend(&self, account: &str, chat: &str, id: &str, as_file: bool) -> Result<Message> {
-        let backend = self.backend(account)?;
+        self.backend(account)?;
         let stored = self.get_message(account, chat, id).ok_or_else(|| anyhow!(NO_MESSAGE))?;
         let file = match &stored.content {
             Content::Media(media) => Some(media),
@@ -1296,7 +1574,7 @@ impl Hub {
         });
         let Some(again) = again else { return self.get_message(account, chat, id).ok_or_else(|| anyhow!(NO_MESSAGE)) };
         self.refresh_preview(account, chat);
-        self.leave(backend, again.clone());
+        self.leave(again.clone());
         Ok(again)
     }
 
@@ -1305,6 +1583,7 @@ impl Hub {
     async fn forward(&self, account: &str, chat: &str, id: &str, to_account: &str, to_chat: &str) -> Result<Message> {
         // Nothing is fetched for an account that cannot send it.
         self.backend(to_account)?;
+        let _pending = self.is_pending();
         let stored = || self.get_message(account, chat, id).ok_or_else(|| anyhow!(NO_MESSAGE));
         let mut message = stored()?;
         if message.protected {
@@ -1399,16 +1678,12 @@ impl Hub {
     /// Gives a message to its network, with its file made fit for it, and
     /// returns the id it got there. Nothing: it was stopped before it had one.
     /// This is the only place where a message leaves.
-    async fn hand_over(
-        &self,
-        backend: BackendRef,
-        message: &mut Message,
-        file: Option<(OutgoingMedia, &Uploading)>,
-    ) -> Option<Result<String>> {
+    async fn hand_over(&self, message: &mut Message, file: Option<(OutgoingMedia, &Uploading)>) -> Option<Result<String>> {
         let options = SendOptions { reply_to: message.reply_to.clone(), local_id: Some(message.id.clone()), ..Default::default() };
         let (chat, id) = (message.chat.clone(), which(message));
         let hub = self.arc();
         let give = move |item: Outgoing| async move {
+            let backend = hub.backend_to_send(&id.0).await?;
             if !lock(&hub.sends).hand(&id) {
                 bail!(CANCELLED);
             }
@@ -1431,6 +1706,43 @@ impl Hub {
             log::error!("[hub] sending to {} broke off: {e}", message.account);
             Err(anyhow!(BROKE_OFF))
         }))
+    }
+
+    /// The backend of an account as it is when a message is about to leave,
+    /// which may have waited for long: the account may be paused by now, or
+    /// being connected anew.
+    async fn backend_to_send(&self, account: &str) -> Result<BackendRef> {
+        if self.backend(account).is_err() {
+            let link = lock(&self.accounts).iter().find(|e| e.account.id == account).map(|e| e.link.clone());
+            if let Some(link) = link.filter(|_| !self.is_paused(account)) {
+                drop(link.turn.lock().await);
+            }
+        }
+        // The network was given nothing.
+        self.backend(account).map_err(|e| SendFailed { code: fail::OFFLINE, detail: Some(e.to_string()), retry_at: None }.into())
+    }
+
+    /// Something is under way that nothing else here tells of, for as long as
+    /// what this returns lives.
+    fn is_pending(&self) -> Pending {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        Pending(self.arc())
+    }
+
+    /// Whether something is under way that the service does not end before:
+    /// what is being sent, a login, a call, or the removal of an account or of
+    /// the copies of the sticker sync. `alone`: for how long no interface has
+    /// been connected.
+    pub fn is_busy(&self, alone: Duration) -> bool {
+        // The network told of one with an end already, whatever its backend
+        // still waits for.
+        let sending = || lock(&self.sends).leaving.values().any(|leaving| leaving.settled.is_none());
+        self.pending.load(Ordering::SeqCst) > 0
+            || sending()
+            || (alone < LOGIN_PATIENCE && !lock(&self.flows).is_empty())
+            || !lock(&self.calls).is_empty()
+            || self.sync_undo.load(Ordering::SeqCst)
+            || self.sync_undoing.load(Ordering::SeqCst)
     }
 
     /// Has the sound of a message converted when its network needs that. The
@@ -1607,6 +1919,18 @@ impl Hub {
         }
     }
 
+    /// Marks a chat as read here and on its network, where the others only
+    /// learn of it when the user lets them.
+    async fn mark_read(&self, account: &str, chat: &str) -> Result<()> {
+        self.mark_read_locally(account, chat);
+        if self.is_paused(account) {
+            // Its history can be read, and nobody is told.
+            return Ok(());
+        }
+        let backend = self.backend(account)?;
+        if self.settings().privacy.read_receipts { backend.mark_read(chat).await } else { backend.mark_read_quietly(chat).await }
+    }
+
     fn mark_read_locally(&self, account: &str, chat: &str) {
         let changed = {
             let store = lock(&self.store);
@@ -1625,6 +1949,115 @@ impl Hub {
         self.note(Note::Clear { account: account.to_string(), chat: chat.to_string() });
     }
 
+    /// Mutes a chat until then, for good (zero), or not any more. Its network
+    /// writes it down when it can, and tells of it; otherwise it is kept here.
+    async fn mute(&self, account: &str, chat: &str, until: Option<Timestamp>) -> Result<()> {
+        let now = now_ms();
+        // One that is over already mutes nothing.
+        let until = until.map(|until| until.max(0)).filter(|until| *until == 0 || *until > now);
+        let wanted = (until.is_some(), until.filter(|until| *until > 0));
+        let backend = self.backend(account)?;
+        let stored = self.get_chat(account, chat).ok_or_else(|| anyhow!(NO_CHAT))?;
+        if self.features_of(account).mute {
+            // From now on what the network says of it holds.
+            let kept_here = self.amend_chat(account, chat, |c| c.muted_here = false).is_some();
+            if let Err(e) = backend.set_muted(chat, until).await {
+                if kept_here {
+                    let of = (stored.muted, stored.muted_until);
+                    self.amend_chat(account, chat, |c| c.muted_here = (c.muted, c.muted_until) == of);
+                }
+                return Err(e);
+            }
+            if kept_here {
+                // For the network it may be no news.
+                self.amend_chat(account, chat, |c| (c.muted, c.muted_until) = wanted);
+            }
+            if self.get_chat(account, chat).is_some_and(|c| (c.muted, c.muted_until) == (stored.muted, stored.muted_until)) {
+                // It was so before: whoever asked hears of it all the same.
+                self.tell_chat(account, chat);
+            }
+        } else {
+            let changed = self.amend_chat(account, chat, |c| {
+                // Against a mute of the network, that there is none is kept too.
+                c.muted_here = until.is_some() || (c.muted != c.muted_here);
+                (c.muted, c.muted_until) = wanted;
+            });
+            if changed.is_none() {
+                self.tell_chat(account, chat);
+            }
+            self.mutes.notify_one();
+        }
+        if until.is_some() {
+            self.note(Note::Clear { account: account.to_string(), chat: chat.to_string() });
+        }
+        Ok(())
+    }
+
+    /// Changes a stored chat and tells everybody. Returns it as it is now, or
+    /// nothing when it is unknown or stays as it was.
+    fn amend_chat(&self, account: &str, chat: &str, change: impl FnOnce(&mut Chat)) -> Option<Chat> {
+        let store = lock(&self.store);
+        let stored = store.chat(account, chat).ok().flatten()?;
+        let mut changed = stored.clone();
+        change(&mut changed);
+        if changed == stored {
+            return None;
+        }
+        if let Err(e) = store.save_chat(&changed) {
+            log::error!("[hub] saving chat: {e:#}");
+            return None;
+        }
+        // With the store at hand: whoever changes it next tells of it after this.
+        if !self.is_provisional(account) {
+            self.emit(Event::Chat { chat: changed.clone() });
+        }
+        Some(changed)
+    }
+
+    /// Tells everybody of a chat as it is.
+    fn tell_chat(&self, account: &str, chat: &str) {
+        let store = lock(&self.store);
+        if let Ok(Some(chat)) = store.chat(account, chat) {
+            self.emit(Event::Chat { chat });
+        }
+    }
+
+    /// Ends the mutes kept here whose time has passed. Returns when the next one
+    /// is over.
+    fn lift_ended_mutes(&self, now: Timestamp) -> Option<Timestamp> {
+        let kept = lock(&self.store).mutes_kept_here().unwrap_or_else(|e| {
+            log::error!("[hub] reading the mutes: {e:#}");
+            Vec::new()
+        });
+        let mut next = None;
+        for (account, chat, until) in kept {
+            if until > now {
+                next = Some(next.map_or(until, |next: Timestamp| next.min(until)));
+                continue;
+            }
+            self.amend_chat(&account, &chat, |c| {
+                // Unless it was muted again meanwhile.
+                if c.muted_here && c.muted_until == Some(until) {
+                    (c.muted, c.muted_until, c.muted_here) = (false, None, false);
+                }
+            });
+        }
+        next
+    }
+
+    async fn lift_mutes(self: Arc<Hub>) {
+        loop {
+            let changed = self.mutes.notified();
+            match self.lift_ended_mutes(now_ms()) {
+                Some(next) => {
+                    let wait = Duration::from_millis((next - now_ms()).max(0) as u64).min(MUTES);
+                    let _ = tokio::time::timeout(wait, changed).await;
+                }
+                None => changed.await,
+            }
+        }
+    }
+
     /// The connected backends of the given networks.
     fn backends(&self, networks: &[Protocol]) -> Vec<BackendRef> {
         lock(&self.accounts)
@@ -1634,9 +2067,18 @@ impl Hub {
             .collect()
     }
 
+    /// The accounts of a network that have a backend.
+    fn connected_to(&self, network: Protocol) -> Vec<String> {
+        lock(&self.accounts)
+            .iter()
+            .filter(|e| !e.provisional && e.account.protocol == network && e.backend.is_some())
+            .map(|e| e.account.id.clone())
+            .collect()
+    }
+
     /// The backends of a network's accounts that can take a copy from the
     /// sticker sync, and the accounts that cannot: those that have to be
-    /// linked again or failed.
+    /// linked again, failed or are paused.
     fn copy_targets(&self, network: Protocol) -> (Vec<BackendRef>, Vec<String>) {
         let mut able = Vec::new();
         let mut unable = Vec::new();
@@ -1827,6 +2269,10 @@ impl Hub {
                 self.cancel_login(flow);
                 Reply::Ok
             }
+            Request::ReconnectAccount { account } => {
+                self.reconnect(&account)?;
+                Reply::Ok
+            }
             Request::Verify { account, recovery_key } => {
                 self.backend(&account)?.verify(&recovery_key).await?;
                 Reply::Ok
@@ -1913,13 +2359,7 @@ impl Hub {
                 Reply::Ok
             }
             Request::MarkRead { account, chat } => {
-                self.mark_read_locally(&account, &chat);
-                let backend = self.backend(&account)?;
-                if self.settings().privacy.read_receipts {
-                    backend.mark_read(&chat).await?;
-                } else {
-                    backend.mark_read_quietly(&chat).await?;
-                }
+                self.mark_read(&account, &chat).await?;
                 Reply::Ok
             }
             Request::Typing { account, chat, active, voice } => {
@@ -1968,10 +2408,15 @@ impl Hub {
                 });
                 Reply::Ok
             }
+            // The mentions of everybody are of `feature::LOOKS`.
+            Request::SetChatMuted { account, chat, until, everyone: false } => {
+                self.mute(&account, &chat, until).await?;
+                Reply::Ok
+            }
             Request::SetChatKeepMedia { account, chat, keep } => {
                 let changed = {
                     let store = lock(&self.store);
-                    let mut stored = store.chat(&account, &chat)?.ok_or_else(|| anyhow!("no such chat"))?;
+                    let mut stored = store.chat(&account, &chat)?.ok_or_else(|| anyhow!(NO_CHAT))?;
                     stored.keep_media = keep;
                     store.save_chat(&stored)?;
                     stored
@@ -1991,7 +2436,7 @@ impl Hub {
             Request::ListStickers => Reply::Stickers { stickers: lock(&self.store).stickers()? },
             Request::SaveSticker { account, chat, message, network } => {
                 let file = self.sticker_source(&account, &chat, &message).await?;
-                let network = network.or_else(|| self.protocol_of(&account)).ok_or_else(|| anyhow!("no such account"))?;
+                let network = network.or_else(|| self.protocol_of(&account)).ok_or_else(|| anyhow!(NO_ACCOUNT))?;
                 let info = StickerInfo { favorite: true, ..StickerInfo::default() };
                 let (sticker, _) = self
                     .blocking(move |hub| stickers::sync(&hub.store, &file, &info, network, true))
@@ -2092,7 +2537,7 @@ impl Hub {
                 self.save_sticker_sync(false).await?;
                 // The worker that copies also removes: after the copy it may
                 // be making, never next to it.
-                self.sync_undo.store(true, Ordering::Relaxed);
+                self.sync_undo.store(true, Ordering::SeqCst);
                 self.sync_kick.notify_one();
                 Reply::StickerSync { status: self.sync_status() }
             }
@@ -2278,27 +2723,73 @@ impl Hub {
     /// Raises a notification of a new message, unless it is on screen or not
     /// wanted.
     fn notify_of(&self, message: &Message, chat: &Chat) {
-        let (allowed, preview) = {
-            let settings = lock(&self.settings);
-            (settings.notifications.enabled, settings.notifications.preview)
-        };
-        let on_screen =
-            || lock(&self.focus).as_ref().is_some_and(|(a, c)| *a == message.account && *c == message.chat);
-        if !allowed || message.outgoing || chat.muted || on_screen() {
+        let focused = lock(&self.focus).as_ref().is_some_and(|(a, c)| *a == message.account && *c == message.chat);
+        let answered = message.reply_to.as_ref().and_then(|id| self.get_message(&message.account, &message.chat, id));
+        let (answers_me, now) = (answered.is_some_and(|m| m.outgoing), now_ms());
+        let decide = |settings: &Settings| rules::notify_decision(&Facts { message, chat, settings, now, focused, answers_me });
+        if decide(&self.settings()).is_none() {
             return;
         }
+        let title = self.title_of(chat);
+        // Decided with the settings at hand: if a switch is turned now, what it
+        // withdraws is looked for after this.
+        let settings = lock(&self.settings);
+        let Some(shown) = decide(&settings) else { return };
         let body = match chat.kind {
-            _ if !preview => String::new(),
+            _ if !shown.preview => String::new(),
             ChatKind::Direct => message.content.preview(),
             _ => format!("{}: {}", message.sender_name, message.content.preview()),
         };
         self.note(Note::Message {
+            source: shown.source,
             account: message.account.clone(),
             chat: message.chat.clone(),
-            title: chat.name.clone(),
+            title,
             body,
             icon: chat.avatar.clone(),
+            sound: shown.sound,
         });
+    }
+
+    /// The name of a chat for a notification, after that of its network when
+    /// there are chats of more than one.
+    fn title_of(&self, chat: &Chat) -> String {
+        let known = lock(&self.store).networks().unwrap_or_default();
+        let linked: HashMap<String, Protocol> = lock(&self.accounts)
+            .iter()
+            .filter(|e| !e.provisional)
+            .map(|e| (e.account.id.clone(), e.account.protocol))
+            .collect();
+        let network_of = |account: &str, network: Option<String>| {
+            Some(effective_network(*linked.get(account)?, &Chat { network, ..Chat::default() }))
+        };
+        let networks: HashSet<String> = known.into_iter().filter_map(|(account, network)| network_of(&account, network)).collect();
+        match network_of(&chat.account, chat.network.clone()) {
+            Some(network) if networks.len() > 1 => format!("{} · {}", display_name(&network), chat.name),
+            _ => chat.name.clone(),
+        }
+    }
+
+    /// Ends what is left of the calls of an account whose connection is gone.
+    fn end_calls_of(&self, account: &str) {
+        let left: Vec<CallInfo> = lock(&self.calls).values().filter(|call| call.account == account).cloned().collect();
+        for call in left {
+            self.call(CallInfo { state: CallState::Ended { reason: "connection_lost".into() }, ..call });
+        }
+    }
+
+    /// Changes the state of an account, and what follows from it.
+    fn set_state(&self, account: &str, state: AccountState) {
+        let online = state == AccountState::Online;
+        let was_online = self.is_online(account);
+        self.update_able(account, |a| a.state = state);
+        if online != was_online {
+            self.account_moved(account, online);
+        }
+        if online {
+            // A network just became reachable for the sticker sync.
+            self.sync_kick.notify_one();
+        }
     }
 }
 
@@ -2337,15 +2828,13 @@ async fn restore(host: HostRef, protocol: Protocol, account: &str) -> Result<Bac
 
 impl Host for Hub {
     fn account_state(&self, account: &str, state: AccountState) {
-        let online = state == AccountState::Online;
-        let was_online = self.is_online(account);
-        self.update_able(account, |a| a.state = state);
-        if online != was_online {
-            self.account_moved(account, online);
-        }
-        if online {
-            // A network just became reachable for the sticker sync.
-            self.sync_kick.notify_one();
+        let parting = lock(&self.accounts).iter().any(|e| {
+            e.account.id == account && (e.link.parting.load(Ordering::Relaxed) || !lock(&e.link.left).is_empty())
+        });
+        // A connection that is given up has nothing more to say of it, and a
+        // paused account is offline whatever its last one says.
+        if !parting && !self.is_paused(account) {
+            self.set_state(account, state);
         }
     }
 
@@ -2373,7 +2862,7 @@ impl Host for Hub {
     }
 
     fn upsert_chat(&self, mut chat: Chat) {
-        let (changed, read) = {
+        let (changed, stale) = {
             let store = lock(&self.store);
             let old = store.chat(&chat.account, &chat.id).ok().flatten();
             if let Some(old) = &old {
@@ -2392,10 +2881,13 @@ impl Host for Hub {
                 log::error!("[hub] saving chat: {e:#}");
                 return;
             }
-            (chat.clone(), chat.unread == 0 && old.is_some_and(|o| o.unread > 0))
+            let now = now_ms();
+            let read = chat.unread == 0 && old.as_ref().is_some_and(|o| o.unread > 0);
+            let muted = rules::is_muted(&chat, now) && !old.is_some_and(|o| rules::is_muted(&o, now));
+            (chat.clone(), read || muted)
         };
-        if read {
-            // Read on another device: the notification is stale.
+        if stale {
+            // Read, or muted, on another device: the notification goes.
             self.note(Note::Clear { account: changed.account.clone(), chat: changed.id.clone() });
         }
         if !self.is_provisional(&changed.account) {
@@ -2501,21 +2993,30 @@ impl Host for Hub {
 
     fn call(&self, call: CallInfo) {
         let ended = matches!(call.state, CallState::Ended { .. });
-        let is_new = {
+        let is_first = {
             let mut calls = lock(&self.calls);
             if ended {
                 calls.remove(&call.id);
                 false
             } else {
-                calls.insert(call.id.clone(), call.clone()).is_none()
+                calls.insert(call.id.clone(), call.clone()).is_none() && calls.len() == 1
             }
         };
         if ended || call.state != CallState::Ringing {
             self.note(Note::ClearCall { call: call.id.clone() });
-        } else if is_new {
-            self.note(Note::IncomingCall { call: Box::new(call.clone()) });
+        } else if is_first {
+            // One that comes during another does not get in its way: it goes on
+            // ringing on the user's other devices. As with messages, the
+            // settings are at hand until it is on its way to be shown.
+            let settings = lock(&self.settings);
+            if (Source::Call { account: call.account.clone() }).allowed(&settings) {
+                self.note(Note::IncomingCall { call: Box::new(call.clone()) });
+            }
         }
         self.emit(Event::Call { call });
+        if ended {
+            self.presence.look_again();
+        }
     }
 
     fn login_step(&self, flow: u64, step: LoginStep) {
@@ -2609,7 +3110,9 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::idle;
     use crate::network::tests::network;
+    use crate::notify;
     use crate::outgoing::tests::{NoConverter, converts};
     use crate::samples::{Sample, tone};
     use crate::stickers::tests::{ENV, Folder, png, scratch};
@@ -2646,6 +3149,14 @@ pub(crate) mod tests {
         holds_texts: bool,
         /// What was sent, and how.
         given: Mutex<Vec<(Outgoing, SendOptions)>>,
+        /// The settings it was told of.
+        settings: Mutex<Vec<Settings>>,
+        /// Why it does not mute a chat.
+        mutes_nothing: Option<&'static str>,
+        /// It logs out only while it is connected.
+        needs_connection: bool,
+        /// How long it takes to disconnect.
+        parting: Duration,
     }
 
     impl Fake {
@@ -2698,12 +3209,21 @@ pub(crate) mod tests {
         }
 
         async fn disconnect(&self) {
+            tokio::time::sleep(self.parting).await;
             self.note("disconnect");
         }
 
         async fn logout(&self) -> Result<()> {
+            if self.needs_connection && !self.asked().iter().any(|asked| asked == "connect") {
+                bail!("the fake account is not connected");
+            }
             self.note("logout");
             Ok(())
+        }
+
+        async fn set_muted(&self, chat: &str, until: Option<Timestamp>) -> Result<()> {
+            self.note(&format!("mute {chat} {until:?}"));
+            self.mutes_nothing.map_or(Ok(()), |why| Err(anyhow!(why)))
         }
 
         async fn send(&self, chat: &str, item: &Outgoing, options: &SendOptions) -> Result<String> {
@@ -2782,6 +3302,7 @@ pub(crate) mod tests {
         }
 
         fn settings_changed(&self, settings: &Settings) {
+            lock(&self.settings).push(settings.clone());
             self.note(&format!("speed {}", settings.playback.speed));
         }
 
@@ -2837,7 +3358,7 @@ pub(crate) mod tests {
         (Hub::new(Store::in_memory(), notes, settings_in(&dir), network(None), transfers, no_converter()), dir)
     }
 
-    fn hub_and_notes(name: &str) -> (Arc<Hub>, mpsc::UnboundedReceiver<Note>, Folder) {
+    pub(crate) fn hub_and_notes(name: &str) -> (Arc<Hub>, mpsc::UnboundedReceiver<Note>, Folder) {
         let dir = scratch(name);
         let (notes, raised) = mpsc::unbounded_channel();
         (Hub::new(Store::in_memory(), notes, settings_in(&dir), network(None), Transfers::new(), no_converter()), raised, dir)
@@ -2885,14 +3406,11 @@ pub(crate) mod tests {
 
     pub(crate) fn link(hub: &Hub, id: &str, protocol: Protocol, backend: Option<Arc<Fake>>) {
         let features = backend.as_ref().map(|b| b.features()).unwrap_or_default();
-        lock(&hub.accounts).push(Entry {
-            account: Account { label: id.to_string(), state: AccountState::Online, calls: false, features, ..new_account(id, protocol) },
-            backend: backend.map(|b| b as BackendRef),
-            provisional: false,
-        });
+        let account = Account { label: id.to_string(), state: AccountState::Online, calls: false, features, ..new_account(id, protocol) };
+        lock(&hub.accounts).push(Entry { backend: backend.map(|b| b as BackendRef), ..Entry::new(account, false) });
     }
 
-    fn set_state(hub: &Hub, id: &str, state: AccountState) {
+    pub(crate) fn set_state(hub: &Hub, id: &str, state: AccountState) {
         lock(&hub.accounts).iter_mut().find(|e| e.account.id == id).unwrap().account.state = state;
     }
 
@@ -3207,7 +3725,561 @@ pub(crate) mod tests {
         // A call has a switch of its own.
         set(&hub, json!({"notifications": {"enabled": false}})).await.unwrap();
         hub.call(CallInfo { id: "call".into(), state: CallState::Ringing, ..Default::default() });
-        assert!(matches!(raised.try_recv(), Ok(Note::IncomingCall { .. })));
+        assert!(std::iter::from_fn(|| raised.try_recv().ok()).any(|note| matches!(note, Note::IncomingCall { .. })));
+    }
+
+    /// The notes of messages so far.
+    fn raised_of(notes: &mut mpsc::UnboundedReceiver<Note>) -> Vec<(String, String, bool)> {
+        std::iter::from_fn(|| notes.try_recv().ok())
+            .filter_map(|note| match note {
+                Note::Message { title, body, sound, .. } => Some((title, body, sound)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_group_notifies_of_what_the_user_wants() {
+        let _guard = lock(&ENV);
+        let (hub, mut notes, _dir) = hub_and_notes("groups");
+        link(&hub, "demo-1", Protocol::Demo, None);
+        let family = Chat { account: "demo-1".into(), id: "c".into(), name: "Family".into(), ..Default::default() };
+        hub.upsert_chat(Chat { kind: ChatKind::Group, ..family });
+        hub.upsert_message(Message { outgoing: true, ..message("mine", 1, text("who comes?")) }, false);
+        hub.upsert_message(message("theirs", 2, text("where?")), false);
+        let answer = |id: &str, to: &str| Message { reply_to: Some(to.into()), ..message(id, 3, text(id)) };
+        let mut next = 0;
+        let mut arrive = || {
+            next += 1;
+            hub.upsert_message(message(&format!("plain {next}"), 3, text("plain")), true);
+            hub.upsert_message(Message { mention: true, ..message(&format!("mention {next}"), 3, text("mention")) }, true);
+            hub.upsert_message(Message { content: text("answer"), ..answer(&format!("answer {next}"), "mine") }, true);
+            hub.upsert_message(Message { content: text("other answer"), ..answer(&format!("other {next}"), "theirs") }, true);
+            hub.upsert_message(answer(&format!("lost {next}"), "nowhere"), true);
+            raised_of(&mut notes).into_iter().map(|(_, body, _)| body).collect::<Vec<_>>()
+        };
+        assert_eq!(arrive(), ["S: plain", "S: mention", "S: answer", "S: other answer", "S: lost 1"]);
+        set(&hub, json!({"notifications": {"groups": "mentions"}})).await.unwrap();
+        assert_eq!(arrive(), ["S: mention", "S: answer"]);
+        set(&hub, json!({"notifications": {"groups": "none"}})).await.unwrap();
+        assert!(arrive().is_empty());
+        set(&hub, json!({"notifications": {"groups": "all", "accounts": {"demo-1": false}}})).await.unwrap();
+        assert!(arrive().is_empty());
+        set(&hub, json!({"notifications": {"accounts": {"demo-1": true}}})).await.unwrap();
+        assert_eq!(arrive().len(), 5);
+        set(&hub, json!({"notifications": {"sound": false}})).await.unwrap();
+        hub.upsert_message(message("silent", 9, text("x")), true);
+        assert_eq!(raised_of(&mut notes), [("Family".to_string(), "S: x".to_string(), false)]);
+    }
+
+    #[tokio::test]
+    async fn the_title_names_the_network_when_there_are_several() {
+        let _guard = lock(&ENV);
+        let (hub, mut notes, _dir) = hub_and_notes("title");
+        link(&hub, "demo-1", Protocol::Demo, None);
+        let chat = |account: &str, id: &str, network: Option<&str>| Chat {
+            account: account.into(),
+            id: id.into(),
+            name: "Ana".into(),
+            network: network.map(str::to_string),
+            ..Default::default()
+        };
+        let mut next = 0;
+        let mut title = |account: &str, chat: &str| {
+            next += 1;
+            let message = Message { account: account.into(), chat: chat.into(), ..message(&format!("m{next}"), 1, text("x")) };
+            hub.upsert_message(message, true);
+            raised_of(&mut notes).remove(0).0
+        };
+        hub.upsert_chat(chat("demo-1", "c", Some("whatsapp")));
+        hub.upsert_chat(chat("demo-1", "d", Some("whatsapp")));
+        assert_eq!(title("demo-1", "c"), "Ana");
+        // Of an account that is still being linked, nothing is shown yet.
+        lock(&hub.accounts).push(Entry::new(new_account("telegram-1", Protocol::Telegram), true));
+        hub.upsert_chat(chat("telegram-1", "t", None));
+        assert_eq!(title("demo-1", "c"), "Ana");
+        lock(&hub.accounts)[1].provisional = false;
+        assert_eq!((title("demo-1", "c"), title("telegram-1", "t")), ("WhatsApp · Ana".into(), "Telegram · Ana".into()));
+        // One network, by way of two accounts, is one.
+        link(&hub, "whatsapp-1", Protocol::Whatsapp, None);
+        hub.upsert_chat(chat("whatsapp-1", "w", None));
+        lock(&hub.accounts).remove(1);
+        lock(&hub.store).delete_account("telegram-1").unwrap();
+        assert_eq!((title("demo-1", "c"), title("whatsapp-1", "w")), ("Ana".into(), "Ana".into()));
+    }
+
+    #[tokio::test]
+    async fn a_silenced_call_reaches_the_interfaces_alone() {
+        let _guard = lock(&ENV);
+        let (hub, mut notes, _dir) = hub_and_notes("calls");
+        link(&hub, "demo-1", Protocol::Demo, None);
+        let mut events = hub.subscribe();
+        let mut rings = |id: &str, state: CallState| {
+            hub.call(CallInfo { id: id.into(), account: "demo-1".into(), chat: "c".into(), state, ..Default::default() });
+            let calls = told(&mut events, |e| match e {
+                Event::Call { call } => Some(call.id),
+                Event::OpenChat { chat, .. } => panic!("{chat}"),
+                _ => None,
+            });
+            assert_eq!(calls, [id]);
+            std::iter::from_fn(|| notes.try_recv().ok()).any(|note| matches!(note, Note::IncomingCall { call } if call.id == id))
+        };
+        let ended = || CallState::Ended { reason: "hangup".into() };
+        assert!(rings("one", CallState::Ringing));
+        // The same call again, and another one while it lasts.
+        assert!(!rings("one", CallState::Ringing));
+        assert!(!rings("two", CallState::Ringing));
+        assert!(!rings("one", CallState::Active));
+        assert!(!rings("two", ended()) && !rings("three", CallState::Ringing) && !rings("three", ended()));
+        assert!(!rings("one", ended()) && rings("four", CallState::Ringing) && !rings("four", ended()));
+
+        for (off, on) in [
+            (json!({"notifications": {"calls": false}}), json!({"notifications": {"calls": true}})),
+            (json!({"notifications": {"accounts": {"demo-1": false}}}), json!({"notifications": {"accounts": null}})),
+        ] {
+            set(&hub, off).await.unwrap();
+            assert!(!rings("silent", CallState::Ringing) && !rings("silent", ended()));
+            set(&hub, on).await.unwrap();
+            assert!(rings("loud", CallState::Ringing) && !rings("loud", ended()));
+        }
+        set(&hub, json!({"notifications": {"enabled": false}})).await.unwrap();
+        assert!(rings("still", CallState::Ringing));
+    }
+
+    fn mute(chat: &str, until: Option<Timestamp>) -> Request {
+        Request::SetChatMuted { account: "demo-1".into(), chat: chat.into(), until, everyone: false }
+    }
+
+    #[tokio::test]
+    async fn a_chat_is_muted_here_when_its_network_cannot() {
+        let _guard = lock(&ENV);
+        let (hub, mut notes, _dir) = hub_and_notes("mute-here");
+        let fake = Arc::new(Fake::default());
+        link(&hub, "demo-1", Protocol::Demo, Some(fake.clone()));
+        let theirs = || Chat { account: "demo-1".into(), id: "c".into(), name: "Ana".into(), ..Default::default() };
+        hub.upsert_chat(theirs());
+        let mut events = hub.subscribe();
+        let state = || hub.get_chat("demo-1", "c").map(|c| (c.muted, c.muted_until, c.muted_here)).unwrap();
+        let mut notifies = |id: &str| {
+            hub.upsert_message(message(id, 1, text("x")), true);
+            !raised_of(&mut notes).is_empty()
+        };
+        let ask = async |until| assert!(matches!(hub.handle(mute("c", until)).await, Reply::Ok));
+        assert!(notifies("m1"));
+
+        ask(Some(0)).await;
+        assert_eq!(state(), (true, None, true));
+        assert!(!notifies("m2"));
+        let told = told_chats(&mut events);
+        assert!(told.iter().any(|c| c.muted) && fake.asked().is_empty());
+        // The network, which does not know, does not take it away.
+        hub.upsert_chat(theirs());
+        assert_eq!(state(), (true, None, true));
+        ask(None).await;
+        assert_eq!(state(), (false, None, false));
+        assert!(notifies("m3"));
+
+        // With an end, which comes whether or not anybody takes it away.
+        let soon = now_ms() + 60;
+        ask(Some(soon)).await;
+        assert_eq!(state(), (true, Some(soon), true));
+        assert!(!notifies("m4"));
+        assert_eq!(hub.lift_ended_mutes(soon - 1), Some(soon));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(state().0 && notifies("m5"));
+        told_chats(&mut events);
+        assert_eq!(hub.lift_ended_mutes(soon), None);
+        assert_eq!(state(), (false, None, false));
+        assert_eq!(told_chats(&mut events).len(), 1);
+        // One that is over before it begins is none.
+        ask(Some(1000)).await;
+        assert_eq!(state(), (false, None, false));
+        // Whoever asks hears of it, also when nothing changes.
+        assert_eq!(told_chats(&mut events).len(), 1);
+
+        // Against the network's own mute, that there is none is kept as well.
+        hub.upsert_chat(Chat { muted: true, ..theirs() });
+        ask(None).await;
+        assert_eq!(state(), (false, None, true));
+        hub.upsert_chat(Chat { muted: true, unread: 1, ..theirs() });
+        assert!(!state().0 && notifies("m6"));
+
+        let everyone = Request::SetChatMuted { account: "demo-1".into(), chat: "c".into(), until: Some(0), everyone: true };
+        for wrong in [mute("nobody", Some(0)), everyone] {
+            assert!(matches!(hub.handle(wrong).await, Reply::Error { .. }));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_mutes_kept_here_end_by_themselves() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("mute-ends");
+        link(&hub, "demo-1", Protocol::Demo, Some(Arc::new(Fake::default())));
+        for chat in ["a", "b", "c"] {
+            hub.upsert_chat(Chat { account: "demo-1".into(), id: chat.into(), ..Default::default() });
+        }
+        let muted = |chat: &str| hub.get_chat("demo-1", chat).unwrap().muted;
+        // One ended while the service was not running.
+        hub.amend_chat("demo-1", "a", |c| (c.muted, c.muted_until, c.muted_here) = (true, Some(1000), true)).unwrap();
+        tokio::spawn(hub.clone().lift_mutes());
+        until("the old mute to end", || !muted("a")).await;
+        let now = now_ms();
+        hub.handle(mute("b", Some(now + 60_000))).await;
+        hub.handle(mute("a", Some(now + 80))).await;
+        hub.handle(mute("c", Some(0))).await;
+        assert!(muted("a") && muted("b") && muted("c"));
+        until("the new mute to end", || !muted("a")).await;
+        assert!(now_ms() >= now + 80 && muted("b") && muted("c"));
+    }
+
+    #[tokio::test]
+    async fn a_network_that_can_mutes_the_chat_itself() {
+        let _guard = lock(&ENV);
+        let (hub, mut notes, _dir) = hub_and_notes("mute-there");
+        let features = || Mutex::new(Features { mute: true, ..Features::default() });
+        let fake = Arc::new(Fake { features: features(), ..Fake::default() });
+        link(&hub, "demo-1", Protocol::Demo, Some(fake.clone()));
+        let chat = |muted| Chat { account: "demo-1".into(), id: "c".into(), muted, ..Default::default() };
+        hub.upsert_chat(chat(false));
+        // From before the network could.
+        hub.amend_chat("demo-1", "c", |c| (c.muted, c.muted_here) = (true, true)).unwrap();
+        std::iter::from_fn(|| notes.try_recv().ok()).for_each(drop);
+        let until = now_ms() + 60_000;
+        for (asked, given) in [(None, None), (Some(0), Some(0)), (Some(-1), Some(0)), (Some(until), Some(until)), (Some(5), None)] {
+            assert!(matches!(hub.handle(mute("c", asked)).await, Reply::Ok));
+            assert_eq!(fake.asked().pop().unwrap(), format!("mute c {given:?}"));
+            let withdrawn = std::iter::from_fn(|| notes.try_recv().ok()).any(|note| matches!(note, Note::Clear { .. }));
+            assert_eq!(withdrawn, given.is_some());
+        }
+        // Nothing is kept here: what the network tells is what holds.
+        let left = hub.get_chat("demo-1", "c").unwrap();
+        assert!(!left.muted_here && !left.muted);
+        hub.upsert_chat(chat(true));
+        assert!(matches!(notes.try_recv(), Ok(Note::Clear { .. })));
+        hub.upsert_chat(chat(false));
+        assert!(!hub.get_chat("demo-1", "c").unwrap().muted);
+
+        let refusing = Arc::new(Fake { features: features(), mutes_nothing: Some("not now"), ..Fake::default() });
+        lock(&hub.accounts)[0].backend = Some(refusing);
+        hub.amend_chat("demo-1", "c", |c| (c.muted, c.muted_here) = (true, true)).unwrap();
+        let Reply::Error { message } = hub.handle(mute("c", None)).await else { panic!() };
+        let kept = hub.get_chat("demo-1", "c").unwrap();
+        assert!(message == "not now" && kept.muted && kept.muted_here);
+    }
+
+    fn state_of(hub: &Hub, account: &str) -> AccountState {
+        lock(&hub.accounts).iter().find(|e| e.account.id == account).unwrap().account.state.clone()
+    }
+
+    fn connect(account: &str, on: bool) -> serde_json::Value {
+        json!({"accounts": {"connect": {account: on}}})
+    }
+
+    async fn refusal(hub: &Hub, request: Request) -> String {
+        match hub.handle(request).await {
+            Reply::Error { message } => message,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn greeting(account: &str) -> Request {
+        Request::SendText { account: account.into(), chat: "ana".into(), body: "hello".into(), reply_to: None }
+    }
+
+    #[tokio::test]
+    async fn a_paused_account_stays_disconnected() {
+        let _guard = lock(&ENV);
+        let (hub, mut notes, _dir) = hub_and_notes("pause");
+        let account = login(&hub).await;
+        until("the account to be Online", || hub.is_online(&account)).await;
+        let fake = Arc::new(Fake::default());
+        lock(&hub.accounts)[0].backend = Some(fake.clone());
+        hub.upsert_message(Message { chat: "ana".into(), ..message("m1", now_ms(), text("x")) }, true);
+        hub.call(CallInfo { id: "call".into(), account: account.clone(), state: CallState::Active, ..Default::default() });
+        std::iter::from_fn(|| notes.try_recv().ok()).for_each(drop);
+
+        let mut events = hub.subscribe();
+        set(&hub, connect(&account, false)).await.unwrap();
+        // Before the settings are answered, whatever its network takes.
+        assert_eq!(state_of(&hub, &account), AccountState::Offline);
+        assert!(matches!(notes.try_recv(), Ok(Note::Recheck { settings }) if !settings.connects("demo-1")));
+        until("the connection to end", || fake.asked().contains(&"disconnect".to_string())).await;
+        until("its call to end", || lock(&hub.calls).is_empty()).await;
+        assert!(told_accounts(&mut events).iter().all(|a| a.state == AccountState::Offline));
+        // What it still says changes nothing, and what it brings is silent.
+        hub.account_state(&account, AccountState::Online);
+        assert_eq!(state_of(&hub, &account), AccountState::Offline);
+        hub.upsert_message(Message { chat: "ana".into(), ..message("m2", now_ms(), text("x")) }, true);
+        assert!(raised_of(&mut notes).is_empty());
+
+        // Its history can be read, and nothing can be sent.
+        let page = Request::GetMessages { account: account.clone(), chat: "ana".into(), before: None, limit: 5 };
+        assert!(matches!(hub.handle(page).await, Reply::Messages { messages, .. } if !messages.is_empty()));
+        assert!(matches!(hub.handle(Request::MarkRead { account: account.clone(), chat: "ana".into() }).await, Reply::Ok));
+        assert_eq!(hub.get_chat(&account, "ana").unwrap().unread, 0);
+        assert_eq!(refusal(&hub, greeting(&account)).await, PAUSED);
+        assert_eq!(refusal(&hub, Request::ReconnectAccount { account: account.clone() }).await, PAUSED);
+        let fetch = Request::FetchMedia { account: account.clone(), chat: "ana".into(), message: "m2".into(), part: MediaPart::default() };
+        assert!(matches!(hub.handle(fetch).await, Reply::Error { .. }));
+        assert_eq!(fake.asked(), ["disconnect"]);
+
+        // Another change does not wake it.
+        set(&hub, json!({"playback": {"speed": 200}})).await.unwrap();
+        assert_eq!((fake.asked().len(), state_of(&hub, &account)), (1, AccountState::Offline));
+        set(&hub, connect(&account, true)).await.unwrap();
+        assert_ne!(state_of(&hub, &account), AccountState::Offline);
+        until("the account to be Online", || hub.is_online(&account)).await;
+        assert!(matches!(hub.handle(greeting(&account)).await, Reply::Sent { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_paused_account_is_not_restored() {
+        let _guard = lock(&ENV);
+        let dir = scratch("paused-start");
+        let start = || {
+            let (notes, _) = mpsc::unbounded_channel();
+            let store = Store::open(&dir.join("test.db")).unwrap();
+            Hub::new(store, notes, settings_in(&dir), network(None), Transfers::new(), no_converter())
+        };
+        let hub = start();
+        let (first, second) = (login(&hub).await, login(&hub).await);
+        set(&hub, connect(&first, false)).await.unwrap();
+        let link = lock(&hub.accounts)[0].link.clone();
+        until("the connection to end", || lock(&link.left).is_empty()).await;
+        drop(hub);
+
+        let hub = start();
+        let mut events = hub.subscribe();
+        hub.start();
+        assert_eq!(state_of(&hub, &first), AccountState::Offline);
+        until("the other account to be Online", || hub.is_online(&second)).await;
+        assert_eq!(refusal(&hub, greeting(&first)).await, PAUSED);
+        assert!(lock(&hub.accounts)[0].backend.is_none());
+        assert!(told_accounts(&mut events).iter().all(|a| a.id != first));
+        set(&hub, connect(&first, true)).await.unwrap();
+        until("the account to be Online", || hub.is_online(&first)).await;
+    }
+
+    #[tokio::test]
+    async fn an_account_is_connected_anew() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("anew");
+        let account = login(&hub).await;
+        until("the account to be Online", || hub.is_online(&account)).await;
+        let old = Arc::new(Fake { slow: Duration::from_millis(1), ..Fake::default() });
+        lock(&hub.accounts)[0].backend = Some(old.clone());
+        let anew = |account: &str| Request::ReconnectAccount { account: account.into() };
+        let mut events = hub.subscribe();
+        assert!(matches!(hub.handle(anew(&account)).await, Reply::Ok));
+        assert_eq!(state_of(&hub, &account), AccountState::Connecting);
+        // What is sent meanwhile is refused, as for any account that is not
+        // connected.
+        assert!(refusal(&hub, greeting(&account)).await.contains("not connected"));
+        until("the account to be Online", || hub.is_online(&account)).await;
+        assert_eq!(old.asked(), ["disconnect"]);
+        let mut states: Vec<_> = told_accounts(&mut events).into_iter().map(|a| a.state).collect();
+        states.dedup();
+        assert_eq!(states, [AccountState::Connecting, AccountState::Online]);
+        // Twice at once is once after the other.
+        for _ in 0..2 {
+            assert!(matches!(hub.handle(anew(&account)).await, Reply::Ok));
+        }
+        until("the account to be Online", || hub.is_online(&account)).await;
+        assert_eq!(refusal(&hub, anew("demo-9")).await, "no such account");
+    }
+
+    #[tokio::test]
+    async fn what_waits_to_leave_finds_the_new_connection() {
+        let _guard = lock(&ENV);
+        let (hub, fake, _dir) = waiting_hub("leave-anew");
+        hub.upsert_chat(Chat { account: "demo-1".into(), id: "ana".into(), ..Default::default() });
+        let send = async |body: &str| {
+            let text = Request::SendText { account: "demo-1".into(), chat: "ana".into(), body: body.into(), reply_to: None };
+            match hub.handle(text).await {
+                Reply::Sent { message } => message,
+                other => panic!("{other:?}"),
+            }
+        };
+        let (first, second) = (send("one").await, send("two").await);
+        until("the first to leave", || fake.sending() == [first.id.clone()]).await;
+        let link = lock(&hub.accounts)[0].link.clone();
+        let turn = link.turn.lock().await;
+        let _old = lock(&hub.accounts)[0].backend.take();
+        fake.answer(&first.id, Ok("sent-one".into()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let new = Arc::new(Fake::that_waits());
+        lock(&hub.accounts)[0].backend = Some(new.clone());
+        drop(turn);
+        until("the second to leave", || new.sending() == [second.id.clone()]).await;
+        new.answer(&second.id, Ok("sent-two".into()));
+        all_sent(&hub).await;
+
+        // One that waits while its account is paused says so.
+        let (third, fourth) = (send("three").await, send("four").await);
+        until("the third to leave", || new.sending() == [third.id.clone()]).await;
+        set(&hub, connect("demo-1", false)).await.unwrap();
+        new.answer(&third.id, Ok("sent-three".into()));
+        all_sent(&hub).await;
+        let failed = hub.get_message("demo-1", "ana", &fourth.id).unwrap();
+        assert_eq!((failed.status, failed.error.as_deref()), (Delivery::Failed, Some(PAUSED)));
+        assert_eq!(failed.send.unwrap().code, fail::OFFLINE);
+    }
+
+    #[tokio::test]
+    async fn the_service_ends_what_it_is_at_first() {
+        let _guard = lock(&ENV);
+        let (hub, fake, _dir) = waiting_hub("idle-busy");
+        let patience = Duration::from_millis(100);
+        let ends = async |after| tokio::time::timeout(after, idle::until_unused(hub.clone(), patience, Instant::now())).await.is_ok();
+        hub.upsert_chat(Chat { account: "demo-1".into(), id: "c".into(), ..Default::default() });
+        set(&hub, json!({"service": {"background": false}})).await.unwrap();
+
+        let text = Request::SendText { account: "demo-1".into(), chat: "c".into(), body: "hello".into(), reply_to: None };
+        let Reply::Sent { message } = hub.handle(text).await else { panic!() };
+        until("the message to leave", || fake.sending() == [message.id.clone()]).await;
+        assert!(!ends(patience * 3).await);
+        fake.answer(&message.id, Ok("sent".into()));
+        assert!(ends(Duration::from_secs(5)).await);
+
+        let call = |state| hub.call(CallInfo { id: "call".into(), account: "demo-1".into(), state, ..Default::default() });
+        call(CallState::Active);
+        assert!(!ends(patience * 3).await);
+        call(CallState::Ended { reason: "hangup".into() });
+        assert!(ends(Duration::from_secs(5)).await);
+
+        let Reply::Flow { flow } = hub.handle(Request::Login { start: LoginStart::Demo }).await else { panic!() };
+        assert!(hub.is_busy(Duration::ZERO));
+        // Nobody is left to go on with it.
+        assert!(!hub.is_busy(Duration::from_secs(3600)));
+        hub.handle(Request::LoginCancel { flow }).await;
+        assert!(!hub.is_busy(Duration::ZERO));
+
+        // With no worker of the sticker sync, what is asked of it stays.
+        hub.handle(Request::UndoStickerSync).await;
+        assert!(!ends(patience * 3).await);
+        tokio::spawn(hub.clone().sync_worker());
+        assert!(ends(Duration::from_secs(5)).await);
+    }
+
+    #[tokio::test]
+    async fn a_paused_account_can_be_removed() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("remove-paused");
+        let account = login(&hub).await;
+        until("the account to be Online", || hub.is_online(&account)).await;
+        set(&hub, connect(&account, false)).await.unwrap();
+        hub.remove_account(&account).await.unwrap();
+        assert!(lock(&hub.accounts).is_empty() && lock(&hub.store).accounts().unwrap().is_empty());
+        assert!(hub.get_chat(&account, "ana").is_none());
+
+        // A network that is told only over its connection gets one for that.
+        for (needs_connection, asked) in [(false, vec!["logout", "disconnect"]), (true, vec!["connect", "logout", "disconnect"])] {
+            let fake = Arc::new(Fake { needs_connection, ..Fake::default() });
+            hub.sign_out_unconnected("demo-1", &(fake.clone() as BackendRef)).await;
+            assert_eq!(fake.asked(), asked);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_paused_account_takes_no_copies() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("pause-copies");
+        let (first, second) = (Arc::new(Fake::default()), Arc::new(Fake::default()));
+        link(&hub, "demo-1", Protocol::Demo, Some(first.clone()));
+        link(&hub, "demo-2", Protocol::Demo, Some(second.clone()));
+        set(&hub, connect("demo-2", false)).await.unwrap();
+        until("the connection to end", || second.asked().contains(&"disconnect".to_string())).await;
+        assert_eq!(hub.online_networks(), [Protocol::Demo]);
+        let one = sticker(&hub, 1, |_| {});
+        assert!(hub.mirror(&one, Protocol::Demo, true).await);
+        assert!(first.asked().contains(&"star".to_string()) && !second.asked().contains(&"star".to_string()));
+        assert!(hub.load_secret("demo-2", COPIES_OWED).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_paused_account_can_still_be_rid_of_its_copies() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("pause-undo");
+        let (first, second) = (Arc::new(Fake::default()), Arc::new(Fake::default()));
+        link(&hub, "demo-1", Protocol::Demo, Some(first.clone()));
+        link(&hub, "demo-2", Protocol::Demo, Some(second.clone()));
+        let one = sticker(&hub, 1, |s| {
+            s.networks = vec![Protocol::Demo];
+            s.mirrored = vec![Protocol::Demo];
+        });
+        set(&hub, connect("demo-2", false)).await.unwrap();
+        until("the connection to end", || second.asked().contains(&"disconnect".to_string())).await;
+        let removed = |fake: &Fake| fake.asked().iter().filter(|asked| *asked == "unstar").count();
+
+        hub.undo_sync().await;
+        assert_eq!((removed(&first), removed(&second)), (1, 0));
+        // Its copy is not forgotten: it is counted, and can be removed later.
+        let kept = stored(&hub, &one);
+        assert!(kept.networks == [Protocol::Demo] && kept.mirrored == [Protocol::Demo], "{kept:?}");
+        assert_eq!(hub.sync_status().copied, 1);
+        // The other one gets its copy again if the sync is turned on.
+        assert!(hub.load_secret("demo-1", COPIES_OWED).is_some() && hub.load_secret("demo-2", COPIES_OWED).is_none());
+
+        // Back, it is asked too, and then no copy is left.
+        set(&hub, connect("demo-2", true)).await.unwrap();
+        until("the account to be Online", || hub.is_online("demo-2")).await;
+        lock(&hub.accounts)[1].backend = Some(second.clone());
+        hub.undo_sync().await;
+        assert_eq!(removed(&second), 1);
+        let gone = stored(&hub, &one);
+        assert!(gone.networks.is_empty() && gone.mirrored.is_empty(), "{gone:?}");
+        assert_eq!(hub.sync_status().copied, 0);
+    }
+
+    #[tokio::test]
+    async fn accounts_say_goodbye_side_by_side() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("goodbye");
+        let all: Vec<Arc<Fake>> =
+            (0..4).map(|_| Arc::new(Fake { parting: Duration::from_millis(300), ..Fake::default() })).collect();
+        for (n, fake) in all.iter().enumerate() {
+            link(&hub, &format!("demo-{}", n + 1), Protocol::Demo, Some(fake.clone()));
+        }
+        let began = Instant::now();
+        hub.stop().await;
+        assert!(began.elapsed() < Duration::from_millis(900), "{:?}", began.elapsed());
+        assert!(all.iter().all(|fake| fake.asked() == ["disconnect"]));
+    }
+
+    #[tokio::test]
+    async fn a_network_hears_whether_the_user_is_to_be_seen_online() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("online");
+        let fake = Arc::new(Fake::default());
+        link(&hub, "demo-1", Protocol::Demo, Some(fake.clone()));
+        for online in [false, true] {
+            set(&hub, json!({"privacy": {"online": online}})).await.unwrap();
+        }
+        let heard: Vec<bool> = lock(&fake.settings).iter().map(|settings| settings.privacy.online).collect();
+        assert_eq!(heard, [false, true]);
+    }
+
+    #[tokio::test]
+    async fn a_sticker_that_was_asked_for_comes_whatever_the_imports() {
+        let _guard = lock(&ENV);
+        let (hub, dir) = hub("asked-stickers");
+        link(&hub, "demo-1", Protocol::Demo, Some(Arc::new(Fake::default())));
+        set(&hub, json!({"stickers": {"import": false}})).await.unwrap();
+        let file = |name: &str, shade: u8| {
+            let path = dir.join(name);
+            std::fs::write(&path, png([shade, 0, 0, 255], 8, 8)).unwrap();
+            path
+        };
+        let all = || lock(&hub.store).stickers().unwrap().len();
+        // Whether to import is asked where the lists of an account are read.
+        hub.sync_sticker("demo-1", &file("filed.png", 1), StickerInfo { favorite: true, ..Default::default() });
+        assert_eq!(all(), 1);
+        let path = file("saved.png", 2).to_string_lossy().into_owned();
+        hub.upsert_message(with_file("s", MediaKind::Sticker, Some(std::path::Path::new(&path))), false);
+        let save = Request::SaveSticker { account: "demo-1".into(), chat: "c".into(), message: "s".into(), network: None };
+        let reply = hub.handle(save).await;
+        assert!(!matches!(reply, Reply::Error { .. }), "{reply:?}");
+        assert_eq!(all(), 2);
     }
 
     #[tokio::test]
@@ -4575,9 +5647,10 @@ pub(crate) mod tests {
         let texts = include_str!("../TEXTS.md");
         let said =
             [FILE_GONE, NOT_FORWARDED, NOT_FAILED, NOT_EDITABLE, NO_EDITING, NO_DELETING, BEING_SENT, PROTECTED, NOT_FORWARDABLE];
-        for text in said {
+        for text in said.into_iter().chain([PAUSED, NO_CHAT, NO_ACCOUNT]) {
             assert!(texts.contains(&format!("\n{text}\t")), "{text}");
         }
+        assert!(texts.contains(&format!("\n{}\t{}\n", notify::MARK_AS_READ, notify::MARK_AS_READ_ES)));
     }
 
     #[tokio::test]

@@ -7,8 +7,9 @@ that everything was stored, and removes the account. Then it links it again and
 goes through the settings, and once more for the downloads and the storage and
 for the conversation that has a file of each kind: what arrives, what is sent,
 what is changed, deleted, forwarded and found again, and with and without a
-program that converts audio. Last come the conversations of several networks,
-a second account and the calls.
+program that converts audio. Then come the conversations of several networks,
+a second account and the calls, and last what the switches of the user stop:
+muted conversations, paused accounts, and when the service runs at all.
 
     python3 tests/daemon_smoke.py [path/to/confluenced]
 
@@ -94,6 +95,10 @@ class Client:
             if frame["t"] == "ev":
                 self.events.append(frame["body"])
 
+    def close(self):
+        self.file.close()
+        self.sock.close()
+
 
 def write_png(path, width, height, color):
     """Writes a plain RGBA picture; no imaging library is needed for this."""
@@ -135,8 +140,8 @@ DEFAULT_SETTINGS = {
 }
 
 
-def start(daemon, env):
-    return subprocess.Popen([daemon], env=env)
+def start(daemon, env, *args):
+    return subprocess.Popen([daemon, *args], env=env)
 
 
 def stop(proc, timeout=10):
@@ -743,6 +748,120 @@ def upload_is_stopped(s, own):
     return large
 
 
+def chats_are_muted(c, account):
+    """The demo mutes a conversation as a network does, and ends that itself."""
+    def mute(until, chat="ana"):
+        c.events.clear()
+        c.call("set_chat_muted", account=account, chat=chat, until=until)
+        return told(until is not None)
+
+    def told(muted):
+        return c.wait_event(lambda e: e["event"] == "chat" and e["chat"]["id"] == "ana" and e["chat"]["muted"] is muted)["chat"]
+
+    def ana():
+        return next(chat for chat in c.call("list_chats", account=account)["chats"] if chat["id"] == "ana")
+
+    assert "mute" in c.call("hello")["features"]
+    assert c.call("list_accounts")["accounts"][0]["features"]["mute"] is True
+    assert mute(0).get("muted_until") is None and ana()["muted"] is True
+    assert mute(None).get("muted_until") is None and ana()["muted"] is False
+    soon = int(time.time() * 1000) + 1500
+    assert mute(soon)["muted_until"] == soon and ana()["muted"] is True
+    # The time passes.
+    assert told(False).get("muted_until") is None and time.time() * 1000 >= soon and ana()["muted"] is False
+    refused(c, "no such chat", "set_chat_muted", account=account, chat="nobody", until=0)
+
+
+def state_of_account(c, account, *states):
+    """Waits for the account to go through these states, one after the other,
+    and returns the last one."""
+    for name in states:
+        told = c.wait_event(lambda e: e["event"] == "account" and e["account"]["id"] == account and e["account"]["state"]["state"] == name)
+    return told["account"]["state"]
+
+
+def account_changes_its_state(c, account):
+    """Every state an account can be in, and a connection that is made anew."""
+    def say(body):
+        c.call("send_text", account=account, chat="luis", body=body, reply_to=None)
+
+    c.events.clear()
+    say("/error The server is asleep")
+    assert state_of_account(c, account, "error")["message"] == "The server is asleep"
+    c.call("reconnect_account", account=account)
+    state_of_account(c, account, "connecting", "online")
+    say("/logout")
+    state_of_account(c, account, "needs_login")
+    # That is not mended by connecting again.
+    c.call("reconnect_account", account=account)
+    state_of_account(c, account, "connecting", "needs_login")
+    say("/online")
+    state_of_account(c, account, "online")
+    began = time.time()
+    c.call("reconnect_account", account=account)
+    state_of_account(c, account, "connecting", "online")
+    assert time.time() - began >= 0.9
+    refused(c, "no such account", "reconnect_account", account="demo-9")
+
+
+def account_is_paused(c, account):
+    """Its history stays, and nothing else."""
+    c.events.clear()
+    c.call("set_settings", changes={"accounts": {"connect": {account: False}}})
+    state_of_account(c, account, "offline")
+    assert_paused(c, account)
+
+
+def assert_paused(c, account):
+    known = c.call("list_accounts")["accounts"]
+    assert [a["state"]["state"] for a in known if a["id"] == account] == ["offline"], known
+    assert c.call("get_messages", account=account, chat="ana", before=None, limit=5)["messages"]
+    paused = "The account is paused"
+    refused(c, paused, "send_text", account=account, chat="ana", body="hello", reply_to=None)
+    refused(c, paused, "reconnect_account", account=account)
+    refused(c, paused, "set_chat_muted", account=account, chat="ana", until=0)
+
+
+def own_stickers_are_wanted(c, account):
+    """The stickers an account has on its network come only when they may."""
+    def known():
+        return {sticker["id"] for sticker in c.call("list_stickers")["stickers"]}
+
+    before = known()
+    c.call("set_settings", changes={"stickers": {"import": False}})
+    c.events.clear()
+    c.call("send_text", account=account, chat="luis", body="/stickers", reply_to=None)
+    c.call("reconnect_account", account=account)
+    state_of_account(c, account, "connecting", "online")
+    time.sleep(1)
+    assert known() == before
+    c.call("save_sticker", account=account, chat="family", message="demo-sticker")
+    saved = known()
+    assert saved >= before
+    c.events.clear()
+    c.call("set_settings", changes={"stickers": {"import": True}})
+    deadline = time.time() + 10
+    while len(known()) < len(saved) + 2:
+        assert time.time() < deadline, "the stickers of the account did not come"
+        time.sleep(0.05)
+    assert len(known()) == len(saved) + 2
+
+
+def session_is_refused(daemon, env):
+    """The service the session starts ends at once, with nothing to complain of."""
+    began = time.time()
+    session = subprocess.run([daemon, "--session"], env=env, capture_output=True, timeout=10)
+    assert session.returncode == 0 and time.time() - began < 5, session
+    assert not os.path.exists(os.path.join(env["XDG_RUNTIME_DIR"], "confluence", "daemon.sock")), session
+
+
+def ends_by_itself(proc, after, sock):
+    """Waits for the service to end as it does when nobody uses it any more."""
+    began = time.time()
+    assert proc.wait(timeout=30) == 0, proc.returncode
+    assert time.time() - began >= after - 0.05 and not os.path.exists(sock), time.time() - began
+
+
 def slow_converter(directory):
     """Makes a program that converts audio, but takes far too long for it."""
     os.makedirs(directory)
@@ -1149,6 +1268,77 @@ def main():
         s = Samples(Client(sock), account, env)
         left = s.messages()[message["id"]]
         assert left["status"] == "failed" and left["error"] == "The service stopped before this was sent", left
+
+        # From here on, the switches: what is muted, and what is paused.
+        assert "switches" in s.client.call("hello")["features"]
+        chats_are_muted(s.client, account)
+        account_changes_its_state(s.client, account)
+        own_stickers_are_wanted(s.client, account)
+        account_is_paused(s.client, account)
+        stop(proc)
+        proc = start(daemon, env)
+        c = Client(sock)
+        assert_paused(c, account)
+        c.events.clear()
+        c.call("set_settings", changes={"accounts": {"connect": {account: True}}})
+        state_of_account(c, account, "connecting", "online")
+        settles(c, c.call("send_text", account=account, chat="ana", body="hello", reply_to=None)["message"])
+
+        # When the service runs. Whoever needs it now gets it in any case.
+        usage = subprocess.run([daemon, "--help"], env=env, capture_output=True, timeout=10)
+        assert usage.returncode == 0 and b"--session" in usage.stdout, usage
+        for switch in ("autostart", "background"):
+            c.call("set_settings", changes={"service": {switch: False}})
+            stop(proc)
+            session_is_refused(daemon, env)
+            proc = start(daemon, env)
+            c = Client(sock)
+            assert c.call("set_settings", changes={"service": {switch: True}})["settings"]["service"][switch] is True
+        stop(proc)
+        proc = start(daemon, {**env, "CONFLUENCE_IDLE_EXIT_MS": "300"}, "--session")
+        c = Client(sock)
+        assert c.call("hello")["version"] == 1
+        # The session may take a while to open a window.
+        c.call("set_settings", changes={"service": {"background": False}})
+        c.close()
+        time.sleep(1.5)
+        assert proc.poll() is None
+        stop(proc)
+
+        # Out of the background, it ends with its last window.
+        proc = start(daemon, {**env, "CONFLUENCE_IDLE_EXIT_MS": "1500"})
+        c, other = Client(sock), Client(sock)
+        assert c.call("hello") and other.call("hello")
+        other.close()
+        time.sleep(2)
+        assert proc.poll() is None
+        # Another one in time, or the switch, and it goes on.
+        c.close()
+        time.sleep(0.5)
+        c = Client(sock)
+        time.sleep(2)
+        c.call("set_settings", changes={"service": {"background": True}})
+        c.close()
+        time.sleep(2)
+        assert proc.poll() is None
+        c = Client(sock)
+        c.call("set_settings", changes={"service": {"background": False}})
+        c.close()
+        ends_by_itself(proc, 1.5, sock)
+        # But not before it has sent what it was given.
+        proc = start(daemon, {**env, "CONFLUENCE_IDLE_EXIT_MS": "500"})
+        s = Samples(Client(sock), account, env)
+        while s.client.call("list_accounts")["accounts"][0]["state"]["state"] != "online":
+            time.sleep(0.05)
+        message = s.send(large, "file", None)
+        s.client.wait_event(lambda e: e["event"] == "transfer" and e["transfer"]["message"] == message["id"] and e["transfer"]["done"] > 0)
+        s.client.close()
+        ends_by_itself(proc, 0.5, sock)
+        proc = start(daemon, env)
+        s = Samples(Client(sock), account, env)
+        sent = [m for m in s.messages().values() if m["outgoing"] and m["content"].get("file_name") == "large.bin"]
+        assert sent[-1]["status"] == "sent" and message["id"] not in s.messages(), sent[-1]
+        s.client.call("set_settings", changes={"service": {"background": True}})
         print("daemon smoke test: ok")
     finally:
         try:

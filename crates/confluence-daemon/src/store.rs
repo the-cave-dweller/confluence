@@ -210,6 +210,25 @@ impl Store {
         Ok(())
     }
 
+    /// The mutes with an end that are kept on this device alone: the account,
+    /// the chat, and when they are over.
+    pub fn mutes_kept_here(&self) -> Result<Vec<(String, String, Timestamp)>> {
+        let mut st = self.db.prepare(
+            "SELECT account, id, json_extract(data, '$.muted_until') FROM chats
+             WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.muted_here') = 1
+                 AND json_type(data, '$.muted_until') = 'integer' END",
+        )?;
+        Ok(st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The networks that the chats of each account say they are of.
+    pub fn networks(&self) -> Result<Vec<(String, Option<String>)>> {
+        let mut st = self.db.prepare(
+            "SELECT DISTINCT account, CASE WHEN json_valid(data) THEN json_extract(data, '$.network') END FROM chats",
+        )?;
+        Ok(st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn delete_chat(&self, account: &str, chat: &str) -> Result<()> {
         self.db.execute("DELETE FROM messages WHERE account = ?1 AND chat = ?2", params![account, chat])?;
         self.db.execute("DELETE FROM chats WHERE account = ?1 AND id = ?2", params![account, chat])?;

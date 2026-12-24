@@ -33,3 +33,6 @@ It is being sent right now	Se está enviando ahora mismo
 the demo was asked to fail	Se le pidió a la demostración que fallara
 the demo lost the answer of its network	La demostración perdió la respuesta de su red
 Not supported by this service	Este servicio no lo admite
+no such account	Esa cuenta no existe
+The account is paused	La cuenta está en pausa
+Mark as read	Marcar como leído

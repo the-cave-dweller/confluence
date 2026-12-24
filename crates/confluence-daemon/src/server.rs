@@ -3,7 +3,6 @@
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail};
 use confluence_core::ipc::{Frame, Reply, Request};
@@ -14,8 +13,25 @@ use tokio::sync::{broadcast, mpsc};
 use crate::hub::Hub;
 use crate::transfers::BROKE_OFF;
 
-/// Clients connected right now; the focused chat is forgotten when it drops to zero.
-static CLIENTS: AtomicUsize = AtomicUsize::new(0);
+/// A client, for as long as it is connected.
+struct Present(Arc<Hub>);
+
+impl Present {
+    /// None when the service is about to end.
+    fn new(hub: Arc<Hub>) -> Option<Self> {
+        let let_in = hub.presence.came();
+        let_in.then(|| Present(hub))
+    }
+}
+
+impl Drop for Present {
+    fn drop(&mut self) {
+        if self.0.presence.left() {
+            // Nobody shows a chat any more.
+            self.0.set_focus(None);
+        }
+    }
+}
 
 /// Binds the socket, refusing to start next to a running daemon.
 pub async fn bind(path: &Path) -> Result<UnixListener> {
@@ -41,19 +57,27 @@ pub async fn bind(path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-pub async fn serve(hub: Arc<Hub>, listener: UnixListener) {
+/// Answers whoever connects until the service is about to end. What is asked
+/// for after that would be lost with it.
+///
+/// Returns the listener, to be kept until the accounts are disconnected: as
+/// long as it lives no other daemon starts beside this one, and who connects
+/// waits. When it goes they find their connection closed, and start one.
+pub async fn serve(hub: Arc<Hub>, listener: UnixListener) -> UnixListener {
     loop {
-        match listener.accept().await {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            () = hub.presence.closed() => return listener,
+        };
+        match accepted {
             Ok((stream, _)) => {
+                let Some(present) = Present::new(hub.clone()) else { return listener };
                 let hub = hub.clone();
                 tokio::spawn(async move {
-                    CLIENTS.fetch_add(1, Ordering::Relaxed);
-                    if let Err(e) = client(hub.clone(), stream).await {
+                    if let Err(e) = client(hub, stream).await {
                         log::debug!("[server] client ended: {e:#}");
                     }
-                    if CLIENTS.fetch_sub(1, Ordering::Relaxed) == 1 {
-                        hub.set_focus(None);
-                    }
+                    drop(present);
                 });
             }
             Err(e) => {
@@ -195,6 +219,8 @@ pub(crate) async fn client(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
 #[cfg(test)]
 #[allow(clippy::await_holding_lock)]
 mod tests {
+    use std::time::Duration;
+
     use confluence_core::model::{Protocol, Transfer, TransferState};
 
     use super::*;
@@ -298,6 +324,33 @@ mod tests {
         assert_eq!(message, "The request ended without an answer");
         // The connection goes on.
         assert!(matches!(ask(r#"{"t":"req","id":8,"body":{"method":"focus","chat":null}}"#).await, Frame::Res { id: 8, body: Reply::Ok }));
+    }
+
+    #[tokio::test]
+    async fn who_comes_while_the_service_ends_is_not_answered() {
+        let _guard = lock(&ENV);
+        let (hub, dir) = hub("ending");
+        let path = dir.join("daemon.sock");
+        let serving = tokio::spawn(serve(hub.clone(), bind(&path).await.unwrap()));
+        let ask = async |line: &str| {
+            let mut stream = UnixStream::connect(&path).await.unwrap();
+            stream.write_all(line.as_bytes()).await.unwrap();
+            BufReader::new(stream).lines()
+        };
+        let focus = "{\"t\":\"req\",\"id\":7,\"body\":{\"method\":\"focus\",\"chat\":[\"demo-1\",\"ana\"]}}\n";
+        assert!(ask(focus).await.next_line().await.unwrap().is_some());
+
+        hub.presence.close();
+        let listener = tokio::time::timeout(Duration::from_secs(5), serving).await.unwrap().unwrap();
+        // It connects and waits, and no other daemon takes the place.
+        let mut late = ask(focus).await;
+        assert!(tokio::time::timeout(Duration::from_millis(100), late.next_line()).await.is_err());
+        assert!(bind(&path).await.unwrap_err().to_string().contains("already running"));
+        // It finds out when this one is gone, and then another can start.
+        std::fs::remove_file(&path).unwrap();
+        drop(listener);
+        assert!(!matches!(late.next_line().await, Ok(Some(_))));
+        assert!(bind(&path).await.is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
