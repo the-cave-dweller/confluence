@@ -91,6 +91,7 @@ impl Shared {
     /// Takes away the line that waited for a message to be readable, now that
     /// it is and turns out to be none that is shown.
     fn drop_line(&self, chat: &str, id: &str) {
+        check("dropping a line", self.store.drop_line(chat, id));
         if self.host.get_message(&self.account, chat, id).is_some() {
             self.host.remove_message(&self.account, chat, id);
         }
@@ -358,14 +359,10 @@ impl Shared {
     }
 
     /// Takes one copy or film away from a message, which is shown with what
-    /// is left. `forget` leaves no trace of it.
-    pub fn drop_part(&self, chat: &str, id: &str, forget: bool) {
+    /// is left.
+    pub fn drop_part(&self, chat: &str, id: &str) {
         let whole = check("reading a message", self.store.parent_of(chat, id));
-        if forget {
-            check("deleting a message", self.store.delete_message(chat, id));
-        } else {
-            check("emptying a message", self.store.wipe(chat, id));
-        }
+        check("emptying a message", self.store.wipe(chat, id));
         self.lost_file(chat, &whole, id);
         self.refresh(chat, &whole);
     }
@@ -400,10 +397,20 @@ impl Shared {
         }
     }
 
-    /// Removes a file, if it is one this program made.
+    /// Removes a file, if it is one this program made and the sticker library
+    /// does not need it.
     pub fn remove_own_file(&self, path: &str) {
-        if Path::new(path).starts_with(self.media_dir()) {
+        let kept = || check("reading a sticker", self.store.is_file_of_sticker(path));
+        if Path::new(path).starts_with(self.media_dir()) && !kept() {
             let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Removes the files a message has here.
+    pub fn remove_files(&self, m: &Message) {
+        let Content::Media(media) = &m.content else { return };
+        for path in [&media.path, &media.motion_path, &media.thumbnail].into_iter().flatten() {
+            self.remove_own_file(path);
         }
     }
 

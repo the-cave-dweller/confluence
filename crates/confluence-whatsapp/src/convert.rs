@@ -33,6 +33,39 @@ pub struct Body {
     pub proto: Option<Vec<u8>>,
     /// What it is, as `kind` names it.
     pub kind: &'static str,
+    /// It mentions everybody in the chat.
+    pub all: bool,
+    /// It is not for another chat: what makes it work stays where it is.
+    pub no_forward: bool,
+}
+
+/// Whether a chat is left to the account's phone alone, as a message says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limit {
+    pub on: bool,
+    /// Since when, in the unit of the phone that said it.
+    pub since: Option<i64>,
+}
+
+impl Limit {
+    pub fn of(setting: &wa::ACP2Setting) -> Self {
+        Limit { on: setting.enabled == Some(true), since: setting.setting_timestamp }
+    }
+}
+
+/// Reads what a message says of its chat: one that is only about that, and any
+/// other one beside what it is.
+pub fn limit(message: &wa::Message) -> Option<Limit> {
+    let mut level = message;
+    loop {
+        let changed = level.protocol_message.as_option().filter(|p| p.r#type == Some(ProtocolType::ACP2_SETTING));
+        let changed = changed.and_then(|p| p.acp2_setting.as_option());
+        let beside = || level.message_context_info.as_option()?.acp2_setting.as_option();
+        if let Some(setting) = changed.or_else(beside) {
+            return Some(Limit::of(setting));
+        }
+        level = opened(level)?;
+    }
 }
 
 /// What a message is of the one it names as its parent.
@@ -284,7 +317,8 @@ fn body(message: &wa::Message) -> Option<Body> {
     // View-once media is withheld from linked devices or meant to be seen on
     // the phone only; keeping a copy would defeat the sender's choice.
     if message.is_view_once() {
-        return Some(unsupported("View-once message, open it on your phone").into());
+        let content = unsupported("View-once message, open it on your phone");
+        return Some(Body { no_forward: true, ..content.into() });
     }
     let base = message.get_base_message();
     let mut thumbnail = None;
@@ -353,13 +387,19 @@ fn body(message: &wa::Message) -> Option<Body> {
 
     let content = content.or_else(|| other(base))?;
     let context = message.context_info();
+    let kind = kind(base);
+    let no_forward = matches!(kind, "poll" | "event" | "invite" | "call" | "buttons")
+        || base.live_location_message.is_set()
+        || base.secret_encrypted_message.is_set();
     Some(Body {
         content,
         reply_to: context.and_then(|c| c.stanza_id.clone()).filter(|id| !id.is_empty()),
         mentions: context.map(|c| c.mentioned_jid.clone()).unwrap_or_default(),
         thumbnail: thumbnail.filter(|t| !t.is_empty()),
         proto: Some(encode_kept(base)),
-        kind: kind(base),
+        kind,
+        all: context.and_then(|c| c.non_jid_mentions).is_some_and(|n| n > 0),
+        no_forward,
     })
 }
 
@@ -470,7 +510,17 @@ fn other(base: &wa::Message) -> Option<Content> {
 
 impl From<Content> for Body {
     fn from(content: Content) -> Self {
-        Body { content, reply_to: None, mentions: Vec::new(), thumbnail: None, proto: None, kind: "other" }
+        let no_forward = matches!(content, Content::Unsupported { .. } | Content::Call { .. });
+        Body {
+            content,
+            reply_to: None,
+            mentions: Vec::new(),
+            thumbnail: None,
+            proto: None,
+            kind: "other",
+            all: false,
+            no_forward,
+        }
     }
 }
 
@@ -1003,6 +1053,48 @@ mod tests {
         let mut m = wa::Message::default();
         m.poll_creation_message_v3 = MessageField::some(p);
         assert_eq!(shown(&m).content, unsupported("Poll: Lunch?"));
+    }
+
+    #[test]
+    fn kinds_that_cannot_be_forwarded() {
+        /// A message with an empty one of the kind in it.
+        macro_rules! of {
+            ($field:ident) => {{
+                let mut m = wa::Message::default();
+                m.$field = MessageField::some(Default::default());
+                m
+            }};
+        }
+        let mut once = photo(640, 480);
+        once.image_message.as_option_mut().unwrap().view_once = Some(true);
+        let mut poll = pb::PollCreationMessage::default();
+        poll.name = Some("Lunch?".into());
+        let mut asked = wa::Message::default();
+        asked.poll_creation_message_v3 = MessageField::some(poll);
+        let kept = [
+            ("view once", once),
+            ("poll", asked),
+            ("event", of!(event_message)),
+            ("group invitation", of!(group_invite_message)),
+            ("channel invitation", of!(newsletter_admin_invite_message)),
+            ("live location", of!(live_location_message)),
+            ("call", of!(call_log_messsage)),
+            ("only on the phone", of!(secret_encrypted_message)),
+            ("buttons", of!(buttons_message)),
+            ("template", of!(template_message)),
+            ("list", of!(list_message)),
+        ];
+        for (kind, m) in &kept {
+            assert!(shown(m).no_forward, "{kind}");
+        }
+        let mut place = pb::LocationMessage::default();
+        place.degrees_latitude = Some(40.4);
+        let mut there = wa::Message::default();
+        there.location_message = MessageField::some(place);
+        let passed_on = [("text", wa::Message::text("hi")), ("photo", photo(640, 480)), ("location", there)];
+        for (kind, m) in &passed_on {
+            assert!(!shown(m).no_forward, "{kind}");
+        }
     }
 
     #[test]

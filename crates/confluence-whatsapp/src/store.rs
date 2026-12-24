@@ -8,7 +8,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Result, anyhow};
 use confluence_core::backend::Refused;
-use confluence_core::model::{Delivery, Reaction, Timestamp};
+use confluence_core::model::{Delivery, MemberRole, Membership, Reaction, Timestamp};
 use rusqlite::{Connection, OptionalExtension, params};
 use whatsapp_rust::prelude::wa;
 use whatsapp_rust::waproto::codec;
@@ -45,7 +45,8 @@ pub struct Entry {
     /// The number a channel gives its post.
     pub server_id: Option<i64>,
     pub edited_ts: Option<Timestamp>,
-    /// Deleted: the row stays, so that a late copy does not bring it back.
+    /// Deleted, for everybody or only here: the row stays, so that a late copy
+    /// does not bring it back.
     pub gone: bool,
     /// The message this one belongs to, and what it is of it.
     pub parent: Option<String>,
@@ -120,6 +121,20 @@ pub struct ChatRow {
     pub last_system_ts: Option<Timestamp>,
     /// Only the account's phone may write here.
     pub phone_only: bool,
+    /// What the account's devices last said of it.
+    pub archived: bool,
+    pub pinned: bool,
+    pub marked_unread: bool,
+    /// When the mute ends, zero for never. `None`: it is not muted.
+    pub muted_until: Option<Timestamp>,
+    /// The same for mentions of everybody.
+    pub everyone_until: Option<Timestamp>,
+    /// Emptied: what is older than this does not come back.
+    pub cleared_ts: Option<Timestamp>,
+    /// The same for the starred messages, which may have been left in it.
+    pub starred_cleared_ts: Option<Timestamp>,
+    /// When it was last marked as unread, or as read.
+    pub unread_ts: Option<Timestamp>,
 }
 
 /// What `chats` keeps the last time of.
@@ -128,8 +143,64 @@ pub enum Dated {
     Pin,
     Mute,
     Archive,
+    /// Marked as unread, or as read.
+    Unread,
+    /// Left to the account's phone alone, or no longer.
+    PhoneOnly,
     /// A line nobody wrote: "Ana joined".
     ServiceLine,
+}
+
+/// What `chats` keeps a yes or a no of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flag {
+    Archived,
+    Pinned,
+    MarkedUnread,
+    PhoneOnly,
+}
+
+/// What `chats` keeps the end of: `None` for what is off, zero for no end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Until {
+    Muted,
+    EveryoneMuted,
+}
+
+/// What is known of a group apart from its name and its size. `None` is what
+/// nobody has said yet.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct GroupRow {
+    /// Whether the account is in it.
+    pub standing: Option<Membership>,
+    /// What the account is there: a member, an admin or the owner.
+    pub role: Option<MemberRole>,
+    /// Only admins change its name, its picture and its settings.
+    pub locked: Option<bool>,
+    /// Only admins write.
+    pub announce: Option<bool>,
+    /// New members wait for an admin.
+    pub approval: Option<bool>,
+    /// Every member may add people.
+    pub all_add: Option<bool>,
+    /// Members can report messages to the admins.
+    pub admin_reports: Option<bool>,
+    /// The community it is part of.
+    pub parent: Option<String>,
+    /// It is a community, or the group of one where its news are posted.
+    pub community: Option<bool>,
+    pub announcements: Option<bool>,
+    /// The network closed it.
+    pub ended: Option<bool>,
+}
+
+/// One message of a chat, for whoever empties it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub id: String,
+    pub ts: Timestamp,
+    /// Nobody wrote it.
+    pub line: bool,
 }
 
 /// Unread messages that share one receipt stanza.
@@ -229,6 +300,24 @@ const STEPS: &[&str] = &[
          first_ts INTEGER NOT NULL, acked INTEGER NOT NULL DEFAULT 0, extra TEXT);
      ALTER TABLE lids ADD COLUMN told INTEGER NOT NULL DEFAULT 1;
      ALTER TABLE groups ADD COLUMN lids INTEGER",
+    // 3: what the account's devices say of a chat, my place in each group, and
+    // the people I blocked.
+    "ALTER TABLE chats ADD COLUMN pinned INTEGER;
+     ALTER TABLE chats ADD COLUMN muted_until INTEGER;
+     ALTER TABLE chats ADD COLUMN unread_ts INTEGER;
+     ALTER TABLE chats ADD COLUMN starred_cleared_ts INTEGER;
+     ALTER TABLE groups ADD COLUMN standing INTEGER;
+     ALTER TABLE groups ADD COLUMN role INTEGER;
+     ALTER TABLE groups ADD COLUMN locked INTEGER;
+     ALTER TABLE groups ADD COLUMN announce INTEGER;
+     ALTER TABLE groups ADD COLUMN approval INTEGER;
+     ALTER TABLE groups ADD COLUMN all_add INTEGER;
+     ALTER TABLE groups ADD COLUMN admin_reports INTEGER;
+     ALTER TABLE groups ADD COLUMN parent TEXT;
+     ALTER TABLE groups ADD COLUMN community INTEGER;
+     ALTER TABLE groups ADD COLUMN announcements INTEGER;
+     ALTER TABLE groups ADD COLUMN ended INTEGER;
+     CREATE TABLE IF NOT EXISTS blocked(jid TEXT PRIMARY KEY)",
 ];
 
 /// Applies the steps a store does not have yet, all or none, and returns how
@@ -264,21 +353,59 @@ const SHOWN: &str = "(parent IS NULL OR link = 1) AND kind IS NOT 'album'";
 /// Tables with rows of single messages, by chat.
 const BY_CHAT: [&str; 6] = ["msgs", "reactions", "receipts", "pending", "pins", "tokens"];
 
+/// `msgs.gone`: 0 here, 1 deleted for everybody, 2 taken away only from this
+/// account's devices, where nothing shows that it was there.
+const REMOVED: i64 = 2;
+
 /// Columns of `chats` that hold a time, where the newest one wins.
-const CHAT_TIMES: [&str; 6] = ["pin_ts", "mute_ts", "archive_ts", "phone_only_ts", "cleared_ts", "last_system_ts"];
-/// The rest of them, where what the new address has wins.
-const CHAT_FACTS: [&str; 10] = [
-    "sync_jid", "history_jid", "archived", "marked_unread", "locked", "history_end", "everyone_until", "look", "agent",
-    "note",
+const CHAT_TIMES: [&str; 8] = [
+    "pin_ts",
+    "mute_ts",
+    "archive_ts",
+    "unread_ts",
+    "phone_only_ts",
+    "cleared_ts",
+    "starred_cleared_ts",
+    "last_system_ts",
 ];
-/// What is so as soon as it was said under either address.
-const CHAT_FLAGS: [&str; 2] = ["phone_only", "stranger_closed"];
+/// Those that were said at one of these times, where what was said last wins,
+/// and where that is not known what the new address has.
+const CHAT_SAID: [(&str, &str); 5] = [
+    ("archived", "archive_ts"),
+    ("pinned", "pin_ts"),
+    ("muted_until", "mute_ts"),
+    ("everyone_until", "mute_ts"),
+    ("marked_unread", "unread_ts"),
+];
+/// The rest of them, where what the new address has wins.
+const CHAT_FACTS: [&str; 7] = ["sync_jid", "history_jid", "locked", "history_end", "look", "agent", "note"];
+
+/// What `groups.standing` and `groups.role` number. New ones go at the end.
+const STANDINGS: [Membership; 5] =
+    [Membership::Member, Membership::Left, Membership::Removed, Membership::Requested, Membership::Visitor];
+const ROLES: [MemberRole; 3] = [MemberRole::Member, MemberRole::Admin, MemberRole::Owner];
+
+fn number<T: PartialEq>(names: &[T], name: Option<T>) -> Option<i64> {
+    names.iter().position(|n| Some(n) == name.as_ref()).and_then(|at| i64::try_from(at).ok())
+}
+
+fn numbered<T: Copy>(names: &[T], number: Option<i64>) -> Option<T> {
+    names.get(usize::try_from(number?).ok()?).copied()
+}
 
 /// Entry of `done`: favourites synced before stickers were kept came again.
 pub const FAVORITES_REPLAYED: &str = "favorites replayed";
 /// Entry of `done`: the first sync of the account's settings brought something,
 /// or there was nothing to bring.
 pub const APP_STATE: &str = "app state";
+/// Entry of `done`: the pins, mutes and archived chats that an older version
+/// left with the service alone are here.
+pub const CHATS_KNOWN: &str = "chats known";
+/// Entry of `done`: what the account's devices say of its chats came again,
+/// for an account whose first sync an older version did not take all of.
+pub const CHATS_REPLAYED: &str = "chats replayed";
+/// Kind in `pending` of a line that stands for a message nobody here can read.
+pub const UNREADABLE: &str = "unreadable";
 
 /// Downloads of a sticker or pack before giving up on it.
 const STICKER_TRIES: i64 = 5;
@@ -312,7 +439,9 @@ impl SideStore {
         db.execute_batch("CREATE INDEX IF NOT EXISTS msgs_ord ON msgs(chat, ord)")?;
         if !existed {
             // The first sync of a new account brings everything anyway.
-            db.execute("INSERT OR IGNORE INTO done(what) VALUES(?1)", [FAVORITES_REPLAYED])?;
+            for what in [FAVORITES_REPLAYED, CHATS_REPLAYED, CHATS_KNOWN] {
+                db.execute("INSERT OR IGNORE INTO done(what) VALUES(?1)", [what])?;
+            }
         }
         climb(&mut db, STEPS)?;
         let lids = db
@@ -389,17 +518,33 @@ impl SideStore {
                                             push = coalesce(push, excluded.push)",
             [from, to],
         )?;
+        let old = |c: &str| format!("(SELECT {c} FROM chats WHERE jid = ?1)");
         let newest = CHAT_TIMES.map(|c| {
-            format!("{c} = nullif(max(coalesce({c}, -1), coalesce((SELECT {c} FROM chats WHERE jid = ?1), -1)), -1)")
+            let old = old(c);
+            format!("{c} = nullif(max(coalesce({c}, -1), coalesce({old}, -1)), -1)")
         });
-        let known = CHAT_FACTS.map(|c| format!("{c} = coalesce({c}, (SELECT {c} FROM chats WHERE jid = ?1))"));
-        let flags = CHAT_FLAGS.map(|c| format!("{c} = max({c}, (SELECT {c} FROM chats WHERE jid = ?1))"));
-        let set = newest.into_iter().chain(known).chain(flags).collect::<Vec<_>>().join(", ");
+        // Of a newer time under the old address, and of one of the same time.
+        let later = |time: &str| format!("coalesce({}, -1) > coalesce({time}, -1)", old(time));
+        let said = CHAT_SAID.map(|(c, time)| {
+            let old = old(c);
+            format!("{c} = CASE WHEN {} THEN coalesce({old}, {c}) ELSE coalesce({c}, {old}) END", later(time))
+        });
+        let known = CHAT_FACTS.map(|c| format!("{c} = coalesce({c}, {})", old(c)));
+        let (closed, since) = (old("phone_only"), old("phone_only_ts"));
+        let flags = [
+            format!(
+                "phone_only = CASE WHEN {} THEN {closed} WHEN phone_only_ts > coalesce({since}, -1) THEN phone_only
+                                   ELSE max(phone_only, {closed}) END",
+                later("phone_only_ts")
+            ),
+            format!("stranger_closed = max(stranger_closed, {})", old("stranger_closed")),
+        ];
+        let set = newest.into_iter().chain(said).chain(known).chain(flags).collect::<Vec<_>>().join(", ");
         tx.execute(
             &format!("UPDATE chats SET {set} WHERE jid = ?2 AND EXISTS (SELECT 1 FROM chats WHERE jid = ?1)"),
             [from, to],
         )?;
-        for table in ["names", "timers", "avatars", "chats"] {
+        for table in ["names", "timers", "avatars", "chats", "blocked"] {
             tx.execute(&format!("UPDATE OR IGNORE {table} SET jid = ?2 WHERE jid = ?1"), [from, to])?;
             tx.execute(&format!("DELETE FROM {table} WHERE jid = ?1"), [from])?;
         }
@@ -495,13 +640,27 @@ impl SideStore {
     }
 
     /// The messages of the chat's newest second, up to `most`. Service lines
-    /// are none, nor are the parts of another message.
+    /// are none, nor are the parts of another message and what was taken away
+    /// from here.
     pub fn newest(&self, chat: &str, most: u32) -> Result<Vec<Entry>> {
         Ok(lock(&self.db)
             .prepare(&format!(
                 "SELECT {ENTRY} FROM msgs
-                 WHERE chat = ?1 AND kind IS NOT 'notice' AND {SHOWN} AND ts >= (
-                     SELECT max(ts) / 1000 * 1000 FROM msgs WHERE chat = ?1 AND kind IS NOT 'notice' AND {SHOWN})
+                 WHERE chat = ?1 AND kind IS NOT 'notice' AND {SHOWN} AND gone != {REMOVED} AND ts >= (
+                     SELECT max(ts) / 1000 * 1000 FROM msgs
+                     WHERE chat = ?1 AND kind IS NOT 'notice' AND {SHOWN} AND gone != {REMOVED})
+                 ORDER BY ts DESC, ord DESC, rowid DESC LIMIT ?2"
+            ))?
+            .query_map(params![chat, most], Self::read_entry)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The last messages others wrote in a chat, newest first.
+    pub fn last_received(&self, chat: &str, most: u32) -> Result<Vec<Entry>> {
+        Ok(lock(&self.db)
+            .prepare(&format!(
+                "SELECT {ENTRY} FROM msgs
+                 WHERE chat = ?1 AND NOT from_me AND NOT gone AND proto IS NOT NULL AND kind IS NOT 'notice' AND {SHOWN}
                  ORDER BY ts DESC, ord DESC, rowid DESC LIMIT ?2"
             ))?
             .query_map(params![chat, most], Self::read_entry)?
@@ -523,10 +682,16 @@ impl SideStore {
             .is_some())
     }
 
+    /// The oldest message of a chat that the phone knows too: not the lines
+    /// made here, nor what was taken away.
     pub fn oldest(&self, chat: &str) -> Result<Option<Entry>> {
         Ok(lock(&self.db)
             .query_row(
-                &format!("SELECT {ENTRY} FROM msgs WHERE chat = ?1 AND {SHOWN} ORDER BY ts, ord, rowid LIMIT 1"),
+                &format!(
+                    "SELECT {ENTRY} FROM msgs
+                     WHERE chat = ?1 AND {SHOWN} AND gone != {REMOVED} AND id NOT LIKE 'notice-%' AND id NOT LIKE 'call-%'
+                     ORDER BY ts, ord, rowid LIMIT 1"
+                ),
                 [chat],
                 Self::read_entry,
             )
@@ -597,7 +762,7 @@ impl SideStore {
         let mut db = lock(&self.db);
         let tx = db.transaction()?;
         tx.execute(
-            "UPDATE msgs SET proto = NULL, secret = NULL, gone = 1
+            "UPDATE msgs SET proto = NULL, secret = NULL, gone = max(gone, 1)
              WHERE chat = ?1 AND (id = ?2 OR (parent = ?2 AND link != 1))",
             [chat, id],
         )?;
@@ -608,26 +773,61 @@ impl SideStore {
         Ok(())
     }
 
+    /// Records who deleted a message for everybody.
+    pub fn set_gone_by(&self, chat: &str, id: &str, by: &str) -> Result<()> {
+        lock(&self.db).execute("UPDATE msgs SET gone_by = ?3 WHERE chat = ?1 AND id = ?2", [chat, id, by])?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn gone_by(&self, chat: &str, id: &str) -> Option<String> {
+        let sql = "SELECT gone_by FROM msgs WHERE chat = ?1 AND id = ?2";
+        lock(&self.db).query_row(sql, [chat, id], |r| r.get(0)).unwrap()
+    }
+
     pub fn is_gone(&self, chat: &str, id: &str) -> Result<bool> {
         Ok(self.entry(chat, id)?.is_some_and(|e| e.gone))
     }
 
+    /// Takes messages and their parts away from this account. Nothing they
+    /// said stays; that they were here does, against a late copy, and so does
+    /// a receipt that waits to leave.
+    pub fn remove(&self, chat: &str, ids: &[String]) -> Result<()> {
+        let mut db = lock(&self.db);
+        let tx = db.transaction()?;
+        for id in ids {
+            tx.prepare_cached(&format!(
+                "UPDATE msgs SET proto = NULL, secret = NULL, have = NULL, gone = {REMOVED},
+                                 unread = CASE unread WHEN 1 THEN 0 ELSE unread END
+                 WHERE chat = ?1 AND (id = ?2 OR (parent = ?2 AND link != 1))"
+            ))?
+            .execute([chat, id])?;
+            for (table, column) in [("reactions", "id"), ("receipts", "id"), ("pins", "id"), ("pending", "target")] {
+                tx.prepare_cached(&format!("DELETE FROM {table} WHERE chat = ?1 AND {column} = ?2"))?
+                    .execute([chat, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// What a chat shows, oldest first.
+    pub fn listed(&self, chat: &str) -> Result<Vec<Listed>> {
+        Ok(lock(&self.db)
+            .prepare(&format!(
+                "SELECT id, ts, kind IS 'notice' FROM msgs WHERE chat = ?1 AND {SHOWN} AND gone != {REMOVED}
+                 ORDER BY ts, ord, rowid"
+            ))?
+            .query_map([chat], |r| Ok(Listed { id: r.get(0)?, ts: r.get(1)?, line: r.get(2)? }))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    #[cfg(test)]
     pub fn ids(&self, chat: &str) -> Result<Vec<String>> {
         Ok(lock(&self.db)
             .prepare("SELECT id FROM msgs WHERE chat = ?1")?
             .query_map([chat], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Forgets a message and its parts.
-    pub fn delete_message(&self, chat: &str, id: &str) -> Result<()> {
-        let db = lock(&self.db);
-        for table in ["msgs", "reactions", "receipts", "pins"] {
-            db.execute(&format!("DELETE FROM {table} WHERE chat = ?1 AND id = ?2"), [chat, id])?;
-        }
-        db.execute("DELETE FROM msgs WHERE chat = ?1 AND parent = ?2 AND link != 1", [chat, id])?;
-        db.execute("DELETE FROM pending WHERE chat = ?1 AND target = ?2", [chat, id])?;
-        Ok(())
     }
 
     // Parts of a message, and albums
@@ -777,6 +977,51 @@ impl SideStore {
         Ok(())
     }
 
+    /// Notes that a line stands for a message that could not be read, so that
+    /// it goes when its chat is emptied. It stays for as long as that takes.
+    pub fn put_line(&self, line: &Entry) -> Result<()> {
+        // The other devices are told of it by the addresses it came with.
+        let mut key = wa::MessageKey::default();
+        (key.remote_jid, key.participant) = (Some(line.wire_chat.clone()), Some(line.sender.clone()));
+        key.from_me = Some(line.from_me);
+        let waiting = Waiting {
+            target: line.id.clone(),
+            kind: UNREADABLE.into(),
+            sender: String::new(),
+            ts: line.ts,
+            proto: codec::message_key_to_vec(&key),
+        };
+        self.put_aside(&line.chat, &waiting, Timestamp::MAX)
+    }
+
+    /// The lines of `put_line`, with what is known of their messages.
+    pub fn unreadable(&self, chat: &str) -> Result<Vec<Entry>> {
+        let db = lock(&self.db);
+        let mut st =
+            db.prepare("SELECT target, ts, proto FROM pending WHERE chat = ?1 AND kind = ?2 ORDER BY ts, rowid")?;
+        let rows = st.query_map([chat, UNREADABLE], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Vec<u8>>(2)?)))?;
+        rows.map(|row| {
+            let (id, ts, key) = row?;
+            let key = codec::message_key_decode(&key).map_err(|e| anyhow!("stored key: {e}"))?;
+            Ok(Entry {
+                chat: chat.to_string(),
+                id,
+                wire_chat: key.remote_jid.unwrap_or_default(),
+                sender: key.participant.unwrap_or_default(),
+                from_me: key.from_me == Some(true),
+                ts,
+                ..Entry::default()
+            })
+        })
+        .collect()
+    }
+
+    pub fn drop_line(&self, chat: &str, id: &str) -> Result<()> {
+        lock(&self.db)
+            .execute("DELETE FROM pending WHERE chat = ?1 AND target = ?2 AND kind = ?3", [chat, id, UNREADABLE])?;
+        Ok(())
+    }
+
     // Pinned messages
 
     /// Records a pin that holds until `until`, or its end with `None`.
@@ -864,31 +1109,36 @@ impl SideStore {
         Ok(())
     }
 
-    /// Forgets the messages of a chat and keeps the chat. A message on its way
-    /// keeps its token, or the next try would make it a second one.
-    pub fn clear_chat(&self, chat: &str) -> Result<()> {
+    /// What is left of a chat whose messages were taken away goes too: what
+    /// waits for others, what sends keep, and where it was in the list, unless
+    /// that was said after `ts`, when it was deleted. When it was emptied and
+    /// until when it is muted stay, for the day it comes back.
+    pub fn delete_chat(&self, chat: &str, ts: Timestamp) -> Result<()> {
         let mut db = lock(&self.db);
         let tx = db.transaction()?;
-        for table in BY_CHAT {
-            let only = if table == "tokens" { "AND acked" } else { "" };
-            tx.execute(&format!("DELETE FROM {table} WHERE chat = ?1 {only}"), [chat])?;
+        for table in ["pending", "pins", "tokens"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE chat = ?1"), [chat])?;
+        }
+        for (flag, said) in [("archived", "archive_ts"), ("pinned", "pin_ts"), ("marked_unread", "unread_ts")] {
+            let sql = format!("UPDATE chats SET {flag} = 0 WHERE jid = ?1 AND coalesce({said}, 0) <= ?2");
+            tx.execute(&sql, params![chat, ts])?;
         }
         tx.commit()?;
-        Ok(())
-    }
-
-    pub fn delete_chat(&self, chat: &str) -> Result<()> {
-        self.clear_chat(chat)?;
-        lock(&self.db).execute("DELETE FROM chats WHERE jid = ?1", [chat])?;
         Ok(())
     }
 
     // Chats
 
     pub fn chat(&self, chat: &str) -> Result<ChatRow> {
+        // Less than zero is off, which is not the same as never said.
+        let until = |r: &rusqlite::Row, at: usize| {
+            r.get::<_, Option<Timestamp>>(at).map(|until| until.filter(|until| *until >= 0))
+        };
         Ok(lock(&self.db)
             .query_row(
-                "SELECT sync_jid, history_jid, pin_ts, mute_ts, archive_ts, last_system_ts, phone_only
+                "SELECT sync_jid, history_jid, pin_ts, mute_ts, archive_ts, last_system_ts, phone_only,
+                        coalesce(archived, 0), coalesce(pinned, 0), coalesce(marked_unread, 0), muted_until,
+                        everyone_until, cleared_ts, unread_ts, starred_cleared_ts
                  FROM chats WHERE jid = ?1",
                 [chat],
                 |r| {
@@ -900,6 +1150,14 @@ impl SideStore {
                         archive_ts: r.get(4)?,
                         last_system_ts: r.get(5)?,
                         phone_only: r.get(6)?,
+                        archived: r.get(7)?,
+                        pinned: r.get(8)?,
+                        marked_unread: r.get(9)?,
+                        muted_until: until(r, 10)?,
+                        everyone_until: until(r, 11)?,
+                        cleared_ts: r.get(12)?,
+                        unread_ts: r.get(13)?,
+                        starred_cleared_ts: r.get(14)?,
                     })
                 },
             )
@@ -907,41 +1165,122 @@ impl SideStore {
             .unwrap_or_default())
     }
 
-    /// Records the address the phone used for a chat in its settings.
-    pub fn saw_sync_jid(&self, chat: &str, address: &str) -> Result<()> {
+    /// Sets one column of a chat, whose row is made when there is none.
+    fn set_chat(&self, chat: &str, column: &str, value: impl rusqlite::ToSql) -> Result<()> {
         lock(&self.db).execute(
-            "INSERT INTO chats(jid, sync_jid) VALUES(?1, ?2) ON CONFLICT(jid) DO UPDATE SET sync_jid = ?2",
-            [chat, address],
+            &format!(
+                "INSERT INTO chats(jid, {column}) VALUES(?1, ?2) ON CONFLICT(jid) DO UPDATE SET {column} = excluded.{column}"
+            ),
+            params![chat, value],
         )?;
         Ok(())
+    }
+
+    pub fn set_flag(&self, chat: &str, what: Flag, on: bool) -> Result<()> {
+        let column = match what {
+            Flag::Archived => "archived",
+            Flag::Pinned => "pinned",
+            Flag::MarkedUnread => "marked_unread",
+            Flag::PhoneOnly => "phone_only",
+        };
+        self.set_chat(chat, column, on)
+    }
+
+    pub fn set_until(&self, chat: &str, what: Until, until: Option<Timestamp>) -> Result<()> {
+        let column = match what {
+            Until::Muted => "muted_until",
+            Until::EveryoneMuted => "everyone_until",
+        };
+        self.set_chat(chat, column, until.unwrap_or(-1))
+    }
+
+    /// Records that a chat was emptied up to a time, with its starred messages
+    /// or without them. It never moves back.
+    pub fn set_cleared(&self, chat: &str, until: Timestamp, keep_starred: bool) -> Result<()> {
+        lock(&self.db).execute(
+            "INSERT INTO chats(jid, cleared_ts, starred_cleared_ts) VALUES(?1, ?2, ?3)
+             ON CONFLICT(jid) DO UPDATE SET
+                 cleared_ts = max(coalesce(cleared_ts, ?2), ?2),
+                 starred_cleared_ts = coalesce(max(starred_cleared_ts, ?3), starred_cleared_ts, ?3)",
+            params![chat, until, (!keep_starred).then_some(until)],
+        )?;
+        Ok(())
+    }
+
+    /// The chats that are pinned on the account's devices, the last one first.
+    pub fn pinned_chats(&self) -> Result<Vec<String>> {
+        Ok(lock(&self.db)
+            .prepare("SELECT jid FROM chats WHERE pinned ORDER BY coalesce(pin_ts, 0) DESC, jid")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Records the address the phone used for a chat in its settings.
+    pub fn saw_sync_jid(&self, chat: &str, address: &str) -> Result<()> {
+        self.set_chat(chat, "sync_jid", address)
     }
 
     /// Records the address the phone's history has a chat under.
     pub fn saw_history_jid(&self, chat: &str, address: &str) -> Result<()> {
-        lock(&self.db).execute(
-            "INSERT INTO chats(jid, history_jid) VALUES(?1, ?2) ON CONFLICT(jid) DO UPDATE SET history_jid = ?2",
-            [chat, address],
-        )?;
-        Ok(())
+        self.set_chat(chat, "history_jid", address)
     }
 
     /// Records when something of the chat last happened. Older news, which a
-    /// full sync repeats, does not move it back.
-    pub fn saw_change(&self, chat: &str, what: Dated, ts: Timestamp) -> Result<()> {
+    /// full sync repeats, does not move it back; returns whether this is none.
+    pub fn saw_change(&self, chat: &str, what: Dated, ts: Timestamp) -> Result<bool> {
         let column = match what {
             Dated::Pin => "pin_ts",
             Dated::Mute => "mute_ts",
             Dated::Archive => "archive_ts",
+            Dated::Unread => "unread_ts",
+            Dated::PhoneOnly => "phone_only_ts",
             Dated::ServiceLine => "last_system_ts",
         };
-        lock(&self.db).execute(
+        let moved = lock(&self.db).execute(
             &format!(
                 "INSERT INTO chats(jid, {column}) VALUES(?1, ?2)
-                 ON CONFLICT(jid) DO UPDATE SET {column} = max(coalesce({column}, 0), ?2)"
+                 ON CONFLICT(jid) DO UPDATE SET {column} = ?2 WHERE ?2 >= coalesce({column}, 0)"
             ),
             params![chat, ts],
         )?;
+        Ok(moved > 0)
+    }
+
+    // People I blocked
+
+    pub fn is_blocked(&self, person: &str) -> Result<bool> {
+        Ok(lock(&self.db)
+            .query_row("SELECT 1 FROM blocked WHERE jid = ?1", [person], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    pub fn set_blocked(&self, person: &str, blocked: bool) -> Result<()> {
+        let sql = if blocked {
+            "INSERT OR IGNORE INTO blocked(jid) VALUES(?1)"
+        } else {
+            "DELETE FROM blocked WHERE jid = ?1"
+        };
+        lock(&self.db).execute(sql, [person])?;
         Ok(())
+    }
+
+    /// Takes the list of the network for ours and returns whom that changes.
+    pub fn replace_blocked(&self, people: &[String]) -> Result<Vec<String>> {
+        let mut db = lock(&self.db);
+        let tx = db.transaction()?;
+        let before = tx
+            .prepare("SELECT jid FROM blocked ORDER BY jid")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        tx.execute("DELETE FROM blocked", [])?;
+        for person in people {
+            tx.execute("INSERT OR IGNORE INTO blocked(jid) VALUES(?1)", [person])?;
+        }
+        tx.commit()?;
+        let freed = before.iter().filter(|p| !people.contains(p)).cloned();
+        let news = people.iter().filter(|p| !before.contains(p)).cloned();
+        Ok(freed.chain(news).collect())
     }
 
     // Read state
@@ -959,8 +1298,7 @@ impl SideStore {
     /// Leaves a chat to the account's phone, as WhatsApp does with some.
     #[cfg(test)]
     pub fn close_chat(&self, chat: &str) {
-        let sql = "INSERT INTO chats(jid, phone_only) VALUES(?1, 1) ON CONFLICT(jid) DO UPDATE SET phone_only = 1";
-        lock(&self.db).execute(sql, [chat]).unwrap();
+        self.set_flag(chat, Flag::PhoneOnly, true).unwrap();
     }
 
     /// Marks one message as unread, or as nothing the user has to read.
@@ -1152,6 +1490,63 @@ impl SideStore {
             .unwrap_or_default())
     }
 
+    /// What is known of a group apart from its name and size.
+    pub fn group_row(&self, jid: &str) -> Result<GroupRow> {
+        Self::read_group(&lock(&self.db), jid)
+    }
+
+    fn read_group(db: &Connection, jid: &str) -> Result<GroupRow> {
+        Ok(db
+            .query_row(
+                "SELECT standing, role, locked, announce, approval, all_add, admin_reports, parent, community,
+                        announcements, ended
+                 FROM groups WHERE jid = ?1",
+                [jid],
+                |r| {
+                    Ok(GroupRow {
+                        standing: numbered(&STANDINGS, r.get(0)?),
+                        role: numbered(&ROLES, r.get(1)?),
+                        locked: r.get(2)?,
+                        announce: r.get(3)?,
+                        approval: r.get(4)?,
+                        all_add: r.get(5)?,
+                        admin_reports: r.get(6)?,
+                        parent: r.get(7)?,
+                        community: r.get(8)?,
+                        announcements: r.get(9)?,
+                        ended: r.get(10)?,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// Changes what is known of a group and returns whether that is news.
+    pub fn change_group(&self, jid: &str, change: impl FnOnce(&mut GroupRow)) -> Result<bool> {
+        let db = lock(&self.db);
+        let before = Self::read_group(&db, jid)?;
+        let mut now = before.clone();
+        change(&mut now);
+        if now == before {
+            return Ok(false);
+        }
+        let (standing, role) = (number(&STANDINGS, now.standing), number(&ROLES, now.role));
+        db.execute(
+            "INSERT INTO groups(jid, standing, role, locked, announce, approval, all_add, admin_reports, parent,
+                                community, announcements, ended)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(jid) DO UPDATE SET
+                 standing = ?2, role = ?3, locked = ?4, announce = ?5, approval = ?6, all_add = ?7, admin_reports = ?8,
+                 parent = ?9, community = ?10, announcements = ?11, ended = ?12",
+            params![
+                jid, standing, role, now.locked, now.announce, now.approval, now.all_add, now.admin_reports, now.parent,
+                now.community, now.announcements, now.ended
+            ],
+        )?;
+        Ok(true)
+    }
+
     /// Disappearing-message timer of a chat, in seconds; zero is off.
     pub fn set_timer(&self, jid: &str, seconds: u32) -> Result<()> {
         lock(&self.db).execute("INSERT OR REPLACE INTO timers(jid, seconds) VALUES(?1, ?2)", params![jid, seconds])?;
@@ -1167,14 +1562,16 @@ impl SideStore {
 
     // Avatars
 
-    /// Chats whose picture or member count was never fetched, newest first.
+    /// Chats whose picture, member count or my place in them was never fetched,
+    /// newest first.
     pub fn not_looked_up(&self) -> Result<Vec<String>> {
         Ok(lock(&self.db)
-            .prepare(
-                "SELECT chat FROM msgs WHERE chat NOT IN (SELECT jid FROM avatars)
-                    OR chat IN (SELECT jid FROM groups WHERE size IS NULL)
-                 GROUP BY chat ORDER BY max(ts) DESC",
-            )?
+            .prepare(&format!(
+                "SELECT chat FROM msgs
+                 WHERE gone != {REMOVED} AND (chat NOT IN (SELECT jid FROM avatars)
+                    OR chat IN (SELECT jid FROM groups WHERE size IS NULL OR (role IS NULL AND standing IS NULL)))
+                 GROUP BY chat ORDER BY max(ts) DESC"
+            ))?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
@@ -1220,6 +1617,14 @@ impl SideStore {
             params![r.hash, r.proto, favorite, r.used_ts, r.path, keywords.join("\n")],
         )?;
         Ok((favorite && !known.favorite) || r.used_ts > known.used_ts || keywords.len() > known.keywords.len())
+    }
+
+    /// Whether a file is that of a sticker the user keeps.
+    pub fn is_file_of_sticker(&self, path: &str) -> Result<bool> {
+        Ok(lock(&self.db)
+            .query_row("SELECT 1 FROM stickers WHERE path = ?1 AND (favorite OR copy)", [path], |_| Ok(()))
+            .optional()?
+            .is_some())
     }
 
     pub fn sticker(&self, hash: &str) -> Result<Option<Record>> {
@@ -1541,7 +1946,7 @@ mod tests {
         )
         .unwrap();
         let s = SideStore::with(old).unwrap();
-        assert_eq!(version(&lock(&s.db)), 2);
+        assert_eq!(version(&lock(&s.db)), 3);
         let kept = s.entry("c", "1").unwrap().unwrap();
         assert!(kept.unread && kept.parent.is_none() && kept.link.is_none() && kept.have.is_none());
         assert_eq!(s.parent_of("c", "1").unwrap(), "1");
@@ -1552,6 +1957,29 @@ mod tests {
         s.set_addressing("g", true).unwrap();
         assert_eq!(s.addressing("g").unwrap(), Some(true));
         assert!(s.known_token("local-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_store_of_the_version_before_does_not_know_the_chats() {
+        let mut old = Connection::open_in_memory().unwrap();
+        old.execute_batch(SCHEMA).unwrap();
+        assert_eq!(climb(&mut old, &STEPS[..2]).unwrap(), 2);
+        old.execute_batch(
+            "INSERT INTO chats(jid, pin_ts, phone_only) VALUES('c', 7, 1);
+             INSERT INTO groups(jid, subject, size, lids) VALUES('g', 'Us', 3, 1);",
+        )
+        .unwrap();
+        let s = SideStore::with(old).unwrap();
+        assert_eq!(version(&lock(&s.db)), 3);
+        let row = ChatRow { pin_ts: Some(7), phone_only: true, ..ChatRow::default() };
+        assert_eq!(s.chat("c").unwrap(), row);
+        assert_eq!((s.group_row("g").unwrap(), s.addressing("g").unwrap()), (GroupRow::default(), Some(true)));
+        assert!(!s.is_blocked("c").unwrap());
+        // What was only told to the service is taken from there, and the rest
+        // is asked for again. A new account has nothing of either.
+        assert!(!s.is_done(CHATS_KNOWN).unwrap() && !s.is_done(CHATS_REPLAYED).unwrap());
+        let new = SideStore::in_memory();
+        assert!(new.is_done(CHATS_KNOWN).unwrap() && new.is_done(CHATS_REPLAYED).unwrap());
     }
 
     #[test]
@@ -1689,13 +2117,121 @@ mod tests {
             archive_ts: Some(5),
             last_system_ts: None,
             phone_only: true,
+            ..ChatRow::default()
         };
         assert_eq!(s.chat("34@pn").unwrap(), joined);
-        // Emptying a chat is not deleting it.
-        s.clear_chat("34@pn").unwrap();
-        assert_eq!(s.chat("34@pn").unwrap(), joined);
-        s.delete_chat("34@pn").unwrap();
-        assert_eq!(s.chat("34@pn").unwrap(), ChatRow::default());
+    }
+
+    #[test]
+    fn what_was_said_last_of_a_chat_wins_a_rename() {
+        let s = SideStore::in_memory();
+        let say = |chat: &str, ts, archived, until| {
+            assert!(s.saw_change(chat, Dated::Archive, ts).unwrap());
+            s.set_flag(chat, Flag::Archived, archived).unwrap();
+            assert!(s.saw_change(chat, Dated::Mute, ts).unwrap());
+            s.set_until(chat, Until::Muted, until).unwrap();
+        };
+        for (n, (old, new)) in [(9, 5), (5, 9)].into_iter().enumerate() {
+            let (lid, pn) = (format!("{n}@lid"), format!("{n}@pn"));
+            say(&lid, old, true, Some(0));
+            say(&pn, new, false, None);
+            s.rename_chat(&lid, &pn).unwrap();
+            let row = s.chat(&pn).unwrap();
+            assert_eq!((row.archived, row.muted_until, row.archive_ts), (old > new, (old > new).then_some(0), Some(9)));
+        }
+    }
+
+    #[test]
+    fn a_deleted_chat_keeps_only_when_it_was_emptied_and_its_mute() {
+        let s = SideStore::in_memory();
+        s.saw_sync_jid("c", "c").unwrap();
+        for (what, flag) in [(Dated::Pin, Flag::Pinned), (Dated::Archive, Flag::Archived)] {
+            s.saw_change("c", what, 5).unwrap();
+            s.set_flag("c", flag, true).unwrap();
+        }
+        s.set_until("c", Until::Muted, Some(70)).unwrap();
+        s.set_cleared("c", 60, true).unwrap();
+        s.set_cleared("c", 40, true).unwrap();
+        assert_eq!(s.chat("c").unwrap().starred_cleared_ts, None);
+        s.set_cleared("c", 30, false).unwrap();
+        s.set_cleared("c", 50, true).unwrap();
+        assert_eq!(s.pinned_chats().unwrap(), ["c"]);
+        s.token("local-1", "c", 1, || ("T".into(), [0; 32])).unwrap();
+        // What was said of it later than that stays.
+        s.delete_chat("c", 4).unwrap();
+        assert_eq!((s.pinned_chats().unwrap().len(), s.chat("c").unwrap().archived), (1, true));
+        s.delete_chat("c", 5).unwrap();
+        assert!(s.pinned_chats().unwrap().is_empty() && s.known_token("local-1").unwrap().is_none());
+        let row = s.chat("c").unwrap();
+        assert!(!row.archived && !row.pinned && row.pin_ts == Some(5));
+        assert_eq!((row.cleared_ts, row.starred_cleared_ts), (Some(60), Some(30)));
+        assert_eq!((row.muted_until, row.everyone_until), (Some(70), None));
+        // Taking a mute away is not the same as never having had one.
+        s.set_until("c", Until::Muted, None).unwrap();
+        assert_eq!(s.chat("c").unwrap().muted_until, None);
+    }
+
+    #[test]
+    fn what_is_taken_out_leaves_a_mark_against_late_copies() {
+        let s = SideStore::in_memory();
+        let whole = Entry { proto: Some(vec![1]), secret: Some([7; 32]), ..entry("c", "1", "a", 10, true) };
+        let part = Entry { parent: Some("1".into()), link: Some(Link::of(2)), ..entry("c", "1b", "a", 10, false) };
+        let line = Entry { kind: Some("notice".into()), ..entry("c", "n", "c", 12, false) };
+        s.add(&[whole.clone(), Entry { proto: Some(vec![2]), ..part }, line]).unwrap();
+        s.react("c", "1", "b", "👍").unwrap();
+        let waits = Entry { wire_chat: "9@lid".into(), from_me: true, ..entry("c", "u", "8@lid", 11, false) };
+        s.put_line(&waits).unwrap();
+        let listed = |id: &str, ts, line| Listed { id: id.into(), ts, line };
+        assert_eq!(s.listed("c").unwrap(), [listed("1", 10, false), listed("n", 12, true)]);
+        s.remove("c", &["1".into(), "n".into()]).unwrap();
+        assert!(s.listed("c").unwrap().is_empty() && s.reactions("c", "1").unwrap().is_empty());
+        assert_eq!((s.unread_count("c").unwrap(), s.oldest("c").unwrap()), (0, None));
+        assert!(s.newest("c", 9).unwrap().is_empty());
+        for id in ["1", "1b"] {
+            let left = s.entry("c", id).unwrap().unwrap();
+            assert!(left.gone && left.proto.is_none() && left.secret.is_none(), "{id}");
+        }
+        assert_eq!(s.add(&[whole]).unwrap(), [false]);
+        assert!(s.message("c", "1").unwrap().is_none());
+        // What stands for a message nobody can read has no row, and waits for
+        // as long as it takes.
+        s.stop_waiting(i64::MAX).unwrap();
+        assert_eq!(s.unreadable("c").unwrap(), [waits]);
+        s.remove("c", &["u".into()]).unwrap();
+        assert!(s.unreadable("c").unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_list_of_the_blocked_says_what_it_changes() {
+        let s = SideStore::in_memory();
+        s.set_blocked("a", true).unwrap();
+        s.set_blocked("b", true).unwrap();
+        s.set_blocked("b", false).unwrap();
+        s.set_blocked("9@lid", true).unwrap();
+        assert_eq!(s.replace_blocked(&["9@lid".into(), "c".into()]).unwrap(), ["a", "c"]);
+        s.rename_chat("9@lid", "34@pn").unwrap();
+        let blocked = ["34@pn", "c", "a", "9@lid"].map(|p| s.is_blocked(p).unwrap());
+        assert_eq!(blocked, [true, true, false, false]);
+    }
+
+    #[test]
+    fn a_group_says_when_something_of_it_is_news() {
+        let s = SideStore::in_memory();
+        assert!(!s.change_group("g", |_| {}).unwrap());
+        s.set_group("g", Some("Us"), Some(3)).unwrap();
+        let leave = |group: &mut GroupRow| {
+            (group.standing, group.role) = (Some(Membership::Left), Some(MemberRole::Owner));
+            (group.announce, group.parent) = (Some(false), Some("p".into()));
+        };
+        assert!(s.change_group("g", leave).unwrap() && !s.change_group("g", leave).unwrap());
+        let row = s.group_row("g").unwrap();
+        assert_eq!((row.standing, row.role), (Some(Membership::Left), Some(MemberRole::Owner)));
+        assert_eq!((row.announce, row.locked, row.parent.as_deref()), (Some(false), None, Some("p")));
+        assert_eq!(s.group("g").unwrap(), (Some("Us".into()), Some(3)));
+        for (at, standing) in STANDINGS.into_iter().enumerate() {
+            s.change_group("g", |group| group.standing = Some(standing)).unwrap();
+            assert_eq!(s.group_row("g").unwrap().standing, Some(standing), "{at}");
+        }
     }
 
     #[test]

@@ -15,10 +15,14 @@ use whatsapp_rust::wacore_binary::JidExt;
 
 use crate::background::Errand;
 use crate::changes::{By, WAIT_FOR};
-use crate::convert::{self, Action, Body};
+use crate::convert::{self, Action, Body, Limit};
 use crate::shared::{Shared, check, now_ms};
-use crate::store::{Dated, Entry, ME, rank};
-use crate::{jid, outgoing, stickers};
+use crate::store::{Dated, Entry, Flag, GroupRow, ME, rank};
+use crate::{jid, manage, outgoing, stickers, texts};
+
+/// How the network says that only the phones of its members get what is
+/// written in a group.
+const ONLY_PHONES: &str = "limit_companion_sharing_enabled";
 
 pub enum Job {
     Event(Arc<Event>),
@@ -26,6 +30,9 @@ pub enum Job {
     Batch(Vec<InboundMessage>, oneshot::Sender<()>),
     /// Addresses learned by a lookup, as (lid, phone number).
     Learned(Vec<(String, String)>),
+    /// What decides what the chats allow may have changed in all of them: a
+    /// new session, or another word of the server.
+    Describe,
     /// The account is connected.
     Connected,
     /// The message this copy belongs to had its time to come.
@@ -52,6 +59,10 @@ pub fn start(shared: Arc<Shared>, jobs: async_channel::Receiver<Job>) -> std::io
                     for (lid, pn) in pairs {
                         shared.learn_lid(&lid, &pn);
                     }
+                }
+                Job::Describe => {
+                    shared.remember_chats();
+                    shared.redescribe_all();
                 }
                 Job::Connected => shared.catch_up(),
                 Job::Alone { chat, id } => shared.show_alone(&chat, &id, true),
@@ -105,6 +116,7 @@ impl Shared {
                     self.doing(&self.canonical(&p.source.chat), &self.canonical(&p.source.sender), p.state);
                 }
             }
+            Event::Presence(p) => self.on_presence(p),
             Event::HistorySync(history) => self.on_history(history),
             Event::GroupUpdate(g) => self.on_group_update(g),
             Event::ContactUpdate(c) => {
@@ -127,59 +139,24 @@ impl Shared {
                 let _ = self.errands.send(Errand::Avatar { id: self.canonical(&p.jid), changed: true });
             }
             Event::PinUpdate(u) => {
-                let pinned = u.action.pinned == Some(true);
-                let chat = self.settled(&u.jid, Some((Dated::Pin, u.timestamp.as_millis())));
-                self.update_known_chat(&chat, |c| c.pinned = pinned);
+                self.on_pin(&self.settled(&u.jid), u);
             }
             Event::MuteUpdate(u) => {
-                let muted = u.action.muted == Some(true);
-                let chat = self.settled(&u.jid, Some((Dated::Mute, u.timestamp.as_millis())));
-                self.update_known_chat(&chat, |c| c.muted = muted);
+                self.on_mute(&self.settled(&u.jid), u);
             }
             Event::ArchiveUpdate(u) => {
-                let archived = u.action.archived == Some(true);
-                let chat = self.settled(&u.jid, Some((Dated::Archive, u.timestamp.as_millis())));
-                self.update_known_chat(&chat, |c| c.archived = archived);
+                self.on_archive(&self.settled(&u.jid), u);
             }
             Event::MarkChatAsReadUpdate(u) => {
-                let chat = self.settled(&u.jid, None);
-                if u.action.read == Some(true) {
-                    // A replayed old action must not hide messages newer than it.
-                    let until = u.action_timestamp.unwrap_or(u.timestamp).as_millis();
-                    self.read_elsewhere(&chat, until);
-                } else if !u.from_full_sync {
-                    // A replayed mark may be older than reading the chat here.
-                    self.update_known_chat(&chat, |c| c.unread = c.unread.max(1));
-                }
+                self.on_marked_read(&self.settled(&u.jid), u);
             }
-            Event::DeleteChatUpdate(u) if !u.from_full_sync => {
-                let chat = self.canonical(&u.jid);
-                for id in check("reading a chat", self.store.ids(&chat)) {
-                    self.forget_preview(&chat, &id);
-                }
-                check("deleting a chat", self.store.delete_chat(&chat));
-                self.host.remove_chat(&self.account, &chat);
-            }
-            Event::ClearChatUpdate(u) if !u.from_full_sync => {
-                let chat = self.settled(&u.jid, None);
-                for id in check("reading a chat", self.store.ids(&chat)) {
-                    self.forget_preview(&chat, &id);
-                    self.host.remove_message(&self.account, &chat, &id);
-                }
-                check("clearing a chat", self.store.clear_chat(&chat));
-            }
+            Event::DeleteChatUpdate(u) => self.on_delete(&self.settled(&u.jid), u),
+            Event::ClearChatUpdate(u) => self.on_clear(&self.settled(&u.jid), u),
             Event::DeleteMessageForMeUpdate(u) => {
-                let chat = self.settled(&u.chat_jid, None);
-                if check("reading a message", self.store.parent_of(&chat, &u.message_id)) != u.message_id {
-                    self.drop_part(&chat, &u.message_id, true);
-                    return;
-                }
-                self.forget_preview(&chat, &u.message_id);
-                check("deleting a message", self.store.delete_message(&chat, &u.message_id));
-                self.host.remove_message(&self.account, &chat, &u.message_id);
+                self.removed(&self.settled(&u.chat_jid), &u.message_id);
             }
             Event::StarUpdate(u) => {
-                let chat = self.settled(&u.chat_jid, None);
+                let chat = self.settled(&u.chat_jid);
                 self.star(&chat, &u.message_id, u.action.starred == Some(true), u.timestamp.as_millis());
             }
             Event::FavoriteStickerUpdate(u) => self.on_favorite_sticker(u),
@@ -190,12 +167,9 @@ impl Shared {
 
     /// The chat a change of the settings is about. The address it came with is
     /// the one the phone knows the chat by, and answers must repeat it.
-    fn settled(&self, address: &Jid, when: Option<(Dated, Timestamp)>) -> String {
+    fn settled(&self, address: &Jid) -> String {
         let chat = self.canonical(address);
         check("saving an address", self.store.saw_sync_jid(&chat, &jid::bare(address)));
-        if let Some((what, ts)) = when {
-            check("saving a chat", self.store.saw_change(&chat, what, ts));
-        }
         chat
     }
 
@@ -241,6 +215,9 @@ impl Shared {
             return self.arrived(&info.id);
         }
         let sender = self.canonical(&info.source.sender);
+        if !to_list && let Some(limit) = convert::limit(message) {
+            self.on_limit(&chat, limit, info.timestamp.as_millis(), true);
+        }
         if convert::is_album(message) {
             return self.on_album(self.entry_of(&chat, info), message);
         }
@@ -372,6 +349,12 @@ impl Shared {
         mentions.iter().filter_map(|m| jid::parse(m)).any(|j| self.is_me(&jid::bare(&j)))
     }
 
+    /// Whether a message is for me among the others of its chat: it mentions
+    /// me, or everybody where that is not silenced.
+    pub fn calls_me(&self, chat: &str, body: &Body) -> bool {
+        self.names_me(&body.mentions) || (body.all && !self.hushes_everyone(chat))
+    }
+
     /// Builds the daemon's message out of a converted body.
     pub fn compose(&self, entry: &Entry, body: Body, status: Delivery) -> Message {
         let (sender, sender_name) = if entry.from_me {
@@ -394,7 +377,8 @@ impl Shared {
             ts: entry.ts,
             // An answer to a copy is one to the message it belongs to.
             reply_to: body.reply_to.as_ref().map(whole),
-            mention: !entry.from_me && self.names_me(&body.mentions),
+            mention: !entry.from_me && self.calls_me(&entry.chat, &body),
+            no_forward: body.no_forward,
             content: self.finish(&entry.chat, &entry.id, body),
             reactions: check("reading reactions", self.store.reactions(&entry.chat, &entry.id)),
             status,
@@ -449,10 +433,17 @@ impl Shared {
         }
         // Not recorded in the side store, so the real message still counts as
         // new when the sender's phone repeats it.
-        let what = if u.is_unavailable { "Message only available on your phone" } else { "Waiting for this message" };
+        let what = if check("reading a chat", self.store.chat(&chat)).phone_only {
+            texts::ONLY_ON_PHONE
+        } else if u.is_unavailable {
+            "Message only available on your phone"
+        } else {
+            "Waiting for this message"
+        };
         let entry = Entry {
             chat: chat.clone(),
             id: u.info.id.to_string(),
+            wire_chat: jid::bare(&u.info.source.chat),
             sender: jid::bare(&u.info.source.sender),
             from_me: u.info.source.is_from_me,
             ts: u.info.timestamp.as_millis(),
@@ -466,6 +457,7 @@ impl Shared {
         } else {
             Content::Unsupported { description: what.into() }
         };
+        check("keeping a line", self.store.put_line(&entry));
         self.host.upsert_message(self.compose(&entry, content.into(), Delivery::Sent), false);
     }
 
@@ -526,7 +518,7 @@ impl Shared {
         }
     }
 
-    fn read_elsewhere(&self, chat: &str, until: Timestamp) {
+    pub fn read_elsewhere(&self, chat: &str, until: Timestamp) {
         check("marking a chat read", self.store.mark_read(chat, until, false));
         let left = check("counting unread messages", self.store.unread_count(chat));
         self.update_known_chat(chat, |c| c.unread = c.unread.min(left));
@@ -534,11 +526,98 @@ impl Shared {
 
     // Groups
 
+    /// What a change of a group means for me and for what I may do there.
+    /// Returns whether it is me who left.
+    fn regroup(&self, chat: &str, g: &whatsapp_rust::types::events::GroupUpdate) -> bool {
+        use GroupNotificationAction as Did;
+        let is_mine = |j: &Jid| self.is_me(&jid::bare(j));
+        let names_me = |list: &[GroupParticipantInfo]| {
+            list.iter().flat_map(|p| [Some(&p.jid), p.phone_number.as_ref(), p.lid.as_ref()]).flatten().any(is_mine)
+        };
+        let change = |change: &dyn Fn(&mut GroupRow)| {
+            check("saving a group", self.store.change_group(chat, change));
+        };
+        match &*g.action {
+            Did::Add { participants, .. } if names_me(participants) => {
+                change(&|group| {
+                    group.standing = Some(Membership::Member);
+                    group.role = Some(MemberRole::Member);
+                });
+                // What it is like by now.
+                let _ = self.errands.send(Errand::Group(chat.to_string()));
+            }
+            Did::Remove { participants, .. } if names_me(participants) => {
+                let by_me = [&g.participant, &g.participant_pn].into_iter().flatten().any(is_mine);
+                self.outside(chat, if by_me { Membership::Left } else { Membership::Removed });
+                return by_me;
+            }
+            Did::Promote { participants, .. } if names_me(participants) => {
+                change(&|group| {
+                    if group.role != Some(MemberRole::Owner) {
+                        group.role = Some(MemberRole::Admin);
+                    }
+                });
+            }
+            Did::Demote { participants, .. } if names_me(participants) => {
+                change(&|group| group.role = Some(MemberRole::Member));
+            }
+            Did::Announce => change(&|group| group.announce = Some(true)),
+            Did::NotAnnounce => change(&|group| group.announce = Some(false)),
+            Did::Locked { .. } => change(&|group| group.locked = Some(true)),
+            Did::Unlocked => change(&|group| group.locked = Some(false)),
+            Did::MembershipApprovalMode { enabled, .. } => change(&|group| group.approval = Some(*enabled)),
+            Did::MemberAddMode { mode, .. } => change(&|group| group.all_add = Some(mode == "all_member_add")),
+            Did::AllowAdminReports => change(&|group| group.admin_reports = Some(true)),
+            Did::NotAllowAdminReports => change(&|group| group.admin_reports = Some(false)),
+            Did::Suspended | Did::Delete { .. } => change(&|group| group.ended = Some(true)),
+            Did::Unsuspended => change(&|group| group.ended = Some(false)),
+            Did::Unknown { tag, .. } if tag == ONLY_PHONES => {
+                let ts = g.timestamp.as_millis();
+                self.on_limit(chat, Limit { on: true, since: None }, ts, true);
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// A message or the network says whether a chat is left to the account's
+    /// phone. Of two that say so the later one is right. `live`: it was not
+    /// said long ago.
+    pub fn on_limit(&self, chat: &str, limit: Limit, ts: Timestamp, live: bool) {
+        // Whoever writes the message says since when, and nobody can say it of
+        // a time to come: that would outlast every later word.
+        let latest = if ts > 0 { ts } else { now_ms() };
+        let since = limit.since.filter(|since| *since > 0).map_or(ts, |since| manage::in_ms(since).min(latest));
+        let before = check("reading a chat", self.store.chat(chat)).phone_only;
+        if !check("saving a chat", self.store.saw_change(chat, Dated::PhoneOnly, since)) || limit.on == before {
+            return;
+        }
+        check("saving a chat", self.store.set_flag(chat, Flag::PhoneOnly, limit.on));
+        self.redescribe(chat);
+        if live {
+            let text = if limit.on { texts::PHONE_ONLY } else { texts::OPEN_AGAIN };
+            let line = ServiceLine { kind: "settings".into(), text: text.into(), ..ServiceLine::default() };
+            self.update_chat(chat, |_| {});
+            self.line(chat, &format!("notice-phone-{since}"), ts, Content::Service(line));
+        }
+    }
+
     fn on_group_update(&self, g: &whatsapp_rust::types::events::GroupUpdate) {
         let chat = self.canonical(&g.group_jid);
         if let (Some(a), Some(b)) = (&g.participant, &g.participant_pn) {
             self.learn_pair(a, b);
         }
+        let outside = |chat: &str| {
+            let standing = check("reading a group", self.store.group_row(chat)).standing;
+            matches!(standing, Some(Membership::Left | Membership::Removed))
+        };
+        let was_outside = outside(&chat);
+        let left = self.regroup(&chat, g);
+        self.redescribe(&chat);
+        let id = match &g.notification_id {
+            Some(id) => format!("notice-{id}-{}", g.action_index),
+            None => format!("notice-{}-{}", g.timestamp.as_millis(), g.action_index),
+        };
         let who = match &g.participant {
             Some(p) => self.person(&self.canonical(p)),
             None => "Someone".into(),
@@ -558,10 +637,19 @@ impl Shared {
         let body = match &*g.action {
             GroupNotificationAction::Add { participants, .. } => {
                 check("resizing a group", self.store.resize_group(&chat, participants.len() as i64));
+                self.count_members(&chat);
                 convert::joined(&who, &people(participants))
             }
             GroupNotificationAction::Remove { participants, .. } => {
                 check("resizing a group", self.store.resize_group(&chat, -(participants.len() as i64)));
+                self.count_members(&chat);
+                if left {
+                    // One left from here has its line already.
+                    if !was_outside {
+                        self.say_left(&chat, &id, g.timestamp.as_millis());
+                    }
+                    return;
+                }
                 let gone = people(participants);
                 if gone == who { format!("{who} left") } else { format!("{who} removed {gone}") }
             }
@@ -591,17 +679,32 @@ impl Shared {
             GroupNotificationAction::Delete { .. } => format!("{who} deleted the group"),
             _ => return,
         };
-        let id = match &g.notification_id {
-            Some(id) => format!("notice-{id}-{}", g.action_index),
-            None => format!("notice-{}-{}", g.timestamp.as_millis(), g.action_index),
-        };
         self.update_chat(&chat, |_| {});
-        check("saving a chat", self.store.saw_change(&chat, Dated::ServiceLine, g.timestamp.as_millis()));
-        self.notice(&chat, &id, g.timestamp.as_millis(), false, Content::Notice { body });
+        self.line(&chat, &id, g.timestamp.as_millis(), Content::Notice { body });
+    }
+
+    /// Adds a line nobody wrote to a chat that is here.
+    pub fn line(&self, chat: &str, id: &str, ts: Timestamp, content: Content) {
+        self.notice(chat, id, ts, false, content);
     }
 
     /// Adds a service line or a call log entry to a chat.
     pub fn notice(&self, chat: &str, id: &str, ts: Timestamp, outgoing: bool, content: Content) {
+        let entry = Entry {
+            chat: chat.to_string(),
+            id: id.to_string(),
+            wire_chat: chat.to_string(),
+            sender: chat.to_string(),
+            from_me: outgoing,
+            ts,
+            order: self.order(chat, id),
+            kind: Some("notice".into()),
+            ..Entry::default()
+        };
+        // So that it goes with the rest when the chat is emptied, here and on
+        // the other devices.
+        check("recording a line", self.store.add(std::slice::from_ref(&entry)));
+        check("saving a chat", self.store.saw_change(chat, Dated::ServiceLine, ts));
         self.host.upsert_message(
             Message {
                 account: self.account.clone(),
@@ -611,6 +714,7 @@ impl Shared {
                 sender_name: String::new(),
                 outgoing,
                 ts,
+                no_forward: matches!(content, Content::Call { .. }),
                 content,
                 reply_to: None,
                 reactions: Vec::new(),
@@ -619,7 +723,7 @@ impl Shared {
                 played: false,
                 error: None,
                 mention: false,
-                order: self.order(chat, id),
+                order: entry.order,
                 replaces: None,
                 ..Default::default()
             },

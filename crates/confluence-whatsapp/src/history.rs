@@ -8,20 +8,21 @@ use confluence_core::model::*;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::types::events::LazyHistorySync;
 use whatsapp_rust::waproto::whatsapp::conversation::EndOfHistoryTransferType as End;
+use whatsapp_rust::waproto::whatsapp::group_participant::Rank;
 
 use crate::changes::By;
 use crate::convert::{self, Action, Body, Link};
-use crate::jid;
 use crate::parts::Fit;
 use crate::shared::{Shared, check, now_ms};
-use crate::store::{Dated, Entry, ME};
+use crate::store::{ChatRow, Dated, Entry, ME};
 use crate::worker::take_over;
+use crate::{jid, manage};
 
 /// What a chunk contained.
 #[derive(Default)]
 pub struct Filed {
     messages: usize,
-    more: Option<bool>,
+    pub more: Option<bool>,
 }
 
 /// A converted message waiting to be handed to the daemon.
@@ -43,6 +44,8 @@ struct Converted {
     parts: Vec<Entry>,
     /// Changes to other messages, newest first, each as it came.
     changes: Vec<(By, Action, wa::Message)>,
+    /// Some of it was not taken: the chat was emptied since.
+    cleared: bool,
 }
 
 impl Shared {
@@ -122,18 +125,24 @@ impl Shared {
             _ => None,
         });
 
+        if let Some(setting) = c.acp2_setting.as_option() {
+            self.on_limit(&chat, convert::Limit::of(setting), 0, false);
+        }
+        if !on_demand {
+            self.on_state(&chat, c);
+        }
         let unread = if on_demand { 0 } else { c.unread_count.unwrap_or(0) };
-        let Converted { messages, parts, changes } = self.convert_history(&wire, &chat, c, unread);
+        let row = check("reading a chat", self.store.chat(&chat));
+        let Converted { messages, parts, changes, cleared } = self.convert_history(&wire, &chat, c, unread, &row);
+        // What is older than that was taken out here.
+        let more = if cleared { Some(false) } else { more };
         let count = messages.len();
         let shown: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
         if count > 0 || self.host.get_chat(&self.account, &chat).is_some() {
             let last_ts = c.last_msg_timestamp.or(c.conversation_timestamp).unwrap_or(0) as i64 * 1000;
             self.update_chat(&chat, |to| {
                 if !on_demand {
-                    to.unread = to.unread.max(unread).max(u32::from(c.marked_as_unread == Some(true)));
-                    to.pinned = c.pinned.unwrap_or(0) > 0;
-                    to.archived = c.archived == Some(true);
-                    to.muted = c.mute_end_time.is_some_and(|end| is_muted(end, now_ms()));
+                    to.unread = to.unread.max(unread);
                     to.last_ts = to.last_ts.max(last_ts);
                 }
             });
@@ -159,14 +168,72 @@ impl Shared {
         Filed { messages: count, more }
     }
 
+    /// What the phone's list of chats says of one. It does not say since when,
+    /// so whatever does is newer; and what it leaves out it says nothing of.
+    fn on_state(&self, chat: &str, c: &wa::Conversation) {
+        if let Some(pinned) = c.pinned {
+            self.pinned(chat, pinned > 0, i64::from(pinned) * 1000);
+        }
+        if let Some(archived) = c.archived {
+            self.archived(chat, archived, 0);
+        }
+        if let Some(end) = c.mute_end_time {
+            // All ones is for ever.
+            let end = i64::try_from(end).unwrap_or(manage::ALWAYS);
+            self.muted(chat, manage::mute_end(end, now_ms()), None, 0);
+        }
+        if let Some(unread) = c.marked_as_unread {
+            self.marked_unread(chat, unread, 0);
+        }
+        if jid::kind(chat) != ChatKind::Group {
+            return;
+        }
+        let me = c.participant.iter().find(|p| jid::parse(&p.user_jid).is_some_and(|j| self.is_me(&jid::bare(&j))));
+        let over = c.terminated == Some(true) || c.suspended == Some(true);
+        let parent = c.parent_group_id.as_deref().and_then(jid::parse).map(|j| jid::bare(&j));
+        check("saving a group", self.store.change_group(chat, |group| {
+            if c.read_only == Some(true) {
+                group.standing.get_or_insert(Membership::Left);
+            } else if let Some(me) = me
+                && group.standing.is_none()
+            {
+                group.standing = Some(Membership::Member);
+                group.role = Some(match me.rank {
+                    Some(Rank::SUPERADMIN) => MemberRole::Owner,
+                    Some(Rank::ADMIN) => MemberRole::Admin,
+                    _ => MemberRole::Member,
+                });
+            }
+            if over {
+                group.ended = Some(true);
+            }
+            group.parent = parent.clone().or(group.parent.take());
+            group.community = c.is_parent_group.or(group.community);
+            group.announcements = c.is_default_subgroup.or(group.announcements);
+        }));
+    }
+
     /// Converts and records a conversation's messages; returns the new ones.
-    fn convert_history(&self, wire: &Jid, chat: &str, c: &wa::Conversation, unread: u32) -> Converted {
+    /// What `row` says was taken out of the chat stays out.
+    fn convert_history(
+        &self,
+        wire: &Jid,
+        chat: &str,
+        c: &wa::Conversation,
+        unread: u32,
+        row: &ChatRow,
+    ) -> Converted {
+        let taken_out = |ts: Timestamp, starred: bool| {
+            let until = if starred { row.starred_cleared_ts } else { row.cleared_ts };
+            until.is_some_and(|until| ts / 1000 <= until / 1000)
+        };
         let mut entries = Vec::new();
         let mut lines: Vec<Line> = Vec::new();
         let mut parts = Vec::new();
         let mut changes = Vec::new();
         let mut reacted = HashSet::new();
         let mut last_line = None;
+        let mut dropped = false;
         let mut incoming = 0;
         // Newest first, so the first `unread` incoming ones are the unread ones.
         let (mut infos, numbered) = in_order(&c.messages);
@@ -174,6 +241,10 @@ impl Shared {
         for (order, ts, w) in infos {
             let Some(key) = w.key.as_option() else { continue };
             let Some(id) = key.id.clone().filter(|id| !id.is_empty()) else { continue };
+            if taken_out(ts, w.starred == Some(true)) {
+                dropped = true;
+                continue;
+            }
             let from_me = key.from_me == Some(true);
             let sender = self.history_sender(wire, w, key);
             let sender_id = jid::parse(&sender).map_or_else(|| sender.clone(), |j| self.canonical(&j));
@@ -214,6 +285,9 @@ impl Shared {
                 }
             }
             let Some(message) = w.message.as_option() else { continue };
+            if let Some(limit) = convert::limit(message) {
+                self.on_limit(chat, limit, ts, false);
+            }
             if convert::is_album(message) {
                 self.on_album(entry, message);
                 continue;
@@ -302,7 +376,7 @@ impl Shared {
                 m
             })
             .collect();
-        Converted { messages, parts, changes }
+        Converted { messages, parts, changes, cleared: dropped }
     }
 
     /// Takes the better copies out that do not say of what, where the marks of
@@ -382,27 +456,4 @@ fn in_order(messages: &[wa::HistorySyncMsg]) -> (Vec<(i64, Timestamp, &wa::WebMe
 
 fn is_sound(content: &Content) -> bool {
     matches!(content, Content::Media(m) if matches!(m.kind, MediaKind::Voice | MediaKind::Audio))
-}
-
-/// The end of a mute comes in seconds or milliseconds depending on the phone;
-/// all ones means "always".
-fn is_muted(end: u64, now: Timestamp) -> bool {
-    // Anything past this is not a date in seconds.
-    let end = if end < 100_000_000_000 { end * 1000 } else { end };
-    end > now as u64
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mute_end_units() {
-        let now = 1_700_000_000_000;
-        assert!(!is_muted(0, now));
-        assert!(!is_muted(1_600_000_000, now));
-        assert!(is_muted(1_800_000_000, now));
-        assert!(is_muted(1_800_000_000_000, now));
-        assert!(is_muted(u64::MAX, now));
-    }
 }

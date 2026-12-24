@@ -53,3 +53,11 @@ This person has a new phone number	Esta persona tiene un número de teléfono nu
 The text is too long	El texto es demasiado largo
 This kind of message is not allowed here	Este tipo de mensaje no se permite aquí
 Your account on linked devices is restricted. You can't start new chats right now.	Tu cuenta está restringida en los dispositivos vinculados. Ahora no puedes iniciar chats nuevos.
+The limit of pinned chats is reached	Se alcanzó el límite de chats fijados
+Here a chat can only be emptied for yourself	Aquí un chat solo se puede vaciar para ti
+Couldn't exit group.	No se pudo salir del grupo.
+There is no received message to report yet	Todavía no hay ningún mensaje recibido que reportar
+This message can only be viewed on your primary phone.	Este mensaje solo se puede ver en tu teléfono principal.
+Messages can be written here from linked devices again	Ya se puede volver a escribir aquí desde los dispositivos vinculados
+This message was deleted by an admin	Un administrador borró este mensaje
+You left the group	Saliste del grupo

@@ -9,17 +9,20 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use confluence_core::model::ChatKind;
+use confluence_core::model::{ChatKind, MemberRole, Membership};
 use tokio::sync::mpsc;
 use whatsapp_rust::http::{HttpRequest, HttpStatusError};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::types::message::AddressingMode;
-use whatsapp_rust::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType, schemas};
+use whatsapp_rust::{
+    AppStateResyncMode, MemberAddMode, ParticipantType, ProfilePictureRequest, ProfilePictureTarget,
+    ProfilePictureType, WAPatchName, schemas,
+};
 
 use crate::{errors, jid};
 use crate::shared::{Shared, check, now_ms, safe_name};
 use crate::stickers;
-use crate::store::FAVORITES_REPLAYED;
+use crate::store::{CHATS_REPLAYED, FAVORITES_REPLAYED};
 use crate::worker::Job;
 
 pub const PAUSE: Duration = Duration::from_millis(250);
@@ -43,6 +46,11 @@ pub enum Errand {
     Pack(String),
     /// Ask for the favourites synced before stickers were kept.
     ReplayFavorites,
+    /// Ask for what the devices of the account say of its chats, which older
+    /// versions did not take all of.
+    ReplayChats,
+    /// The people the account blocked.
+    Blocked,
 }
 
 impl Errand {
@@ -141,6 +149,8 @@ pub async fn run(shared: Weak<Shared>, mut errands: mpsc::UnboundedReceiver<Erra
             Errand::Sticker(hash) => stickers::fetch(&shared, &client, hash).await,
             Errand::Pack(hash) => stickers::fetch_pack(&shared, &client, hash).await,
             Errand::ReplayFavorites => stickers::replay_favorites(&shared, &client).await,
+            Errand::ReplayChats => replay_chats(&shared, &client).await,
+            Errand::Blocked => blocked(&shared, &client).await,
         };
         drop(shared);
         let rest = rest_after(&mut waiting, errand, result);
@@ -152,11 +162,46 @@ pub async fn run(shared: Weak<Shared>, mut errands: mpsc::UnboundedReceiver<Erra
 
 async fn group(shared: &Shared, client: &Arc<Client>, id: &str) -> Result<()> {
     let jid = jid::parse(id).context("not a group")?;
-    let meta = client.groups().fetch_metadata(&jid).await?;
+    let meta = match client.groups().fetch_metadata(&jid).await {
+        // Only those inside are told.
+        Err(e) if errors::is_outside(&e) => {
+            shared.outside(id, Membership::Left);
+            return Ok(());
+        }
+        meta => meta?,
+    };
     shared.store.set_group(id, meta.subject.as_deref(), Some(meta.participants.len() as u32))?;
     shared.store.set_addressing(id, meta.addressing_mode == AddressingMode::Lid)?;
     shared.store.set_timer(id, meta.ephemeral.as_ref().and_then(|e| e.expiration).unwrap_or(0))?;
+    let me = meta.participants.iter().find(|p| {
+        let addresses = [Some(&p.jid), p.phone_number.as_ref(), p.lid.as_ref()];
+        addresses.into_iter().flatten().any(|j| shared.is_me(&jid::bare(j)))
+    });
+    let role = me.map(|p| match p.participant_type {
+        ParticipantType::SuperAdmin => MemberRole::Owner,
+        ParticipantType::Admin => MemberRole::Admin,
+        _ => MemberRole::Member,
+    });
+    shared.store.change_group(id, |group| {
+        // The list does not name everybody in every group, so not being on it
+        // says nothing.
+        if role.is_some() || !matches!(group.standing, Some(Membership::Left | Membership::Removed)) {
+            group.standing = Some(Membership::Member);
+            group.role = role;
+        }
+        group.locked = Some(meta.is_locked);
+        group.announce = Some(meta.is_announcement);
+        group.approval = Some(meta.membership_approval);
+        group.all_add = Some(matches!(meta.member_add_mode, Some(MemberAddMode::AllMemberAdd)));
+        group.admin_reports = Some(meta.allow_admin_reports);
+        group.parent = meta.parent_group_jid.as_ref().map(jid::bare);
+        group.community = Some(meta.is_parent_group);
+        group.announcements = Some(meta.is_default_sub_group);
+        group.ended = Some(meta.is_suspended);
+    })?;
     shared.refresh_name(id);
+    shared.redescribe(id);
+    shared.count_members(id);
     let mut pairs = Vec::new();
     for p in &meta.participants {
         pairs.extend([&p.phone_number, &p.lid].into_iter().flatten().filter_map(|other| jid::lid_pair(&p.jid, other)));
@@ -166,6 +211,32 @@ async fn group(shared: &Shared, client: &Arc<Client>, id: &str) -> Result<()> {
         shared.jobs.send(Job::Learned(pairs)).await?;
     }
     Ok(())
+}
+
+/// Takes the list of blocked people of the account.
+async fn blocked(shared: &Shared, client: &Client) -> Result<()> {
+    let people: Vec<Jid> = client.blocking().get_blocklist().await?.into_iter().map(|entry| entry.jid).collect();
+    let unknown = people.iter().filter(|p| p.is_lid() && !shared.store.knows_lid(&jid::bare(p))).cloned().collect();
+    shared.ask_addresses(unknown).await;
+    let people: Vec<String> = people.iter().map(|p| shared.canonical(p)).collect();
+    shared.take_blocked(&people);
+    Ok(())
+}
+
+/// Has the server repeat what the devices of the account say of its chats,
+/// once.
+async fn replay_chats(shared: &Shared, client: &Client) -> Result<()> {
+    if shared.store.is_done(CHATS_REPLAYED)? {
+        return Ok(());
+    }
+    // Not under a timeout: cutting it short would leave a half applied state.
+    let names = [WAPatchName::RegularLow, WAPatchName::RegularHigh];
+    let report = client.resync_app_state(names, AppStateResyncMode::Snapshot).await?;
+    if !report.retryable.is_empty() || !report.skipped.is_empty() {
+        bail!("the state of the chats did not come, asking again with the next connection");
+    }
+    // A refusal is final, so it counts as done too.
+    shared.store.set_done(CHATS_REPLAYED)
 }
 
 async fn avatar(shared: &Shared, client: &Arc<Client>, id: &str, changed: bool) -> Result<()> {
@@ -214,6 +285,11 @@ async fn avatar(shared: &Shared, client: &Arc<Client>, id: &str, changed: bool) 
 pub fn resume(shared: &Shared) {
     for id in check("reading chats", shared.store.not_looked_up()) {
         shared.look_up(&id);
+    }
+    shared.ask_blocked();
+    // On a failed read, better to replay once too often than never.
+    if !shared.store.is_done(CHATS_REPLAYED).unwrap_or(false) {
+        let _ = shared.errands.send(Errand::ReplayChats);
     }
     for hash in check("reading stickers", shared.store.unsent_stars()) {
         let _ = shared.errands.send(Errand::Star(hash));

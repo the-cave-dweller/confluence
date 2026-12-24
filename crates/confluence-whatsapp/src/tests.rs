@@ -64,6 +64,9 @@ pub struct Daemon {
     pub batches: Mutex<Vec<Vec<String>>>,
     typing: Mutex<Vec<Vec<String>>>,
     recording: Mutex<Vec<Vec<String>>>,
+    /// Who did what each time that was told.
+    pub activity: Mutex<Vec<Vec<Activity>>>,
+    pub headers: Mutex<Vec<Header>>,
     /// Bytes told of the files of messages.
     pub progress: Mutex<Vec<(String, u64, Option<u64>)>>,
     /// Whether downloads run by themselves, not for the user.
@@ -146,6 +149,12 @@ impl Host for Daemon {
     }
     fn recording(&self, _: &str, _: &str, users: Vec<String>) {
         lock(&self.recording).push(users);
+    }
+    fn activity(&self, _: &str, _: &str, users: Vec<Activity>) {
+        lock(&self.activity).push(users);
+    }
+    fn header(&self, header: Header) {
+        lock(&self.headers).push(header);
     }
     fn transfer_progress(&self, _: &str, _: &str, message: &str, done: u64, total: Option<u64>) {
         lock(&self.progress).push((message.into(), done, total));

@@ -7,8 +7,8 @@ use whatsapp_rust::waproto::codec;
 
 use crate::convert::{self, Action, Body, Link};
 use crate::shared::{Shared, check, now_ms};
-use crate::store::{Entry, ME, Waiting};
-use crate::{jid, media};
+use crate::store::{Entry, ME, UNREADABLE, Waiting};
+use crate::{jid, media, texts};
 
 const MINUTE: Timestamp = 60_000;
 const DAY: Timestamp = 24 * 60 * MINUTE;
@@ -106,7 +106,7 @@ impl Shared {
         if !part.is_some_and(|part| self.may_delete(&self.outline(&part), by)) {
             return;
         }
-        self.drop_part(chat, id, false);
+        self.drop_part(chat, id);
         let orphan = check("reading a message", self.store.entry(chat, whole)).is_some_and(|e| e.stands_in());
         let parts = check("reading the parts of a message", self.store.parts(chat, whole));
         if orphan
@@ -187,7 +187,7 @@ impl Shared {
             _ => None,
         };
         check("saving an edit", self.store.edited(&m.chat, &m.id, proto.as_deref(), by.ts));
-        m.mention = !m.outgoing && self.names_me(&body.mentions);
+        m.mention = !m.outgoing && self.calls_me(&m.chat, &body);
         let mut content = self.finish(&m.chat, &m.id, body);
         if let (Content::Media(new), Content::Media(old)) = (&mut content, &m.content) {
             // Editing a caption repeats the media, not the local copies.
@@ -212,13 +212,31 @@ impl Shared {
         if m.content == Content::Deleted || !self.may_delete(m, by) {
             return false;
         }
-        check("emptying a message", self.store.wipe(&m.chat, &m.id));
-        self.forget_preview(&m.chat, &m.id);
-        if let Content::Media(media) = &m.content {
-            for path in [&media.path, &media.motion_path, &media.thumbnail].into_iter().flatten() {
-                self.remove_own_file(path);
-            }
+        // The history does not always say who it was.
+        if !self.is_author(m, by) && (by.from_me || by.sender != m.chat) {
+            let me = || Some(self.me().name).filter(|name| !name.is_empty());
+            m.deleted_by = if by.from_me { me() } else { Some(self.person(&by.sender)) };
+            m.note = Some(texts::BY_ADMIN.into());
         }
+        let line = check("reading a chat", self.store.unreadable(&m.chat)).into_iter().find(|line| line.id == m.id);
+        check("emptying a message", self.store.wipe(&m.chat, &m.id));
+        let who = if by.from_me { ME } else { &by.sender };
+        check("emptying a message", self.store.set_gone_by(&m.chat, &m.id, who));
+        if !check("reading a message", self.store.has(&m.chat, &m.id)) {
+            // It is still one that nobody here could read.
+            let line = line.unwrap_or_else(|| Entry {
+                chat: m.chat.clone(),
+                id: m.id.clone(),
+                wire_chat: m.chat.clone(),
+                sender: m.sender.clone(),
+                from_me: m.outgoing,
+                ts: m.ts,
+                ..Entry::default()
+            });
+            check("keeping a line", self.store.put_line(&line));
+        }
+        self.forget_preview(&m.chat, &m.id);
+        self.remove_files(m);
         m.content = Content::Deleted;
         m.reactions.clear();
         m.mention = false;
@@ -270,8 +288,11 @@ impl Shared {
         }
     }
 
-    /// What a kept change asks for.
+    /// What a kept change asks for. A line that waits asks for nothing.
     fn read(&self, w: &Waiting) -> Option<(By, Action)> {
+        if w.kind == UNREADABLE {
+            return None;
+        }
         // Whose hidden address it came from may be known by now.
         let sender = self.store.canonical(&w.sender);
         let by = By { sender, from_me: w.sender == ME, ts: w.ts, admin: w.kind == BY_ADMIN };
@@ -569,7 +590,7 @@ mod tests {
         assert_eq!(waiting(&b, ANA, "M"), 0);
         // Nor does it outlive its chat.
         later(&b, "E", ANA, ANA, 30, &edit("M", "new"));
-        b.shared.store.delete_chat(ANA).unwrap();
+        b.shared.store.delete_chat(ANA, THEN * 1000).unwrap();
         assert_eq!(waiting(&b, ANA, "M"), 0);
     }
 }

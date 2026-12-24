@@ -502,7 +502,7 @@ async fn fetch_from(
         log::info!("[whatsapp] the better copy of a file is gone: {why:#}");
         if shared.host.transfer_is_manual(&shared.account, chat, id) {
             // Then the phone was asked for it, and has it no more.
-            shared.drop_part(chat, &copy.id, false);
+            shared.drop_part(chat, &copy.id);
             copy = shared.chosen(&entry);
         } else {
             copy = entry.clone();

@@ -673,6 +673,7 @@ impl Calls {
         if shared.is_me(&chat) {
             bail!("you cannot call yourself");
         }
+        shared.may_reach(&chat)?;
         let client = shared.online()?;
         {
             let mut state = self.state();

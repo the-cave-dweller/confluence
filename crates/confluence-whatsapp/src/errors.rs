@@ -90,6 +90,11 @@ pub fn by_code(code: u16, backoff: Option<u32>, detail: &str, now: Timestamp) ->
     }
 }
 
+/// Whether the server says with this that the account is not in a group.
+pub fn is_outside(e: &GroupError) -> bool {
+    e.server_rejection().is_some_and(|r| matches!(r.code, 403 | 404))
+}
+
 /// What the answer of the server to a message means.
 pub fn answered(code: &str, now: Timestamp) -> SendFailed {
     match code.parse() {

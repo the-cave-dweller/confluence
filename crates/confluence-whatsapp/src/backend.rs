@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -19,8 +19,10 @@ use crate::changes::By;
 use crate::convert::{self, Action};
 use crate::errors::Failure;
 use crate::jid::Target;
+use crate::manage::READING;
 use crate::media::Uploads;
 use crate::outgoing::Kept;
+use crate::rights::{self, AccountFacts};
 use crate::session::{Session, flush_receipts};
 use crate::shared::{Me, Shared, check, lock, now_ms};
 use crate::store::{ME, SideStore, Token};
@@ -30,14 +32,13 @@ use crate::{background, errors, jid, media, outgoing, stickers, texts};
 /// How long the phone gets to answer a request for older messages.
 const HISTORY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How old a message may be to be edited or deleted for everyone. Later the
-/// others ignore it, without a word: here it would look done. They allow some
-/// more (5 minutes and 12 hours) for what is on its way.
-const EDIT_WINDOW: Duration = Duration::from_secs(15 * 60);
-const DELETE_WINDOW: Duration = Duration::from_secs(60 * 60 * 60);
+/// While the user goes on writing, the others are told again after this long.
+const TOLD_EVERY: Duration = Duration::from_secs(10);
 
-fn is_past(window: Duration, sent: Timestamp) -> bool {
-    now_ms() - sent > window.as_millis() as i64
+/// Whether a message is too old for something that is allowed for `window`
+/// seconds. Later the others ignore it, without a word: here it would look done.
+fn is_past(window: u32, sent: Timestamp) -> bool {
+    now_ms() - sent > Timestamp::from(window) * 1000
 }
 
 /// Why something cannot be done, for the user.
@@ -47,10 +48,6 @@ fn refused<T>(why: &str) -> Result<T> {
 
 /// How long a group gets to say who is in it.
 const MEMBERS_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// What hangs on a switch of the server and is carried out here. Whatever the
-/// server allows, nothing is offered that this version cannot do.
-const CARRIED_OUT: &[&str] = &[];
 
 fn not_sent(why: Failure) -> anyhow::Error {
     SendFailed::from(why).into()
@@ -129,7 +126,11 @@ impl Whatsapp {
                 lists(&me, people.flatten().flatten())
             }
             // Only those inside are told who is.
-            Ok(Err(e)) => !matches!(Failure::from(e).code, fail::NOT_ALLOWED | fail::CHAT_GONE),
+            Ok(Err(e)) if errors::is_outside(&e) => {
+                self.shared.outside(&jid::bare(to), Membership::Left);
+                false
+            }
+            Ok(Err(_)) => true,
             Err(_) => true,
         };
         if inside { failed } else { Failure::new(fail::NOT_MEMBER, texts::NOT_MEMBER).into() }
@@ -289,11 +290,48 @@ impl Whatsapp {
         Target::of(&self.shared.store.entry(chat, message)?.context("no such message")?)
     }
 
+    /// Deletes one message for everybody, with its other copies.
+    async fn revoke(&self, chat: &str, message: &str) -> Result<()> {
+        let shared = &self.shared;
+        shared.may_reach(chat)?;
+        let id = shared.store.parent_of(chat, message)?;
+        let entry = shared.store.entry(chat, &id)?.context("no such message")?;
+        let others = !entry.from_me;
+        if others && !(jid::kind(chat) == ChatKind::Group && shared.facts(chat).is_admin()) {
+            return refused(texts::NOT_MINE);
+        }
+        if is_past(rights::DELETE_WINDOW, entry.ts) {
+            return refused("Messages can only be deleted for everyone during 2 days and 12 hours");
+        }
+        // The message itself goes last: until then it can be tried again.
+        let mut all = shared.store.parts(chat, &id)?;
+        all.push(entry);
+        let client = shared.online()?;
+        self.session.user_active();
+        for copy in &all {
+            let target = Target::of(copy)?;
+            client.revoke_message(&target.reference()?).await.map_err(errors::refused)?;
+            // Who deletes it is not told about it.
+            shared.change_known(chat, &copy.id, &By::me(others), Action::Revoke { target: copy.id.clone() });
+        }
+        Ok(())
+    }
+
     /// Tells the others what the user is doing in a chat.
     async fn doing(&self, chat: &str, what: ChatActivity) -> Result<()> {
         let to = Self::chat_jid(chat)?;
         let Ok(client) = self.shared.online() else { return Ok(()) };
         self.session.user_active();
+        {
+            let mut told = lock(&self.shared.told_doing);
+            let known = |(there, that, at): &(String, ChatActivity, Instant)| {
+                there == chat && *that == what && at.elapsed() < TOLD_EVERY
+            };
+            if told.as_ref().is_some_and(known) {
+                return Ok(());
+            }
+            *told = (what != ChatActivity::Idle).then(|| (chat.to_string(), what, Instant::now()));
+        }
         client.chatstate().send(&to, what).await.map_err(errors::refused)
     }
 }
@@ -318,17 +356,29 @@ impl Backend for Whatsapp {
             recording: true,
             download_progress: true,
             copies_apart: true,
+            mute: true,
+            pin: true,
+            archive: true,
+            delete_chat: true,
             ..Features::default()
         }
     }
 
     fn caps(&self) -> Vec<String> {
-        let switched = lock(&self.shared.gates).caps().into_iter().filter(|c| CARRIED_OUT.contains(c));
-        [cap::SEND_TOKEN, cap::ACCOUNT_PROXY].into_iter().chain(switched).map(str::to_string).collect()
+        // Whether it is one of a business, nobody has said yet.
+        rights::told_of_account(&lock(&self.shared.gates), &AccountFacts::default())
+    }
+
+    fn limits(&self) -> AccountLimits {
+        rights::account_limits()
     }
 
     fn settings_changed(&self, settings: &Settings) {
         self.session.settings_changed();
+        if !settings.privacy.online {
+            let shared = self.shared.clone();
+            self.shared.runtime.spawn(async move { shared.unfollow().await });
+        }
         let imports = settings.stickers.import;
         if !self.imports.swap(imports, Ordering::Relaxed) && imports {
             background::resume_stickers(&self.shared);
@@ -379,6 +429,7 @@ impl Backend for Whatsapp {
     }
 
     async fn react(&self, chat: &str, message: &str, emoji: &str) -> Result<()> {
+        self.shared.may_reach(chat)?;
         let target = self.target(chat, message)?;
         let client = self.shared.online()?;
         self.session.user_active();
@@ -388,6 +439,7 @@ impl Backend for Whatsapp {
     }
 
     async fn edit_text(&self, chat: &str, message: &str, body: &str) -> Result<()> {
+        self.shared.may_reach(chat)?;
         let target = self.target(chat, message)?;
         let stored = self.shared.host.get_message(&self.shared.account, chat, message).context("no such message")?;
         if !stored.outgoing {
@@ -397,7 +449,7 @@ impl Backend for Whatsapp {
         if !matches!(stored.content, Content::Text { .. }) {
             return refused("Only text messages can be edited");
         }
-        if is_past(EDIT_WINDOW, stored.ts) {
+        if is_past(rights::EDIT_WINDOW, stored.ts) {
             return refused("It can no longer be edited");
         }
         let client = self.shared.online()?;
@@ -413,21 +465,99 @@ impl Backend for Whatsapp {
     }
 
     async fn delete_message(&self, chat: &str, message: &str) -> Result<()> {
-        let entry = self.shared.store.entry(chat, message)?.context("no such message")?;
-        // An admin may delete what others wrote, but the server does not
-        // answer whether it did: here it would look deleted for everybody.
-        if !entry.from_me {
-            return refused("Only your own messages can be deleted for everyone");
+        self.revoke(chat, message).await
+    }
+
+    async fn delete_messages(&self, chat: &str, messages: &[String], for_everyone: bool) -> Result<()> {
+        let mut failed = None;
+        for message in messages {
+            let done = if for_everyone {
+                self.revoke(chat, message).await
+            } else {
+                self.shared.delete_for_me(chat, message).await
+            };
+            // One that cannot go does not hold the others back.
+            if let Err(e) = done {
+                failed.get_or_insert(e);
+            }
         }
-        if is_past(DELETE_WINDOW, entry.ts) {
-            return refused("Messages can only be deleted for everyone during 2 days and 12 hours");
+        failed.map_or(Ok(()), Err)
+    }
+
+    async fn set_muted(&self, chat: &str, until: Option<Timestamp>) -> Result<()> {
+        self.shared.mute(chat, until).await
+    }
+
+    async fn mute_everyone(&self, chat: &str, until: Option<Timestamp>) -> Result<()> {
+        if jid::kind(chat) != ChatKind::Group {
+            bail!("nobody mentions everybody in this chat");
         }
-        let target = Target::of(&entry)?;
-        let client = self.shared.online()?;
+        self.shared.hush_everyone(chat, until).await
+    }
+
+    async fn set_pinned(&self, chat: &str, pinned: bool) -> Result<()> {
+        self.shared.pin(chat, pinned).await
+    }
+
+    async fn set_archived(&self, chat: &str, archived: bool) -> Result<()> {
+        self.shared.archive(chat, archived).await
+    }
+
+    async fn set_unread(&self, chat: &str, unread: bool) -> Result<()> {
+        self.shared.mark_unread(chat, unread).await
+    }
+
+    async fn clear_chat(&self, chat: &str, for_everyone: bool, keep_starred: bool) -> Result<()> {
+        if for_everyone {
+            return refused(texts::CLEARED_FOR_ME);
+        }
+        self.shared.clear(chat, keep_starred).await
+    }
+
+    async fn delete_chat(&self, chat: &str) -> Result<()> {
+        self.shared.delete(chat).await
+    }
+
+    async fn leave_chat(&self, chat: &str, delete: bool) -> Result<()> {
+        if jid::kind(chat) != ChatKind::Group {
+            bail!("only a group can be left");
+        }
+        if delete { self.shared.delete(chat).await } else { self.shared.leave(chat).await }
+    }
+
+    async fn set_blocked(&self, user: &str, blocked: bool) -> Result<()> {
+        self.shared.block(user, blocked).await
+    }
+
+    async fn report(
+        &self,
+        chat: &str,
+        _messages: &[String],
+        _option: Option<&str>,
+        _text: Option<&str>,
+    ) -> Result<ReportStep> {
+        self.shared.report_chat(chat).await?;
+        Ok(ReportStep { done: true, ..ReportStep::default() })
+    }
+
+    async fn watch(&self, chat: Option<&str>) {
+        let before = std::mem::replace(&mut *lock(&self.shared.watched), chat.map(str::to_string));
+        if before.as_deref() == chat {
+            return;
+        }
+        self.shared.unfollow().await;
+        let Some(chat) = chat else { return };
+        match jid::kind(chat) {
+            ChatKind::Direct => self.shared.ask_blocked(),
+            ChatKind::Group => self.shared.count_members(chat),
+            ChatKind::Channel => {}
+        }
+        // Otherwise it is asked for as soon as the account is.
+        let is_shown = self.session.is_active();
         self.session.user_active();
-        client.revoke_message(&target.reference()?).await.map_err(errors::refused)?;
-        self.shared.change_known(chat, message, &By::me(false), Action::Revoke { target: message.to_string() });
-        Ok(())
+        if is_shown {
+            self.shared.follow().await;
+        }
     }
 
     async fn mark_played(&self, chat: &str, message: &str) -> Result<()> {
@@ -447,12 +577,20 @@ impl Backend for Whatsapp {
         }
         self.shared.store.mark_read(chat, Timestamp::MAX, true)?;
         self.session.user_active();
+        if self.shared.store.chat(chat)?.marked_unread {
+            self.shared.read_here(chat, Duration::ZERO);
+        }
         // Without network they go out with the next connection.
         flush_receipts(&self.shared).await;
         Ok(())
     }
 
     async fn mark_read_quietly(&self, chat: &str) -> Result<()> {
+        let marked = self.shared.store.chat(chat)?.marked_unread;
+        // The senders hear nothing, so the other devices have to be told.
+        if marked || self.shared.store.unread_count(chat)? > 0 {
+            self.shared.read_here(chat, if marked { Duration::ZERO } else { READING });
+        }
         self.shared.store.mark_read(chat, Timestamp::MAX, false)?;
         self.shared.store.forget_receipts(Some(chat))?;
         self.session.user_active();
@@ -470,7 +608,12 @@ impl Backend for Whatsapp {
     }
 
     async fn load_older(&self, chat: &str, limit: u32) -> Result<bool> {
+        self.shared.may_reach(chat)?;
         let Some(oldest) = self.shared.store.oldest(chat)? else { return Ok(false) };
+        if self.shared.store.chat(chat)?.cleared_ts.is_some_and(|cleared| oldest.ts <= cleared) {
+            // The rest was taken out.
+            return Ok(false);
+        }
         let wire = Self::chat_jid(&oldest.wire_chat)?;
         let client = self.shared.online()?;
         let request = client.generate_message_id();
@@ -537,7 +680,7 @@ impl Backend for Whatsapp {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use confluence_core::backend::Host;
     use whatsapp_rust::test_support::CallFixture;
     use whatsapp_rust::types::events::{Disconnected, ReachoutTimelockUpdate, ServerAck};
@@ -565,7 +708,7 @@ mod tests {
     }
 
     /// A backend whose client is connected to the library's made-up server.
-    async fn connected(name: &str) -> (Scratch, Arc<Daemon>, Whatsapp, CallFixture) {
+    pub async fn connected(name: &str) -> (Scratch, Arc<Daemon>, Whatsapp, CallFixture) {
         let (dir, host, backend) = backend(name);
         let fixture = CallFixture::new().await.unwrap();
         backend.shared().set_client(Some(fixture.client().clone()));
@@ -581,11 +724,11 @@ mod tests {
     }
 
     /// What was sent with that name, leaving out the rest.
-    fn sent(fixture: &CallFixture, tag: &str) -> Vec<Node> {
+    pub fn sent(fixture: &CallFixture, tag: &str) -> Vec<Node> {
         fixture.outgoing_stanzas().unwrap().into_iter().filter(|n| n.tag == tag).collect()
     }
 
-    fn attr(node: &Node, name: &str) -> Option<String> {
+    pub fn attr(node: &Node, name: &str) -> Option<String> {
         node.attrs.get(name).map(|v| v.as_str().to_string())
     }
 
@@ -795,7 +938,7 @@ mod tests {
     async fn what_this_account_can_do() {
         let (_dir, _, wa) = backend("caps");
         assert_eq!(wa.caps(), [cap::SEND_TOKEN, cap::ACCOUNT_PROXY]);
-        assert_eq!(wa.limits(), AccountLimits::default());
+        assert_eq!((wa.limits(), wa.limits().pinned_chats), (rights::account_limits(), Some(3)));
         assert!(wa.features().copies_apart);
         // The server allows more than what is carried out here.
         *lock(&wa.shared().gates) = Gates { schedule: true, schedule_files: true, assign: true };
@@ -1344,7 +1487,7 @@ mod tests {
     }
 
     /// Waits for something another task does.
-    async fn until(what: &str, done: impl Fn() -> bool) {
+    pub async fn until(what: &str, done: impl Fn() -> bool) {
         for _ in 0..200 {
             if done() {
                 return;

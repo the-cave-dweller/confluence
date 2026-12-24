@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
-use confluence_core::backend::HostRef;
+use confluence_core::backend::{HostRef, Refused};
 use confluence_core::model::*;
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
@@ -20,7 +20,9 @@ use crate::background::Errand;
 use crate::calls::Calls;
 use crate::gates::Gates;
 use crate::login::LoginEvent;
-use crate::store::{Dated, SideStore};
+use crate::manage::Seen;
+use crate::rights::{self, ChatFacts};
+use crate::store::SideStore;
 use crate::worker::Job;
 use crate::{jid, texts};
 
@@ -72,6 +74,16 @@ pub struct Shared {
     pub restricted: Mutex<Option<Option<Timestamp>>>,
     /// Until when the service was told to send nothing.
     pub held: Mutex<Option<Timestamp>>,
+    /// The chat on screen.
+    pub watched: Mutex<Option<String>>,
+    /// Whom the server was asked to tell of, for that chat.
+    pub followed: Mutex<Option<Jid>>,
+    /// Chats read here whose other devices are about to hear of it.
+    pub reading: Mutex<HashMap<String, Seen>>,
+    /// When the list of blocked people was last asked for.
+    pub blocked_asked: Mutex<Option<Instant>>,
+    /// What the others were last told that the user does, where and when.
+    pub told_doing: Mutex<Option<(String, ChatActivity, Instant)>>,
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -138,6 +150,11 @@ impl Shared {
             turns: Mutex::new(HashMap::new()),
             restricted: Mutex::new(None),
             held: Mutex::new(None),
+            watched: Mutex::new(None),
+            followed: Mutex::new(None),
+            reading: Mutex::new(HashMap::new()),
+            blocked_asked: Mutex::new(None),
+            told_doing: Mutex::new(None),
         }
     }
 
@@ -220,7 +237,6 @@ impl Shared {
     /// The address a change of this chat's settings has to name. The phone
     /// ignores one it does not know the chat by, and that can be either of a
     /// person's two.
-    #[allow(dead_code)] // For whatever changes the settings of a chat.
     pub async fn sync_jid(&self, chat: &str) -> Result<Jid> {
         let own = jid::parse(chat).ok_or_else(|| anyhow!("not a WhatsApp chat"))?;
         if jid::kind(chat) != ChatKind::Direct {
@@ -274,22 +290,107 @@ impl Shared {
 
     /// Changes a chat, creating it first when it is new.
     pub fn update_chat(&self, id: &str, change: impl FnOnce(&mut Chat)) {
-        let _guard = lock(&self.chats);
-        let known = self.host.get_chat(&self.account, id);
-        let created = known.is_none();
-        let mut chat = known.clone().unwrap_or_else(|| Chat {
-            account: self.account.clone(),
-            id: id.to_string(),
-            name: self.chat_name(id),
-            kind: jid::kind(id),
-            ..Chat::default()
-        });
-        change(&mut chat);
-        if known.as_ref() != Some(&chat) {
-            self.host.upsert_chat(chat);
-        }
+        let created = {
+            let _guard = lock(&self.chats);
+            let known = self.host.get_chat(&self.account, id);
+            let mut chat = known.clone().unwrap_or_else(|| {
+                let mut chat = Chat {
+                    account: self.account.clone(),
+                    id: id.to_string(),
+                    name: self.chat_name(id),
+                    kind: jid::kind(id),
+                    ..Chat::default()
+                };
+                self.recall(&mut chat);
+                chat
+            });
+            change(&mut chat);
+            self.describe(&mut chat);
+            if known.as_ref() != Some(&chat) {
+                self.host.upsert_chat(chat);
+            }
+            known.is_none()
+        };
         if created {
             self.look_up(id);
+            self.order_pins();
+        }
+    }
+
+    // What a chat allows
+
+    /// What is known of a chat that decides what it allows. A group nobody
+    /// said anything about is taken for one I am in.
+    pub fn facts(&self, chat: &str) -> ChatFacts {
+        let row = check("reading a chat", self.store.chat(chat));
+        let mine = self.is_me(chat);
+        let facts = ChatFacts {
+            kind: jid::kind(chat),
+            mine,
+            shape: if mine { shape::SAVED } else { "" },
+            phone_only: row.phone_only,
+            blocked: check("reading a person", self.store.is_blocked(chat)),
+            timer: check("reading a timer", self.store.timer(chat)) > 0,
+            gates: *lock(&self.gates),
+            ..ChatFacts::default()
+        };
+        if facts.kind != ChatKind::Group {
+            return facts;
+        }
+        let group = check("reading a group", self.store.group_row(chat));
+        let who = |admins: Option<bool>| admins.map(|admins| if admins { Who::Admins } else { Who::Everyone });
+        ChatFacts {
+            membership: group.standing.unwrap_or_default(),
+            role: group.role.unwrap_or_default(),
+            size: check("reading a group", self.store.group(chat)).1,
+            settings: ChatSettings {
+                send: who(group.announce),
+                edit_info: who(group.locked),
+                add_members: who(group.all_add.map(|all| !all)),
+                approval: group.approval,
+                admin_reports: group.admin_reports,
+                ..ChatSettings::default()
+            },
+            shape: match (group.community, group.announcements) {
+                (Some(true), _) => shape::COMMUNITY,
+                (_, Some(true)) => shape::ANNOUNCEMENTS,
+                _ => "",
+            },
+            ended: group.ended == Some(true),
+            ..facts
+        }
+    }
+
+    /// Says in a chat what it allows, as far as that is known now.
+    fn describe(&self, chat: &mut Chat) {
+        let facts = self.facts(&chat.id);
+        (chat.membership, chat.closed) = rights::standing(&facts);
+        chat.caps = Some(rights::told_of_chat(&facts));
+        chat.limits = Some(rights::chat_limits(&facts));
+        chat.blocked = facts.blocked;
+        chat.shape = facts.shape.to_string();
+        if facts.kind == ChatKind::Group {
+            chat.parent = check("reading a group", self.store.group_row(&chat.id)).parent;
+        }
+    }
+
+    /// Something that decides what a chat allows changed.
+    pub fn redescribe(&self, chat: &str) {
+        self.update_known_chat(chat, |_| {});
+    }
+
+    /// Refuses what a chat that is left to the account's phone does not allow.
+    pub fn may_reach(&self, chat: &str) -> Result<()> {
+        if self.store.chat(chat)?.phone_only {
+            return Err(Refused(texts::PHONE_ONLY.into()).into());
+        }
+        Ok(())
+    }
+
+    /// The same for every chat.
+    pub fn redescribe_all(&self) {
+        for chat in check("reading chats", self.store.chats()) {
+            self.redescribe(&chat);
         }
     }
 
@@ -350,10 +451,18 @@ impl Shared {
         self.update_chat(new, |_| {});
         self.host.rename_chat(&self.account, old, new, None);
         self.update_known_chat(new, |c| {
-            // Put away stays only what was so in both.
+            // Put away stays only what was so in both, unless the account's
+            // devices said it.
             c.archived = before.archived && there.is_none_or(|t| t.archived);
             c.avatar = c.avatar.take().or(before.avatar);
+            self.recall(c);
         });
+        let mut watched = lock(&self.watched);
+        if watched.as_deref() == Some(old) {
+            *watched = Some(new.to_string());
+        }
+        drop(watched);
+        self.order_pins();
         let of_theirs = |m: &Message| m.sender == old;
         let messages: Vec<Message> = moved
             .iter()
@@ -406,8 +515,7 @@ impl Shared {
                 text: texts::NEW_NUMBER.into(),
                 ..ServiceLine::default()
             };
-            check("saving a chat", self.store.saw_change(chat, Dated::ServiceLine, ts));
-            self.notice(chat, &format!("notice-number-{ts}"), ts, false, Content::Service(line));
+            self.line(chat, &format!("notice-number-{ts}"), ts, Content::Service(line));
         }
     }
 
@@ -480,6 +588,7 @@ impl Shared {
             return;
         }
         before.into_iter().chain(what).for_each(|what| self.report(chat, what));
+        self.report_all(chat);
         if before.is_none() {
             // The "stopped" notice gets lost when the peer drops offline.
             let (shared, chat, user) = (self.clone(), chat.to_string(), user.to_string());
@@ -487,7 +596,10 @@ impl Shared {
                 loop {
                     match shared.overdue(&chat, &user) {
                         ControlFlow::Continue(()) => tokio::time::sleep(ACTIVITY_LIFETIME).await,
-                        ControlFlow::Break(Some(what)) => return shared.report(&chat, what),
+                        ControlFlow::Break(Some(what)) => {
+                            shared.report(&chat, what);
+                            return shared.report_all(&chat);
+                        }
                         ControlFlow::Break(None) => return,
                     }
                 }
@@ -521,6 +633,21 @@ impl Shared {
             ChatActivity::RecordingAudio => self.host.recording(&self.account, chat, names),
             _ => self.host.typing(&self.account, chat, names),
         }
+    }
+
+    /// Who does what in a chat, all of them in one list.
+    fn report_all(&self, chat: &str) {
+        let mut users: Vec<(String, ChatActivity)> = {
+            let active = lock(&self.active);
+            active.get(chat).into_iter().flatten().map(|(user, (what, _))| (user.clone(), *what)).collect()
+        };
+        users.sort_by(|a, b| a.0.cmp(&b.0));
+        let kind = |what| if what == ChatActivity::RecordingAudio { "recording_voice" } else { "typing" };
+        let users = users.into_iter().map(|(user, what)| {
+            let name = self.person(&user);
+            Activity { user, name, kind: kind(what).into() }
+        });
+        self.host.activity(&self.account, chat, users.collect());
     }
 
     // Requests for older history

@@ -77,6 +77,10 @@ impl Session {
         self.shared.state(AccountState::Connecting);
         let fatal = Arc::new(AtomicBool::new(false));
         let bot = build(&self.shared, &fatal, phone).await?;
+        // Whose account it is decides what some chats allow. Before anything
+        // the connection brings.
+        self.shared.refresh_me();
+        let _ = self.shared.jobs.send(Job::Describe).await;
         if !pairing && bot.client().pn().is_none() {
             self.shared.state(AccountState::NeedsLogin);
             return Ok(());
@@ -95,7 +99,8 @@ impl Session {
     }
 
     /// Shows the account as online while the user is busy here. Otherwise it
-    /// stays offline, or the phone would stop getting notifications.
+    /// stays offline, or the phone would stop getting notifications. Who is
+    /// there on the other side is told only to somebody online.
     pub fn user_active(&self) {
         let host = self.shared.host.clone();
         if !host.settings().privacy.online {
@@ -105,11 +110,12 @@ impl Session {
         if lock(&self.active.last).replace(Instant::now()).is_some() {
             return;
         }
-        let active = self.active.clone();
+        let (active, shared) = (self.active.clone(), self.shared.clone());
         tokio::spawn(async move {
             if let Err(e) = client.presence().set_available().await {
                 log::debug!("[whatsapp] presence: {e}");
             }
+            shared.follow().await;
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep(ONLINE_FOR / 4) => {}
@@ -124,6 +130,11 @@ impl Session {
             }
             let _ = client.presence().set_unavailable().await;
         });
+    }
+
+    /// Whether the account is shown as online now.
+    pub fn is_active(&self) -> bool {
+        lock(&self.active.last).is_some()
     }
 
     /// The user may have asked not to be shown as online any more.

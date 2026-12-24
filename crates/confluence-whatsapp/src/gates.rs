@@ -9,6 +9,7 @@ use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::iq::abprops::{AbProp, web};
 
 use crate::shared::{Shared, lock};
+use crate::worker::Job;
 
 /// The switches come right after the connection.
 const SETTLE: Duration = Duration::from_secs(5);
@@ -58,6 +59,7 @@ impl Shared {
         if before != now {
             log::info!("[whatsapp] {}: the server allows {now:?}", self.account);
             self.state(AccountState::Online);
+            let _ = self.jobs.try_send(Job::Describe);
         }
     }
 }

@@ -35,9 +35,19 @@ sentences! {
     KIND_NOT_ALLOWED = "This kind of message is not allowed here";
     RESTRICTED = "Your account on linked devices is restricted. You can't start new chats right now.";
 
+    PINS_FULL = "The limit of pinned chats is reached";
+    CLEARED_FOR_ME = "Here a chat can only be emptied for yourself";
+    NOT_LEFT = "Couldn't exit group.";
+    NOTHING_TO_REPORT = "There is no received message to report yet";
+    NOT_MINE = "Only your own messages can be deleted for everyone";
+
     // In a chat
 
     NEW_NUMBER = "This person has a new phone number";
+    ONLY_ON_PHONE = "This message can only be viewed on your primary phone.";
+    OPEN_AGAIN = "Messages can be written here from linked devices again";
+    BY_ADMIN = "This message was deleted by an admin";
+    LEFT = "You left the group";
 
     // The account
 

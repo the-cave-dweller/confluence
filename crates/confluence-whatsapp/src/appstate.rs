@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::{Error, Result};
 use confluence_core::backend::RetryAfter;
-use confluence_core::model::{Content, Timestamp};
+use confluence_core::model::{ChatKind, Content, Timestamp};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use whatsapp_rust::prelude::*;
@@ -23,7 +23,7 @@ use whatsapp_rust::{AppStateError, AppStateResyncMode, SyncActionMessageRange, W
 use crate::jid::Target;
 use crate::shared::{Shared, check, lock, now_ms};
 use crate::store::{APP_STATE, Dated, Entry, SideStore};
-use crate::{errors, texts};
+use crate::{errors, jid, texts};
 
 /// How long a change waits for the first sync before it is given back.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -297,9 +297,12 @@ where
 
 /// What tells the phone which messages of a chat were known here when it was
 /// archived, read or emptied. `None` for a chat without any. The keys are the
-/// ones of the wire: the phone compares them letter by letter.
-#[allow(dead_code)] // For whatever changes the settings of a chat.
+/// ones of the wire: the phone compares them letter by letter. Channels have
+/// other ids and go without.
 pub fn range(shared: &Shared, chat: &str) -> Result<Option<SyncActionMessageRange>> {
+    if jid::kind(chat) == ChatKind::Channel {
+        return Ok(None);
+    }
     let store = &shared.store;
     // Version 0.1.0 filed the service lines of the history like messages. The
     // service knows which they are.
@@ -318,9 +321,13 @@ pub fn range(shared: &Shared, chat: &str) -> Result<Option<SyncActionMessageRang
             store.saw_change(chat, Dated::ServiceLine, line.ts)?;
         }
     };
+    // What could not be read here is in the chat all the same.
+    let unreadable = store.unreadable(chat)?;
+    let known = newest.iter().chain(&unreadable);
     // In seconds, like everything the phone compares it with.
-    let Some(last) = newest.iter().map(|e| e.ts / 1000).max() else { return Ok(None) };
-    let targets = newest.iter().map(Target::of).collect::<Result<Vec<_>>>()?;
+    let Some(last) = known.clone().map(|e| e.ts / 1000).max() else { return Ok(None) };
+    let targets = known.filter(|e| e.ts / 1000 == last).take(RANGE as usize);
+    let targets = targets.map(Target::of).collect::<Result<Vec<_>>>()?;
     let keys = targets.iter().map(|t| Ok((t.listed()?, last))).collect::<Result<Vec<_>>>()?;
     let line = store.chat(chat)?.last_system_ts.map(|ts| ts / 1000).filter(|ts| *ts > last);
     Ok(Some(message_range(last, line, keys)))
@@ -514,6 +521,13 @@ mod tests {
     async fn an_empty_chat_has_no_range() {
         let b = bench_in("");
         assert!(range(&b.shared, ANA).unwrap().is_none());
+        // What could not be read is in it, under the address it came with.
+        let waits = entry(ANA, ANA_LID, "U1", ANA_LID, false, 1_700_000_100_000);
+        b.shared.store.put_line(&waits).unwrap();
+        let r = range(&b.shared, ANA).unwrap().unwrap();
+        let key = r.messages[0].key.as_option().unwrap();
+        assert_eq!((r.last_message_timestamp, r.messages.len()), (Some(1_700_000_100), 1));
+        assert_eq!((key.id.as_deref(), key.remote_jid.as_deref()), (Some("U1"), Some(ANA_LID)));
         // A chat with nothing but service lines is empty too.
         let line = Entry { kind: Some("notice".into()), ..entry(GROUP, GROUP, "N1", GROUP, false, 1_700_000_100_000) };
         b.shared.store.add(&[line]).unwrap();
