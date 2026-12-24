@@ -17,7 +17,7 @@ use whatsapp_rust::{InboundDurabilityHook, PresencePolicy};
 use crate::login::LoginEvent;
 use crate::shared::{Shared, lock};
 use crate::worker::Job;
-use crate::{background, jid};
+use crate::{background, calls, jid};
 
 /// How often the clock is checked for a suspend.
 const CLOCK_CHECK: Duration = Duration::from_secs(5);
@@ -130,6 +130,8 @@ async fn build(shared: &Arc<Shared>, fatal: &Arc<AtomicBool>, phone: Option<Stri
         builder = builder.with_pair_code(PairCodeOptions { phone_number, ..PairCodeOptions::default() });
     }
     let bot = builder.build().await.context("preparing the WhatsApp client")?;
+    // Before any call: a call keeps the way to the relay it began with.
+    bot.client().set_relay_transport_provider(shared.calls.relays());
     shared.set_client(Some(bot.client()));
     Ok(bot)
 }
@@ -149,7 +151,7 @@ async fn keep_up(
         if let Some(bot) = next.take() {
             let started = Instant::now();
             let end = run_client(bot, &fatal, &mut stopped).await;
-            shared.calls.drop_all(&shared, "connection closed");
+            shared.calls.drop_all(&shared, calls::End::ConnectionLost);
             shared.set_client(None);
             let linked = !pairing || shared.me().pn.is_some();
             match end {
@@ -331,6 +333,7 @@ impl EventHandler for Events {
 }
 
 async fn on_connected(shared: Arc<Shared>) {
+    tokio::spawn(calls::prepare());
     shared.refresh_me();
     if let Ok(client) = shared.client() {
         // Offline until the user does something here.

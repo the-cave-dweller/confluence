@@ -13,20 +13,23 @@ use whatsapp_rust::waproto::whatsapp::message as pb;
 use whatsapp_rust::waproto::whatsapp::web_message_info::StubType;
 
 use crate::background::Errand;
+use crate::calls::Calls;
 use crate::convert::Action;
 use crate::login::LoginEvent;
 use crate::shared::{Shared, lock};
 use crate::store::SideStore;
 
 #[derive(Default)]
-struct Daemon {
+pub struct Daemon {
     dir: PathBuf,
     chats: Mutex<BTreeMap<String, Chat>>,
-    messages: Mutex<HashMap<(String, String), Message>>,
+    pub messages: Mutex<HashMap<(String, String), Message>>,
     notified: Mutex<Vec<String>>,
     states: Mutex<Vec<AccountState>>,
     stickers: Mutex<Vec<(PathBuf, StickerInfo)>>,
     unstarred: Mutex<Vec<String>>,
+    /// Everything that was told about calls, in order.
+    pub calls: Mutex<Vec<CallInfo>>,
 }
 
 impl Host for Daemon {
@@ -63,7 +66,9 @@ impl Host for Daemon {
         lock(&self.messages).remove(&(chat.into(), id.into()));
     }
     fn typing(&self, _: &str, _: &str, _: Vec<String>) {}
-    fn call(&self, _: CallInfo) {}
+    fn call(&self, call: CallInfo) {
+        lock(&self.calls).push(call);
+    }
     fn login_step(&self, _: u64, _: LoginStep) {}
     fn add_sticker(&self, _: &Path, _: bool, _: Timestamp) {
         panic!("this call names no account");
@@ -103,9 +108,9 @@ async fn an_unlinked_session_asks_for_a_login() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-struct Bench {
-    host: Arc<Daemon>,
-    shared: Arc<Shared>,
+pub struct Bench {
+    pub host: Arc<Daemon>,
+    pub shared: Arc<Shared>,
     errands: mpsc::UnboundedReceiver<Errand>,
 }
 
@@ -119,10 +124,17 @@ fn bench() -> Bench {
 
 /// A bench whose files go to `dir`.
 fn bench_in(dir: PathBuf) -> Bench {
+    bench_with(dir, Calls::new())
+}
+
+/// A bench with calls set up for a test.
+pub fn bench_with(dir: PathBuf, calls: Calls) -> Bench {
     let host = Arc::new(Daemon { dir, ..Daemon::default() });
     let (jobs, _) = async_channel::unbounded();
     let (errands, rx) = mpsc::unbounded_channel();
-    let shared = Arc::new(Shared::new(host.clone(), "wa-1", SideStore::in_memory(), jobs, errands));
+    let mut shared = Shared::new(host.clone(), "wa-1", SideStore::in_memory(), jobs, errands);
+    shared.calls = calls;
+    let shared = Arc::new(shared);
     let me = |s: &str| s.parse::<Jid>().unwrap();
     shared.learn_own_address(&me("34999@s.whatsapp.net"), &me("5555@lid"));
     Bench { host, shared, errands: rx }
