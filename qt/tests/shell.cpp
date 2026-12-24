@@ -364,6 +364,33 @@ private Q_SLOTS:
         peer_->say({{"event", "open_chat"}, {"account", "a"}, {"chat", "ana"}});
         QTRY_COMPARE(p_->chat.chat(), "ana");
     }
+
+    // It was hidden, as while something plays, or minimized.
+    void theWindowComesBackAsItWas()
+    {
+        QQuickWindow window;
+        p_->shell.setWindow(&window);
+        p_->shell.present();
+        QCOMPARE(window.visibility(), QWindow::Windowed);
+        window.showMaximized();
+        window.hide();
+        p_->shell.present();
+        QCOMPARE(window.visibility(), QWindow::Maximized);
+        window.setWindowStates(Qt::WindowMaximized | Qt::WindowMinimized);
+        QCOMPARE(window.visibility(), QWindow::Minimized);
+        p_->shell.present();
+        QCOMPARE(window.visibility(), QWindow::Maximized);
+        window.setWindowStates(Qt::WindowMaximized | Qt::WindowMinimized);
+        window.hide();
+        p_->shell.present();
+        QCOMPARE(window.visibility(), QWindow::Maximized);
+        window.showNormal();
+        window.showMinimized();
+        p_->shell.present();
+        QCOMPARE(window.visibility(), QWindow::Windowed);
+        // It knows the window, which goes now.
+        p_.reset();
+    }
 };
 
 CONFLUENCE_TEST(ShellTest, "shell")

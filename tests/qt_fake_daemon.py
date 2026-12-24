@@ -28,7 +28,10 @@ the picture is fetched when the chat is opened, the document once it is asked
 for. In "Archivos" there is a file of every kind in every state; the downloads
 that are on their way there never end, the others can be asked for, and the
 one named Informe.pdf fails the first time. "Mensajes anchos" has whatever
-could make a bubble wider than the screen. Four seconds into a video call the
+could make a bubble wider than the screen. "Notas de voz" has voice messages
+and sounds in every state from both sides, and at its end four to play one
+after another: one that is here, one that is gone, one to fetch and another
+that is here. Four seconds into a video call the
 contact turns the phone on its side.
 
 A setting that is not what it was made for is refused, and `storage.max_mb`
@@ -121,6 +124,7 @@ def pictures(data):
     colors = [(250, 200, 60), (240, 120, 120), (120, 200, 130), (120, 170, 240), (200, 140, 230), (90, 200, 200), (240, 160, 80), (180, 180, 190)]
     for i, color in enumerate(colors):
         face(color).save(os.path.join(data, f"sticker{i}.webp"), lossless=True)
+    face((230, 170, 120)).save(os.path.join(data, "face.png"))
     frames = [face((250, 120 + 12 * i, 90), turn=i * 3) for i in range(8)]
     frames[0].save(os.path.join(data, "moving.webp"), save_all=True, append_images=frames[1:], duration=90, loop=0, lossless=True)
     subprocess.run(
@@ -143,6 +147,8 @@ def pictures(data):
         f.write(clip.replace(b"V_VP8", b"V_ODD"))
     with open(os.path.join(data, "damaged.webm"), "wb") as f:
         f.write(b"\x1a\x45\xdf\xa3" + bytes(range(256)) * 40)
+    with open(os.path.join(data, "damaged.ogg"), "wb") as f:
+        f.write(b"no sound at all\n" * 40)
     with open(os.path.join(data, "file.bin"), "wb") as f:
         f.write(b"x" * 4000)
 
@@ -181,6 +187,7 @@ class Fake:
             self.chat("matrix-1", "bridge", "Tía Rosa", "direct", 0, 30 * DAY, "📷", network="whatsapp"),
             self.chat("whatsapp-1", "files", "Archivos", "direct", 0, 40 * DAY, "📄 Informe.pdf"),
             self.chat("whatsapp-1", "wide", "🐾 Zelix Wolf 🐾 - Music, Tech, & Video - DENFUR", "group", 0, 41 * DAY, "https://github.com/organicmaps/organicmaps"),
+            self.chat("whatsapp-1", "voices", "Notas de voz", "direct", 0, 42 * DAY, "🎤", avatar=os.path.join(data, "face.png")),
         ]
         self.messages = {("whatsapp-1", "team"): self.showcase()}
         for chat in self.chats[1:]:
@@ -201,6 +208,7 @@ class Fake:
         ]
         self.messages[("whatsapp-1", "files")] = self.files()
         self.messages[("whatsapp-1", "wide")] = self.wide()
+        self.messages[("whatsapp-1", "voices")] = self.voices()
         packs = [("Caritas", ["whatsapp"]), ("Caritas", ["whatsapp", "telegram"]), ("Colores", ["telegram"]), ("Colores", ["telegram"]),
                  ("Colores", ["whatsapp"]), (None, []), (None, ["matrix"]), ("Un paquete de nombre largo", [])]
         words = [["😂", "risa"], ["❤️", "amor"], ["👍"], ["😢"], ["😡"], [], ["🎉"], ["😴"]]
@@ -227,7 +235,7 @@ class Fake:
         if isinstance(content, str):
             content = {"type": "text", "body": content}
         return {"account": chat["account"], "chat": chat["id"], "id": id_, "sender": who or chat["id"], "sender_name": who or chat["name"],
-                "outgoing": mine, "ts": ts, "content": content, "reply_to": None, "reactions": [], "status": "sent", "edited": False, **more}
+                "outgoing": mine, "ts": ts, "content": content, "reply_to": None, "reactions": [], "status": "sent", "edited": False, "played": False, "error": None, **more}
 
     def showcase(self):
         chat = self.chats[0]
@@ -300,6 +308,44 @@ class Fake:
                 self.transfers[(chat["account"], chat["id"], id_)] = self.transfer(chat, id_, state, 562_050 if state == "running" else 0, 1_249_000)
             # The first and the last ones are on two sides.
             out.append(self.message(chat, id_, content, start + i * MINUTE, mine=i % 5 == 4, status="read"))
+        return out
+
+    def voices(self):
+        """Voice messages and sounds in every state, from both sides."""
+        chat = next(c for c in self.chats if c["id"] == "voices")
+        own = os.path.join(self.data, "arrived")
+        voice = {"mime": "audio/ogg; codecs=opus", "duration_ms": 3000, "waveform": WAVE, "size": 18_400}
+        plain = {"mime": "audio/ogg; codecs=opus", "duration_ms": 3000, "size": 18_400}
+        song = {"mime": "audio/ogg", "duration_ms": 3000, "file_name": "Canción de la abuela con guitarra y palmas.ogg", "size": 3_200_000}
+        rows = [(kind, state, mine, content, {}) for kind, states, content in (
+                    ("voice", ("here", "remote", "waiting", "running", "failed", "gone", "damaged"), voice),
+                    ("audio", ("here", "remote", "failed"), song))
+                for state in states for mine in (False, True)]
+        rows += [
+            ("heard", "here", False, voice, {"played": True}),
+            ("heard", "here", True, voice, {"played": True}),
+            ("plain", "here", False, plain, {"reactions": [{"emoji": "❤️", "count": 1, "mine": True}]}),
+            ("plain", "remote", True, plain, {}),
+            # Nobody says how long it is.
+            ("short", "remote", False, {"mime": "audio/ogg", "size": 18_400}, {}),
+            ("unsent", "here", True, voice, {"status": "failed", "error": "This audio is not Ogg/Opus and no converter is installed (ffmpeg or gstreamer1.0-tools)"}),
+            ("q1", "here", False, voice, {}),
+            ("q2", "gone", False, voice, {}),
+            ("q3", "remote", False, voice, {}),
+            ("q4", "here", True, voice, {}),
+        ]
+        out = []
+        start = chat["last_ts"] - len(rows) * MINUTE
+        for i, (name, state, mine, content, more) in enumerate(rows):
+            id_ = f"{name}-{state}-{'own' if mine else 'theirs'}"
+            content = {"type": "media", "kind": "audio" if name == "audio" else "voice", "state": state if state in ("failed", "gone") else "remote", **content}
+            self.sources[id_] = "damaged.ogg" if state == "damaged" else "voice.ogg"
+            if state in ("here", "damaged"):
+                content["path"] = os.path.join(own, id_ + ".ogg")
+                shutil.copy(os.path.join(self.data, self.sources[id_]), content["path"])
+            if state in ("waiting", "running") and not OLDER:
+                self.transfers[(chat["account"], chat["id"], id_)] = self.transfer(chat, id_, state, 8_280 if state == "running" else 0, 18_400)
+            out.append(self.message(chat, id_, content, start + i * MINUTE, mine=mine, **{"status": "read" if mine else "sent", **more}))
         return out
 
     def wide(self):
@@ -420,8 +466,8 @@ class Fake:
 
     def on_mark_played(self, body):
         message = self.find_message(self.key_of(body))
-        if not message["content"].get("played"):
-            message["content"]["played"] = True
+        if not message["played"]:
+            message["played"] = True
             self.later(0.05, self.emit, "messages", account=body["account"], chat=body["chat"], messages=[message])
 
     def downloaded(self, classes=None):

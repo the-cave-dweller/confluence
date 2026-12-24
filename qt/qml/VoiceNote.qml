@@ -2,92 +2,212 @@
 import QtQuick
 import Confluence
 
-// A voice message, or any sound, over its waveform. While its file is not here
-// the button asks for it, and what is under the bars says how that goes.
-Column {
+// A voice message or an audio file: one player, whatever the state of its
+// file. Only the button and the line under the bars change.
+Row {
     id: note
     required property var message
     required property var holder
-    readonly property color ink: holder.ink
-    readonly property bool current: message.path !== "" && Player.path === message.path
-    // One that is loaded stays as it is, whatever happens to its file.
-    readonly property bool here: message.fileState === "here" || current
-    readonly property bool playing: current && Player.playing
-    readonly property real length: current && Player.length > 0 ? Player.length : message.length
+    readonly property bool voice: message.kind === "voice"
+    // As the player names it.
+    readonly property string name: [Chat.account, Chat.chat, message.message].join("\n")
+    readonly property bool loaded: Player.track === name
+    // An open file plays on after it was deleted: only when it is closed is it
+    // looked for again.
+    readonly property bool open: loaded && !Player.waiting
+    readonly property bool playing: open && Player.playing
+    readonly property bool coming: !open && (message.fileState === "waiting" || message.fileState === "downloading")
+    readonly property bool broken: !open && message.fileState === "here" && Player.broken.includes(name)
 
-    spacing: 2
-    Txt {
-        id: title
-        visible: note.message.kind === "audio"
-        width: Math.min(implicitWidth, row.width)
-        text: note.message.file
-        color: note.ink
-        font.pixelSize: note.holder.smallPx
-        font.weight: Font.DemiBold
-        wrapMode: Text.NoWrap
-        elide: Text.ElideMiddle
-    }
-    Row {
-        id: row
-        spacing: 6
+    spacing: 8
+    Item {
+        width: 44
+        height: Math.max(44, middle.height)
         IconButton {
             objectName: "play"
-            width: 44
-            height: 44
-            name: note.here ? (note.playing ? "pause" : "play") : ""
-            text: note.here ? (note.playing ? T.of("Pause") : T.of("Play")) : mark.action
-            filled: note.here
-            fill: Qt.alpha(note.ink, 0.14)
-            ink: note.ink
+            anchors.verticalCenter: parent.verticalCenter
+            rim: 0
+            name: note.coming ? "" : note.playing ? "pause" : note.open ? "play" : note.message.fileState === "failed" ? "retry" : note.broken ? "warning" : "play"
+            text: note.coming ? mark.action : note.playing ? T.of("Pause") : name === "retry" || name === "warning" ? T.of("Try again") : T.of("Play")
+            filled: true
+            fill: note.message.outgoing ? Qt.alpha(note.holder.accent, 0.18) : Theme.accent
+            ink: note.message.outgoing ? note.holder.accent : Theme.onAccent
             size: 20
             onClicked: {
-                if (!note.here) {
+                if (note.open)
+                    Player.toggle();
+                else if (note.coming)
                     Chat.touch(note.message.message);
-                    return;
-                }
-                if (!note.playing)
-                    Chat.use(note.message.message);
-                Player.toggle(note.message.path);
+                else
+                    Player.play(note.message.message);
             }
             MediaMark {
                 id: mark
-                visible: !note.here
-                anchors.centerIn: parent
-                size: 40
+                visible: note.coming
+                anchors.fill: parent
                 view: note.message.fileState
                 percent: note.message.percent
-                fill: Qt.alpha(note.ink, 0.14)
-                ink: note.ink
+                fill: "transparent"
+                ink: parent.ink
             }
         }
-        WaveformItem {
-            anchors.verticalCenter: parent.verticalCenter
-            // Less where a bubble has less room.
-            width: Math.min(150, note.holder.room - 44 - 38 - 2 * row.spacing)
-            height: 30
-            samples: note.message.waveform ?? []
-            color: note.ink
-            progress: note.current && note.length > 0 ? Player.position / note.length : 0
-        }
+    }
+    Column {
+        id: middle
+        anchors.verticalCenter: parent.verticalCenter
+        width: Math.max(80, Math.min(240, note.holder.room - 44 - side.width - 2 * note.spacing))
         Txt {
-            anchors.verticalCenter: parent.verticalCenter
-            width: 38
-            text: App.clock(note.current && Player.position > 0 ? Player.position : note.length)
-            color: note.ink
-            font.pixelSize: Theme.small
-            horizontalAlignment: Text.AlignRight
+            objectName: "voice-file"
+            visible: !note.voice && text !== ""
+            width: parent.width
+            text: note.message.file
+            color: note.holder.ink
+            font.pixelSize: note.holder.px
+            font.weight: Font.DemiBold
             wrapMode: Text.NoWrap
+            elide: Text.ElideMiddle
+        }
+        SeekLine {
+            id: line
+            objectName: "voice-seek"
+            // Whether a tap goes to that part, playing it if it does not yet.
+            readonly property bool active: note.open || (!note.broken && (note.message.fileState === "here" || note.message.fileState === "remote"))
+            // Where a finger holds it.
+            property real held: -1
+            // The finger is gone without having let go: the system took it for
+            // a gesture of its own, or the message is not shown any more.
+            function lose() {
+                if (held >= 0)
+                    Player.letGo();
+                held = -1;
+            }
+            Component.onDestruction: lose()
+            width: parent.width
+            height: 28
+            plain: !note.voice
+            knob: active
+            seed: note.message.message
+            samples: note.voice ? note.message.waveform ?? [] : []
+            color: note.holder.accent
+            progress: note.open ? Player.fraction : Math.max(0, held)
+            MouseArea {
+                id: finger
+                property point from
+                // The menu opened under the finger.
+                property bool menu: false
+                anchors { fill: parent; topMargin: -4; bottomMargin: -4 }
+                enabled: line.active
+                cursorShape: Qt.PointingHandCursor
+                // A finger that goes up or down scrolls the messages.
+                preventStealing: line.held >= 0
+                onPressed: event => {
+                    from = Qt.point(event.x, event.y);
+                    menu = false;
+                }
+                onPositionChanged: event => {
+                    const across = Math.abs(event.x - from.x);
+                    if (menu || (line.held < 0 && (across <= 8 || across < Math.abs(event.y - from.y))))
+                        return;
+                    line.held = line.partAt(event.x);
+                    if (note.open)
+                        Player.seek(line.held, true);
+                }
+                onReleased: event => {
+                    if (!menu && (line.held >= 0 || containsMouse)) {
+                        const part = line.partAt(event.x);
+                        if (note.open)
+                            Player.seek(part);
+                        else
+                            Player.play(note.message.message, part);
+                    }
+                    line.held = -1;
+                }
+                onCanceled: line.lose()
+                onPressAndHold: {
+                    if (line.held >= 0)
+                        return;
+                    menu = true;
+                    note.holder.openMenu(mapToItem(note.holder, mouseX, mouseY));
+                }
+            }
+        }
+        // The time goes under it where there is no room beside it.
+        Item {
+            readonly property real rest: width - (dot.visible ? dot.width + 6 : 0)
+            readonly property bool apart: Math.ceil(caption.implicitWidth) + 8 + stamp.width > rest
+            width: parent.width
+            height: apart ? caption.height + stamp.height : Math.max(caption.height, stamp.height)
+            Txt {
+                id: caption
+                objectName: "voice-line"
+                width: Math.min(Math.ceil(implicitWidth), parent.rest)
+                text: note.broken ? T.of("Could not play the audio") : note.open ? Player.times : note.message.caption
+                color: note.holder.dim
+                font.pixelSize: note.holder.smallPx
+                font.features: ({ tnum: 1 })
+                maximumLineCount: 3
+                elide: Text.ElideRight
+            }
+            // It was not listened to yet.
+            Rectangle {
+                id: dot
+                objectName: "unheard"
+                visible: note.message.unheard && !note.broken
+                x: caption.width + 6
+                y: Math.round((caption.height - height) / 2)
+                width: 6
+                height: 6
+                radius: 3
+                color: note.holder.accent
+            }
+            Stamp {
+                id: stamp
+                anchors { right: parent.right; bottom: parent.bottom }
+                message: note.message
+                brief: true
+                px: note.holder.smallPx
+                dim: note.holder.dim
+                accent: note.holder.accent
+                failed: note.holder.failed
+            }
         }
     }
-    Txt {
-        objectName: "voice-line"
-        visible: !note.here && text !== ""
-        x: 50
-        width: Math.min(implicitWidth, row.width - x)
-        text: note.message.note
-        color: note.holder.dim
-        font.pixelSize: note.holder.smallPx
-        wrapMode: Text.NoWrap
-        elide: Text.ElideRight
+    // Who sent it; the speed while it is loaded.
+    Item {
+        id: side
+        anchors.verticalCenter: parent.verticalCenter
+        width: 40
+        height: 44
+        Item {
+            anchors.centerIn: parent
+            width: 36
+            height: 36
+            opacity: note.loaded ? 0 : 1
+            visible: opacity > 0
+            Behavior on opacity { NumberAnimation { duration: Motion.quick } }
+            Avatar {
+                size: 36
+                name: note.message.who
+                // Only a chat of two has the picture of the one who writes.
+                path: note.message.outgoing || note.message.sender !== "" ? "" : Chat.avatar
+            }
+            Rectangle {
+                visible: note.voice
+                anchors { left: parent.left; bottom: parent.bottom; leftMargin: -2; bottomMargin: -2 }
+                width: 16
+                height: 16
+                radius: 8
+                color: Theme.window
+                Icon { anchors.centerIn: parent; name: "mic"; size: 10; color: Theme.accentText }
+            }
+        }
+        SpeedPill {
+            anchors.centerIn: parent
+            ink: note.holder.ink
+            opacity: note.loaded ? 1 : 0
+            visible: opacity > 0
+            enabled: note.loaded
+            Behavior on opacity { NumberAnimation { duration: Motion.quick } }
+        }
     }
 }

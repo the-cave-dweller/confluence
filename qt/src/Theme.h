@@ -28,6 +28,11 @@ class Theme : public QObject
     Q_PROPERTY(QColor theirs MEMBER theirs_ NOTIFY changed)
     Q_PROPERTY(QColor onTheirs MEMBER onTheirs_ NOTIFY changed)
     Q_PROPERTY(QColor background MEMBER background_ NOTIFY changed)
+    // The accent as text inside a bubble of the user's own, inside one of the
+    // others', and straight on the background, where stickers stand.
+    Q_PROPERTY(QColor mineAccent MEMBER mineAccent_ NOTIFY changed)
+    Q_PROPERTY(QColor theirsAccent MEMBER theirsAccent_ NOTIFY changed)
+    Q_PROPERTY(QColor backgroundAccent MEMBER backgroundAccent_ NOTIFY changed)
     // What is written straight on the background.
     Q_PROPERTY(QColor onBackground MEMBER onBackground_ NOTIFY changed)
     // Under the lines that stand on it: the days, and what happened in a chat.
@@ -65,6 +70,13 @@ public:
     Q_INVOKABLE void set(const QString &key, const QVariant &value);
     Q_INVOKABLE void applyPreset(const QString &name);
 
+    // The contrast of two solid colours, 1 to 21, as the guidelines for
+    // readable text measure it.
+    static qreal contrast(const QColor &a, const QColor &b);
+    // `color`, as little changed as possible, so that it reads as text on
+    // `on`: taken towards white on a dark ground, towards black on a light one.
+    Q_INVOKABLE static QColor readable(const QColor &color, const QColor &on);
+
 Q_SIGNALS:
     void changed();
 
@@ -79,6 +91,6 @@ private:
     QFileSystemWatcher watcher_;
     QJsonObject look_;
     bool dark_ = false, applying_ = false;
-    QColor window_, card_, text_, dim_, line_, hover_, press_, accent_, onAccent_, accentText_, mine_, onMine_, theirs_, onTheirs_, background_, onBackground_, plate_, onPlate_, error_, success_;
+    QColor window_, card_, text_, dim_, line_, hover_, press_, accent_, onAccent_, accentText_, mine_, onMine_, theirs_, onTheirs_, mineAccent_, theirsAccent_, backgroundAccent_, background_, onBackground_, plate_, onPlate_, error_, success_;
     int fontSize_ = 15, small_ = 13;
 };

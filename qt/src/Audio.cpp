@@ -3,17 +3,15 @@
 
 #include "Calls.h"
 #include "Conversation.h"
-#include "Film.h"
+#include "Elements.h"
 #include "Log.h"
 #include "Paths.h"
+#include "Texts.h"
 
-#include <QAudioOutput>
 #include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
-#include <QMediaPlayer>
-#include <QUrl>
 #include <QtEndian>
 #include <cmath>
 #include <csignal>
@@ -136,6 +134,13 @@ void Recorder::start()
 {
     if (chat_.second.isEmpty() || shown())
         return;
+    // Asked again each time until they are there.
+    able_ = able_ || (hasElement("opusenc").value_or(true) && hasElement("oggmux").value_or(true));
+    if (!able_) {
+        qCWarning(LOG) << "[audio] GStreamer has no opusenc or no oggmux";
+        Q_EMIT toast(text("Voice messages need the GStreamer Opus plugin (gstreamer1.0-plugins-base)."));
+        return;
+    }
     const QString folder = paths::outgoingDir(chat_.first);
     const auto take = std::make_shared<Take>();
     take->chat = chat_;
@@ -143,7 +148,7 @@ void Recorder::start()
     // Made here, so nobody else can read it from its first sample on.
     if (QFile file(take->path); folder.isEmpty() || !file.open(QIODevice::WriteOnly | QIODevice::NewOnly, QFile::ReadOwner | QFile::WriteOwner)) {
         qCWarning(LOG) << "[audio] cannot make" << take->path;
-        Q_EMIT failed();
+        Q_EMIT toast(text("Could not record audio"));
         return;
     }
 
@@ -186,19 +191,29 @@ void Recorder::measure(Take &take)
     take.samples.remove(0, at);
 }
 
-// Stops recording. The file is complete when the process has ended.
-void Recorder::end(Take &take)
+// Stops recording. The file is complete when the process has ended. False when
+// it is too short to be a message, and gone.
+bool Recorder::end(const TakePtr &of)
 {
+    Take &take = *of;
     take.length = take.clock.elapsed();
+    if (take.length < leastMs) {
+        drop(take);
+        takes_.remove(take.chat);
+        tellState();
+        Q_EMIT toast(text("Recording too short"));
+        return false;
+    }
     // With -e an interrupt ends the stream, so the muxer writes its last page.
     if (take.process->state() == QProcess::Starting)
         take.process->waitForStarted(1000);
     // Gone when it could not be started.
     if (!take.process)
-        return;
+        return true;
     if (const qint64 id = take.process->processId(); id > 0)
         ::kill(pid_t(id), SIGINT);
     QTimer::singleShot(3000, take.process, &QProcess::kill);
+    return true;
 }
 
 void Recorder::ended(const TakePtr &take)
@@ -222,7 +237,7 @@ void Recorder::lose(const TakePtr &take)
         takes_.remove(take->chat);
         tellState();
     }
-    Q_EMIT failed();
+    Q_EMIT toast(text("Could not record audio"));
 }
 
 void Recorder::keep()
@@ -231,17 +246,16 @@ void Recorder::keep()
         return;
     const TakePtr take = shown();
     take->state = Take::Kept;
-    end(*take);
-    tellState();
+    if (end(take))
+        tellState();
 }
 
 void Recorder::send()
 {
-    const TakePtr take = takes_.take(chat_);
-    if (!take)
+    const TakePtr take = shown();
+    if (!take || (std::exchange(take->state, Take::Sent) == Take::Recording && !end(take)))
         return;
-    if (std::exchange(take->state, Take::Sent) == Take::Recording)
-        end(*take);
+    takes_.remove(chat_);
     tellState();
     // One that was kept may still be on its way to its last page.
     if (!take->media.isEmpty())
@@ -281,74 +295,4 @@ void Recorder::drop(Take &take)
         process->deleteLater();
     }
     QFile::remove(take.path);
-}
-
-Player::Player(QObject *parent)
-    : QObject(parent)
-{
-}
-
-Player::~Player() = default;
-
-bool Player::playing() const
-{
-    return player_ && player_->playbackState() == QMediaPlayer::PlayingState;
-}
-
-qint64 Player::position() const
-{
-    return player_ && !path_.isEmpty() ? player_->position() : 0;
-}
-
-qint64 Player::length() const
-{
-    return player_ && !path_.isEmpty() ? player_->duration() : 0;
-}
-
-void Player::toggle(const QString &path)
-{
-    if (!player_) {
-        player_ = std::make_unique<QMediaPlayer>();
-        if (hasSound())
-            player_->setAudioOutput(new QAudioOutput(player_.get()));
-        connect(player_.get(), &QMediaPlayer::playbackStateChanged, this, &Player::changed);
-        connect(player_.get(), &QMediaPlayer::durationChanged, this, &Player::changed);
-        connect(player_.get(), &QMediaPlayer::positionChanged, this, &Player::positionChanged);
-        connect(player_.get(), &QMediaPlayer::mediaStatusChanged, this, [this](QMediaPlayer::MediaStatus status) {
-            if (status == QMediaPlayer::EndOfMedia)
-                QMetaObject::invokeMethod(this, &Player::stop, Qt::QueuedConnection);
-        });
-        connect(player_.get(), &QMediaPlayer::errorOccurred, this, [this](QMediaPlayer::Error, const QString &problem) {
-            qCWarning(LOG) << "[audio] playback:" << problem;
-            QMetaObject::invokeMethod(this, &Player::stop, Qt::QueuedConnection);
-            Q_EMIT failed();
-        });
-    }
-    if (path == path_ && playing()) {
-        player_->pause();
-        return;
-    }
-    if (path != path_) {
-        path_ = path;
-        player_->setSource(QUrl::fromLocalFile(path));
-        Q_EMIT changed();
-    }
-    player_->play();
-}
-
-void Player::pause()
-{
-    if (playing())
-        player_->pause();
-}
-
-void Player::stop()
-{
-    if (path_.isEmpty())
-        return;
-    path_.clear();
-    player_->stop();
-    player_->setSource({});
-    Q_EMIT changed();
-    Q_EMIT positionChanged();
 }

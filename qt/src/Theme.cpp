@@ -16,6 +16,7 @@
 #include <QSettings>
 #include <QStyleHints>
 #include <array>
+#include <cmath>
 
 namespace {
 
@@ -209,6 +210,9 @@ void Theme::apply()
     onTheirs_ = theirs_.isValid() ? textOn(theirs_) : tinted ? onPlate_ : text_;
     if (!theirs_.isValid())
         theirs_ = tinted ? plate_ : card_;
+    mineAccent_ = readable(accent_, mine_);
+    theirsAccent_ = readable(accent_, theirs_);
+    backgroundAccent_ = readable(accent_, background_);
     error_ = dark_ ? QColor(0xff, 0x7b, 0x72) : QColor(0xc0, 0x1c, 0x28);
     success_ = QColor(0x26, 0xa2, 0x69);
 
@@ -216,6 +220,29 @@ void Theme::apply()
     small_ = std::max(12, int(std::lround(fontSize_ * 0.85)));
     applying_ = false;
     Q_EMIT changed();
+}
+
+qreal Theme::contrast(const QColor &a, const QColor &b)
+{
+    const auto luminance = [](const QColor &c) {
+        const auto linear = [](qreal v) { return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4); };
+        return 0.2126 * linear(c.redF()) + 0.7152 * linear(c.greenF()) + 0.0722 * linear(c.blueF());
+    };
+    const qreal x = luminance(a), y = luminance(b);
+    return (std::max(x, y) + 0.05) / (std::min(x, y) + 0.05);
+}
+
+QColor Theme::readable(const QColor &color, const QColor &on)
+{
+    // On some grounds of a middling lightness not even white reads.
+    std::array<QColor, 2> ends{Qt::white, Qt::black};
+    if (lightness(on) > 0.6)
+        std::swap(ends[0], ends[1]);
+    for (const QColor &end : ends)
+        for (int step = 0; step <= 10; ++step)
+            if (const QColor mixed = mix(color, end, step / 10.0); contrast(mixed, on) >= 4.5)
+                return mixed;
+    return ends[0];
 }
 
 qreal Theme::messageScale() const

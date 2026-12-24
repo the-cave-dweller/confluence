@@ -76,6 +76,11 @@ media::State media::stateOf(const QJsonObject &transfer, const QJsonObject &cont
     return {View::NotHere};
 }
 
+QString media::clock(qint64 ms)
+{
+    return QStringLiteral("%1:%2").arg(ms / 60000).arg(ms / 1000 % 60, 2, 10, QLatin1Char('0'));
+}
+
 QString media::sizeText(qint64 bytes)
 {
     if (bytes <= 0)
@@ -173,4 +178,28 @@ QString media::fileLine(const State &state, const QJsonObject &content)
     QStringList parts{typeName(content["file_name"].toString(), content["mime"].toString()), sizeText(size)};
     parts.removeAll(QString());
     return parts.join(QStringLiteral(" · "));
+}
+
+QString media::caption(const State &state, const QJsonObject &content)
+{
+    const qint64 ms = content["duration_ms"].toInteger();
+    const QString length = ms > 0 ? clock(ms) : QString(), size = sizeText(content["size"].toInteger());
+    switch (state.view) {
+    case View::Waiting:
+    case View::Downloading:
+        return QStringList{text("Downloading…"), percentText(state)}.join(QLatin1Char(' ')).trimmed();
+    case View::Failed:
+    case View::Gone:
+        return note(state, content);
+    case View::Here:
+        return length.isEmpty() ? size : length;
+    case View::NotHere:
+        break;
+    }
+    return length.isEmpty() || size.isEmpty() ? length + size : length + QStringLiteral(" · ") + size;
+}
+
+bool media::isSilent(const QString &error)
+{
+    return error == QLatin1String("Cancelled") || error == QLatin1String("The file is no longer on the server");
 }

@@ -4,28 +4,8 @@
 
 #include <QImage>
 #include <QQuickPaintedItem>
-#include <QVariantList>
 
 class Calls;
-
-// The bars of a voice message, the played part in full colour.
-class WaveformItem : public QQuickPaintedItem
-{
-    Q_OBJECT
-    Q_PROPERTY(QVariantList samples MEMBER samples_ NOTIFY repaint)
-    Q_PROPERTY(qreal progress MEMBER progress_ NOTIFY repaint)
-    Q_PROPERTY(QColor color MEMBER color_ NOTIFY repaint)
-public:
-    explicit WaveformItem(QQuickItem *parent = nullptr);
-    void paint(QPainter *painter) override;
-Q_SIGNALS:
-    void repaint();
-
-private:
-    QVariantList samples_;
-    qreal progress_ = 0;
-    QColor color_;
-};
 
 // How much of something is done, around a button. With a negative `progress`
 // it is a piece of the ring, to be turned.

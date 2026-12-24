@@ -109,7 +109,7 @@ Base.AbstractButton {
                 message: tile.message
                 px: tile.px
                 dim: "#ffffff"
-                read: "#9fd0ff"
+                accent: "#9fd0ff"
                 failed: "#ffb4ab"
             }
         }

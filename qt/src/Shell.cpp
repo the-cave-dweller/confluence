@@ -6,6 +6,7 @@
 #include "Conversation.h"
 #include "Link.h"
 #include "Log.h"
+#include "Media.h"
 #include "Pictures.h"
 #include "Texts.h"
 
@@ -77,8 +78,10 @@ void Shell::present()
 {
     if (!window_)
         return;
-    if (window_->visibility() == QWindow::Minimized || !window_->isVisible())
-        window_->showNormal();
+    // As it was left: one that was maximized is so again.
+    if (window_->windowStates() & Qt::WindowMinimized)
+        window_->setWindowStates(window_->windowStates() & ~Qt::WindowMinimized);
+    window_->setVisible(true);
     window_->raise();
     window_->requestActivate();
 }
@@ -205,7 +208,7 @@ QString Shell::cover(const QString &path, int radius) const
 
 QString Shell::clock(qint64 ms) const
 {
-    return QStringLiteral("%1:%2").arg(ms / 60000).arg(ms / 1000 % 60, 2, 10, QLatin1Char('0'));
+    return media::clock(ms);
 }
 
 void Shell::act(const QString &name)

@@ -137,6 +137,26 @@ private Q_SLOTS:
     }
 
     // Whatever its shape, a cover is as large as asked for.
+    void captionForEachState()
+    {
+        using media::View;
+        const QJsonObject note{{"kind", "voice"}, {"duration_ms", 7000}, {"size", 18'000}};
+        const auto says = [&note](View view, qint64 done = 0, qint64 total = 0) { return media::caption({view, done, total}, note); };
+        QCOMPARE(says(View::Here), "0:07");
+        QCOMPARE(says(View::NotHere), "0:07 · 18 kB");
+        QCOMPARE(says(View::Waiting), text("Downloading…"));
+        QCOMPARE(says(View::Downloading, 1), text("Downloading…"));
+        QCOMPARE(says(View::Downloading, 45, 100), text("Downloading…") + " 45 %");
+        QCOMPARE(says(View::Failed), text("Could not download"));
+        QCOMPARE(says(View::Gone), text("No longer on the server"));
+        // Of one that does not say how long it is, the size at least.
+        const QJsonObject bare{{"kind", "voice"}, {"size", 18'000}};
+        QCOMPARE(media::caption({View::Here}, bare), "18 kB");
+        QCOMPARE(media::caption({View::NotHere}, bare), "18 kB");
+        QCOMPARE(media::caption({View::Here}, {{"kind", "voice"}}), "");
+        QCOMPARE(media::clock(3'725'000), "62:05");
+    }
+
     void aCoverFillsItsPlace()
     {
         const QTemporaryDir folder;

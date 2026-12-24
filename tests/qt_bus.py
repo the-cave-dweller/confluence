@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Checks the Qt interface on a session bus of its own: one instance, start
-as a service, activation, opening a chat, and the end after idling.
+as a service, activation, opening a chat, the end after idling, and what plays
+on with the window closed, which the media keys of the system then rule.
 
 The bus is private: it listens in a throwaway folder, knows no service files,
 so it cannot start anything, and has no display in its environment.
@@ -32,6 +33,45 @@ CONFIG = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configurat
     <allow own="*"/>
   </policy>
 </busconfig>
+"""
+
+
+PLAYER = "org.mpris.MediaPlayer2.confluence"
+# Run inside the interface: plays a voice message, with a finger on its
+# position, and closes the maximized window, as the user would. Then it says how
+# the window comes back.
+CLOSER = """import QtQuick
+import Confluence
+Item {
+    property int step: 0
+    property var window: null
+    Timer {
+        interval: 100
+        running: true
+        repeat: true
+        onTriggered: {
+            if (step === 0 && App.visible) {
+                App.openChat("whatsapp-1", "voices");
+                step = Chat.chat === "voices" ? 1 : 0;
+            } else if (step === 1 && !Chat.loading) {
+                Player.play("q1-here-theirs");
+                step = 2;
+            } else if (step === 2 && Player.position > 200) {
+                step = 3;
+                window = tour.find("messages").Window.window;
+                window.showMaximized();
+                tour.hold("voice-seek", -30, 0, 200, -4);
+            } else if (step === 3) {
+                step = 4;
+                console.warn("held at " + Player.message + " " + Player.fraction);
+                tour.close();
+            } else if (step === 4 && App.visible) {
+                step = 5;
+                console.warn("the window is back, maximized: " + (window.visibility === Window.Maximized));
+            }
+        }
+    }
+}
 """
 
 
@@ -99,6 +139,8 @@ def main():
         processes.append(idle)
         assert idle.wait(timeout=20) == 0
         print("a service nobody asks for a window ends on its own")
+
+        play_on(app, env, home, processes, log)
         return 0
     finally:
         for process in reversed(processes):
@@ -107,6 +149,105 @@ def main():
             print(f"leftover process {pid}")
             os.kill(pid, 15)
         shutil.rmtree(home, ignore_errors=True)
+
+
+def play_on(app, env, home, processes, log):
+    """A voice message goes on without a window, and the program ends with it."""
+    def player(method, *args, interface="org.mpris.MediaPlayer2.Player"):
+        out = subprocess.run(["gdbus", "call", "--session", "--dest", PLAYER, "--object-path", "/org/mpris/MediaPlayer2", "--method", f"{interface}.{method}", *args],
+                             env=env, capture_output=True, text=True, timeout=10)
+        assert out.returncode == 0, out.stderr
+        return out.stdout
+
+    def says(name, interface="org.mpris.MediaPlayer2.Player"):
+        return player("Get", interface, name, interface="org.freedesktop.DBus.Properties")
+
+    def there():
+        out = subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus", "--object-path", "/", "--method", "org.freedesktop.DBus.NameHasOwner", PLAYER],
+                             env=env, capture_output=True, text=True, timeout=10).stdout
+        return "true" in out
+
+    script = os.path.join(home, "closer.qml")
+    with open(script, "w") as f:
+        f.write(CLOSER)
+    monitor_log = open(os.path.join(home, "monitor.log"), "w+")
+    monitor = subprocess.Popen(["gdbus", "monitor", "--session", "--dest", PLAYER], env=env, stdout=monitor_log, stderr=monitor_log)
+    processes.append(monitor)
+
+    def logged(name):
+        with open(os.path.join(home, name)) as f:
+            return f.read()
+
+    def start():
+        with open(os.path.join(home, "app.log"), "w") as f:
+            started = subprocess.Popen([app], env={**env, "CONFLUENCE_QT_TOUR": script, "CONFLUENCE_QT_TOUR_OUT": home}, stdout=f, stderr=f)
+        processes.append(started)
+        wait(lambda: "the window is closed and playing goes on" in logged("app.log"))
+        wait(there)
+        assert started.poll() is None
+        return started
+
+    assert not there(), "nothing plays yet"
+    playing = start()
+    # What a shell asks for, and a look at everything it may read.
+    assert "Playing" in says("PlaybackStatus")
+    about = says("Metadata")
+    assert "Mensaje de voz de Notas de voz" in about and "'mpris:length': <int64 3" in about and "/app/confluence/track/t" in about, about
+    every = player("GetAll", "org.mpris.MediaPlayer2.Player", interface="org.freedesktop.DBus.Properties")
+    for name in ("PlaybackStatus", "Rate", "Metadata", "Volume", "Position", "MinimumRate", "MaximumRate", "CanGoNext", "CanGoPrevious", "CanPlay", "CanPause", "CanSeek", "CanControl"):
+        assert f"'{name}'" in every, name + " is missing in " + every
+    assert "'Confluence'" in says("Identity", "org.mpris.MediaPlayer2") and "app.confluence.Confluence" in says("DesktopEntry", "org.mpris.MediaPlayer2")
+    position = lambda: int(says("Position").split("int64 ")[1].split(">")[0])
+    at = position()
+    time.sleep(0.3)
+    assert position() > at, "the finger that was on it still holds it"
+    player("Pause")
+    wait(lambda: "Paused" in says("PlaybackStatus"))
+    at = position()
+    assert 200_000 < at < 3_300_000, at
+    time.sleep(0.5)
+    assert position() == at, "it moves while it is paused"
+    assert playing.poll() is None, "it must stay while something is paused"
+    player("SetPosition", "/app/confluence/track/tother", "0")
+    assert position() == at, "that was for another track"
+    player("SetPosition", about.split("objectpath '")[1].split("'")[0], "500000")
+    wait(lambda: abs(position() - 500_000) < 60_000)
+    player("Seek", "--", "-300000")
+    wait(lambda: abs(position() - 200_000) < 60_000)
+    player("Set", "org.mpris.MediaPlayer2.Player", "Rate", "<2.0>", interface="org.freedesktop.DBus.Properties")
+    wait(lambda: "2.0" in says("Rate"))
+    wait(lambda: '"speed": 200' in log())
+    player("PlayPause")
+    wait(lambda: "Playing" in says("PlaybackStatus"))
+    print("a voice message plays on with the window closed, and the system pauses it, moves it and makes it faster")
+
+    # The next one is gone, the one after it has to be fetched.
+    player("Next")
+    wait(lambda: "q3_2dremote" in says("Metadata"))
+    player("Previous")
+    wait(lambda: "q1_2dhere" in says("Metadata"))
+    assert playing.wait(timeout=30) == 0
+    assert not there()
+    monitor.terminate()
+    monitor.wait(timeout=10)
+    told = logged("monitor.log")
+    assert "PropertiesChanged" in told and "'PlaybackStatus': <'Paused'>" in told and "Seeked" in told, told
+    assert "PropertiesChanged ('org.mpris.MediaPlayer2.Player', {'Position'" not in told
+    print("the next ones follow, and the program ends with the last one")
+
+    # With its window back it is as if that had never been closed.
+    playing = start()
+    player("Raise", interface="org.mpris.MediaPlayer2")
+    wait(lambda: "the window is back" in logged("app.log"))
+    assert "the window is back, maximized: true" in logged("app.log"), logged("app.log")
+    player("Stop")
+    wait(lambda: not there())
+    time.sleep(1)
+    assert playing.poll() is None, "it must stay while it has a window"
+    subprocess.run(["gdbus", "call", "--session", "--dest", NAME, "--object-path", "/app/confluence/Confluence", "--method", "org.freedesktop.Application.ActivateAction", "quit", "[]", "{}"],
+                   env=env, check=True, stdout=subprocess.DEVNULL, timeout=10)
+    assert playing.wait(timeout=10) == 0
+    print("raised, it stays when nothing plays any more")
 
 
 def wait(check, seconds=30):

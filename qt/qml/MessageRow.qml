@@ -32,8 +32,15 @@ Item {
     required property string file
     required property real length
     required property var waveform
+    required property string caption
+    required property string who
+    required property bool unheard
+    required property bool played
+    required property string problem
     required property bool hasMenu
     property int most: 760
+    // The one the user asked for: it stands out for a moment.
+    property bool sought: false
 
     readonly property bool service: kind === "service"
     readonly property int side: Math.max(8, (width - most) / 2)
@@ -73,5 +80,22 @@ Item {
         x: row.outgoing ? row.width - row.side - width : row.side
         message: row
         most: Math.min(520, row.width - 2 * row.side - 44)
+        Rectangle {
+            id: light
+            anchors.fill: parent
+            anchors.margins: -4
+            radius: parent.radius + 4
+            color: "transparent"
+            border.width: 3
+            border.color: Theme.accentText
+            opacity: 0
+            NumberAnimation on opacity {
+                running: row.sought
+                from: 1
+                to: 0
+                duration: 6 * Motion.slow
+                easing.type: Easing.InQuad
+            }
+        }
     }
 }

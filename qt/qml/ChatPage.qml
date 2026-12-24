@@ -86,9 +86,21 @@ Item {
         // At the end: what arrives keeps the end in sight.
         property bool stuck: true
         readonly property real fromEnd: -(contentY + height) + (originY + contentHeight)
+        // The message that was asked for.
+        property string sought
         function toEnd() {
             stuck = true;
             positionViewAtBeginning();
+        }
+        function stay() {
+            if (stuck)
+                positionViewAtBeginning();
+        }
+        // Brings a message to the middle. Those on the way are only guessed at
+        // until they were on screen, so it looks again.
+        function goTo(row) {
+            positionViewAtIndex(row, ListView.Center);
+            Qt.callLater(() => positionViewAtIndex(row, ListView.Center));
         }
         // `asked`: by the user, scrolling. That counts while others load, too.
         function wantOlder(asked) {
@@ -112,6 +124,7 @@ Item {
         delegate: MessageRow {
             width: view.width
             most: page.most
+            sought: view.sought === message
         }
         onMovementEnded: stuck = fromEnd < 80
         onContentYChanged: {
@@ -119,14 +132,21 @@ Item {
                 stuck = fromEnd < 80;
             wantOlder(moving || bar.pressed);
         }
-        onCountChanged: if (stuck) Qt.callLater(view.toEnd)
-        onContentHeightChanged: if (stuck && !moving) Qt.callLater(view.toEnd)
-        onHeightChanged: if (stuck) Qt.callLater(view.toEnd)
+        onCountChanged: Qt.callLater(view.stay)
+        onContentHeightChanged: if (!moving) Qt.callLater(view.stay)
+        onHeightChanged: Qt.callLater(view.stay)
         Connections {
             target: Chat
             function onSent() { view.toEnd(); }
             function onOpened() { view.toEnd(); }
             function onReloaded() { view.toEnd(); }
+            function onReached(row, message) {
+                view.stuck = false;
+                // Again, when it is the one of before.
+                view.sought = "";
+                view.sought = message;
+                Qt.callLater(view.goTo, row);
+            }
             // A page that did not fill the view asks for the next one.
             function onPaged(asked) { Qt.callLater(view.wantOlder, asked); }
         }

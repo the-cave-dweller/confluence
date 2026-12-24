@@ -48,6 +48,12 @@ public:
         // Whether it can be drawn: a picture whose file is here and cannot be
         // read is a file like any other.
         DrawableRole, AnimatedRole, WidthRole, HeightRole, FileRole, LengthRole, WaveformRole,
+        // Of a voice message or an audio file: the line under it while it is not
+        // loaded, who sent it, whether the user has yet to listen to it, and
+        // whether the other side listened to the user's own.
+        CaptionRole, WhoRole, UnheardRole, PlayedRole,
+        // Why it was not sent, when the network says so.
+        ProblemRole,
         MenuRole,
     };
 
@@ -107,6 +113,16 @@ public:
     // The file of a message is being played or looked at: the daemon counts
     // its age from now on.
     Q_INVOKABLE void use(const QString &message);
+    void use(const ChatKey &of, const QString &message);
+    // Asks for the file of a message of any conversation. `done` gets what went
+    // wrong, or nothing.
+    void bring(const ChatKey &of, const QString &message, const std::function<void(const QString &error)> &done);
+    // A message of the conversation on screen and those after it, in their
+    // order.
+    QList<QJsonObject> since(const QString &message) const;
+    // Shows a message of the conversation, now or as soon as it is loaded:
+    // `reached` tells where it is.
+    Q_INVOKABLE void reach(const QString &message);
     // {who, when, text}: what a viewer says about a message.
     QVariantMap about(const QString &message) const;
     // The place a picture of a message takes; see `media::box`.
@@ -142,6 +158,8 @@ Q_SIGNALS:
     // `late` when it was touched a while ago and only now is here.
     void viewerWanted(const QString &message, bool late);
     void fileWanted(const QString &path, bool late);
+    // The message asked for in `reach` is at this row.
+    void reached(int row, const QString &message);
     // Something arrived from the other side.
     void received();
     void toast(const QString &text);
@@ -186,6 +204,7 @@ private:
     void present(const Item &item, bool late);
     void changedAt(int row, const QList<int> &roles = {});
     void setLoading(bool loading);
+    void lookFor();
     void page(const QJsonArray &messages);
     void rest(int ms, bool good, bool again);
     void takeOver();
@@ -209,6 +228,10 @@ private:
     QSet<QString> asking_, refused_;
     // The one that opens when it comes.
     QString expected_;
+    // The one asked for in `reach`, and how many pages it is still looked for
+    // in.
+    QString sought_;
+    int pages_ = 0;
     Paging paging_;
     // Runs after every request for older messages, still as `loading_`: until
     // it ends no other is made.

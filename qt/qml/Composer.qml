@@ -171,7 +171,7 @@ Rectangle {
                         composer.send();
                     } else {
                         // Playback would leak into the recording.
-                        Player.stop();
+                        Player.pause();
                         Recorder.start();
                     }
                 }

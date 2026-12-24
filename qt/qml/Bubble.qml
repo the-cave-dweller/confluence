@@ -10,6 +10,7 @@ Rectangle {
 
     readonly property bool mine: message.outgoing
     readonly property bool media: ["image", "video", "audio", "voice", "sticker", "file"].indexOf(message.kind) >= 0
+    readonly property bool sound: message.kind === "voice" || message.kind === "audio"
     // A sticker stands on its own, without the background of a bubble; not
     // over a picture, where what it says needs something behind it.
     readonly property bool bare: message.kind === "sticker" && message.fileState === "here" && Theme.wallpaper === ""
@@ -19,10 +20,11 @@ Rectangle {
     // The time goes on the picture when there is nothing under it.
     readonly property bool stampOnPicture: pictured && message.body === "" && message.reactions.length === 0
     readonly property color ink: bare ? Theme.onBackground : mine ? Theme.onMine : Theme.onTheirs
-    // Colours of the user's own: the accent might not be readable on them.
-    readonly property bool tinted: (Theme.look.background !== undefined && Theme.wallpaper === "")
-        || (!bare && (mine ? Theme.look.bubble_mine : Theme.look.bubble_theirs) !== undefined)
+    // What it is written on, and the accent that reads there.
+    readonly property color ground: bare ? Theme.background : mine ? Theme.mine : Theme.theirs
+    readonly property color accent: bare ? Theme.backgroundAccent : mine ? Theme.mineAccent : Theme.theirsAccent
     readonly property color dim: Qt.alpha(ink, 0.68)
+    readonly property color failed: Theme.readable(Theme.error, ground)
     readonly property int pad: bare ? 4 : 12
     // Around a picture. One that moves has square corners, which must not
     // stick out of the round ones of the bubble.
@@ -30,13 +32,13 @@ Rectangle {
     // The most a line of text can take, and what is attached.
     readonly property int inside: most - 2 * pad
     readonly property int room: most - 2 * edge
-    // What is written under a picture does not make it wider.
-    readonly property int across: pictured && attachment.item ? attachment.width + 2 * (edge - pad) : inside
+    // What is written under a picture or a sound does not make it wider.
+    readonly property int across: (pictured || sound) && attachment.item ? attachment.width + 2 * (edge - pad) : inside
     readonly property int px: Math.round(Theme.fontSize * Theme.messageScale)
     readonly property int smallPx: Math.max(11, Math.round(Theme.small * Theme.messageScale))
 
     width: Math.max(content.wanted, media ? attachment.width + 2 * edge : 0, 40 + 2 * pad)
-    height: content.y + content.height + (bare ? 2 : stampOnPicture ? edge : 7)
+    height: content.y + content.height + (bare ? 2 : stampOnPicture && !problem.visible ? edge : 7)
     color: bare ? "transparent" : mine ? Theme.mine : Theme.theirs
     radius: Theme.radius
     bottomLeftRadius: mine ? Theme.radius : Theme.tail
@@ -67,7 +69,7 @@ Rectangle {
     Column {
         id: content
         readonly property real wanted: 2 * bubble.pad + Math.max(who.visible ? who.width : 0, quote.item?.width ?? 0,
-            words.visible ? words.width : 0, foot.visible ? foot.width : 0)
+            words.visible ? words.width : 0, foot.visible ? foot.width : 0, problem.visible ? problem.width : 0)
         width: parent.width
         y: bubble.bare ? 2 : bubble.pictured && !who.visible && !quote.visible ? bubble.edge : 8
         spacing: 4
@@ -78,7 +80,7 @@ Rectangle {
             x: bubble.pad
             text: bubble.message.sender
             width: Math.min(implicitWidth, bubble.across)
-            color: bubble.tinted ? bubble.ink : Theme.accentText
+            color: bubble.accent
             font.pixelSize: bubble.smallPx
             font.weight: Font.Bold
             wrapMode: Text.NoWrap
@@ -94,7 +96,7 @@ Rectangle {
                 height: lines.height + 8
                 radius: 5
                 color: Qt.alpha(bubble.ink, 0.09)
-                Rectangle { width: 3; height: parent.height; radius: 1.5; color: bubble.mine || bubble.tinted ? bubble.ink : Theme.accentText }
+                Rectangle { width: 3; height: parent.height; radius: 1.5; color: bubble.accent }
                 Column {
                     id: lines
                     x: 11
@@ -144,12 +146,13 @@ Rectangle {
             id: foot
             // In one line, if there is room for it.
             readonly property real whole: {
-                let sum = stamp.width;
+                let sum = bubble.sound ? -spacing : stamp.width;
                 for (let i = 0; i < chips.count; ++i)
                     sum += (chips.itemAt(i)?.width ?? 0) + spacing;
                 return sum;
             }
-            visible: !bubble.stampOnPicture
+            // Under a sound the time stands beside its length.
+            visible: !bubble.stampOnPicture && (!bubble.sound || chips.count > 0)
             x: bubble.width - bubble.pad - width
             width: Math.min(bubble.across, Math.ceil(whole))
             spacing: 5
@@ -176,11 +179,42 @@ Rectangle {
             }
             Stamp {
                 id: stamp
+                visible: !bubble.sound
                 message: bubble.message
                 px: bubble.smallPx
                 dim: bubble.dim
-                read: bubble.tinted ? bubble.ink : Theme.accentText
-                failed: bubble.tinted ? bubble.ink : Theme.error
+                accent: bubble.accent
+                failed: bubble.failed
+            }
+        }
+        // Why it was not sent.
+        Column {
+            id: problem
+            // Beside a sound there is only room for a sign.
+            readonly property bool named: bubble.sound && bubble.message.status === "failed"
+            visible: named || why.text !== ""
+            x: bubble.width - bubble.pad - width
+            width: Math.max(named ? unsent.width : 0, why.text !== "" ? why.width : 0)
+            Txt {
+                id: unsent
+                visible: problem.named
+                anchors.right: parent.right
+                text: T.of("Not sent")
+                width: Math.min(Math.ceil(implicitWidth), bubble.across)
+                color: bubble.failed
+                font.pixelSize: bubble.smallPx
+                horizontalAlignment: Text.AlignRight
+            }
+            Txt {
+                id: why
+                objectName: "problem"
+                visible: text !== ""
+                anchors.right: parent.right
+                text: bubble.message.problem
+                width: Math.min(Math.ceil(implicitWidth), bubble.across)
+                color: bubble.dim
+                font.pixelSize: bubble.smallPx
+                horizontalAlignment: Text.AlignRight
             }
         }
     }

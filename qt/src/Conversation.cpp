@@ -22,9 +22,11 @@ namespace {
 
 // Lets the list settle before another page may be asked for.
 constexpr int SETTLE_MS = 300;
+// How far back a message is looked for, in pages.
+constexpr int REACH_PAGES = 5;
 
 // The roles that change with the file of a message.
-const QList<int> FILE_ROLES{Conversation::ViewRole, Conversation::PercentRole, Conversation::NoteRole, Conversation::FileLineRole};
+const QList<int> FILE_ROLES{Conversation::ViewRole, Conversation::PercentRole, Conversation::NoteRole, Conversation::FileLineRole, Conversation::CaptionRole};
 
 QString kindName(const QString &kind)
 {
@@ -39,11 +41,6 @@ QString kindName(const QString &kind)
     if (kind == QLatin1String("sticker"))
         return text("Sticker");
     return text("File");
-}
-
-QString length(qint64 ms)
-{
-    return QStringLiteral("%1:%2").arg(ms / 60000).arg(ms / 1000 % 60, 2, 10, QLatin1Char('0'));
 }
 
 // What a message is to the interface: `text`, `deleted`, `unsupported`,
@@ -74,7 +71,7 @@ QString bodyOf(const QJsonObject &message)
         if (content["missed"].toBool())
             return video ? text("Missed video call") : text("Missed call");
         const QString name = video ? text("Video call") : text("Voice call");
-        return content["duration_ms"].isDouble() ? name + QStringLiteral(" · ") + length(content["duration_ms"].toInteger()) : name;
+        return content["duration_ms"].isDouble() ? name + QStringLiteral(" · ") + media::clock(content["duration_ms"].toInteger()) : name;
     }
     return content["body"].toString();
 }
@@ -161,9 +158,10 @@ Conversation::Conversation(Link *link, Accounts *accounts, ChatList *chats, Tran
     connect(&rest_, &QTimer::timeout, this, [this] {
         unsaid_.clear();
         setLoading(false);
-        if (good_)
+        if (good_) {
             Q_EMIT paged(asked_);
-        else if (again_)
+            lookFor();
+        } else if (again_)
             loadOlder(asked_);
     });
 }
@@ -204,7 +202,8 @@ QHash<int, QByteArray> Conversation::roleNames() const
         {QuoteWhoRole, "quoteWho"}, {QuoteWhatRole, "quoteWhat"}, {PathRole, "path"}, {ThumbnailRole, "thumbnail"}, {ViewRole, "fileState"},
         {PercentRole, "percent"}, {NoteRole, "note"}, {FileLineRole, "fileLine"}, {FileIconRole, "fileIcon"}, {DrawableRole, "drawable"},
         {AnimatedRole, "animated"}, {WidthRole, "pictureWidth"}, {HeightRole, "pictureHeight"}, {FileRole, "file"}, {LengthRole, "length"},
-        {WaveformRole, "waveform"}, {MenuRole, "hasMenu"}};
+        {WaveformRole, "waveform"}, {CaptionRole, "caption"}, {WhoRole, "who"}, {UnheardRole, "unheard"}, {PlayedRole, "played"},
+        {ProblemRole, "problem"}, {MenuRole, "hasMenu"}};
 }
 
 QVariant Conversation::data(const QModelIndex &index, int role) const
@@ -277,6 +276,17 @@ QVariant Conversation::data(const QModelIndex &index, int role) const
         return content["duration_ms"].toInteger();
     case WaveformRole:
         return content["waveform"].toVariant();
+    case CaptionRole:
+        return media::caption(stateOf(items_[row]), content);
+    case WhoRole:
+        return senderOf(m);
+    case UnheardRole:
+        // One that does not know would call every one unheard.
+        return kindOf(m) == QLatin1String("voice") && !m["outgoing"].toBool() && !m["played"].toBool() && link_->has(QStringLiteral("played"));
+    case PlayedRole:
+        return m["played"].toBool();
+    case ProblemRole:
+        return m["outgoing"].toBool() && m["status"].toString() == QLatin1String("failed") ? daemonText(m["error"].toString()) : QString();
     case MenuRole:
         return kindOf(m) != QLatin1String("deleted") && kindOf(m) != QLatin1String("service") && !m["id"].toString().startsWith(QLatin1String("local-"));
     }
@@ -450,6 +460,7 @@ QJsonObject Conversation::requestOf(const char *method) const
 void Conversation::leave()
 {
     writing(false);
+    sought_.clear();
     if (isOpen() && !draft_.trimmed().isEmpty())
         drafts_[key()] = {draft_, reply_, returned_};
     draft_.clear();
@@ -542,6 +553,7 @@ void Conversation::loadNewest(bool again)
             if (again)
                 Q_EMIT reloaded();
         } else {
+            sought_.clear();
             Q_EMIT toast(daemonText(error));
         }
         opening_ = false;
@@ -562,6 +574,7 @@ void Conversation::loadNewest(bool again)
         } else {
             Q_EMIT paged(false);
         }
+        lookFor();
     });
 }
 
@@ -590,6 +603,7 @@ void Conversation::loadOlder(bool asked)
             return;
         if (!error.isEmpty()) {
             qCWarning(LOG) << "[chat] loading history:" << error;
+            sought_.clear();
             const Paging::Rest pause = paging_.failed(asked_);
             if (asked_)
                 complain(error);
@@ -607,6 +621,30 @@ void Conversation::loadOlder(bool asked)
         failure_.clear();
         rest(SETTLE_MS, true, false);
     });
+}
+
+void Conversation::reach(const QString &message)
+{
+    sought_ = message;
+    pages_ = REACH_PAGES;
+    lookFor();
+}
+
+void Conversation::lookFor()
+{
+    if (sought_.isEmpty())
+        return;
+    if (const int row = find(sought_); row >= 0) {
+        Q_EMIT reached(row, std::exchange(sought_, {}));
+    } else if (loading_) {
+        // Whoever is loading looks again when that is done.
+    } else if (paging_.fromStore() && pages_ > 0) {
+        --pages_;
+        loadOlder(true);
+    } else {
+        sought_.clear();
+        Q_EMIT toast(text("That message is too far back to show here"));
+    }
 }
 
 void Conversation::rest(int ms, bool good, bool again)
@@ -817,13 +855,22 @@ void Conversation::ask(const QString &message, bool said)
 {
     if (asking_.contains(message))
         return;
-    asking_.insert(message);
-    refused_.remove(message);
-    changedAt(find(message), FILE_ROLES);
-    QJsonObject request = requestOf("fetch_media");
-    request["message"] = message;
+    bring(key(), message, [this, said](const QString &error) {
+        if (said && !error.isEmpty() && !media::isSilent(error))
+            Q_EMIT toast(daemonText(error));
+    });
+}
+
+void Conversation::bring(const ChatKey &of, const QString &message, const std::function<void(const QString &)> &done)
+{
+    if (key() == of) {
+        asking_.insert(message);
+        refused_.remove(message);
+        changedAt(find(message), FILE_ROLES);
+    }
+    const QJsonObject request{{"method", "fetch_media"}, {"account", of.first}, {"chat", of.second}, {"message", message}};
     // On success the message comes back with its file.
-    link_->request(request, this, [this, message, said, of = key()](const QJsonObject &, const QString &error) {
+    link_->request(request, this, [this, of, message, done](const QJsonObject &, const QString &error) {
         // The user stopped it.
         const bool stopped = error == QLatin1String("Cancelled");
         if (key() == of) {
@@ -834,21 +881,28 @@ void Conversation::ask(const QString &message, bool said)
                 expected_.clear();
             changedAt(find(message), FILE_ROLES);
         }
-        // That it is gone stands in the message already.
-        const bool gone = error == QLatin1String("The file is no longer on the server");
-        if (said && !error.isEmpty() && !stopped && !gone)
-            Q_EMIT toast(daemonText(error));
+        done(error);
     });
+}
+
+QList<QJsonObject> Conversation::since(const QString &message) const
+{
+    QList<QJsonObject> out;
+    for (int row = find(message); row >= 0; --row)
+        out.append(items_[row].message);
+    return out;
 }
 
 void Conversation::use(const QString &message)
 {
+    use(key(), message);
+}
+
+void Conversation::use(const ChatKey &of, const QString &message)
+{
     // An older daemon would download it again.
-    if (!transfers_->known())
-        return;
-    QJsonObject request = requestOf("fetch_media");
-    request["message"] = message;
-    link_->send(request);
+    if (transfers_->known())
+        link_->send({{"method", "fetch_media"}, {"account", of.first}, {"chat", of.second}, {"message", message}});
 }
 
 // Opens what is here.

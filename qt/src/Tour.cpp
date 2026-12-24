@@ -120,6 +120,14 @@ void Tour::release()
     mouse(QEvent::MouseButtonRelease, Qt::LeftButton, Qt::NoButton);
 }
 
+void Tour::cancel()
+{
+    if (QQuickItem *holder = window_->mouseGrabberItem())
+        holder->ungrabMouse();
+    // Nobody gets this one: it only says that no button is down.
+    release();
+}
+
 bool Tour::tap(const QString &name, int nth)
 {
     if (!press(name, nth))
@@ -128,9 +136,9 @@ bool Tour::tap(const QString &name, int nth)
     return true;
 }
 
-bool Tour::drag(const QString &name, int x, int y, int ms)
+bool Tour::hold(const QString &name, int x, int y, int ms, int nth)
 {
-    if (!press(name))
+    if (!press(name, nth))
         return false;
     const QPointF from = at_;
     constexpr int steps = 10;
@@ -139,6 +147,13 @@ bool Tour::drag(const QString &name, int x, int y, int ms)
         time_ += ms / steps;
         mouse(QEvent::MouseMove, Qt::NoButton, Qt::LeftButton);
     }
+    return true;
+}
+
+bool Tour::drag(const QString &name, int x, int y, int ms, int nth)
+{
+    if (!hold(name, x, y, ms, nth))
+        return false;
     release();
     return true;
 }

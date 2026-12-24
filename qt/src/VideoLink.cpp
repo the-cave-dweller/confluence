@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 #include "VideoLink.h"
 
+#include "Elements.h"
 #include "Log.h"
 
 #include <QTransform>
@@ -16,11 +17,6 @@ constexpr int HEADER = 13;
 constexpr quint32 MAX_PAYLOAD = 4 * 1024 * 1024;
 constexpr QSize PREVIEW(160, 120);
 
-bool hasElement(const char *name)
-{
-    return QProcess::execute(QStringLiteral("gst-inspect-1.0"), {QStringLiteral("--exists"), QLatin1String(name)}) == 0;
-}
-
 // The first H.264 encoder this system has, with low-latency settings.
 // WhatsApp takes Constrained Baseline with the parameter sets repeated.
 QString encoder()
@@ -33,7 +29,7 @@ QString encoder()
             {"vah264enc", "vah264enc bitrate=500 key-int-max=30"},
         };
         for (const auto &[name, description] : known)
-            if (hasElement(name))
+            if (hasElement(name).value_or(false))
                 return QString::fromLatin1(description);
         return QString();
     }();

@@ -936,6 +936,73 @@ private Q_SLOTS:
         QTRY_COMPARE(view("clip"), "failed");
     }
 
+    void whatIsSaidOfAVoiceMessage()
+    {
+        greetAs({"transfers", "played"});
+        QJsonObject theirs = media("in", "voice", {{"duration_ms", 7000}, {"size", 18'000}, {"state", "remote"}});
+        QJsonObject own = media("out", "voice", {{"duration_ms", 7000}, {"state", "remote"}}), song = media("song", "audio");
+        own["outgoing"] = true;
+        own["status"] = "failed";
+        own["error"] = "Could not download";
+        store_ = {theirs, own, song};
+        open();
+        QCOMPARE(shows("in", Conversation::CaptionRole), "0:07 · 18 kB");
+        QCOMPARE(shows("in", Conversation::WhoRole), "Ana");
+        QCOMPARE(shows("out", Conversation::WhoRole), text("You"));
+        // Only what came in, and only voice messages.
+        QCOMPARE(shows("in", Conversation::UnheardRole), true);
+        QCOMPARE(shows("out", Conversation::UnheardRole), false);
+        QCOMPARE(shows("song", Conversation::UnheardRole), false);
+        theirs["played"] = own["played"] = true;
+        peer_->say(reported({theirs, own}));
+        QTRY_COMPARE(shows("in", Conversation::UnheardRole), false);
+        QCOMPARE(shows("out", Conversation::PlayedRole), true);
+        // Why a message was not sent.
+        QCOMPARE(shows("out", Conversation::ProblemRole), text("Could not download"));
+        QCOMPARE(shows("in", Conversation::ProblemRole), "");
+        own["status"] = "sent";
+        peer_->say(reported({own}));
+        QTRY_COMPARE(shows("out", Conversation::ProblemRole), "");
+        // Those to play after one, in their order.
+        const QList<QJsonObject> after = chat_->since("out");
+        QCOMPARE(after.size(), 2);
+        QCOMPARE(after.first()["id"], "out");
+        QCOMPARE(after.last()["id"], "song");
+        QCOMPARE(chat_->since("nobody").size(), 0);
+    }
+
+    // From the bar of the player: one that is loaded, one of an older page,
+    // and one that is nowhere near.
+    void aMessageThatIsAskedForIsLookedFor()
+    {
+        fill(400, [](int i) { return 1000 * i; });
+        QSignalSpy reached(chat_.get(), &Conversation::reached);
+        chat_->show(chat("ana"));
+        // It waits for the first page.
+        chat_->reach("m390");
+        QCOMPARE(reached.size(), 0);
+        QTRY_COMPARE(reached.size(), 1);
+        QCOMPARE(reached.last(), QVariantList({9, "m390"}));
+        QTRY_VERIFY(!chat_->loading());
+        chat_->reach("m399");
+        QCOMPARE(reached.last(), QVariantList({0, "m399"}));
+        const int loaded = chat_->rowCount();
+        chat_->reach(QStringLiteral("m%1").arg(400 - loaded - 5));
+        QTRY_COMPARE_WITH_TIMEOUT(reached.size(), 3, 10'000);
+        QCOMPARE(reached.last().first().toInt(), loaded + 4);
+        QCOMPARE(toasts_, QStringList());
+        QTRY_VERIFY(!chat_->loading());
+        chat_->reach("nobody");
+        QTRY_COMPARE_WITH_TIMEOUT(toasts_, QStringList({text("That message is too far back to show here")}), 20'000);
+        // Leaving the chat gives it up.
+        QTRY_VERIFY(!chat_->loading());
+        chat_->reach("m0");
+        chat_->close();
+        open();
+        QTest::qWait(400);
+        QCOMPARE(reached.size(), 3);
+    }
+
     void callsAreOfferedInDirectChatsOnly()
     {
         const auto account = [](const char *id, bool calls) { return QJsonObject{{"id", id}, {"protocol", "whatsapp"}, {"calls", calls}}; };

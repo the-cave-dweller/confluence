@@ -13,6 +13,8 @@ Base.AbstractButton {
     property bool filled: false
     property color fill: Theme.accent
     property color ink: Theme.onAccent
+    // From the edge to its round background.
+    property int rim: 2
 
     implicitWidth: 44
     implicitHeight: 44
@@ -29,7 +31,7 @@ Base.AbstractButton {
     background: Item {
         Rectangle {
             anchors.centerIn: parent
-            width: Math.min(parent.width, parent.height) - 4
+            width: Math.min(parent.width, parent.height) - 2 * button.rim
             height: width
             radius: width / 2
             color: button.filled ? button.fill : button.checked ? Qt.alpha(Theme.accent, 0.22) : "transparent"

@@ -11,6 +11,9 @@ Base.ApplicationWindow {
     readonly property alias asker: asker
     readonly property alias menus: menus
     readonly property alias files: files
+    // Where the list and the conversation begin: under the bar of the player.
+    property real below: player.shown ? player.height : 0
+    Behavior on below { NumberAnimation { duration: Motion.normal; easing.type: Easing.OutCubic } }
     // Where short notes go when nothing covers the window.
     readonly property Item ground: App.chatShown ? conversation.ground : contentItem
     // Whether the user still looks at the conversation and at nothing else.
@@ -73,10 +76,18 @@ Base.ApplicationWindow {
         onActivated: list.search()
     }
 
+    function showMessage(account, chat, message) {
+        App.openChat(account, chat);
+        // A chat that is no longer in the list is not there to be shown.
+        if (Chat.account === account && Chat.chat === chat)
+            Chat.reach(message);
+    }
+
     ChatListPage {
         id: list
         width: window.narrow ? window.width : Math.max(290, Math.min(380, Math.round(window.width * 0.34)))
-        height: window.height
+        y: window.below
+        height: window.height - y
         x: window.narrow && window.inChat ? -width / 4 : 0
         visible: !window.narrow || conversation.x > 0
         enabled: !viewer.active
@@ -89,15 +100,17 @@ Base.ApplicationWindow {
     Rectangle {
         visible: !window.narrow
         x: list.width
+        y: window.below
         width: 1
-        height: window.height
+        height: window.height - y
         color: Theme.line
     }
     ChatPage {
         id: conversation
         x: !window.narrow ? list.width + 1 : window.inChat ? 0 : window.width
         width: window.narrow ? window.width : window.width - list.width - 1
-        height: window.height
+        y: window.below
+        height: window.height - y
         visible: x < window.width
         enabled: !viewer.active
         canGoBack: window.narrow
@@ -108,6 +121,16 @@ Base.ApplicationWindow {
         }
     }
 
+    PlayerBar {
+        id: player
+        width: window.width
+        y: window.below - height
+        visible: y > -height
+        z: 1
+        enabled: shown && !viewer.active
+        onWanted: (account, chat, message) => window.showMessage(account, chat, message)
+    }
+
     // What it covers is disabled: a finger on a picture must not scroll the
     // messages below it.
     Loader {
@@ -115,6 +138,7 @@ Base.ApplicationWindow {
         // What had the keyboard, and gets it back.
         property Item before: null
         anchors.fill: parent
+        z: 2
         active: false
         sourceComponent: Viewer {}
         Connections {

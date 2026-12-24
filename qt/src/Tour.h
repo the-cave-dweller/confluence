@@ -23,8 +23,12 @@ public:
     Q_INVOKABLE bool tap(const QString &name, int nth = 0);
     Q_INVOKABLE bool press(const QString &name, int nth = 0);
     Q_INVOKABLE void release();
+    // The system takes the finger away, as for a gesture of its own.
+    Q_INVOKABLE void cancel();
     // From the middle of an item, as a finger draws; `ms` is what it takes.
-    Q_INVOKABLE bool drag(const QString &name, int x, int y, int ms = 200);
+    // After `hold` it is still down.
+    Q_INVOKABLE bool hold(const QString &name, int x, int y, int ms = 200, int nth = 0);
+    Q_INVOKABLE bool drag(const QString &name, int x, int y, int ms = 200, int nth = 0);
     Q_INVOKABLE bool tapTwice(const QString &name);
     // Turns the wheel by one notch over an item, with Ctrl held.
     Q_INVOKABLE bool wheel(const QString &name, bool up);
@@ -35,6 +39,7 @@ public:
     // Writes over a file, as another program would.
     Q_INVOKABLE void write(const QString &path, const QString &text);
     Q_INVOKABLE QString read(const QString &path) const;
+    Q_INVOKABLE void close() { window_->close(); }
     Q_INVOKABLE void finish(int code = 0);
     Q_INVOKABLE QString option(const QString &name) const { return qEnvironmentVariable(("CONFLUENCE_QT_TOUR_" + name).toLatin1().constData()); }
 

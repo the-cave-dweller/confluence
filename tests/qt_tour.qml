@@ -75,6 +75,7 @@ Item {
             ...tapMessage("media-tile", "m-video"), until(() => film()?.playing && film().position > 300), shot("08g-video-plays"),
             tap("viewer-close"), check("closed again", () => !tour.find("viewer-pages")),
             ...tapMessage("play", "m-song"), wait(800), check("the sound plays", () => Player.playing && Player.position > 200), shot("08h-song"), ...tapMessage("play", "m-song"),
+            check("it waits, and its bar stays", () => !Player.playing && Player.message === "m-song" && tour.find("player-bar")), tap("bar-close"), check("closed", () => Player.track === "" && !tour.find("player-bar")),
             ...leaveChat(),
             tap("chat-row", 1), until(() => count("bubble") > 1), shot("09-ana"),
             tap("entry"), type("Hola, probando"), shot("10-typed"), key(Qt.Key_Return),
@@ -105,7 +106,7 @@ Item {
             check("opens at the newest", () => tour.find("messages").fromEnd < 4),
             [() => { const view = tour.find("messages"); view.stuck = false; view.contentY -= view.height * 0.8; }, 400], shot("33-middle"),
             tap("play"), wait(900), check("a voice message plays", () => Player.playing && Player.position > 200), shot("33b-playing"), tap("play"),
-            check("and pauses", () => !Player.playing),
+            check("and pauses", () => !Player.playing), tap("bar-close"),
             [() => { const view = tour.find("messages"); view.contentY -= view.height * 0.8; }, 400], shot("34-older"),
             [() => { const view = tour.find("messages"); view.positionViewAtEnd(); }, 700],
             [() => { const view = tour.find("messages"); view.positionViewAtEnd(); }, 700],
@@ -245,8 +246,7 @@ Item {
 
             // Taps in the conversation.
             ...tapMessage("play", "voice-running"), until(() => viewOf("voice-running") === "remote"), check("a tap stops it", () => asked("cancel_transfer") === 1 && root.said.length === 0),
-            ...tapMessage("play", "voice-remote"), until(() => viewOf("voice-remote") === "here"), check("it does not play by itself", () => !Player.playing),
-            ...tapMessage("play", "voice-remote"), wait(500), check("it plays", () => Player.playing), shot("a1-voice"), ...tapMessage("play", "voice-remote"),
+            ...tapMessage("play", "voice-remote"), until(() => viewOf("voice-remote") === "here"), until(() => Player.playing), check("it plays by itself", () => Player.message === "voice-remote"), shot("a1-voice"), tap("bar-close"),
             ...tapMessage("file-button", "file-remote"), until(() => viewOf("file-remote") === "failed"), check("it says why", () => saidLast("Connection lost")), wait(100), shot("a2-failed"),
             ...tapMessage("file-button", "file-remote"), until(() => viewOf("file-remote") === "here"),
             [() => { root.said = []; before = asked("fetch_media"); }, 10], ...tapMessage("file-button", "file-gone"), until(() => asked("fetch_media") > before), wait(300),
@@ -271,7 +271,7 @@ Item {
             // Videos.
             ...tapMessage("play", "voice-here"), wait(300), ...tapMessage("media-tile", "video-here"), until(() => film()?.playing && film().position > 400),
             check("one sound at a time", () => !Player.playing), check("there is a picture", () => film().drawn), shot("b1-video"),
-            key(Qt.Key_Space), check("it waits", () => !film().playing), [() => { before = film().position; }, 10], tap("viewer-sound"), check("quiet", () => film().muted), shot("b2-paused"),
+            [() => { Player.stop(); }, 300], key(Qt.Key_Space), check("it waits", () => !film().playing), [() => { before = film().position; }, 10], tap("viewer-sound"), check("quiet", () => film().muted), shot("b2-paused"),
             tap("viewer-seek"), check("somewhere else", () => film().position > before + 500), key(Qt.Key_Left), check("back to the start", () => film().position < 300),
             key(Qt.Key_Left), check("then the one before", () => viewing("video-remote")), until(() => page().fileState === "here"), wait(300), check("which waits to be played", () => !film().playing), shot("b3-came"),
             // Moved before it has shown anything: that is no failure.
@@ -312,6 +312,91 @@ Item {
 
             open("wide"), until(() => tour.find("messages").count === 14), wait(400), ...pages("c0-wide-", narrow ? 6 : 5),
             [() => { Theme.set("text_percent", 200); }, 400], ...pages("c1-large-", narrow ? 4 : 2), [() => { Theme.set("text_percent", 100); }, 300],
+        ];
+    }
+
+    // Voice messages: in every state from both sides, the one that plays, and
+    // the bar that is there wherever the user goes.
+    function voice() {
+        const line = id => tour.find("voice-line", nthOf("voice-line", id))?.text;
+        let before = 0;
+        const marked = id => tour.read(tour.option("LOG")).split('"message": "' + id + '", "method": "mark_played"').length - 1;
+        const bar = () => tour.find("player-bar");
+        const seek = (id, x, y) => [...goTo(id), [() => { tour.drag("voice-seek", x, y, 200, nthOf("voice-seek", id)); }, 250]];
+        const holdAt = (id, x) => [...goTo(id), [() => { tour.hold("voice-seek", x, 0, 200, nthOf("voice-seek", id)); }, 50]];
+        const goesOn = what => [[() => { before = Player.position; }, 400], check(what, () => Player.playing && Player.position > before + 200)];
+        return [
+            until(() => count("chat-row") >= 8), check("no bar", () => !bar()),
+            [() => { App.openChat("whatsapp-1", "voices"); }, 700], until(() => tour.find("messages").count === 30), wait(300), ...pages("v0-states-", narrow ? 6 : 5),
+            check("nothing was asked for", () => asked("fetch_media") + asked("mark_played") === 0),
+            ...goTo("unsent-here-own"), check("why it was not sent", () => tour.find("problem")?.text === T.of("This audio is not Ogg/Opus and no converter is installed (ffmpeg or gstreamer1.0-tools)")), shot("v0-unsent"),
+
+            // One that came in: it plays, and counts as listened to.
+            ...goTo("voice-here-theirs"), check("how long it is", () => line("voice-here-theirs") === "0:03"),
+            ...tapMessage("play", "voice-here-theirs"), until(() => Player.playing && Player.position > 300),
+            check("its times", () => line("voice-here-theirs") === "0:00 / 0:03" || line("voice-here-theirs") === "0:01 / 0:03"), check("the bar", () => bar() && tour.find("bar-title").text === "Notas de voz · " + T.of("Voice message")),
+            check("told once, and in use", () => marked("voice-here-theirs") === 1 && asked("fetch_media") === 1), shot("v1-playing"),
+            ...tapMessage("play", "voice-here-theirs"), check("it waits", () => !Player.playing), shot("v1b-paused"),
+            [() => { tour.tap("speed", nthOf("speed", "voice-here-theirs")); }, 300], check("faster", () => /^1[.,]5×$/.test(Player.speed) && tour.find("bar-speed").text === Player.speed),
+            until(() => Settings.value("playback.speed") === 150), shot("v1c-faster"),
+            tap("bar-speed"), check("2", () => Player.speed === "2×"), tap("bar-speed"), check("and 1 again", () => Player.speed === "1×"),
+
+            // Along its bars, with a tap and with a finger.
+            ...tapMessage("voice-seek", "voice-here-theirs"), check("a tap goes there", () => Math.abs(Player.fraction - 0.5) < 0.05 && !Player.playing), shot("v2-half"),
+            ...seek("voice-here-theirs", 40, 0), check("a finger too", () => Player.fraction > 0.6 && !Player.playing), [() => { before = Player.fraction; }, 10],
+            // One that goes down scrolls the messages.
+            ...seek("voice-here-theirs", 12, 90), check("not one that scrolls", () => Player.fraction === before), ...goTo("voice-here-theirs"),
+            [() => { Player.seek(0.1); before = Player.fraction; }, 10], ...tapMessage("play", "voice-here-theirs"), wait(200), check("it goes on from there", () => Player.playing && Player.fraction > before), ...tapMessage("play", "voice-here-theirs"),
+
+            // Under a finger it waits there and does not end, not even at the
+            // edge. When the system takes that finger, or the conversation goes
+            // from under it, the sound goes on.
+            ...tapMessage("play", "voice-here-theirs"), ...holdAt("voice-here-theirs", -50), [() => { before = Player.fraction; }, 400], check("a finger holds it", () => Player.playing && Player.fraction === before && before < 0.4),
+            [() => { tour.cancel(); }, 10], ...goesOn("and is taken away"),
+            ...holdAt("voice-here-theirs", 200), wait(1200), check("it does not end under it", () => Player.message === "voice-here-theirs" && Player.fraction === 1 && marked("voice-here-own") === 0), shot("v2b-held-at-the-end"),
+            [() => { tour.release(); Player.pause(); Player.seek(0.1); Player.resume(); }, 100], check("still that one", () => Player.message === "voice-here-theirs"),
+            ...holdAt("voice-here-theirs", -50), [() => { App.openChat("whatsapp-1", "wide"); }, 10], ...goesOn("and the conversation goes"), [() => { App.openChat("whatsapp-1", "voices"); }, 700],
+            [() => { Player.pause(); Player.seek(0.5); }, 100], ...goTo("voice-here-theirs"),
+
+            // Wherever the user goes, the bar is there.
+            ...leaveChat(), shot("v3-list"), [() => { App.openChat("whatsapp-1", "wide"); }, 700], check("another chat", () => bar() && Player.message === "voice-here-theirs"), shot("v3b-another-chat"),
+            tap("bar-title"), until(() => Chat.chat === "voices" && nthOf("play", "voice-here-theirs") >= 0), wait(300), check("a tap shows it", () => nthOf("play", "voice-here-theirs") >= 0), shot("v3c-shown"), wait(1200),
+            tap("bar-close"), check("closed", () => !bar() && Player.track === ""), ...goTo("voice-here-theirs"), shot("v3d-closed"),
+
+            // From the middle, without playing it first.
+            ...tapMessage("voice-seek", "voice-here-own"), until(() => Player.playing), check("from there", () => Player.fraction >= 0.5 && Player.message === "voice-here-own"), shot("v4-own"), tap("bar-close"),
+            check("the user's own is not listened to", () => marked("voice-here-own") === 0),
+
+            // One that has to come first, and one the user stops.
+            ...tapMessage("play", "voice-remote-own"), check("on its way", () => viewOf("voice-remote-own") !== "remote" && Player.track === ""), until(() => Player.playing), check("it plays when it is here", () => Player.message === "voice-remote-own"), tap("bar-close"),
+            ...tapMessage("play", "voice-running-theirs"), until(() => viewOf("voice-running-theirs") === "remote"), wait(300), check("stopped", () => Player.track === "" && root.said.length === 0),
+            ...tapMessage("play", "voice-failed-theirs"), until(() => Player.playing && Player.message === "voice-failed-theirs"), tap("bar-close"),
+            ...tapMessage("play", "voice-gone-theirs"), wait(1000), check("still gone, without a word", () => viewOf("voice-gone-theirs") === "gone" && Player.track === "" && root.said.length === 0),
+
+            // One that says nothing of its length, and one without its bars.
+            ...tapMessage("play", "short-remote-theirs"), until(() => Player.playing), wait(300), check("the player knows", () => line("short-remote-theirs").endsWith("/ 0:03")), shot("v5-no-length"), tap("bar-close"),
+            ...tapMessage("play", "audio-here-theirs"), wait(700), check("a file with its name", () => tour.find("bar-title").text === "Notas de voz · Canción de la abuela con guitarra y palmas.ogg"), shot("v6-audio"),
+            ...seek("audio-here-theirs", 30, 0), until(() => Player.track === ""), check("nothing follows it", () => !bar()),
+
+            // No sound in it.
+            ...tapMessage("play", "voice-damaged-theirs"), until(() => saidLast("Could not play the audio")), check("it says so", () => line("voice-damaged-theirs") === T.of("Could not play the audio")), wait(300), tap("bar-close"), shot("v7-damaged"), wait(3000),
+
+            // One after another, past what is gone, and from the conversation
+            // it left.
+            [() => { Player.cycleSpeed(); Player.cycleSpeed(); root.said = []; }, 300], ...tapMessage("play", "q1-here-theirs"), until(() => Player.message === "q3-remote-theirs"), check("it waits for the next", () => Player.waiting || Player.playing), shot("v8-next"),
+            [() => { App.openChat("whatsapp-1", "wide"); }, 10], until(() => Player.message === "q4-here-own" && Player.playing), shot("v8b-the-last"), until(() => Player.track === ""), wait(300), check("then the bar goes", () => !bar() && root.said.length === 0),
+            check("each was told once", () => marked("q1-here-theirs") === 1 && marked("q3-remote-theirs") === 1 && marked("q2-gone-theirs") + marked("q4-here-own") === 0),
+            [() => { Player.cycleSpeed(); App.openChat("whatsapp-1", "voices"); }, 700],
+
+            // A recording and a call have it wait.
+            ...tapMessage("play", "heard-here-theirs"), until(() => Player.playing), tap("send"), check("it waits while it records", () => Recorder.active && !Player.playing && Player.track !== ""), shot("v9-recording"),
+            tap("record-discard"), check("and stays so", () => !Player.playing), tap("bar-play"), check("until it is asked", () => Player.playing), tap("bar-play"),
+            // One that was only touched is no message.
+            [() => { root.said = []; Recorder.start(); }, 200], [() => { Recorder.send(); }, 200], check("too short", () => saidLast("Recording too short") && !Recorder.held && asked("send_media") === 0), shot("v9b-too-short"), wait(3000),
+            tap("bar-close"),
+
+            // Large text.
+            [() => { Theme.set("text_percent", 200); }, 400], ...pages("va-large-", narrow ? 7 : 5), [() => { Theme.set("text_percent", 100); }, 300],
         ];
     }
 
@@ -365,7 +450,7 @@ Item {
             tap("record-send"), until(() => last().kind === "voice"), wait(400), check("and is sent from there", () => !Recorder.held), shot("93-recording-sent"),
 
             // A call that rings ends it, too.
-            [() => { Chat.sendText("call"); }, 50], tap("send"), until(() => Calls.ringing), wait(300),
+            tap("send"), wait(400), [() => { Chat.sendText("call"); }, 50], until(() => Calls.ringing), wait(300),
             check("nothing records in a call", () => Recorder.held && !Recorder.active), shot("94-ringing"),
             tap("call-hangup"), until(() => !Calls.active), wait(300), shot("95-after-the-call"),
             // What was said about the call is over the last message for a while.
@@ -503,7 +588,7 @@ Item {
         const scene = tour.option("SCENE");
         const motion = tour.option("MOTION");
         run([check("the motion asked for", () => !motion || Motion.choice === motion && Motion.on === (motion === "on")), scheme(tour.option("SCHEME") || "dark")]);
-        run(scene === "demo" ? demo() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "trouble" ? trouble() : full());
+        run(scene === "demo" ? demo() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "trouble" ? trouble() : full());
         run([[() => { tour.finish(0); }, 100]]);
         next.start();
     }

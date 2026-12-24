@@ -92,6 +92,43 @@ private Q_SLOTS:
         }
     }
 
+    void contrastIsThatOfTheGuidelines()
+    {
+        QCOMPARE(qRound(Theme::contrast(Qt::black, Qt::white)), 21);
+        QCOMPARE(Theme::contrast(Qt::red, Qt::red), 1.0);
+        // From the examples that go with them.
+        QVERIFY(std::abs(Theme::contrast(QColor("#767676"), Qt::white) - 4.54) < 0.01);
+        QVERIFY(std::abs(Theme::contrast(Qt::white, QColor("#767676")) - 4.54) < 0.01);
+    }
+
+    void aColourIsChangedOnlyAsFarAsItHasToBe()
+    {
+        // One that reads stays as it is.
+        QCOMPARE(Theme::readable(QColor("#1c71d8"), Qt::white), QColor("#1c71d8"));
+        // Darker on what is light, lighter on what is dark.
+        for (const auto &[color, on] : {std::pair("#ffff00", "#ffffff"), std::pair("#3584e4", "#d7e6fa"), std::pair("#101080", "#000000")}) {
+            const QColor out = Theme::readable(QColor(color), QColor(on));
+            QVERIFY2(contrast(out, QColor(on)) >= 4.5, on);
+            QCOMPARE(out.lightnessF() < QColor(color).lightnessF(), QColor(on).lightnessF() > 0.6);
+        }
+        // Not even white reads on this one.
+        QVERIFY(contrast(Theme::readable(QColor("#26a269"), QColor("#26a269")), QColor("#26a269")) >= 4.5);
+    }
+
+    void bubblesGetAnAccentOfTheirOwn()
+    {
+        for (const char *scheme : {"light", "dark"}) {
+            theme_->set("scheme", scheme);
+            for (const char *accent : {"#3584e4", "#ffd400", "#26a269", "#e01b24", "#241f31", "#ffffff"}) {
+                theme_->set("accent", accent);
+                for (const auto &[ink, on] : {std::pair("mineAccent", "mine"), std::pair("theirsAccent", "theirs"), std::pair("backgroundAccent", "background")}) {
+                    const qreal ratio = contrast(color(ink), color(on));
+                    QVERIFY2(ratio >= 4.5, (QByteArray(scheme) + ' ' + accent + ' ' + ink + ' ' + QByteArray::number(ratio)).constData());
+                }
+            }
+        }
+    }
+
     // A background of a middling lightness gets white text, as in the other
     // interface, which reads the same file. On some of them that is faint.
     void aMiddlingBackgroundFollowsTheRuleOfBothInterfaces()

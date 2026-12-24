@@ -8,6 +8,7 @@
 #include "Peer.h"
 #include "Programs.h"
 #include "Tests.h"
+#include "Texts.h"
 #include "Transfers.h"
 
 #include <QSignalSpy>
@@ -29,6 +30,7 @@ class RecorderTest : public QObject
     std::unique_ptr<Peer> peer_;
     std::unique_ptr<Program> p_;
     bool refuses_ = false;
+    const int least_ = Recorder::leastMs;
 
     static QJsonObject chat(const char *id, const char *account = "a") { return {{"account", account}, {"id", id}, {"name", id}, {"kind", "direct"}}; }
     static QString folder(const char *account = "a") { return paths::cacheDir() + QStringLiteral("/media/%1/outgoing").arg(QLatin1String(account)); }
@@ -68,6 +70,8 @@ trap 'printf " and ended" >> "$file"; exit 0' INT
 head -c 9600 /dev/zero | tr '\0' '\100'
 while :; do sleep 0.02; done
 )sh");
+        standIn("gst-inspect-1.0", "exit 0\n");
+        Recorder::leastMs = 0;
         QDir(paths::cacheDir()).removeRecursively();
         refuses_ = false;
         peer_ = std::make_unique<Peer>();
@@ -90,6 +94,7 @@ while :; do sleep 0.02; done
         p_.reset();
         peer_.reset();
         Recorder::limitMs = 30 * 60 * 1000;
+        Recorder::leastMs = least_;
     }
 
     void itIsSentToItsChat()
@@ -141,7 +146,7 @@ while :; do sleep 0.02; done
 
     void aNameThatIsNoFolderIsNotUsedAsOne()
     {
-        QSignalSpy failed(&recorder(), &Recorder::failed);
+        QSignalSpy failed(&recorder(), &Recorder::toast);
         for (const char *account : {"..", ".", "../b", "a/b", ""}) {
             p_->chat.show(chat("x", account));
             recorder().start();
@@ -149,6 +154,57 @@ while :; do sleep 0.02; done
         }
         QCOMPARE(failed.size(), 5);
         QVERIFY(!QFileInfo::exists(paths::cacheDir() + QStringLiteral("/media")));
+    }
+
+    void recordingShorterThan700MsIsDiscarded()
+    {
+        QCOMPARE(least_, 700);
+        Recorder::leastMs = least_;
+        QSignalSpy said(&recorder(), &Recorder::toast);
+        // Sent, or ended by something else.
+        record();
+        recorder().send();
+        QVERIFY(!recorder().active() && !recorder().held());
+        record();
+        p_->chat.show(chat("bea"));
+        p_->chat.show(chat("ana"));
+        QVERIFY(!recorder().held());
+        QCOMPARE(said.size(), 2);
+        QCOMPARE(said.first().first().toString(), text("Recording too short"));
+        QCOMPARE(files().size(), 0);
+        // The user knows of one that is thrown away.
+        record();
+        recorder().discard();
+        QCOMPARE(said.size(), 2);
+
+        record();
+        QTRY_VERIFY(recorder().elapsed() >= 750);
+        recorder().send();
+        QTRY_COMPARE(peer_->asked("send_media").size(), 1);
+        const QJsonObject request = peer_->asked("send_media").first();
+        QVERIFY(request["media"]["duration_ms"].toInteger() >= 700);
+        QCOMPARE(said.size(), 2);
+    }
+
+    void withoutWhatMakesTheFileItSaysWhatIsMissing()
+    {
+        standIn("gst-inspect-1.0", "[ \"$2\" != opusenc ]\n");
+        QSignalSpy said(&recorder(), &Recorder::toast);
+        recorder().start();
+        QVERIFY(!recorder().active());
+        QCOMPARE(said.size(), 1);
+        QCOMPARE(said.first().first().toString(), text("Voice messages need the GStreamer Opus plugin (gstreamer1.0-plugins-base)."));
+        QCOMPARE(files().size(), 0);
+        // It was installed meanwhile.
+        standIn("gst-inspect-1.0", "exit 0\n");
+        record();
+        recorder().discard();
+        // Where nobody can tell, it is tried.
+        p_->recorder = std::make_unique<Recorder>(&p_->chats, &p_->chat, &p_->calls);
+        standIn("gst-inspect-1.0", "kill -9 $$\n");
+        p_->chat.show(chat("bea"));
+        record();
+        recorder().discard();
     }
 
     // Opening another conversation, or none, ends it; it waits in its own.
@@ -222,7 +278,7 @@ while :; do sleep 0.02; done
     {
         QCOMPARE(Recorder::limitMs, 1'800'000);
         Recorder::limitMs = 300;
-        QSignalSpy failed(&recorder(), &Recorder::failed);
+        QSignalSpy failed(&recorder(), &Recorder::toast);
         record();
         QTRY_VERIFY(recorder().held());
         QVERIFY(recorder().elapsed() >= 300);
@@ -292,7 +348,7 @@ while :; do sleep 0.02; done
         standIn("gst-launch-1.0", script);
         if (script.isEmpty())
             qputenv("PATH", "/nonexistent");
-        QSignalSpy failed(&recorder(), &Recorder::failed);
+        QSignalSpy failed(&recorder(), &Recorder::toast);
         recorder().start();
         QTRY_COMPARE(failed.size(), 1);
         qputenv("PATH", path);

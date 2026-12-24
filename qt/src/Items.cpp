@@ -6,29 +6,6 @@
 #include <QPainter>
 #include <cmath>
 
-WaveformItem::WaveformItem(QQuickItem *parent)
-    : QQuickPaintedItem(parent)
-{
-    connect(this, &WaveformItem::repaint, this, [this] { update(); });
-}
-
-void WaveformItem::paint(QPainter *painter)
-{
-    const qsizetype count = samples_.isEmpty() ? 32 : samples_.size();
-    const qreal step = width() / count;
-    painter->setRenderHint(QPainter::Antialiasing);
-    painter->setPen(Qt::NoPen);
-    for (qsizetype i = 0; i < count; ++i) {
-        const qreal value = samples_.isEmpty() ? 30 : samples_[i].toReal();
-        const qreal tall = std::max(2.0, height() * std::min(1.0, value / 100));
-        QColor color = color_;
-        color.setAlphaF((i + 0.5) / count <= progress_ ? 1.0f : 0.35f);
-        painter->setBrush(color);
-        const qreal wide = std::max(1.0, step - 1);
-        painter->drawRoundedRect(QRectF(i * step, (height() - tall) / 2, wide, tall), wide / 2, wide / 2);
-    }
-}
-
 RingItem::RingItem(QQuickItem *parent)
     : QQuickPaintedItem(parent)
 {

@@ -26,8 +26,10 @@ On Debian:
   `qt6-image-formats-plugins` for WebP and `qt6-svg-plugins` for SVG
   wallpapers. Videos and sound need a backend of Qt Multimedia with its
   decoders. Whether the connection is metered comes from a network information
-  plugin of Qt Base; without one the daemon finds out by itself. Voice messages
-  and the pictures of calls use `gst-launch-1.0`:
+  plugin of Qt Base; without one the daemon finds out by itself. Recording a
+  voice message and the pictures of calls use `gst-launch-1.0`, and
+  `gst-inspect-1.0` tells whether there is what a recording needs (`opusenc` and
+  `oggmux`, of the base plugins):
   `gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
   gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav`.
 
@@ -37,16 +39,23 @@ On Debian:
 `Confluence`: `App`, `T` (texts), `Theme`, `Motion`, `Accounts`, `Chats`,
 `Chat`, `Gallery` (its pictures and videos while the viewer is open; the one on
 show stays when its message goes), `Settings` (the ones the daemon keeps),
-`Library`, `SignIn`, `Calls`, `Recorder` and `Player`.
+`Library`, `SignIn`, `Calls`, `Recorder` and `Player` (the only one there is:
+what plays goes on whatever is on show).
 `Link` is the only one that talks to the daemon and connects again when it goes
 away. A daemon from before this version that lacks something needed is asked to
 leave, once and never during a call, and the new one is started: `Starter` does
 that with the systemd unit when the program is installed, or else runs the one
 beside it. `Transfers` knows what is being downloaded, and `Media` says how a
 file is shown because of it. `Film` draws a video. `Paging` is the arithmetic
-of older messages. `Activation` is the program on the session bus: one
-instance, `--gapplication-service`, `--chat ACCOUNT CHAT`. Without a bus it
-runs as a plain window.
+of older messages. `Track` is a voice message or an audio file to play, and
+`Queue` the voice messages that follow it. `SeekLine` draws the bars or the line
+of one, and moves the position. `Activation` is the program on the session bus:
+one instance, `--gapplication-service`, `--chat ACCOUNT CHAT`. Without a bus it
+runs as a plain window. `Mpris` shows the player to the system as
+`org.mpris.MediaPlayer2.confluence` while something is loaded, for the media
+keys and the lock screen. `Background` hides the window instead of closing it
+while something plays, and ends the program after it; paused, it waits ten
+minutes.
 
 `qml/` holds the screens, drawn over `QtQuick.Templates` with the colours of
 `Theme`. `Ui` lets any screen ask for a question, a menu or a file. File
@@ -79,9 +88,19 @@ it (`Ui.cover`), so that a short note is shown over what the user looks at.
 - **Settings** of the daemon are read with `Settings.values` and changed one at
   a time with `Settings.set("storage.images_days", 30)`. The control shows what
   is in `values`, which comes back when the daemon refuses a change.
+- **Playing**: a voice message that came in is reported as listened to once,
+  when it sounds. The ones after it follow by themselves where the setting says
+  so, and are fetched when they are not here. The speed is the one of the
+  settings. A recording and a call pause it. From Qt 6.10 a faster voice keeps
+  its pitch. While a finger holds the position (`Player.seek(part, true)`) the
+  track does not end, so whoever says that says `Player.seek(part)` after it, or
+  `Player.letGo()` when the finger is gone without having let go: `onCanceled`,
+  and `Component.onDestruction`, as a touch is not cancelled when its item goes.
 - **Recordings** are in `~/.cache/confluence/media/ACCOUNT/outgoing`, which
   only the user can read. One that is not sent waits in its conversation until
-  it is sent or thrown away, or until the program ends.
+  it is sent or thrown away, or until the program ends. One under 700 ms is
+  thrown away, and a note says so. Without `opusenc` nothing is recorded, and a
+  note says what is missing.
 
 ## Rules
 
@@ -96,6 +115,9 @@ it (`Ui.cover`), so that a short note is shown over what the user looks at.
 - Text that comes from outside is always plain text (`Txt`), and wraps or is
   cut: no message is wider than its place. The scene `media` of the screenshots
   checks it at 360 px.
+- An accent that is written or drawn on a bubble is `Theme.mineAccent` or
+  `Theme.theirsAccent`, and any other colour goes through `Theme.readable`:
+  4.5 to 1 against what is under it, with any accent the user chooses.
 - `visible` is false when that of a parent is: what decides about the parent
   must not read it from the child.
 - A property never starts with `on` and a capital: QML takes it for a handler.
@@ -108,7 +130,7 @@ it (`Ui.cover`), so that a short note is shown over what the user looks at.
 
     ctest --test-dir qt/build --output-on-failure   # what needs no window
     python3 tests/qt_shots.py OUT_DIR               # screenshots of every screen
-    python3 tests/qt_bus.py                         # single instance and activation
+    python3 tests/qt_bus.py                         # single instance, activation, media keys
 
 Each file of `qt/tests/` is one test. To add one, write `qt/tests/NAME.cpp`
 with a class of Qt Test and end it with `CONFLUENCE_TEST(Class, "NAME")` and
@@ -123,7 +145,8 @@ microphone, a camera or a sound card. The second drives the program with
 `tests/qt_tour.qml`, which the variable `CONFLUENCE_QT_TOUR` loads;
 `tests/qt_fake_daemon.py` stands in for the daemon where the demo account
 falls short: files in every state, a daemon that fails, and an older one, which
-stays (`older`) or gives way to the real one (`replaced`). An error of QML in
+stays (`older`) or gives way to the real one (`replaced`). The scene `voice` has
+voice messages in every state, the player and its bar. An error of QML in
 the log makes a scene fail. With `--motion off` the pictures are of a program
 that does not move. Variables of the program that tests set:
 

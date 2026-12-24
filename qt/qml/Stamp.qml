@@ -9,8 +9,10 @@ Row {
     property int px: Theme.small
     property color dim: Theme.dim
     // Of what stands out: a message that was read, and one that was not sent.
-    property color read: Theme.accentText
+    property color accent: Theme.accentText
     property color failed: Theme.error
+    // Where there is little room, only the sign says that it was not sent.
+    property bool brief: false
 
     spacing: 5
     Txt {
@@ -19,11 +21,20 @@ Row {
         font.pixelSize: stamp.px
         wrapMode: Text.NoWrap
     }
+    // The user's own voice: it lights up once the other side has listened.
+    Icon {
+        objectName: "heard"
+        visible: stamp.message.outgoing && stamp.message.kind === "voice"
+        anchors.verticalCenter: parent.verticalCenter
+        name: "mic"
+        size: 14
+        color: stamp.message.played ? stamp.accent : stamp.dim
+    }
     Txt {
-        readonly property var signs: ({ pending: "◷", sent: "✓", delivered: "✓✓", read: "✓✓", failed: "⚠ " + T.of("Not sent") })
+        readonly property var signs: ({ pending: "◷", sent: "✓", delivered: "✓✓", read: "✓✓", failed: stamp.brief ? "⚠" : "⚠ " + T.of("Not sent") })
         visible: text !== ""
         text: signs[stamp.message.status] ?? ""
-        color: stamp.message.status === "failed" ? stamp.failed : stamp.message.status === "read" ? stamp.read : stamp.dim
+        color: stamp.message.status === "failed" ? stamp.failed : stamp.message.status === "read" ? stamp.accent : stamp.dim
         font.pixelSize: stamp.px
         font.letterSpacing: text === "✓✓" ? -4 : 0
         rightPadding: text === "✓✓" ? 4 : 0

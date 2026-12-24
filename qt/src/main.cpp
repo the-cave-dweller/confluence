@@ -2,6 +2,7 @@
 #include "Accounts.h"
 #include "Activation.h"
 #include "Audio.h"
+#include "Background.h"
 #include "Calls.h"
 #include "ChatList.h"
 #include "Conversation.h"
@@ -12,7 +13,10 @@
 #include "Link.h"
 #include "Log.h"
 #include "Motion.h"
+#include "Mpris.h"
 #include "Pictures.h"
+#include "Player.h"
+#include "SeekLine.h"
 #include "Settings.h"
 #include "Shell.h"
 #include "SignIn.h"
@@ -108,7 +112,7 @@ int main(int argc, char **argv)
     SignIn signIn(&link);
     Calls calls(&link);
     Recorder recorder(&chats, &chat, &calls);
-    Player player;
+    Player player(&link, &chat, &settings, &calls, &recorder);
     Shell shell(&link, &accounts, &chats, &chat, &calls);
 
     const auto say = [&shell](const QString &text) { Q_EMIT shell.toast(text); };
@@ -120,8 +124,8 @@ int main(int argc, char **argv)
     QObject::connect(&settings, &Settings::toast, &shell, say);
     QObject::connect(&signIn, &SignIn::copy, &shell, &Shell::copy);
     QObject::connect(&signIn, &SignIn::openAddress, &shell, &Shell::openAddress);
-    QObject::connect(&recorder, &Recorder::failed, &shell, [&shell] { Q_EMIT shell.toast(text("Could not record audio")); });
-    QObject::connect(&player, &Player::failed, &shell, [&shell] { Q_EMIT shell.toast(text("Could not play the audio")); });
+    QObject::connect(&recorder, &Recorder::toast, &shell, say);
+    QObject::connect(&player, &Player::toast, &shell, say);
     // Nothing on screen would say that the microphone is open.
     QObject::connect(&shell, &Shell::chatShownChanged, &recorder, [&shell, &recorder] {
         if (!shell.chatShown())
@@ -147,7 +151,7 @@ int main(int argc, char **argv)
     StickerView::setLibrary(&library);
     VideoItem::setCalls(&calls);
     qmlRegisterType<StickerView>(uri, 1, 0, "StickerView");
-    qmlRegisterType<WaveformItem>(uri, 1, 0, "WaveformItem");
+    qmlRegisterType<SeekLine>(uri, 1, 0, "SeekLine");
     qmlRegisterType<RingItem>(uri, 1, 0, "RingItem");
     qmlRegisterType<FilmItem>(uri, 1, 0, "FilmItem");
     qmlRegisterType<QrItem>(uri, 1, 0, "QrItem");
@@ -173,11 +177,17 @@ int main(int argc, char **argv)
     QObject::connect(&activation, &Activation::actionRequested, &shell, &Shell::act);
     QObject::connect(&shell, &Shell::quitWanted, &app, &QApplication::quit, Qt::QueuedConnection);
 
+    const Mpris mpris(&player);
+    QObject::connect(&mpris, &Mpris::raised, &shell, &Shell::present);
+    const Background background(window, &player);
+    QObject::connect(&background, &Background::hidden, &recorder, &Recorder::keep);
+    QObject::connect(&background, &Background::over, &app, &QApplication::quit, Qt::QueuedConnection);
+
     if (!options.chat.isEmpty())
         shell.openChat(options.account, options.chat);
     if (options.service)
-        QTimer::singleShot(IDLE_MS, window, [window] {
-            if (!window->isVisible())
+        QTimer::singleShot(IDLE_MS, window, [window, &player] {
+            if (!window->isVisible() && !player.playing())
                 QApplication::quit();
         });
     else

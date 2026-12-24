@@ -27,7 +27,7 @@ Base.AbstractButton {
         radius: 12
         color: Qt.alpha(row.holder.ink, row.pressed ? 0.12 : row.hovered ? 0.06 : 0)
         border.width: row.visualFocus ? 2 : 0
-        border.color: Theme.accentText
+        border.color: row.holder.accent
     }
     contentItem: Item {
         Rectangle {
@@ -36,7 +36,7 @@ Base.AbstractButton {
             width: 44
             height: 44
             radius: 10
-            color: row.holder.mine || row.holder.tinted ? Qt.alpha(row.holder.ink, 0.15) : Qt.alpha(Theme.accent, 0.15)
+            color: Qt.alpha(row.holder.accent, 0.15)
             MediaMark {
                 id: mark
                 anchors.centerIn: parent
@@ -46,7 +46,7 @@ Base.AbstractButton {
                 still: row.message.fileIcon
                 lost: "warning"
                 fill: "transparent"
-                ink: row.holder.mine || row.holder.tinted ? row.holder.ink : Theme.accentText
+                ink: row.holder.accent
             }
         }
         // The end of a name says what the file is, so it is cut in the

@@ -39,6 +39,8 @@ struct State {
 // under way says more than the message; an upload says nothing about the file.
 State stateOf(const QJsonObject &transfer, const QJsonObject &content, bool exists);
 
+// 0:07
+QString clock(qint64 ms);
 // 18 kB, 1.2 MB; empty for a size nobody knows.
 QString sizeText(qint64 bytes);
 // The place a picture takes in a conversation. It keeps its proportions as
@@ -54,5 +56,10 @@ QString typeName(const QString &name, const QString &mime);
 QString note(const State &state, const QJsonObject &content);
 // The line under the name of a file.
 QString fileLine(const State &state, const QJsonObject &content);
+// The line under a voice message or an audio file that is not loaded.
+QString caption(const State &state, const QJsonObject &content);
+// Whether a download that failed with `error` needs no word of its own: the
+// user stopped it, or its message says it.
+bool isSilent(const QString &error);
 
 } // namespace media
