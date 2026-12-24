@@ -223,6 +223,10 @@ impl Session {
         for room in self.client.joined_rooms() {
             self.refresh_chat(&room, 0, None).await;
         }
+        for room in self.client.joined_rooms() {
+            self.fold(&room);
+        }
+        self.refresh_invitations(false).await;
     }
 
     /// Hands over what is left of a sync response that the SDK stored and this
@@ -236,8 +240,9 @@ impl Session {
         }
         log::info!("[matrix] {}: taking up a sync that was cut short", self.account);
         for room in self.client.left_rooms() {
-            self.leave(room.room_id());
+            self.left(room.room_id(), None).await;
         }
+        self.refresh_invitations(true).await;
         for room in self.client.joined_rooms() {
             if let Err(e) = self.recover_room(&room).await {
                 log::warn!("[matrix] sync cut short in {}: {e:#}", room.room_id());
@@ -277,7 +282,7 @@ impl Session {
         if missed.is_empty() {
             return Ok(());
         }
-        let before = self.host.get_chat(&self.account, chat);
+        let (before, last) = self.opened(chat);
         let newest = missed.iter().filter_map(|e| e.timestamp()).map(|ts| ts.get().into()).max().unwrap_or(0);
         let Some(kind) = self.refresh_chat(room, newest, None).await else { return Ok(()) };
         // Read from the store, an event without push actions has none that
@@ -300,24 +305,29 @@ impl Session {
         // Nothing the daemon had is in sight: the response may reach further
         // back than these events, or have left a hole.
         if handed == 0
-            && let Some(before) = before.filter(|chat| chat.last_ts > 0)
+            && let Some(since) = last
         {
-            let gap = Gap { chat: chat.to_string(), since: before.last_ts, head: String::new(), opened: now() };
+            let gap = Gap { chat: chat.to_string(), since, head: String::new(), opened: now() };
             self.links.open_gap(&gap);
         }
         Ok(())
     }
 
     pub fn is_direct(&self, room: &Room) -> bool {
-        self.host.get_chat(&self.account, room.room_id().as_str()).is_some_and(|chat| chat.kind == ChatKind::Direct)
+        self.host.get_chat(&self.account, &self.chat_of(room)).is_some_and(|chat| chat.kind == ChatKind::Direct)
     }
 
     async fn process(self: &Arc<Self>, response: SyncResponse, phase: Phase) {
-        for id in response.rooms.left.keys() {
-            self.leave(id);
+        for (id, update) in response.rooms.left {
+            self.left(&id, Some(update)).await;
         }
-        for id in response.rooms.invited.keys() {
-            log::info!("[matrix] invitation to {id} left pending");
+        let waiting = response.rooms.invited.keys().chain(response.rooms.knocked.keys());
+        for room in waiting.filter_map(|id| self.client.get_room(id)) {
+            match room.state() {
+                RoomState::Invited => self.invited(&room, phase != Phase::First).await,
+                RoomState::Knocked => self.knocked(&room).await,
+                _ => {}
+            }
         }
         let kinds: Vec<String> =
             response.account_data.iter().filter_map(|e| e.get_field("type").ok().flatten()).collect();
@@ -347,14 +357,6 @@ impl Session {
         }
     }
 
-    fn leave(&self, id: &RoomId) {
-        if self.host.get_chat(&self.account, id.as_str()).is_some() {
-            self.host.remove_chat(&self.account, id.as_str());
-        }
-        self.links.forget_chat(id.as_str());
-        self.forget_bridge(id.as_str());
-    }
-
     /// Returns whether a chat came to the top of the list, left it or moved
     /// there.
     async fn joined(self: &Arc<Self>, room: &Room, update: JoinedRoomUpdate, phase: Phase) -> bool {
@@ -377,9 +379,15 @@ impl Session {
         if kinds.any(|kind| kind.ok().flatten().is_some_and(|kind| packs::is_room_pack(&kind))) {
             self.pack_wake.notify_one();
         }
-        let before = self.host.get_chat(&self.account, chat);
-        let known = before.is_some();
         let events = &update.timeline.events;
+        if self.links.replaced(chat).is_some() {
+            // Little comes to a room that another one took the place of.
+            let direct = self.is_direct(room);
+            self.ingest(room, direct, events, false, |_| false).await;
+            return pins;
+        }
+        let (before, last) = self.opened(chat);
+        let known = before.is_some();
         let newest = events.iter().filter_map(|e| e.timestamp()).map(|ts| ts.get().into()).max().unwrap_or(0);
         // Whether the chat is archived depends on it.
         if self.beeper {
@@ -424,15 +432,16 @@ impl Session {
         };
         self.ingest(room, kind == ChatKind::Direct, events, phase == Phase::First, notify).await;
         self.ephemeral(room, &update).await;
+        self.fold(room);
 
         // Kept until it is filled, which may take longer than this run. With
         // nothing stored before it, what the sync left out is older history,
         // which is read when the chat asks for it.
         if update.timeline.limited && phase != Phase::First
-            && let Some(before) = before.filter(|chat| chat.last_ts > 0)
+            && let Some(since) = last
         {
             let head = events.last().and_then(|event| event.event_id()).map(ToString::to_string).unwrap_or_default();
-            self.links.open_gap(&Gap { chat: chat.to_string(), since: before.last_ts, head, opened: now() });
+            self.links.open_gap(&Gap { chat: chat.to_string(), since, head, opened: now() });
             self.gap_wake.notify_one();
         }
         pins
@@ -448,23 +457,44 @@ impl Session {
         history: bool,
         notify: impl Fn(&TimelineEvent) -> bool,
     ) -> usize {
+        self.ingest_named(room, direct, events, history, HashMap::new(), notify).await
+    }
+
+    /// What a chat is and who is in it, for reading its events.
+    pub fn context<'a>(
+        &'a self,
+        chat: &'a str,
+        direct: bool,
+        bot: Option<&'a str>,
+        names: &'a HashMap<String, String>,
+    ) -> RoomContext<'a> {
+        RoomContext { account: &self.account, chat, me: self.me.as_str(), direct, bot, names }
+    }
+
+    /// The same, with the names of people that are not in the store.
+    pub async fn ingest_named(
+        self: &Arc<Self>,
+        room: &Room,
+        direct: bool,
+        events: &[TimelineEvent],
+        history: bool,
+        mut names: HashMap<String, String>,
+        notify: impl Fn(&TimelineEvent) -> bool,
+    ) -> usize {
         if events.is_empty() {
             return 0;
         }
-        let chat = room.room_id().as_str();
+        let id = room.room_id().as_str();
         let parsed: Vec<Value> = events.iter().map(json).collect();
-        self.note_order(chat, &parsed);
-        let names = self.names(room, parsed.iter().flat_map(mapping::mentioned_users)).await;
+        names.extend(self.names(room, parsed.iter().flat_map(mapping::mentioned_users)).await);
         let bridge = self.bridge(room).await;
-        let context = RoomContext {
-            account: &self.account,
-            chat,
-            me: self.me.as_str(),
-            direct,
-            bot: bridge.bot.as_deref(),
-            names: &names,
-        };
-        let mut batch = self.batch(chat);
+        // From here on the room cannot become part of another chat.
+        let chat = &*self.chat_of(room);
+        if chat == id {
+            self.note_order(chat, &parsed);
+        }
+        let context = self.context(chat, direct, bridge.bot.as_deref(), &names);
+        let mut batch = self.batch(chat).in_room(id);
         for (event, json) in events.iter().zip(&parsed) {
             let session = match &event.kind {
                 TimelineEventKind::UnableToDecrypt { utd_info, .. } => {
@@ -480,8 +510,7 @@ impl Session {
             }
             batch.apply(mapped, session, notify(event));
         }
-        self.take_back(room, batch.take_unwanted());
-        let added = batch.finish(history);
+        let added = self.settle(room, batch, history);
         // The first sync covers every room; previews can wait for a visit.
         if self.links.flag(SYNCED) {
             for json in &parsed {
@@ -659,10 +688,11 @@ impl Session {
             Err(e) => return Err(e.into()),
         };
         let events: Vec<TimelineEvent> = outcome.events.into_iter().rev().collect();
+        let chat = self.chat_of(&room);
         // Pages read before the hole is reached, and the ones that fill it,
         // may hold stored messages too; those are newer.
         let reached = events.iter().filter_map(|event| event.event_id()).any(|id| {
-            let stored = self.host.get_message(&self.account, &gap.chat, id.as_str());
+            let stored = self.host.get_message(&self.account, &chat, id.as_str());
             stored.is_some_and(|message| message.ts <= gap.since)
         });
         // Something else read past the stored messages meanwhile: from here

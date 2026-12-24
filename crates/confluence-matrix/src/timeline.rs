@@ -4,14 +4,17 @@
 //! reaction in the same update as its message reaches the daemon as one record.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use confluence_core::backend::{Host, SendFailed};
-use confluence_core::model::{Content, Delivery, Media, MediaKind, Message, Timestamp, fail};
+use confluence_core::model::{
+    Content, Delivery, Media, MediaKind, Message, Reaction, ReplyPreview, TextEntity, Timestamp, fail,
+};
 
 use crate::links::{Edit, Links, Marks, Sent};
-use crate::mapping::{Mapped, Outcome, Report};
-use crate::say;
+use crate::mapping::{Mapped, Outcome, Report, short};
 use crate::sync::now;
+use crate::{format, media, say};
 
 /// Voice notes of the history older than this count as listened to. What came
 /// during a shorter absence is read as history too.
@@ -19,12 +22,32 @@ const LISTENED_AFTER: Timestamp = 24 * 60 * 60 * 1000;
 /// Added to the place of a message of the history that is newer than stored
 /// ones of the same time. Those have a place of 0 or less.
 const AFTER_STORED: i64 = 1 << 40;
+/// What stands before the name of an emoji that is a picture. For Matrix the
+/// name is the address of the picture.
+pub const CUSTOM: &str = "emoji:";
+/// What the address of a file starts with.
+pub const ADDRESS: &str = "mxc://";
+
+/// What the changes of a batch lack and the server has.
+#[derive(Debug, Default, PartialEq)]
+pub struct Wanted {
+    /// Messages whose last edit was taken back, so that they read again as
+    /// they were sent.
+    pub originals: Vec<String>,
+    /// Addresses of the pictures of reactions.
+    pub pictures: Vec<String>,
+    /// Answers, each with the message it answers, of which nothing is known.
+    pub quotes: Vec<(String, String)>,
+}
 
 pub struct Batch<'a> {
     host: &'a dyn Host,
     links: &'a Links,
     account: &'a str,
     chat: &'a str,
+    /// The room of the events, which for older ones may be one that the room
+    /// of the chat took the place of.
+    room: &'a str,
     me: &'a str,
     marks: Marks,
     changed: Vec<Message>,
@@ -39,8 +62,8 @@ pub struct Batch<'a> {
     before_hole: usize,
     /// The network of the chat is known not to be connected.
     down: bool,
-    /// Messages that gave way to another try, so what was changed in them here
-    /// is not to be stored.
+    /// Messages that gave way to another try or are to leave nothing, so what
+    /// was changed in them here is not to be stored.
     gone: HashSet<String>,
     /// What became of the messages sent from here: the id each had before, the
     /// one the server gave it, and why it failed if it did.
@@ -48,6 +71,7 @@ pub struct Batch<'a> {
     /// Reactions of the account that did not reach the other network, whose
     /// copies are to be taken off the server.
     unwanted: Vec<String>,
+    wanted: Wanted,
 }
 
 impl<'a> Batch<'a> {
@@ -57,6 +81,7 @@ impl<'a> Batch<'a> {
             links,
             account,
             chat,
+            room: chat,
             me,
             marks: links.marks(chat),
             changed: Vec::new(),
@@ -69,7 +94,14 @@ impl<'a> Batch<'a> {
             gone: HashSet::new(),
             outcomes: Vec::new(),
             unwanted: Vec::new(),
+            wanted: Wanted::default(),
         }
+    }
+
+    /// Tells the room of the events, when it may be an older one of the chat.
+    pub fn in_room(mut self, room: &'a str) -> Self {
+        self.room = room;
+        self
     }
 
     /// Tells whether the network of the chat is known not to be connected.
@@ -80,6 +112,10 @@ impl<'a> Batch<'a> {
 
     pub fn take_unwanted(&mut self) -> Vec<String> {
         std::mem::take(&mut self.unwanted)
+    }
+
+    pub fn take_wanted(&mut self) -> Wanted {
+        std::mem::take(&mut self.wanted)
     }
 
     fn get(&self, id: &str) -> Option<Message> {
@@ -103,16 +139,22 @@ impl<'a> Batch<'a> {
     /// `notify` asks for a notification if it turns out to be a new message.
     pub fn apply(&mut self, mapped: Mapped, session: Option<&str>, notify: bool) {
         match mapped {
-            Mapped::Message { message, edit, again } => self.message(*message, edit, again, session, notify),
+            Mapped::Message { mut message, edit, again, fallback } => {
+                if let Some(target) = &message.reply_to {
+                    let quoted = self.quoted(target, message.reply.take(), fallback);
+                    message.reply = Some(quoted);
+                }
+                self.message(*message, edit, again, session, notify);
+            }
             Mapped::Edit(edit) => {
                 if self.links.superseded(&edit.target).is_some() || !self.links.save_edit(self.chat, &edit) {
                     return;
                 }
                 if let Some(mut message) = self.get(&edit.target)
-                    && message.sender == edit.sender
                     && message.content != Content::Deleted
+                    && let Some(edit) = self.links.edit(self.chat, &message.id, &message.sender)
                 {
-                    set_edited(&mut message, edit.content);
+                    set_edited(&mut message, edit);
                     self.put(message);
                 }
             }
@@ -122,12 +164,12 @@ impl<'a> Batch<'a> {
                 self.refresh_reactions(&row.target);
                 self.early(&row.id);
             }
-            Mapped::Redaction { target, own } => {
+            Mapped::Redaction { target, own, hidden } => {
                 // What is taken back is the copy that failed, not the message.
                 if self.links.superseded(&target).is_some() {
                     return;
                 }
-                self.redact(&target);
+                self.redact(&target, hidden);
                 if let Some(id) = own {
                     self.links.save_redaction(self.chat, &id, &target, now());
                     self.early(&id);
@@ -266,6 +308,11 @@ impl<'a> Batch<'a> {
         if self.links.superseded(&message.id).is_some() {
             return;
         }
+        // What is left of an edit that was taken back.
+        if message.content == Content::Deleted && self.links.edit_target(self.chat, &message.id).is_some() {
+            return;
+        }
+        message.frozen = self.room != self.chat;
         if let Some(failed) = again.filter(|failed| self.get(failed).is_none_or(|failed| failed.outgoing))
             && !self.supersede(&failed, &message.id, message.ts)
         {
@@ -289,7 +336,7 @@ impl<'a> Batch<'a> {
         let was_undecrypted = old.as_ref().is_some_and(|old| matches!(old.content, Content::Unsupported { .. }));
         match session {
             Some(_) if old.is_some() && !was_undecrypted => return,
-            Some(session) => self.links.add_undecrypted(self.chat, &message.id, session),
+            Some(session) => self.links.add_undecrypted(self.room, &message.id, session),
             None if was_undecrypted => self.links.remove_undecrypted(&message.id),
             None => {}
         }
@@ -301,10 +348,10 @@ impl<'a> Batch<'a> {
             if let Some(edit) = edit {
                 self.links.save_edit(self.chat, &edit);
             }
-            if let Some(content) = self.links.edit(self.chat, &message.id, &message.sender) {
-                set_edited(&mut message, content);
+            if let Some(edit) = self.links.edit(self.chat, &message.id, &message.sender) {
+                set_edited(&mut message, edit);
             }
-            message.reactions = self.links.reactions(self.chat, &message.id, self.me);
+            message.reactions = self.reactions(&message.id);
         }
 
         if let Some(old) = &old {
@@ -312,6 +359,10 @@ impl<'a> Batch<'a> {
                 return;
             }
             keep_local_files(&mut message.content, &old.content);
+            message.entities = format::carried(words(&old.content), &old.entities, words(&message.content));
+            if message.reply == Some(ReplyPreview::default()) {
+                message.reply = old.reply.clone().or(message.reply);
+            }
             message.played = old.played;
             // The place the server gives it, else the one it has here.
             if message.order == 0 {
@@ -349,34 +400,77 @@ impl<'a> Batch<'a> {
             self.notify.insert(message.id.clone());
         }
         let id = message.id.clone();
+        if let Some(target) = message.reply_to.as_ref().filter(|_| message.reply == Some(ReplyPreview::default())) {
+            self.wanted.quotes.push((id.clone(), target.clone()));
+        }
         self.put(message);
         self.early(&id);
     }
 
+    /// What is shown of the message that another one answers: what the answer
+    /// says of it, else what is stored, else what an older client says.
+    fn quoted(&self, target: &str, said: Option<ReplyPreview>, fallback: Option<ReplyPreview>) -> ReplyPreview {
+        let stored = self.get(target).map(|message| preview(&message));
+        match (said, stored) {
+            (Some(said), Some(stored)) if !stored.gone => ReplyPreview {
+                sender_name: Some(said.sender_name).filter(|name| !name.is_empty()).unwrap_or(stored.sender_name),
+                thumbnail: stored.thumbnail,
+                ..said
+            },
+            (_, Some(stored)) => stored,
+            (Some(said), None) => said,
+            (None, None) => fallback.unwrap_or_default(),
+        }
+    }
+
     /// Shows an edit the account made here. It is recorded when the server
     /// sends it back, with the time the server gave it.
-    pub fn show_edit(&mut self, target: &str, content: Content) {
+    pub fn show_edit(&mut self, target: &str, content: Content, entities: Vec<TextEntity>) {
         if let Some(mut message) = self.get(target)
             && message.content != Content::Deleted
         {
-            set_edited(&mut message, content);
+            rewrite(&mut message, content);
+            (message.entities, message.edited) = (entities, true);
             self.put(message);
         }
+    }
+
+    /// The reactions to a message as they are shown: one that is a picture has
+    /// no character, and its address is nothing to read.
+    fn reactions(&mut self, target: &str) -> Vec<Reaction> {
+        let mut reactions = self.links.reactions(self.chat, target, self.me);
+        for reaction in reactions.iter_mut().filter(|reaction| reaction.emoji.starts_with(ADDRESS)) {
+            let path = reaction_picture(self.host, self.account, &reaction.emoji);
+            if path.exists() {
+                reaction.picture = path.to_str().map(str::to_string);
+            } else {
+                self.wanted.pictures.push(reaction.emoji.clone());
+            }
+            reaction.emoji.insert_str(0, CUSTOM);
+        }
+        reactions
     }
 
     pub fn refresh_reactions(&mut self, target: &str) {
         if let Some(mut message) = self.get(target)
             && message.content != Content::Deleted
         {
-            message.reactions = self.links.reactions(self.chat, target, self.me);
+            message.reactions = self.reactions(target);
             self.put(message);
         }
     }
 
-    fn redact(&mut self, target: &str) {
+    /// `hidden`: nothing is to be left where the message was.
+    fn redact(&mut self, target: &str, hidden: bool) {
         if let Some(mut message) = self.get(target) {
+            if hidden {
+                self.host.remove_message(self.account, self.chat, &message.id);
+                self.gone.insert(message.id.clone());
+            }
             message.content = Content::Deleted;
             message.reactions.clear();
+            message.entities.clear();
+            message.reply = None;
             message.edited = false;
             message.mention = false;
             self.links.clear_reactions(self.chat, target);
@@ -386,6 +480,25 @@ impl<'a> Batch<'a> {
             self.put(message);
         } else if let Some(message) = self.links.remove_reaction(target) {
             self.refresh_reactions(&message);
+        } else if let Some((message, sender)) = self.links.edit_target(self.chat, target) {
+            self.unedit(&message, &sender, target);
+        }
+    }
+
+    /// Takes an edit back: the message reads as the one before left it.
+    fn unedit(&mut self, target: &str, sender: &str, edit: &str) {
+        if !self.links.remove_edit(self.chat, edit) {
+            return;
+        }
+        let message = self.get(target).filter(|message| message.sender == sender);
+        let Some(mut message) = message.filter(|message| message.content != Content::Deleted) else { return };
+        match self.links.edit(self.chat, target, sender) {
+            Some(edit) => {
+                set_edited(&mut message, edit);
+                self.put(message);
+            }
+            // What it said before any edit is only on the server.
+            None => self.wanted.originals.push(target.to_string()),
         }
     }
 
@@ -471,10 +584,46 @@ pub fn apply_marks(host: &dyn Host, links: &Links, account: &str, chat: &str, ne
     }
 }
 
-fn set_edited(message: &mut Message, mut content: Content) {
+fn set_edited(message: &mut Message, edit: Edit) {
+    rewrite(message, edit.content);
+    message.edited = !edit.quiet;
+}
+
+fn rewrite(message: &mut Message, mut content: Content) {
     keep_local_files(&mut content, &message.content);
+    message.entities = format::carried(words(&message.content), &message.entities, words(&content));
     message.content = content;
-    message.edited = true;
+}
+
+/// The text of a message that its formatting is about.
+pub fn words(content: &Content) -> &str {
+    match content {
+        Content::Text { body } => body,
+        Content::Media(media) => media.caption.as_deref().unwrap_or_default(),
+        _ => "",
+    }
+}
+
+/// A message as an answer to it shows it.
+pub fn preview(message: &Message) -> ReplyPreview {
+    let mut preview = ReplyPreview { sender_name: message.sender_name.clone(), ..Default::default() };
+    match &message.content {
+        Content::Deleted => preview.gone = true,
+        Content::Media(media) => {
+            preview.kind = Some(media.kind);
+            preview.thumbnail = media.thumbnail.clone();
+            preview.text = short(words(&message.content));
+        }
+        Content::Text { body } => preview.text = short(body),
+        other => preview.text = other.preview(),
+    }
+    preview
+}
+
+/// Where the picture of a reaction is kept. The start of its name tells the
+/// daemon that it is not a file of a message, which can be fetched again.
+pub fn reaction_picture(host: &dyn Host, account: &str, address: &str) -> PathBuf {
+    host.media_dir(account).join(format!("thumb-reaction-{}", media::file_stem(address.trim_start_matches(ADDRESS))))
 }
 
 /// A message seen again must not lose what was already downloaded for it.
@@ -512,6 +661,7 @@ fn raise(status: &mut Delivery, new: Delivery) -> bool {
 pub mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use confluence_core::model::*;
 
@@ -545,6 +695,12 @@ pub mod tests {
         pub outcomes: Mutex<Vec<Ended>>,
         /// `(alias, id)` of the messages with two ids.
         pub aliases: Mutex<Vec<(String, String)>>,
+        /// Ids of the messages that were taken away.
+        pub removed: Mutex<Vec<String>>,
+        /// `(old, new)` of the chats that became another one.
+        pub renames: Mutex<Vec<(String, String)>>,
+        /// Whether the two above are kept, as `Host::keeps_identity` tells.
+        pub identity: AtomicBool,
         pub dir: PathBuf,
     }
 
@@ -605,7 +761,21 @@ pub mod tests {
                 self.messages.lock().unwrap().entry(id.clone()).or_insert(Message { id, ..old });
             }
         }
-        fn remove_message(&self, _: &str, _: &str, _: &str) {}
+        fn remove_message(&self, _: &str, _: &str, id: &str) {
+            self.messages.lock().unwrap().remove(id);
+            self.removed.lock().unwrap().push(id.into());
+        }
+        fn keeps_identity(&self) -> bool {
+            self.identity.load(Ordering::Relaxed)
+        }
+        fn rename_chat(&self, _: &str, old: &str, new: &str, prefix: Option<&str>) {
+            assert!(prefix.is_none() && self.chats.lock().unwrap().contains_key(new));
+            self.chats.lock().unwrap().remove(old);
+            for message in self.messages.lock().unwrap().values_mut().filter(|message| message.chat == old) {
+                message.chat = new.into();
+            }
+            self.renames.lock().unwrap().push((old.into(), new.into()));
+        }
         fn typing(&self, _: &str, _: &str, users: Vec<String>) {
             *self.typists.lock().unwrap() = users;
         }
@@ -671,15 +841,17 @@ pub mod tests {
             }),
             edit: None,
             again: None,
+            fallback: None,
         }
     }
 
     fn redaction(target: &str) -> Mapped {
-        Mapped::Redaction { target: target.into(), own: None }
+        Mapped::Redaction { target: target.into(), own: None, hidden: false }
     }
 
     fn edit(ts: Timestamp, body: &str) -> Mapped {
-        Mapped::Edit(Edit { target: "$1".into(), sender: "@ana:x".into(), ts, content: text(body) })
+        let (id, sender) = (format!("$edit{ts}"), "@ana:x".into());
+        Mapped::Edit(Edit { id, target: "$1".into(), sender, ts, content: text(body), quiet: false })
     }
 
     fn reaction(id: &str, sender: &str) -> Mapped {
@@ -785,9 +957,11 @@ pub mod tests {
     fn a_mention_stays_until_the_message_is_deleted() {
         let (host, links) = (FakeHost::default(), Links::in_memory());
         let mentioning = |mention| {
-            let Mapped::Message { mut message, edit, again } = message("$1", "@ana:x", 1, text("hi")) else { panic!() };
+            let Mapped::Message { mut message, edit, again, .. } = message("$1", "@ana:x", 1, text("hi")) else {
+                panic!()
+            };
             message.mention = mention;
-            vec![Mapped::Message { message, edit, again }]
+            vec![Mapped::Message { message, edit, again, fallback: None }]
         };
         run(&host, &links, false, mentioning(true));
         run(&host, &links, true, mentioning(false));
@@ -809,7 +983,7 @@ pub mod tests {
     /// A message of the account that was sent instead of another.
     fn retry(id: &str, failed: &str, ts: Timestamp) -> Mapped {
         let Mapped::Message { message, edit, .. } = message(id, ME, ts, text("hi")) else { panic!() };
-        Mapped::Message { message, edit, again: Some(failed.into()) }
+        Mapped::Message { message, edit, again: Some(failed.into()), fallback: None }
     }
 
     #[test]
@@ -929,7 +1103,7 @@ pub mod tests {
     fn a_deletion_that_did_not_arrive_is_told() {
         let (host, links) = (FakeHost::default(), Links::in_memory());
         run(&host, &links, false, vec![message("$1", ME, 1, text("hi"))]);
-        let own = Mapped::Redaction { target: "$1".into(), own: Some("$x".into()) };
+        let own = Mapped::Redaction { target: "$1".into(), own: Some("$x".into()), hidden: false };
         // Here the bridge was faster again.
         run(&host, &links, false, vec![refused("$x"), own]);
         assert_eq!(stored(&host, "$1").content, Content::Deleted);
@@ -945,7 +1119,8 @@ pub mod tests {
         assert_eq!(*host.aliases.lock().unwrap(), [("$1".to_string(), "$2".to_string())]);
         assert_eq!((stored(&host, "$2").content, stored(&host, "$2").status), (text("hi"), Delivery::Sent));
         // What still comes for the first one does not touch the second.
-        let late = Edit { target: "$1".into(), sender: ME.into(), ts: 9, content: text("other") };
+        let (id, target) = ("$e".into(), "$1".into());
+        let late = Edit { id, target, sender: ME.into(), ts: 9, content: text("other"), quiet: false };
         run(&host, &links, false, vec![redaction("$1"), refused("$1"), Mapped::Edit(late)]);
         let shown = stored(&host, "$2");
         assert_eq!((shown.content, shown.status, shown.error), (text("hi"), Delivery::Sent, None));
@@ -996,9 +1171,9 @@ pub mod tests {
     fn an_answer_that_was_lost_is_found_in_the_echo() {
         let (host, links) = (FakeHost::default(), Links::in_memory());
         let echo = |id: &str, ts| {
-            let Mapped::Message { mut message, edit, again } = message(id, ME, ts, text("hi")) else { panic!() };
+            let Mapped::Message { mut message, edit, again, .. } = message(id, ME, ts, text("hi")) else { panic!() };
             message.replaces = Some("local-1".into());
-            vec![Mapped::Message { message, edit, again }]
+            vec![Mapped::Message { message, edit, again, fallback: None }]
         };
         run(&host, &links, false, echo("$1", 1));
         assert_eq!(links.sent("local-1").map(|sent| (sent.event_id, sent.tries)), Some(("$1".into(), 0)));
@@ -1014,9 +1189,11 @@ pub mod tests {
     fn messages_of_one_time_stand_as_the_server_has_them() {
         let (host, links) = (FakeHost::default(), Links::in_memory());
         let placed = |id: &str, order| {
-            let Mapped::Message { mut message, edit, again } = message(id, "@ana:x", 5000, text(id)) else { panic!() };
+            let Mapped::Message { mut message, edit, again, .. } = message(id, "@ana:x", 5000, text(id)) else {
+                panic!()
+            };
             message.order = order;
-            Mapped::Message { message, edit, again }
+            Mapped::Message { message, edit, again, fallback: None }
         };
         run(&host, &links, false, vec![placed("$3", 30)]);
         run(&host, &links, true, vec![placed("$1", 10), placed("$2", 20), placed("$3", 0)]);

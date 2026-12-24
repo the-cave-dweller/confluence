@@ -400,6 +400,14 @@ impl Session {
         Ok(())
     }
 
+    /// What an image is called in the user's pack.
+    pub async fn emoji_code(&self, address: &str) -> Option<String> {
+        let pack = self.stored_data(USER_PACK).await.ok()??;
+        let images = pack["images"].as_object()?;
+        let (code, _) = images.iter().find(|(_, image)| image["url"] == address)?;
+        (!ours(code)).then(|| code.clone())
+    }
+
     async fn stored_data(&self, kind: &str) -> Result<Option<Value>> {
         let raw = self.client.account().account_data_raw(GlobalAccountDataEventType::from(kind)).await?;
         Ok(raw.and_then(|raw| raw.deserialize_as_unchecked().ok()))

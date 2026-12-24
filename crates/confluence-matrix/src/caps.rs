@@ -38,14 +38,24 @@ pub fn features() -> Features {
         archive: true,
         mute: true,
         copies_apart: true,
+        delete_chat: true,
         ..Default::default()
     }
 }
 
 /// What works for the account, whatever the chat.
 pub fn account_caps() -> Vec<String> {
-    let names =
-        [cap::CHAT_ARCHIVE, cap::CHAT_PIN, cap::CHAT_ORDER, cap::CHAT_MUTE, cap::CHAT_UNREAD, cap::SEND_TOKEN];
+    let names = [
+        cap::CHAT_ARCHIVE,
+        cap::CHAT_PIN,
+        cap::CHAT_ORDER,
+        cap::CHAT_MUTE,
+        cap::CHAT_UNREAD,
+        cap::CHAT_DELETE,
+        cap::CHAT_BLOCK,
+        cap::CHAT_REPORT,
+        cap::SEND_TOKEN,
+    ];
     names.map(str::to_string).into()
 }
 
@@ -56,6 +66,11 @@ const BUILT: &[&str] = &[
     cap::CHAT_PIN,
     cap::CHAT_MUTE,
     cap::CHAT_UNREAD,
+    cap::CHAT_LEAVE,
+    cap::CHAT_DELETE,
+    cap::CHAT_DELETE_ALL,
+    cap::CHAT_BLOCK,
+    cap::CHAT_REPORT,
     cap::SEND_TEXT,
     cap::SEND_REPLY,
     cap::SEND_PHOTO,
@@ -68,7 +83,15 @@ const BUILT: &[&str] = &[
     cap::MSG_REACT_ANY,
     cap::MSG_EDIT,
     cap::MSG_DELETE_ALL,
+    cap::MSG_DELETE_OTHERS,
+    cap::MSG_REPORT,
+    cap::MSG_AROUND,
 ];
+
+/// Those of some capabilities that there is a function for.
+pub fn built(names: &[&str]) -> Vec<String> {
+    names.iter().filter(|name| BUILT.contains(name)).map(ToString::to_string).collect()
+}
 
 /// What a chat is shown to allow.
 pub fn offered(facts: &Facts) -> (Vec<String>, ChatLimits) {
@@ -644,6 +667,7 @@ fn chat_limits(features: Option<&RoomFeatures>, bridged: bool, upload_limit: Opt
         file: largest.into_iter().chain(upload_limit).min(),
         edit_window: f.edit_max_age,
         delete_window: f.delete_max_age,
+        delete_others_window: f.delete_max_age,
         reactions_each: some(f.reaction_count),
         reactions: Some(f.allowed_reactions.clone()).filter(|allowed| !allowed.is_empty()),
         poll_options: some(f.poll_max_options),
@@ -975,7 +999,8 @@ pub mod tests {
     fn what_has_no_function_yet_is_not_offered() {
         let features = read(whatsapp_group());
         let (caps, limits) = offered(&bridged(Some(&features)));
-        check(&caps, &["send.voice", "msg.edit", "chat.archive"], &["send.poll", "chat.leave", "info.page"]);
+        let there = ["send.voice", "msg.edit", "chat.archive", "chat.leave", "chat.delete", "msg.around"];
+        check(&caps, &there, &["send.poll", "info.page", "admin.name"]);
         assert_eq!(limits.poll_options, Some(12));
     }
 }

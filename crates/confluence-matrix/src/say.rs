@@ -61,10 +61,14 @@ sentences! {
     NOT_OWN = "Only your own messages can be edited";
     NOT_TEXT = "Only text messages can be edited";
     NOT_EDITED = "could not edit the message";
+    TOO_LATE_TO_EDIT = "It can no longer be edited";
+    TOO_LONG = "The text is too long";
     NOT_DELETED = "could not delete the message";
+    TOO_LATE_TO_DELETE = "It can no longer be deleted for everyone";
     DELETED_HERE = "Deleted here, but the network refused it";
     NO_REACTION = "could not send the reaction";
     REACTION_KEPT = "could not remove the reaction";
+    REACTION_NOT_ALLOWED = "This reaction is not allowed here";
     NOT_FOUND = "could not find the message on the server";
     NO_FILE = "The message has no file";
     FILE_LOCKED = "the file is encrypted and its key is missing";
@@ -78,10 +82,18 @@ sentences! {
     NOT_MARKED_READ = "could not mark the chat as read";
     NOT_CHANGED = "could not change the chat";
     NOT_ARCHIVED = "The server did not accept archiving this chat";
+    INVITED = "You were invited to this chat";
+    ASKED = "You asked to join";
+    NOT_DELETED_FOR_ALL = "The network did not delete this chat for everyone";
+    NO_UNBLOCKING = "This network does not allow unblocking from here";
+    REPORT = "Report";
+    REPORT_AND_BLOCK = "Report and block";
+    NO_REPORTS = "This server does not take reports";
 
     // Everything else
 
     REFUSED = "The network refused it";
+    NO_ANSWER = "The network did not answer in time";
     NO_LOGOUT = "could not close the session on the server";
     STILL_LOCKED = "could not unlock the encrypted history";
 }

@@ -36,10 +36,24 @@ pub fn typed(error: &matrix_sdk::Error) -> Option<anyhow::Error> {
     }
 }
 
+/// Whether the server does not have the address of a request, as it answers or
+/// as its version tells.
+pub fn unrecognized(error: &matrix_sdk::Error) -> bool {
+    let unknown = matches!(error, matrix_sdk::Error::Http(e) if matches!(**e, HttpError::IntoHttp(_)));
+    unknown || matches!(error.client_api_error_kind(), Some(ErrorKind::Unrecognized))
+}
+
+/// Whether what a request is about is not there, or not for this account.
+pub fn absent(error: &matrix_sdk::Error) -> bool {
+    error.as_client_api_error().is_some_and(|answer| matches!(answer.status_code.as_u16(), 403 | 404))
+}
+
 /// The same for an edit, whose original may have to be fetched first.
 pub fn edit_refused(error: EditError) -> anyhow::Error {
     match error {
         EditError::Fetch(error) => refused(*error),
+        EditError::NotAuthor => Refused(say::NOT_OWN.into()).into(),
+        EditError::StateEvent | EditError::IncompatibleEditType { .. } => Refused(say::NOT_TEXT.into()).into(),
         error => anyhow!(error),
     }
 }

@@ -322,7 +322,10 @@ impl Session {
         }
         let mut pinned = Vec::new();
         for room in self.client.joined_rooms() {
-            if let Some(order) = self.tags(&room).await.favourite {
+            // One that was replaced has no place of its own.
+            if let Some(order) = self.tags(&room).await.favourite
+                && self.links.replaced(room.room_id().as_str()).is_none()
+            {
                 pinned.push((room.room_id().to_string(), order));
             }
         }
@@ -390,7 +393,7 @@ impl Session {
             "_matrix", "client", "unstable", "com.beeper.inbox", "user", me, "rooms", room, "inbox_state",
         ];
         let done = match raw::put(&self.client, &path, state).await {
-            Ok(()) => true,
+            Ok(_) => true,
             Err(e) if e.absent() => false,
             Err(e) => return Err(e.refused()).context(say::NOT_CHANGED),
         };

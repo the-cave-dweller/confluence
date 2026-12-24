@@ -75,6 +75,20 @@ struct Script {
     held: Mutex<bool>,
     /// Holds back the answer about the largest file, whatever happens.
     limits_held: Mutex<bool>,
+    /// What the bridge of the room of the first sync says that it takes.
+    features: Option<Value>,
+    /// Answers for the waiting sync with rooms of every kind, in order.
+    rooms: Mutex<VecDeque<Value>>,
+    /// Events by id, for whoever asks for a single one.
+    events: Mutex<HashMap<&'static str, Value>>,
+    /// What there is around an event, by its id.
+    contexts: HashMap<&'static str, Value>,
+    /// Pages of newer events by the token they are asked for with.
+    newer: HashMap<&'static str, Value>,
+    /// Answer to the question which event is the one of a date.
+    dated: Option<(u16, Value)>,
+    /// Answer to a report, instead of taking it.
+    unreported: Option<(u16, Value)>,
 }
 
 /// The path of a request with its ids as they are written elsewhere.
@@ -92,6 +106,11 @@ fn message(id: &str, sender: &str, ts: i64, body: &str) -> Value {
 fn state(kind: &str, key: &str, content: Value) -> Value {
     json!({"type": kind, "state_key": key, "event_id": format!("${}", kind.replace('.', "")),
         "sender": "@bot:test", "origin_server_ts": 1, "content": content})
+}
+
+/// A network where messages can be changed however old they are.
+fn lasting() -> Value {
+    json!({"edit": 2, "delete": 2, "reply": 2, "reaction": 2})
 }
 
 fn first_sync() -> Value {
@@ -182,6 +201,10 @@ impl Script {
         if self.encrypted && response["next_batch"] == "s1" {
             let encryption = state("m.room.encryption", "", json!({"algorithm": "m.megolm.v1.aes-sha2"}));
             response["rooms"]["join"][ROOM]["state"]["events"].as_array_mut().unwrap().push(encryption);
+        }
+        if let Some(features) = self.features.clone().filter(|_| response["next_batch"] == "s1") {
+            let said = state("com.beeper.room_features", "wa", features);
+            response["rooms"]["join"][ROOM]["state"]["events"].as_array_mut().unwrap().push(said);
         }
         if response["next_batch"] == "s1" {
             for (id, room) in &self.more_rooms {
@@ -280,6 +303,10 @@ impl Script {
                         let rooms: serde_json::Map<String, Value> = rooms.collect();
                         return (200, json!({"next_batch": next, "rooms": {"join": rooms}}));
                     }
+                    let rooms = self.rooms.lock().unwrap().pop_front();
+                    if let Some(rooms) = rooms {
+                        return (200, json!({"next_batch": next, "rooms": rooms}));
+                    }
                     let update = self.updates.lock().unwrap().pop();
                     if let Some(rooms) = update {
                         return (200, json!({"next_batch": next, "rooms": {"join": rooms}}));
@@ -340,9 +367,33 @@ impl Script {
                 (502, json!({"errcode": "M_UNKNOWN", "error": "the other server does not answer"}))
             }
             ("GET", path) if path.contains("/media/download/") => (200, json!("stands for the file")),
+            ("POST", path) if path.contains("/join") => {
+                self.log.lock().unwrap().push(format!("{method} {target} {body}"));
+                (200, json!({"room_id": path.split('/').find(|part| part.starts_with('!'))}))
+            }
+            ("POST", path) if path.contains("/report") => {
+                self.log.lock().unwrap().push(format!("{method} {path} {body}"));
+                self.unreported.clone().unwrap_or((200, json!({})))
+            }
+            ("GET", path) if path.contains("/context/") => {
+                self.log.lock().unwrap().push(format!("{method} {target} "));
+                let id = path.rsplit('/').next().unwrap_or_default();
+                self.contexts.get(id).map_or(not_found, |context| (200, context.clone()))
+            }
+            ("GET", path) if path.contains("/event/") => {
+                let id = path.rsplit('/').next().unwrap_or_default();
+                self.events.lock().unwrap().get(id).map_or(not_found, |event| (200, event.clone()))
+            }
+            ("GET", path) if path.ends_with("/timestamp_to_event") => {
+                self.log.lock().unwrap().push(format!("{method} {target} "));
+                self.dated.clone().unwrap_or(not_found)
+            }
             ("GET", path) if path.ends_with("/messages") => {
                 let from = target.split("from=").nth(1).and_then(|from| from.split('&').next()).unwrap_or_default();
                 self.pages.lock().unwrap().push(from.to_string());
+                if target.contains("dir=f") {
+                    return self.newer.get(from).map_or(not_found, |page| (200, page.clone()));
+                }
                 if !from.starts_with(['g', 'o']) {
                     let chunk = [message("$older:test", "@ana:test", 500, "older")];
                     return (200, json!({"start": "p1", "chunk": chunk}));
@@ -1114,6 +1165,12 @@ async fn missing_media_is_reported_as_gone() {
     // The server may have the file and be unable to give it now.
     let error = session.backend.fetch_media(ROOM, "$later:test").await.unwrap_err();
     assert!(error.downcast_ref::<MediaGone>().is_none(), "{error:?}");
+    // Nor has a message that the server does not know lost only its file.
+    let photo = stored(&session.host, "$gone:test").unwrap();
+    session.host.upsert_message(Message { id: "$lost:test".into(), ..photo }, false);
+    let error = session.backend.fetch_media(ROOM, "$lost:test").await.unwrap_err();
+    assert_eq!(error.to_string(), "could not find the message on the server");
+    assert!(error.downcast_ref::<MediaGone>().is_none(), "{error:?}");
     // What the server answered instead is not a part of the file.
     for id in ["$gone:test", "$later:test"] {
         let seen = session.progress(id);
@@ -1174,7 +1231,7 @@ async fn reply_is_carried_on_media() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn own_messages_are_edited_and_deleted() {
-    let session = start_session(Script::default()).await;
+    let session = start_session(Script { features: Some(lasting()), ..Default::default() }).await;
     let (host, script, backend) = (&session.host, &session.script, &session.backend);
     wait_for("the live message", || stored(host, "$new:test").is_some()).await;
     let features = backend.features();
@@ -1220,7 +1277,7 @@ async fn own_messages_are_edited_and_deleted() {
 /// plain text for everybody.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_what_was_sent_as_text_is_edited() {
-    let session = start_session(Script::default()).await;
+    let session = start_session(Script { features: Some(lasting()), ..Default::default() }).await;
     let (host, script, backend) = (&session.host, &session.script, &session.backend);
     let own = |id: &str, kind: &str, content: Value| {
         json!({"type": kind, "event_id": id, "sender": "@me:test", "origin_server_ts": 4000, "content": content})
@@ -1662,7 +1719,8 @@ async fn losing_a_right_removes_the_option() {
     assert!(["send.text", "send.photo", "msg.react", "chat.archive"].iter().all(|name| session.has(&chat().id, name)));
     assert_eq!((chat().kind, chat().closed), (ChatKind::Group, None));
     // What this program cannot do yet is not offered, whatever the room says.
-    assert!(!session.has(&chat().id, "admin.name") && !session.has(&chat().id, "chat.leave"));
+    assert!(!session.has(&chat().id, "admin.name") && !session.has(&chat().id, "send.poll"));
+    assert!(["chat.leave", "chat.delete", "chat.report"].iter().all(|name| session.has(&chat().id, name)));
 
     session.update("!group:test", json!([levels("$levels2:test", 0, 50)]));
     wait_for("the change", || chat().closed.is_some()).await;
@@ -2498,3 +2556,8 @@ async fn a_network_that_is_signed_out_closes_its_chats() {
     wait_for("the connection", || closed().is_none()).await;
     session.backend.disconnect().await;
 }
+
+mod around;
+mod changes;
+mod entering;
+mod replaced;

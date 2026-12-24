@@ -52,8 +52,9 @@ impl Failed {
 }
 
 /// Sends an object to the homeserver of the account. `path` are the parts of
-/// the address after the one of the server, as they are read.
-pub async fn put(client: &Client, path: &[&str], content: &Value) -> Result<(), Failed> {
+/// the address after the one of the server, as they are read. Returns what the
+/// server says.
+pub async fn put(client: &Client, path: &[&str], content: &Value) -> Result<Value, Failed> {
     let silent = || Failed { status: None, code: None, wait: None };
     let token = client.access_token().ok_or_else(silent)?;
     let mut url = client.homeserver();
@@ -62,11 +63,11 @@ pub async fn put(client: &Client, path: &[&str], content: &Value) -> Result<(), 
     let request = request.header("Content-Type", "application/json").body(content.to_string());
     let response = request.send().await.map_err(|_| silent())?;
     let status = response.status();
-    if status.is_success() {
-        return Ok(());
-    }
     let answer = response.text().await.unwrap_or_default();
     let answer: Value = serde_json::from_str(&answer).unwrap_or_default();
+    if status.is_success() {
+        return Ok(answer);
+    }
     Err(Failed {
         status: Some(status.as_u16()),
         code: answer["errcode"].as_str().map(str::to_string),

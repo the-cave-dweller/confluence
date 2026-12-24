@@ -20,6 +20,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use confluence_core::backend::SendFailed;
 use confluence_core::model::{Content, Reaction, Timestamp};
+use tokio::sync::Notify;
 
 use crate::mapping::Report;
 
@@ -29,6 +30,9 @@ const EARLY: Duration = Duration::from_secs(30);
 pub struct Links {
     db: Mutex<Connection>,
     early: Mutex<Vec<(Instant, Report)>>,
+    /// Tells of every report that comes, for who waits for one, and of the end
+    /// of a room that is being deleted.
+    pub told: Notify,
     /// The messages being sent, by the id they have here, and why a bridge has
     /// failed with one if it has.
     sending: Mutex<HashMap<String, Option<SendFailed>>>,
@@ -64,10 +68,14 @@ pub struct ReactionRow {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Edit {
+    /// Id of the edit itself. Empty for one stored before the ids were kept.
+    pub id: String,
     pub target: String,
     pub sender: String,
     pub ts: Timestamp,
     pub content: Content,
+    /// The message is not to be shown as edited.
+    pub quiet: bool,
 }
 
 /// Newest event of a room that others have received and read.
@@ -136,10 +144,12 @@ CREATE TABLE IF NOT EXISTS reactions (
     id TEXT PRIMARY KEY, chat TEXT NOT NULL, target TEXT NOT NULL,
     sender TEXT NOT NULL, key TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS reactions_target ON reactions (chat, target);
-CREATE TABLE IF NOT EXISTS edits (
+CREATE TABLE IF NOT EXISTS edits2 (
     chat TEXT NOT NULL, target TEXT NOT NULL, sender TEXT NOT NULL,
-    ts INTEGER NOT NULL, content TEXT NOT NULL,
-    PRIMARY KEY (chat, target, sender));
+    id TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL, content TEXT NOT NULL,
+    quiet INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (chat, target, sender, id));
+CREATE INDEX IF NOT EXISTS edits2_id ON edits2 (id);
 CREATE TABLE IF NOT EXISTS unread_own (
     id TEXT PRIMARY KEY, chat TEXT NOT NULL, ts INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS unread_own_chat ON unread_own (chat, ts);
@@ -169,7 +179,13 @@ CREATE TABLE IF NOT EXISTS redactions (
     id TEXT PRIMARY KEY, chat TEXT NOT NULL, target TEXT NOT NULL, ts INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS orders (
     chat TEXT PRIMARY KEY, shown INTEGER, shown_event TEXT, counted INTEGER, counted_ts INTEGER);
+CREATE TABLE IF NOT EXISTS replaced (room TEXT PRIMARY KEY, chat TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS windows (id TEXT PRIMARY KEY, chat TEXT NOT NULL);
 ";
+
+/// Tables with a row for each event of a chat, which go along when the chat
+/// becomes another one. What is kept for the chat as a whole does not.
+const OF_EVENTS: &[&str] = &["reactions", "edits2", "sent", "superseded", "redactions", "windows"];
 
 impl Links {
     pub fn open(path: &Path) -> Result<Self> {
@@ -186,7 +202,8 @@ impl Links {
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
         db.execute_batch(SCHEMA)?;
-        Ok(Self { db: Mutex::new(db), early: Mutex::default(), sending: Mutex::default() })
+        carry_edits_over(&db)?;
+        Ok(Self { db: Mutex::new(db), early: Mutex::default(), told: Notify::new(), sending: Mutex::default() })
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
@@ -222,6 +239,13 @@ impl Links {
 
     pub fn set_note(&self, name: &str, value: &str) {
         self.run(|db| db.execute("INSERT OR REPLACE INTO notes VALUES (?1, ?2)", [name, value]));
+    }
+
+    /// Forgets a note and returns what it said.
+    pub fn take_note(&self, name: &str) -> Option<String> {
+        self.run(|db| {
+            db.query_row("DELETE FROM notes WHERE name = ?1 RETURNING value", [name], |r| r.get(0)).optional()
+        })
     }
 
     /// Records a hole. One already open in the chat reaches further back, so
@@ -289,11 +313,13 @@ impl Links {
         })
     }
 
+    /// The reactions to a message. An emoji is the same one with and without
+    /// the character that asks for its coloured form, and is shown with it.
     pub fn reactions(&self, chat: &str, target: &str, me: &str) -> Vec<Reaction> {
         self.run(|db| {
             let mut query = db.prepare_cached(
-                "SELECT key, COUNT(DISTINCT sender), MAX(sender = ?3) FROM reactions
-                 WHERE chat = ?1 AND target = ?2 GROUP BY key ORDER BY MIN(rowid)",
+                "SELECT MAX(key), COUNT(DISTINCT sender), MAX(sender = ?3) FROM reactions
+                 WHERE chat = ?1 AND target = ?2 GROUP BY REPLACE(key, char(65039), '') ORDER BY MIN(rowid)",
             )?;
             let rows = query.query_map(params![chat, target, me], |r| {
                 Ok(Reaction { emoji: r.get(0)?, count: r.get(1)?, mine: r.get(2)?, ..Default::default() })
@@ -302,12 +328,22 @@ impl Links {
         })
     }
 
-    /// Ids and emoji of one user's reactions to a message.
+    /// Ids and emoji of one user's reactions to a message, the oldest first.
     pub fn reactions_by(&self, chat: &str, target: &str, sender: &str) -> Vec<(String, String)> {
         self.run(|db| {
-            let mut query =
-                db.prepare_cached("SELECT id, key FROM reactions WHERE chat = ?1 AND target = ?2 AND sender = ?3")?;
+            let mut query = db.prepare_cached(
+                "SELECT id, key FROM reactions WHERE chat = ?1 AND target = ?2 AND sender = ?3 ORDER BY rowid",
+            )?;
             let rows = query.query_map(params![chat, target, sender], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect()
+        })
+    }
+
+    /// The messages somebody put this reaction on, each with its chat.
+    pub fn reacted_with(&self, key: &str) -> Vec<(String, String)> {
+        self.run(|db| {
+            let mut query = db.prepare_cached("SELECT DISTINCT chat, target FROM reactions WHERE key = ?1")?;
+            let rows = query.query_map([key], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect()
         })
     }
@@ -326,34 +362,109 @@ impl Links {
         self.run(|db| db.execute("DELETE FROM reactions WHERE chat = ?1 AND target = ?2", [chat, target]));
     }
 
-    /// Keeps the newest edit of a message. Returns false for an outdated one,
-    /// which happens when history is read backwards.
+    /// Keeps an edit of a message. Returns false when it is not the newest,
+    /// which happens when history is read backwards, or was taken back.
     pub fn save_edit(&self, chat: &str, edit: &Edit) -> bool {
         let Ok(content) = serde_json::to_string(&edit.content) else { return false };
         self.run(|db| {
+            // The same one, stored before the ids were kept.
             db.execute(
-                "INSERT INTO edits VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT DO UPDATE SET ts = excluded.ts, content = excluded.content
-                 WHERE excluded.ts >= edits.ts",
-                params![chat, edit.target, edit.sender, edit.ts, content],
+                "DELETE FROM edits2 WHERE chat = ?1 AND target = ?2 AND sender = ?3 AND id = '' AND ts = ?4",
+                params![chat, edit.target, edit.sender, edit.ts],
+            )?;
+            db.execute(
+                "INSERT INTO edits2 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT DO UPDATE SET
+                 ts = excluded.ts, content = excluded.content, quiet = excluded.quiet WHERE edits2.content != ''",
+                params![chat, edit.target, edit.sender, edit.id, edit.ts, content, edit.quiet],
             )
-        }) > 0
+        });
+        self.edits_of(chat, &edit.target, &edit.sender).last().is_some_and(|newest| newest.id == edit.id)
     }
 
-    pub fn edit(&self, chat: &str, target: &str, sender: &str) -> Option<Content> {
-        let json: Option<String> = self.run(|db| {
-            db.query_row(
-                "SELECT content FROM edits WHERE chat = ?1 AND target = ?2 AND sender = ?3",
-                [chat, target, sender],
-                |r| r.get(0),
-            )
-            .optional()
+    /// The edits somebody made of a message, the oldest first.
+    pub fn edits_of(&self, chat: &str, target: &str, sender: &str) -> Vec<Edit> {
+        let rows: Vec<(String, Timestamp, String, bool)> = self.run(|db| {
+            let mut query = db.prepare_cached(
+                "SELECT id, ts, content, quiet FROM edits2
+                 WHERE chat = ?1 AND target = ?2 AND sender = ?3 AND content != '' ORDER BY ts, rowid",
+            )?;
+            let rows = query.query_map([chat, target, sender], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            rows.collect()
         });
-        serde_json::from_str(&json?).ok()
+        let read = |(id, ts, content, quiet): (String, Timestamp, String, bool)| {
+            let content = serde_json::from_str(&content).ok()?;
+            Some(Edit { id, target: target.into(), sender: sender.into(), ts, content, quiet })
+        };
+        rows.into_iter().filter_map(read).collect()
+    }
+
+    /// What the edits of a message leave: the newest, which is quiet only when
+    /// all of them are.
+    pub fn edit(&self, chat: &str, target: &str, sender: &str) -> Option<Edit> {
+        let mut edits = self.edits_of(chat, target, sender);
+        let quiet = edits.iter().all(|edit| edit.quiet);
+        edits.pop().map(|newest| Edit { quiet, ..newest })
+    }
+
+    /// The message an event is an edit of, and who made it. Also of one that
+    /// was taken back.
+    pub fn edit_target(&self, chat: &str, id: &str) -> Option<(String, String)> {
+        self.run(|db| {
+            let query = "SELECT target, sender FROM edits2 WHERE id = ?2 AND chat = ?1 AND id != ''";
+            db.query_row(query, [chat, id], |r| Ok((r.get(0)?, r.get(1)?))).optional()
+        })
+    }
+
+    /// Takes an edit back. Its id stays, so that what is left of the event is
+    /// not taken for a message. False when that was done before.
+    pub fn remove_edit(&self, chat: &str, id: &str) -> bool {
+        let query = "UPDATE edits2 SET content = '' WHERE chat = ?1 AND id = ?2 AND content != ''";
+        self.run(|db| db.execute(query, [chat, id])) > 0
     }
 
     pub fn clear_edits(&self, chat: &str, target: &str) {
-        self.run(|db| db.execute("DELETE FROM edits WHERE chat = ?1 AND target = ?2", [chat, target]));
+        self.run(|db| db.execute("DELETE FROM edits2 WHERE chat = ?1 AND target = ?2", [chat, target]));
+    }
+
+    /// Notes messages that the library does not keep.
+    pub fn add_window(&self, chat: &str, ids: &[String]) {
+        for id in ids {
+            self.run(|db| db.execute("INSERT OR IGNORE INTO windows VALUES (?1, ?2)", [id, chat]));
+        }
+    }
+
+    pub fn window(&self, chat: &str) -> Vec<String> {
+        self.run(|db| {
+            let mut query = db.prepare_cached("SELECT id FROM windows WHERE chat = ?1")?;
+            let rows = query.query_map([chat], |r| r.get(0))?;
+            rows.collect()
+        })
+    }
+
+    /// The chat that a room became part of when another one took its place.
+    pub fn replaced(&self, room: &str) -> Option<String> {
+        self.run(|db| db.query_row("SELECT chat FROM replaced WHERE room = ?1", [room], |r| r.get(0)).optional())
+    }
+
+    /// Makes a room, and those it had replaced, part of the chat of another.
+    pub fn save_replaced(&self, room: &str, chat: &str) {
+        self.run(|db| {
+            db.execute("UPDATE replaced SET chat = ?2 WHERE chat = ?1", [room, chat])?;
+            db.execute("INSERT OR REPLACE INTO replaced VALUES (?1, ?2)", [room, chat])
+        });
+        for table in OF_EVENTS {
+            let query = format!("UPDATE OR REPLACE {table} SET chat = ?2 WHERE chat = ?1");
+            self.run(|db| db.execute(&query, [room, chat]));
+        }
+    }
+
+    /// The rooms that are part of a chat besides its own.
+    pub fn rooms_of(&self, chat: &str) -> Vec<String> {
+        self.run(|db| {
+            let mut query = db.prepare_cached("SELECT room FROM replaced WHERE chat = ?1")?;
+            let rows = query.query_map([chat], |r| r.get(0))?;
+            rows.collect()
+        })
     }
 
     pub fn add_unread_own(&self, chat: &str, id: &str, ts: Timestamp) {
@@ -401,7 +512,16 @@ impl Links {
         self.run(|db| db.execute("DELETE FROM undecrypted WHERE id = ?1", [id]));
     }
 
-    /// Newest `(chat, session)` pairs that still miss their key.
+    /// The events of a room that wait for the key of a session.
+    pub fn waiting_for(&self, room: &str, session: &str) -> Vec<String> {
+        self.run(|db| {
+            let mut query = db.prepare_cached("SELECT id FROM undecrypted WHERE chat = ?1 AND session = ?2")?;
+            let rows = query.query_map([room, session], |r| r.get(0))?;
+            rows.collect()
+        })
+    }
+
+    /// Newest `(room, session)` pairs that still miss their key.
     pub fn undecrypted_sessions(&self, limit: u32) -> Vec<(String, String)> {
         self.run(|db| {
             let mut query = db.prepare_cached(
@@ -552,6 +672,7 @@ impl Links {
         let mut early = self.early.lock().unwrap_or_else(PoisonError::into_inner);
         early.retain(|(at, kept)| at.elapsed() < EARLY && kept.target != report.target);
         early.push((Instant::now(), report));
+        self.told.notify_waiters();
     }
 
     /// What a bridge said of an event. `take`: nobody has to be told it again.
@@ -667,22 +788,26 @@ impl Links {
     }
 
     pub fn forget_chat(&self, chat: &str) {
-        for table in [
-            "reactions",
-            "edits",
-            "unread_own",
-            "marks",
-            "undecrypted",
-            "gaps",
-            "places",
-            "sent",
-            "superseded",
-            "redactions",
-            "orders",
-        ] {
+        let of_chat = ["unread_own", "marks", "undecrypted", "gaps", "places", "orders", "replaced"];
+        for table in OF_EVENTS.iter().chain(&of_chat) {
             self.run(|db| db.execute(&format!("DELETE FROM {table} WHERE chat = ?1"), [chat]));
         }
     }
+}
+
+/// Moves the edits out of the table that kept only the newest of each message.
+fn carry_edits_over(db: &Connection) -> rusqlite::Result<()> {
+    let old = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'edits'";
+    if db.query_row(old, [], |_| Ok(())).optional()?.is_some() {
+        db.execute_batch(
+            "BEGIN;
+             INSERT OR IGNORE INTO edits2 (chat, target, sender, ts, content)
+             SELECT chat, target, sender, ts, content FROM edits;
+             DROP TABLE edits;
+             COMMIT;",
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -716,16 +841,91 @@ mod tests {
     #[test]
     fn older_edits_do_not_win() {
         let links = Links::in_memory();
-        let edit = |ts, body: &str| Edit {
-            target: "$m".into(),
-            sender: "@a:x".into(),
-            ts,
-            content: Content::Text { body: body.into() },
-        };
-        assert!(links.save_edit("!r", &edit(20, "new")));
-        assert!(!links.save_edit("!r", &edit(10, "old")));
-        assert_eq!(links.edit("!r", "$m", "@a:x"), Some(Content::Text { body: "new".into() }));
+        assert!(links.save_edit("!r", &edit("$2", 20, "new")));
+        assert!(!links.save_edit("!r", &edit("$1", 10, "old")));
+        assert_eq!(links.edit("!r", "$m", "@a:x"), Some(edit("$2", 20, "new")));
         assert_eq!(links.edit("!r", "$m", "@b:x"), None);
+    }
+
+    fn edit(id: &str, ts: Timestamp, body: &str) -> Edit {
+        let content = Content::Text { body: body.into() };
+        Edit { id: id.into(), target: "$m".into(), sender: "@a:x".into(), ts, content, quiet: false }
+    }
+
+    #[test]
+    fn edits_are_all_kept() {
+        let links = Links::in_memory();
+        let (one, two, three) = (edit("$1", 10, "a"), edit("$2", 20, "b"), edit("$3", 30, "c"));
+        for edit in [&three, &one, &two, &one] {
+            links.save_edit("!r", edit);
+        }
+        assert_eq!(links.edits_of("!r", "$m", "@a:x"), [one, two.clone(), three.clone()]);
+        assert_eq!(links.edit_target("!r", "$2"), Some(("$m".into(), "@a:x".into())));
+        assert_eq!((links.edit_target("!r", "$4"), links.edit_target("!s", "$2")), (None, None));
+
+        // One that was taken back leaves the one before, and does not return.
+        assert!(links.remove_edit("!r", "$3") && !links.remove_edit("!r", "$3"));
+        assert!(!links.save_edit("!r", &three));
+        assert_eq!(links.edit("!r", "$m", "@a:x"), Some(two));
+        assert!(links.edit_target("!r", "$3").is_some());
+
+        // Told of one edit, the message counts as edited.
+        assert!(links.save_edit("!r", &Edit { quiet: true, ..edit("$5", 50, "e") }));
+        assert!(!links.edit("!r", "$m", "@a:x").unwrap().quiet);
+        links.clear_edits("!r", "$m");
+        assert!(links.save_edit("!r", &Edit { quiet: true, ..edit("$5", 50, "e") }));
+        assert!(links.edit("!r", "$m", "@a:x").unwrap().quiet);
+    }
+
+    #[test]
+    fn old_edits_table_is_carried_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("links.db");
+        let db = Connection::open(&path).unwrap();
+        let content = serde_json::to_string(&Content::Text { body: "new".into() }).unwrap();
+        db.execute_batch(
+            "CREATE TABLE edits (chat TEXT NOT NULL, target TEXT NOT NULL, sender TEXT NOT NULL,
+             ts INTEGER NOT NULL, content TEXT NOT NULL, PRIMARY KEY (chat, target, sender));",
+        )
+        .unwrap();
+        db.execute("INSERT INTO edits VALUES ('!r', '$m', '@a:x', 20, ?1)", [content]).unwrap();
+        drop(db);
+        for _ in 0..2 {
+            let links = Links::open(&path).unwrap();
+            assert_eq!(links.edit("!r", "$m", "@a:x"), Some(edit("", 20, "new")));
+        }
+        // Read again, it has its id and is not a second one.
+        let links = Links::open(&path).unwrap();
+        assert!(links.save_edit("!r", &edit("$2", 20, "new")));
+        assert_eq!(links.edits_of("!r", "$m", "@a:x"), [edit("$2", 20, "new")]);
+    }
+
+    #[test]
+    fn a_replaced_room_goes_along_with_its_chat() {
+        let links = Links::in_memory();
+        links.add_reaction("!a", &row("$1", "@a:x", "👍"));
+        links.save_edit("!a", &edit("$2", 20, "new"));
+        links.add_undecrypted("!a", "$u", "session");
+        links.save_replaced("!a", "!b");
+        assert_eq!(links.reactions("!b", "$m", "@me:x").len(), 1);
+        assert!(links.edit("!b", "$m", "@a:x").is_some());
+        // Replaced again, both are part of the last.
+        links.save_replaced("!b", "!c");
+        assert_eq!((links.replaced("!a").as_deref(), links.replaced("!b").as_deref()), (Some("!c"), Some("!c")));
+        assert_eq!(links.reactions("!c", "$m", "@me:x").len(), 1);
+        // The key is still asked for by the room of the event.
+        assert_eq!(links.waiting_for("!a", "session"), ["$u"]);
+        links.forget_chat("!c");
+        assert!(links.rooms_of("!c").is_empty() && links.reactions("!c", "$m", "@me:x").is_empty());
+    }
+
+    #[test]
+    fn the_same_emoji_with_and_without_selector() {
+        let links = Links::in_memory();
+        links.add_reaction("!r", &row("$1", "@a:x", "❤"));
+        links.add_reaction("!r", &row("$2", "@me:x", "❤\u{fe0f}"));
+        let both = Reaction { emoji: "❤\u{fe0f}".into(), count: 2, mine: true, ..Default::default() };
+        assert_eq!(links.reactions("!r", "$m", "@me:x"), [both]);
     }
 
     #[test]

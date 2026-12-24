@@ -12,7 +12,7 @@ use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::room::message::MessageType;
 use matrix_sdk::ruma::events::sticker::StickerEventContent;
 use serde_json::Value;
-use confluence_core::model::{Content, Delivery, Media, MediaKind, Message, Timestamp, fail};
+use confluence_core::model::{Content, Delivery, Media, MediaKind, Message, ReplyPreview, Timestamp, fail};
 use confluence_core::network;
 
 use crate::caps::RoomFeatures;
@@ -46,6 +46,8 @@ pub enum Mapped {
         /// The message of the account that this one was sent instead of, after
         /// its bridge had failed with it.
         again: Option<String>,
+        /// What an older client says of the message that this one answers.
+        fallback: Option<ReplyPreview>,
     },
     Edit(Edit),
     Reaction(ReactionRow),
@@ -54,6 +56,8 @@ pub enum Mapped {
         /// Id of the redaction itself, when the account made it: a bridge may
         /// say later that it failed.
         own: Option<String>,
+        /// Nothing is to be left of the message.
+        hidden: bool,
     },
     Status(Report),
     Ignored,
@@ -92,7 +96,10 @@ fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 /// Users whose display names the conversion of this event will look up.
 pub fn mentioned_users(event: &Value) -> impl Iterator<Item = &str> {
     let member = (text(event, "type") == Some("m.room.member")).then(|| text(event, "state_key")).flatten();
-    text(event, "sender").into_iter().chain(member)
+    let content = event.get("content").unwrap_or(&Value::Null);
+    let answered = only_mention(content).filter(|_| content.get(QUOTE).is_some());
+    let quoted = text(content, "body").and_then(quoted_fallback).map(|(user, _)| user);
+    text(event, "sender").into_iter().chain(member).chain(answered).chain(quoted)
 }
 
 /// `undecryptable` marks an event whose key is missing.
@@ -116,16 +123,24 @@ pub fn map_event(ctx: &RoomContext, event: &Value, undecryptable: bool) -> Mappe
     if kind == "m.room.redaction" {
         // Moved into the content in room version 11.
         return match text(event, "redacts").or_else(|| text(content, "redacts")) {
-            Some(target) => {
-                Mapped::Redaction { target: target.to_string(), own: (sender == ctx.me).then(|| id.to_string()) }
-            }
+            Some(target) => Mapped::Redaction {
+                target: target.to_string(),
+                own: (sender == ctx.me).then(|| id.to_string()),
+                hidden: marked(content, NO_PLACEHOLDER),
+            },
             None => Mapped::Ignored,
         };
     }
 
     let shown = matches!(kind, "m.room.message" | "m.room.encrypted" | "m.sticker");
-    if event.pointer("/unsigned/redacted_because").is_some() {
-        return if shown { message(ctx, event, id, sender, ts, Content::Deleted, None) } else { Mapped::Ignored };
+    if let Some(redaction) = event.pointer("/unsigned/redacted_because") {
+        return if !shown {
+            Mapped::Ignored
+        } else if marked(redaction.get("content").unwrap_or(&null), NO_PLACEHOLDER) {
+            Mapped::Redaction { target: id.to_string(), own: None, hidden: true }
+        } else {
+            message(ctx, event, id, sender, ts, Content::Deleted, None)
+        };
     }
     if undecryptable || kind == "m.room.encrypted" {
         // Relations stay readable: an encrypted edit is not a message.
@@ -165,6 +180,13 @@ pub fn map_event(ctx: &RoomContext, event: &Value, undecryptable: bool) -> Mappe
                 return Mapped::Ignored;
             };
             message.mention = !message.outgoing && names_user(content, ctx.me);
+            message.reply = message.reply_to.as_ref().and_then(|_| quote_preview(ctx, content));
+            let fallback = message.reply_to.as_ref().and_then(|_| quoted_fallback(text(content, "body")?));
+            let fallback = fallback.map(|(user, said)| ReplyPreview {
+                sender_name: ctx.name(user),
+                text: short(&said),
+                ..Default::default()
+            });
             // From anybody else it would hide a message of the account.
             let again = content.pointer("/com.beeper.message_send_retry/original_event_id").and_then(Value::as_str);
             let again = again.filter(|_| message.outgoing).map(str::to_string);
@@ -172,9 +194,81 @@ pub fn map_event(ctx: &RoomContext, event: &Value, undecryptable: bool) -> Mappe
                 .pointer("/unsigned/m.relations/m.replace")
                 .and_then(|replacement| edit(ctx, replacement))
                 .filter(|edit| edit.target == id && edit.sender == sender);
-            Mapped::Message { message, edit, again }
+            Mapped::Message { message, edit, again, fallback }
         }
     }
+}
+
+/// Mark on a redaction after which nothing is shown in place of the message.
+pub const NO_PLACEHOLDER: &str = "com.beeper.dont_render_redacted_placeholder";
+/// Copy of the answered message that a bridge or a program of Beeper puts in
+/// an answer.
+pub const QUOTE: &str = "com.beeper.quote";
+/// Characters of an answered message that are shown, and that are sent.
+const SHOWN_QUOTE: usize = 200;
+const SENT_QUOTE: usize = 500;
+
+fn marked(content: &Value, key: &str) -> bool {
+    content.get(key).and_then(Value::as_bool) == Some(true)
+}
+
+pub fn short(text: &str) -> String {
+    text.chars().take(SHOWN_QUOTE).collect()
+}
+
+/// The user a message mentions, when it is a single one.
+fn only_mention(content: &Value) -> Option<&str> {
+    match content.pointer("/m.mentions/user_ids")?.as_array()?.as_slice() {
+        [user] => user.as_str(),
+        _ => None,
+    }
+}
+
+/// What the answer itself tells of the message it answers.
+fn quote_preview(ctx: &RoomContext, content: &Value) -> Option<ReplyPreview> {
+    let quote = content.get(QUOTE).filter(|quote| quote.is_object())?;
+    let kind = match text(quote, "msgtype") {
+        Some("m.image") => Some(MediaKind::Image),
+        Some("m.video") => Some(MediaKind::Video),
+        Some("m.audio") => Some(MediaKind::Audio),
+        Some("m.file") => Some(MediaKind::File),
+        Some("m.sticker") => Some(MediaKind::Sticker),
+        _ => None,
+    };
+    let body = text(quote, "body").unwrap_or_default();
+    // Without a name of its own, the text of a file is its name.
+    let captioned = text(quote, "filename").is_some_and(|name| name != body);
+    let said = if kind.is_none() || captioned { short(body) } else { String::new() };
+    let sender_name = only_mention(content).map(|user| ctx.name(user)).unwrap_or_default();
+    Some(ReplyPreview { sender_name, text: said, kind, ..Default::default() })
+}
+
+/// The copy of a message that an answer to it carries through a bridge.
+pub fn quote(original: &Value) -> Option<Value> {
+    let content = original.get("content")?;
+    // One that was edited is quoted as it reads now.
+    let content = original
+        .pointer("/unsigned/m.relations/m.replace/content/m.new_content")
+        .filter(|new| new.get("body").is_some())
+        .unwrap_or(content);
+    let msgtype = match text(original, "type")? {
+        "m.sticker" => "m.sticker",
+        _ => text(content, "msgtype")?,
+    };
+    let body = text(content, "body")?;
+    let body = strip_reply_fallback(body);
+    let mut quote = serde_json::json!({"msgtype": msgtype, "body": body});
+    if let Some(name) = content.get("filename") {
+        quote["filename"] = name.clone();
+    }
+    if body.chars().count() > SENT_QUOTE {
+        // The formatted text would say more than the plain one.
+        quote["body"] = body.chars().take(SENT_QUOTE).collect::<String>().into();
+    } else if let (Some(format), Some(formatted)) = (content.get("format"), content.get("formatted_body")) {
+        quote["format"] = format.clone();
+        quote["formatted_body"] = formatted.clone();
+    }
+    Some(quote)
 }
 
 /// Place of an event in the order of a Beeper server, which is the one its
@@ -250,6 +344,7 @@ fn message(
         }),
         edit: None,
         again: None,
+        fallback: None,
     }
 }
 
@@ -275,10 +370,12 @@ fn edit(ctx: &RoomContext, event: &Value) -> Option<Edit> {
     let sender = text(event, "sender")?;
     let new = content.get("m.new_content")?;
     Some(Edit {
+        id: text(event, "event_id").unwrap_or_default().to_string(),
         target: text(content.get("m.relates_to")?, "event_id")?.to_string(),
         sender: sender.to_string(),
         ts: event.get("origin_server_ts").and_then(Value::as_i64).unwrap_or(0),
         content: message_content(ctx, text(event, "type")?, sender, new, false)?,
+        quiet: marked(content, "com.beeper.dont_render_edited"),
     })
 }
 
@@ -501,6 +598,16 @@ fn strip_reply_fallback(body: &str) -> &str {
     rest.trim_start_matches('\n')
 }
 
+/// Who is quoted there, and the words.
+fn quoted_fallback(body: &str) -> Option<(&str, String)> {
+    let quoted = body.strip_prefix("> ")?;
+    let (user, first) = quoted.strip_prefix("* ").unwrap_or(quoted).strip_prefix('<')?.split_once('>')?;
+    let mut lines = first.lines();
+    let mut said = vec![lines.next().unwrap_or_default().trim()];
+    said.extend(lines.map_while(|line| line.strip_prefix('>')).map(str::trim));
+    user.starts_with('@').then(|| (user, said.join("\n").trim().to_string()))
+}
+
 /// Text of a field in the shapes that extensible events have had.
 fn extensible_text(value: &Value) -> Option<&str> {
     text(value, "org.matrix.msc1767.text")
@@ -611,6 +718,15 @@ pub struct Bridge {
     pub timer: Option<u32>,
 }
 
+impl Bridge {
+    /// Whether the network has a request to write accepted by itself. Where it
+    /// does not, an answer to it accepts.
+    pub fn accepts_with_button(&self) -> bool {
+        let requests = self.features.as_ref().and_then(|features| features.message_request.as_ref());
+        requests.is_none_or(|requests| requests.accept_with_button >= 1)
+    }
+}
+
 pub fn bridge(content: &Value) -> Option<Bridge> {
     let network = content.pointer("/protocol/id").and_then(Value::as_str).map(network::normalize)?;
     if network.is_empty() {
@@ -619,7 +735,6 @@ pub fn bridge(content: &Value) -> Option<Bridge> {
     let room_type = text(content, "com.beeper.room_type.v2").or_else(|| text(content, "com.beeper.room_type"));
     let room_type = room_type.filter(|kind| !kind.is_empty());
     let channel = content.get("channel").unwrap_or(&Value::Null);
-    let marked = |section: &Value, key: &str| section.get(key).and_then(Value::as_bool) == Some(true);
     let remote = text(channel, "id").filter(|id| !id.is_empty());
     // The account there that the chat belongs to.
     let login = text(channel, "fi.mau.receiver").filter(|id| !id.is_empty());
@@ -864,12 +979,17 @@ mod tests {
     #[test]
     fn edits() {
         let expected = Edit {
+            id: "$e".into(),
             target: "$1".into(),
             sender: "@ana:x".into(),
             ts: 2000,
             content: Content::Text { body: "new".into() },
+            quiet: false,
         };
         assert_eq!(map_in(false, edit_event("$1"), false), Mapped::Edit(expected.clone()));
+        let mut quiet = edit_event("$1");
+        quiet["content"]["com.beeper.dont_render_edited"] = json!(true);
+        assert_eq!(map_in(false, quiet, false), Mapped::Edit(Edit { quiet: true, ..expected.clone() }));
 
         let mut original = event("m.room.message", "@ana:x", json!({"msgtype": "m.text", "body": "old"}));
         original["unsigned"] = json!({"m.relations": {"m.replace": edit_event("$1")}});
@@ -884,14 +1004,70 @@ mod tests {
 
     #[test]
     fn redactions_in_both_shapes() {
-        let expected = Mapped::Redaction { target: "$0".into(), own: None };
+        let expected = Mapped::Redaction { target: "$0".into(), own: None, hidden: false };
         let mut old = event("m.room.redaction", "@ana:x", json!({}));
         old["redacts"] = json!("$0");
         assert_eq!(map_in(false, old, false), expected);
         assert_eq!(map_in(false, event("m.room.redaction", "@ana:x", json!({"redacts": "$0"})), false), expected);
         // One of the account can be told apart when its bridge fails with it.
-        let own = Mapped::Redaction { target: "$0".into(), own: Some("$1".into()) };
+        let own = Mapped::Redaction { target: "$0".into(), own: Some("$1".into()), hidden: false };
         assert_eq!(map_in(false, event("m.room.redaction", "@me:x", json!({"redacts": "$0"})), false), own);
+        // Nothing is to be left of some.
+        let flagged = event("m.room.redaction", "@ana:x", json!({"redacts": "$0", NO_PLACEHOLDER: true}));
+        let expected = Mapped::Redaction { target: "$0".into(), own: None, hidden: true };
+        assert_eq!(map_in(false, flagged, false), expected);
+    }
+
+    fn reply_of(content: Value) -> (Option<ReplyPreview>, Option<ReplyPreview>) {
+        let mut content = content;
+        content["msgtype"] = json!("m.text");
+        content["m.relates_to"] = json!({"m.in_reply_to": {"event_id": "$0"}});
+        match map_in(false, event("m.room.message", "@ana:x", content), false) {
+            Mapped::Message { message, fallback, .. } => (message.reply, fallback),
+            other => panic!("not a message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_quote_of_the_bridge_is_the_preview() {
+        let said = json!({"body": "yes", "m.mentions": {"user_ids": ["@bob:x"]},
+            QUOTE: {"msgtype": "m.text", "body": "Pizza?"}});
+        let expected = ReplyPreview { sender_name: "Bob".into(), text: "Pizza?".into(), ..Default::default() };
+        assert_eq!(reply_of(said), (Some(expected), None));
+        let photo = |body: &str| {
+            reply_of(json!({"body": "nice", QUOTE: {"msgtype": "m.image", "body": body, "filename": "1.jpg"}})).0
+        };
+        let expected = ReplyPreview { kind: Some(MediaKind::Image), ..Default::default() };
+        assert_eq!(photo("1.jpg"), Some(expected.clone()));
+        assert_eq!(photo("Us"), Some(ReplyPreview { text: "Us".into(), ..expected }));
+        // One without an end is not taken whole.
+        let long = reply_of(json!({"body": "yes", QUOTE: {"msgtype": "m.text", "body": "ñ".repeat(9000)}})).0;
+        assert_eq!(long.unwrap().text, "ñ".repeat(200));
+    }
+
+    #[test]
+    fn the_old_fallback_is_the_preview() {
+        let (quote, fallback) = reply_of(json!({"body": "> <@bob:x> Pizza?\n> Or pasta?\n\nyes"}));
+        assert_eq!(quote, None);
+        let text = "Pizza?\nOr pasta?".into();
+        let expected = ReplyPreview { sender_name: "Bob".into(), text, ..Default::default() };
+        assert_eq!(fallback, Some(expected));
+        // Somebody may just write like that.
+        assert_eq!(reply_of(json!({"body": "> something\n\nyes"})), (None, None));
+    }
+
+    #[test]
+    fn an_outgoing_reply_carries_the_quote() {
+        let text = |body: &str| {
+            event("m.room.message", "@ana:x", json!({"msgtype": "m.text", "body": body,
+                "format": "org.matrix.custom.html", "formatted_body": "<b>x</b>"}))
+        };
+        let expected = json!({"msgtype": "m.text", "body": "Pizza?", "format": "org.matrix.custom.html",
+            "formatted_body": "<b>x</b>"});
+        assert_eq!(quote(&text("Pizza?")), Some(expected));
+        // What is too long is cut, and then the other form would say more.
+        assert_eq!(quote(&text(&"ñ".repeat(900))), Some(json!({"msgtype": "m.text", "body": "ñ".repeat(500)})));
+        assert_eq!(quote(&event("m.room.redacted", "@ana:x", json!({}))), None);
     }
 
     #[test]

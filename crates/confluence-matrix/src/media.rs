@@ -206,7 +206,7 @@ pub fn accepted(features: Option<&RoomFeatures>, kind: MediaKind, mime: &Mime) -
 }
 
 /// How a bridge names a kind of file.
-fn kind_name(kind: MediaKind) -> &'static str {
+pub fn kind_name(kind: MediaKind) -> &'static str {
     match kind {
         MediaKind::Image => caps::IMAGE,
         MediaKind::Video => caps::VIDEO,

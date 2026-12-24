@@ -13,7 +13,7 @@ use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::room::JoinRule;
 use matrix_sdk::ruma::{MxcUri, OwnedMxcUri, OwnedUserId, UInt, UserId};
-use matrix_sdk::{Room, RoomDisplayName, RoomMemberships};
+use matrix_sdk::{Room, RoomDisplayName, RoomMemberships, RoomState};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use confluence_core::model::{Chat, ChatKind, Closed, Membership, Mirror, Timestamp, shape};
@@ -27,6 +27,9 @@ use crate::media;
 use crate::sync::now;
 
 const AVATAR_SIZE: u32 = 128;
+/// Characters of a name that are shown. Matrix sets no limit, and anybody can
+/// give a room or themselves any name.
+const LONGEST_NAME: usize = 200;
 /// State of the room where a Beeper account keeps notes for itself.
 const NOTES: &str = "com.beeper.rooms.note_to_self";
 /// Rooms in which Beeper's programs keep data instead of messages.
@@ -56,6 +59,13 @@ impl Counted {
         let (unread, mentions) = chat.map_or((0, 0), |chat| (chat.unread, chat.mentions));
         Self { unread: unread + self.unread, mentions: mentions + self.mentions }
     }
+}
+
+/// A name as it can be shown: on one line and not without end.
+pub fn tidy(name: &str) -> String {
+    let words = name.split(|letter: char| letter.is_control() || letter.is_whitespace());
+    let name = words.filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
+    name.chars().take(LONGEST_NAME).collect()
 }
 
 /// Someone else in a room, as shown in its name.
@@ -170,6 +180,10 @@ impl Session {
         counted: Option<Counted>,
     ) -> Option<ChatKind> {
         let id = room.room_id().as_str();
+        // A chat that is kept without its room is not brought up to date.
+        if room.state() != RoomState::Joined || self.links.replaced(id).is_some() {
+            return None;
+        }
         let stored = self.host.get_chat(&self.account, id);
         if self.hidden(room).await {
             if stored.is_some() {
@@ -296,7 +310,7 @@ impl Session {
     }
 
     /// The most relevant other members, the bridge bot included.
-    async fn other_ids(&self, room: &Room) -> Vec<OwnedUserId> {
+    pub async fn other_ids(&self, room: &Room) -> Vec<OwnedUserId> {
         let mut ids: Vec<OwnedUserId> = room.heroes().await.into_iter().map(|hero| hero.user_id).collect();
         if ids.is_empty() && room.active_members_count() <= FEW_MEMBERS {
             // The server leaves the heroes out of rooms that have a name.
@@ -368,7 +382,17 @@ impl Session {
         Counted { unread, mentions: mentions.min(unread) }
     }
 
+    /// The name of a room that is not a chat like the others yet.
+    pub async fn name_of(&self, room: &Room) -> String {
+        let bot = self.bridge(room).await.bot;
+        self.chat_name(room, &self.others(room, bot.as_deref()).await).await
+    }
+
     async fn chat_name(&self, room: &Room, others: &[Person]) -> String {
+        tidy(&self.whole_name(room, others).await)
+    }
+
+    async fn whole_name(&self, room: &Room, others: &[Person]) -> String {
         let name = match room.display_name().await {
             Ok(name) => name,
             Err(e) => {
@@ -466,12 +490,10 @@ fn closed(
     let because = |reason: &str, remedy: Option<&str>| {
         Some(Closed { reason: reason.into(), until: None, remedy: remedy.map(str::to_string) })
     };
-    let requests = bridge.features.as_ref().map(|features| features.message_request.as_ref());
-    let button = requests.flatten().is_none_or(|requests| requests.accept_with_button >= 1);
     if blocked {
         let kept = facts.features.is_some_and(|features| features.no_unblock);
         because("blocked", (!kept).then_some("unblock"))
-    } else if bridge.request && button {
+    } else if bridge.request && bridge.accepts_with_button() {
         because("request", Some("accept"))
     } else if tombstoned {
         because("not_member", Some("join"))
@@ -508,6 +530,13 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn names_fit_on_a_line() {
+        assert_eq!(tidy(" Ana\n\n García\u{7} "), "Ana García");
+        assert_eq!(tidy(&"ñ".repeat(5000)), "ñ".repeat(200));
+        assert_eq!(tidy("\u{0}"), "");
+    }
 
     #[test]
     fn pin_order_follows_the_tag_order() {

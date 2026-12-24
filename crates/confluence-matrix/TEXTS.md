@@ -54,3 +54,15 @@ could not change the chat	no se pudo cambiar el chat
 The server did not accept archiving this chat	El servidor no aceptó archivar este chat
 could not close the session on the server	no se pudo cerrar la sesión en el servidor
 could not unlock the encrypted history	no se pudo desbloquear el historial cifrado
+You were invited to this chat	Te invitaron a este chat
+You asked to join	Pediste unirte
+The network did not answer in time	La red no respondió a tiempo
+The network did not delete this chat for everyone	La red no borró este chat para todos
+This network does not allow unblocking from here	Esta red no permite desbloquear desde aquí
+Report	Reportar
+Report and block	Reportar y bloquear
+This server does not take reports	Este servidor no admite reportes
+It can no longer be deleted for everyone	Ya no se puede borrar para todos
+It can no longer be edited	Ya no se puede editar
+The text is too long	El texto es demasiado largo
+This reaction is not allowed here	Esa reacción no se permite aquí

@@ -18,10 +18,7 @@ use matrix_sdk::encryption::secret_storage::SecretStorageError;
 use matrix_sdk::media::MediaFormat;
 use matrix_sdk::notification_settings::NotificationSettings;
 use matrix_sdk::room::Receipts;
-use matrix_sdk::room::edit::EditedContent;
 use matrix_sdk::room::reply::{EnforceThread, Reply};
-use matrix_sdk::ruma::events::reaction::ReactionEventContent;
-use matrix_sdk::ruma::events::relation::Annotation;
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::room::message::{
     AddMentions, Relation, RoomMessageEventContent, RoomMessageEventContentWithoutRelation, TextMessageEventContent,
@@ -30,18 +27,18 @@ use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedTransactionId, OwnedUserId, R
 use matrix_sdk::{Client, Room, RoomState, SharedObservable, TransmissionProgress};
 use serde::Serialize;
 use serde_json::{Value, json};
-use confluence_core::backend::{Backend, BackendRef, HostRef, MediaGone};
+use confluence_core::backend::{Backend, BackendRef, HostRef, MediaGone, Refused};
 use confluence_core::model::{
-    AccountLimits, AccountState, BridgeState, Content, Features, MediaKind, Outgoing, OutgoingMedia, SendOptions,
-    Settings, Timestamp, fail,
+    AccountLimits, AccountState, Anchor, BridgeState, Content, Features, MediaKind, Outgoing, OutgoingMedia,
+    ReportStep, SendOptions, Settings, TextEntity, Timestamp, fail,
 };
 use tokio::sync::{Notify, OnceCell, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::errors::not_sent;
 use crate::inbox::Written;
-use crate::links::{Links, ReactionRow, Sending, Sent};
-use crate::mapping::{self, Bridge, Mapped};
+use crate::links::{Links, Sending, Sent};
+use crate::mapping::{self, Bridge};
 use crate::packs::Kept;
 use crate::sync::{json as event_json, now};
 use crate::timeline::Batch;
@@ -96,6 +93,8 @@ pub struct Session {
     pub pack_edit: tokio::sync::Mutex<()>,
     /// Held while the order of the chats at the top is changed.
     pub pin_edit: tokio::sync::Mutex<()>,
+    /// Held while a room that was replaced becomes part of the next one's chat.
+    pub folding: tokio::sync::Mutex<()>,
     bridges: Mutex<HashMap<String, Bridge>>,
     /// The networks of a Beeper account that were not connected when its server
     /// last told of them.
@@ -110,6 +109,8 @@ pub struct Session {
     /// Whether the server had an address for the inbox when it was last used.
     inbox: Mutex<Option<bool>>,
     attempts: Mutex<HashSet<String>>,
+    /// The chat that is being looked at.
+    watched: Mutex<Option<String>>,
     /// Rooms whose cached events were compared with the stored messages.
     checked: Mutex<HashSet<String>>,
     settings: OnceCell<NotificationSettings>,
@@ -200,6 +201,14 @@ impl Session {
         lock(&self.attempts).insert(what.to_string())
     }
 
+    pub fn watch(&self, chat: Option<&str>) {
+        *lock(&self.watched) = chat.map(str::to_string);
+    }
+
+    pub fn is_watched(&self, chat: &str) -> bool {
+        lock(&self.watched).as_deref() == Some(chat)
+    }
+
     /// Runs a task that ends with the connection.
     pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         let mut tasks = lock(&self.tasks);
@@ -223,11 +232,10 @@ impl Session {
     }
 
     /// Applies what a bridge said of an event before this program knew it.
-    fn hear_early(&self, room: &Room, event: &str) {
+    fn hear_early(self: &Arc<Self>, room: &Room, event: &str) {
         let mut batch = self.batch(room.room_id().as_str());
         batch.early(event);
-        self.take_back(room, batch.take_unwanted());
-        batch.finish(false);
+        self.settle(room, batch, false);
     }
 
     /// Takes reactions off the server that did not reach the other network.
@@ -271,6 +279,10 @@ impl Session {
         add: impl FnOnce(Receipts, OwnedEventId) -> Receipts,
     ) -> Result<()> {
         let room = self.room(chat)?;
+        // An invitation has nothing to read, and nobody to tell that it was.
+        if room.state() != RoomState::Joined {
+            return Ok(());
+        }
         let shown = self.links.order(chat).shown_event.and_then(|id| EventId::parse(id).ok());
         let latest = match shown {
             Some(id) => Some(id),
@@ -297,7 +309,7 @@ impl Session {
     }
 
     /// Stores older events, given oldest first. Returns how many are new.
-    async fn ingest_history(self: &Arc<Self>, room: &Room, events: &[TimelineEvent]) -> usize {
+    pub async fn ingest_history(self: &Arc<Self>, room: &Room, events: &[TimelineEvent]) -> usize {
         let direct = self.is_direct(room);
         self.ingest(room, direct, events, true, |_| false).await
     }
@@ -372,6 +384,7 @@ impl MatrixBackend {
             handing: tokio::sync::Mutex::default(),
             pack_edit: tokio::sync::Mutex::default(),
             pin_edit: tokio::sync::Mutex::default(),
+            folding: tokio::sync::Mutex::default(),
             bridges: Mutex::default(),
             down: Mutex::default(),
             unconfirmed: Mutex::default(),
@@ -380,6 +393,7 @@ impl MatrixBackend {
             next_mute_end: AtomicI64::new(0),
             inbox: Mutex::default(),
             attempts: Mutex::default(),
+            watched: Mutex::default(),
             checked: Mutex::default(),
             settings: OnceCell::new(),
             tasks: Mutex::default(),
@@ -503,14 +517,24 @@ impl MatrixBackend {
             }
             None => RoomMessageEventContent::text_plain(body),
         };
-        self.post(attempt, "m.room.message", &content).await
+        let quote = self.quote(attempt.room, reply).await;
+        self.post(attempt, "m.room.message", &content, quote).await
     }
 
     /// Sends the content of a message. Nobody but the daemon tries again.
-    async fn post(&self, attempt: &Try<'_>, kind: &str, content: &impl Serialize) -> Result<OwnedEventId> {
+    async fn post(
+        &self,
+        attempt: &Try<'_>,
+        kind: &str,
+        content: &impl Serialize,
+        quote: Option<Value>,
+    ) -> Result<OwnedEventId> {
         let mut content = serde_json::to_value(content)?;
         if let Some((key, mark)) = attempt.mark(&self.session.links) {
             content[key] = mark;
+        }
+        if let Some(quote) = quote {
+            content[mapping::QUOTE] = quote;
         }
         let once = self.session.client.request_config().disable_retry();
         let request = attempt.room.send_raw(kind, content);
@@ -527,6 +551,26 @@ impl MatrixBackend {
         Ok(room.make_reply_event(text, reply_to(to)?).await.map_err(|e| errors::reply_failed(&e))?)
     }
 
+    /// The copy of the answered message that goes with an answer through a
+    /// bridge of Beeper, for whoever does not have it.
+    async fn quote(&self, room: &Room, to: Option<&str>) -> Option<Value> {
+        let session = &self.session;
+        let to = to.filter(|_| session.beeper)?;
+        session.bridge(room).await.network?;
+        let stored = session.host.get_message(&session.account, room.room_id().as_str(), to)?;
+        // What is not to stay is not copied into something that does.
+        let brief = match &stored.content {
+            Content::Deleted => true,
+            Content::Media(media) => media.view_once,
+            _ => false,
+        };
+        if brief || stored.expires.is_some() {
+            return None;
+        }
+        let event = room.load_or_fetch_event(&EventId::parse(to).ok()?, None).await.ok()?;
+        if event.kind.is_utd() { None } else { mapping::quote(&event_json(&event)) }
+    }
+
     async fn deliver_media(
         &self,
         attempt: &Try<'_>,
@@ -536,7 +580,7 @@ impl MatrixBackend {
         let session = &self.session;
         let room = attempt.room;
         if let Some((kind, content)) = self.failed_file(attempt).await {
-            return self.post(attempt, &kind, &content).await;
+            return self.post(attempt, &kind, &content, None).await;
         }
         let bridge = session.bridge(room).await;
         let features = bridge.features.as_deref();
@@ -548,8 +592,10 @@ impl MatrixBackend {
             return self.deliver_sticker(attempt, upload, media, reply).await;
         }
         let caption = media.caption.as_ref().filter(|c| !c.trim().is_empty()).map(TextMessageEventContent::plain);
+        let quote = self.quote(room, reply).await.map(|quote| (mapping::QUOTE.to_string(), quote));
         let reply = reply.map(reply_to).transpose()?;
-        let extra = attempt.mark(&session.links).map(|mark| serde_json::Map::from_iter([mark]));
+        let extra: serde_json::Map<_, _> = attempt.mark(&session.links).into_iter().chain(quote).collect();
+        let extra = Some(extra).filter(|extra| !extra.is_empty());
         let config = AttachmentConfig::new().info(upload.info).caption(caption).reply(reply);
         let config = config.txn_id(attempt.token.clone()).extra_content(extra);
         // Whether the file is there whole, so that the message may have left.
@@ -566,6 +612,41 @@ impl MatrixBackend {
             .with_send_progress_observable(progress);
         let sent = media::watched(request, watcher, size, report).await;
         Ok(sent.map_err(|e| errors::send_failed(&e, !whole.load(Ordering::Relaxed)))?.event_id)
+    }
+
+    /// Reads back in a room until `wanted` more messages are stored. Returns
+    /// how many are new, and whether its start was reached.
+    async fn older(&self, room: &Room, limit: u32, wanted: usize) -> Result<(usize, bool)> {
+        let session = &self.session;
+        let cache = session.event_cache(room).await?;
+        let mut found = 0;
+        if lock(&session.checked).insert(room.room_id().to_string()) {
+            // Events the SDK stored but the daemon did not, because the program
+            // ended in between. Pagination starts before them.
+            found += session.ingest_history(room, &cache.events().await?).await;
+        }
+
+        let page = limit.clamp(20, 100) as u16;
+        let (mut requests, mut local) = (0, 0);
+        loop {
+            // Reads the local store first and then the server, and fills the
+            // gaps left by limited syncs.
+            let outcome = cache.pagination().run_backwards_once(page).await;
+            let outcome = outcome.map_err(errors::page_refused).context(say::NO_OLDER)?;
+            let events: Vec<TimelineEvent> = outcome.events.into_iter().rev().collect();
+            found += session.ingest_history(room, &events).await;
+            if outcome.reached_start {
+                return Ok((found, true));
+            }
+            if outcome.from_network {
+                requests += 1
+            } else {
+                local += 1
+            }
+            if found >= wanted || requests >= EMPTY_PAGES || local >= LOCAL_PAGES {
+                return Ok((found, false));
+            }
+        }
     }
 
     /// The file of the message a bridge failed with, which the server has: it
@@ -622,7 +703,8 @@ impl MatrixBackend {
             Some(Relation::Thread(thread)) => Some(Relation::Thread(thread)),
             _ => None,
         };
-        self.post(attempt, "m.sticker", &content).await
+        let quote = self.quote(room, reply).await;
+        self.post(attempt, "m.sticker", &content, quote).await
     }
 }
 
@@ -644,22 +726,8 @@ fn reply_to(event: &str) -> Result<Reply> {
     })
 }
 
-fn event_id(id: &str) -> Result<OwnedEventId> {
+pub fn event_id(id: &str) -> Result<OwnedEventId> {
     EventId::parse(id).map_err(|_| anyhow!("invalid message id"))
-}
-
-/// The new text of a message, of the kind the message was sent as. Nothing for
-/// what is only shown as text, such as a place, an emote or a poll: the edit
-/// would turn it into plain text for everybody.
-fn replacement_text(original: &Value, body: &str) -> Option<RoomMessageEventContentWithoutRelation> {
-    if original["type"] != "m.room.message" {
-        return None;
-    }
-    match original["content"]["msgtype"].as_str()? {
-        "m.text" => Some(RoomMessageEventContentWithoutRelation::text_plain(body)),
-        "m.notice" => Some(RoomMessageEventContentWithoutRelation::notice_plain(body)),
-        _ => None,
-    }
 }
 
 #[async_trait]
@@ -679,6 +747,7 @@ impl Backend for MatrixBackend {
         self.session.host.account_state(&self.session.account, AccountState::Connecting);
         running.push(tokio::spawn(self.session.clone().sync_loop()));
         running.push(tokio::spawn(self.session.clone().watch_keys()));
+        running.push(tokio::spawn(self.session.clone().watch_late_keys()));
         running.push(tokio::spawn(self.session.clone().watch_recovery()));
         running.push(tokio::spawn(self.session.clone().pack_loop()));
         running.push(tokio::spawn(self.session.clone().gap_loop()));
@@ -730,75 +799,67 @@ impl Backend for MatrixBackend {
     }
 
     async fn edit_text(&self, chat: &str, message: &str, body: &str) -> Result<()> {
-        let session = &self.session;
-        let room = session.room(chat)?;
-        let stored = session.host.get_message(&session.account, chat, message).context("unknown message")?;
-        if !stored.outgoing {
-            bail!(say::NOT_OWN);
-        }
-        // The new text would take the place of a file.
-        if !matches!(stored.content, Content::Text { .. }) {
-            bail!(say::NOT_TEXT);
-        }
-        let target = event_id(message)?;
-        let original = room.load_or_fetch_event(&target, None).await;
-        let original = original.map_err(errors::refused).context(say::NOT_EDITED)?;
-        if original.kind.is_utd() {
-            bail!(say::NOT_EDITED);
-        }
-        let original: Value = original.raw().deserialize_as_unchecked()?;
-        let text = replacement_text(&original, body).context(say::NOT_TEXT)?;
-        let edit = room.make_edit_event(&target, EditedContent::RoomMessage(text)).await;
-        let edit = edit.map_err(errors::edit_refused).context(say::NOT_EDITED)?;
-        room.send(edit).await.map_err(errors::refused).context(say::NOT_EDITED)?;
-        let mut batch = session.batch(chat);
-        batch.show_edit(message, Content::Text { body: body.to_string() });
-        batch.finish(false);
-        Ok(())
+        self.session.edit(chat, message, body, None).await
+    }
+
+    async fn edit_message(
+        &self,
+        chat: &str,
+        message: &str,
+        body: &str,
+        entities: Option<&[TextEntity]>,
+    ) -> Result<()> {
+        self.session.edit(chat, message, body, entities).await
     }
 
     async fn delete_message(&self, chat: &str, message: &str) -> Result<()> {
-        let session = &self.session;
-        let room = session.room(chat)?;
-        let redacted = room.redact(&event_id(message)?, None, None).await;
-        let redacted = redacted.map_err(|e| errors::refused(e.into())).context(say::NOT_DELETED)?;
-        let mut batch = session.batch(chat);
-        let own = Some(redacted.event_id.to_string());
-        batch.apply(Mapped::Redaction { target: message.to_string(), own }, None, false);
-        batch.finish(false);
-        Ok(())
+        self.session.delete(chat, message).await
     }
 
     async fn react(&self, chat: &str, message: &str, emoji: &str) -> Result<()> {
-        let session = &self.session;
-        let room = session.room(chat)?;
-        let target = event_id(message)?;
-        let own = session.links.reactions_by(chat, message, session.me.as_str());
-        if emoji.is_empty() {
-            for (id, _) in own {
-                let redacted = room.redact(&event_id(&id)?, None, None).await;
-                redacted.map_err(|e| errors::refused(e.into())).context(say::REACTION_KEPT)?;
-                session.links.remove_reaction(&id);
-            }
-        } else if own.iter().all(|(_, key)| key != emoji) {
-            let content = ReactionEventContent::new(Annotation::new(target, emoji.to_string()));
-            let sent = room.send(content).await.map_err(errors::refused).context(say::NO_REACTION)?;
-            let row = ReactionRow {
-                id: sent.response.event_id.to_string(),
-                target: message.to_string(),
-                sender: session.me.to_string(),
-                key: emoji.to_string(),
-            };
-            let mut batch = session.batch(chat);
-            batch.apply(Mapped::Reaction(row), None, false);
-            session.take_back(&room, batch.take_unwanted());
-            batch.finish(false);
-            return Ok(());
-        }
-        let mut batch = session.batch(chat);
-        batch.refresh_reactions(message);
-        batch.finish(false);
-        Ok(())
+        self.session.react(chat, message, emoji).await
+    }
+
+    async fn join_chat(&self, link: &str, accept: bool) -> Result<String> {
+        self.session.answer(link, accept).await
+    }
+
+    async fn leave_chat(&self, chat: &str, delete: bool) -> Result<()> {
+        self.session.leave_chat(chat, delete).await
+    }
+
+    async fn delete_chat(&self, chat: &str) -> Result<()> {
+        self.session.delete_chat(chat).await
+    }
+
+    async fn delete_chat_for_everyone(&self, chat: &str) -> Result<()> {
+        self.session.delete_chat_for_everyone(chat).await
+    }
+
+    async fn set_blocked(&self, user: &str, blocked: bool) -> Result<()> {
+        self.session.set_blocked(user, blocked).await
+    }
+
+    async fn report(
+        &self,
+        chat: &str,
+        messages: &[String],
+        option: Option<&str>,
+        text: Option<&str>,
+    ) -> Result<ReportStep> {
+        self.session.report(chat, messages, option, text).await
+    }
+
+    async fn load_around(&self, chat: &str, message: &str, limit: u32) -> Result<bool> {
+        self.session.load_around(chat, message, limit).await
+    }
+
+    async fn load_at(&self, chat: &str, anchor: &Anchor, limit: u32) -> Result<Option<String>> {
+        self.session.load_at(chat, anchor, limit).await
+    }
+
+    async fn watch(&self, chat: Option<&str>) {
+        self.session.watch(chat);
     }
 
     async fn set_archived(&self, chat: &str, archived: bool) -> Result<()> {
@@ -839,38 +900,24 @@ impl Backend for MatrixBackend {
     }
 
     async fn load_older(&self, chat: &str, limit: u32) -> Result<bool> {
-        let session = &self.session;
-        let room = session.room(chat)?;
-        let cache = session.event_cache(&room).await?;
-        let mut found = 0;
-        if lock(&session.checked).insert(chat.to_string()) {
-            // Events the SDK stored but the daemon did not, because the program
-            // ended in between. Pagination starts before them.
-            found += session.ingest_history(&room, &cache.events().await?).await;
-        }
-
         let wanted = limit.max(1) as usize;
-        let page = limit.clamp(20, 100) as u16;
-        let (mut requests, mut local) = (0, 0);
-        loop {
-            // Reads the local store first and then the server, and fills the
-            // gaps left by limited syncs.
-            let outcome = cache.pagination().run_backwards_once(page).await;
-            let outcome = outcome.map_err(errors::page_refused).context(say::NO_OLDER)?;
-            let events: Vec<TimelineEvent> = outcome.events.into_iter().rev().collect();
-            found += session.ingest_history(&room, &events).await;
-            if outcome.reached_start {
-                return Ok(false);
-            }
-            if outcome.from_network {
-                requests += 1
-            } else {
-                local += 1
-            }
-            if found >= wanted || requests >= EMPTY_PAGES || local >= LOCAL_PAGES {
-                return Ok(true);
+        let mut found = 0;
+        let rooms = self.session.rooms_of(chat)?;
+        for (place, room) in rooms.iter().enumerate() {
+            match self.older(room, limit, wanted.saturating_sub(found)).await {
+                Ok((more, true)) => {
+                    found += more;
+                    if found >= wanted && place + 1 < rooms.len() {
+                        return Ok(true);
+                    }
+                }
+                Ok((_, false)) => return Ok(true),
+                // The account may not read the room that was there before.
+                Err(e) if place > 0 && e.downcast_ref::<Refused>().is_some() => return Ok(false),
+                Err(e) => return Err(e),
             }
         }
+        Ok(false)
     }
 
     async fn fetch_media(&self, chat: &str, message: &str) -> Result<String> {
@@ -880,12 +927,7 @@ impl Backend for MatrixBackend {
         if let Some(path) = media.path.as_ref().filter(|path| Path::new(path).exists()) {
             return Ok(path.clone());
         }
-        let room = session.room(chat)?;
-        let event = room
-            .load_or_fetch_event(&event_id(message)?, None)
-            .await
-            .map_err(errors::refused)
-            .context(say::NOT_FOUND)?;
+        let (_, event) = session.find_event(chat, &event_id(message)?).await?;
         if event.kind.is_utd() {
             bail!(say::FILE_LOCKED);
         }
