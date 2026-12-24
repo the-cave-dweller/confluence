@@ -4,7 +4,7 @@ import QtQuick.Templates as Base
 import Confluence
 
 // A question with two answers, or more of them one over the other, and a line
-// to write in when it asks for one.
+// to write in or something to choose when it asks for one.
 Base.Popup {
     id: asker
     property var question: ({})
@@ -22,10 +22,10 @@ Base.Popup {
         if (question.label && entry.text.trim() === "")
             return;
         answered = true;
-        const text = entry.text;
+        const answer = question.content ? extra.item.answer : entry.text;
         const yes = question.yes;
         close();
-        yes(text);
+        yes(answer);
     }
 
     function go(way) {
@@ -86,6 +86,13 @@ Base.Popup {
                         onAccepted: asker.accept()
                     }
                 }
+                Loader {
+                    id: extra
+                    visible: item !== null
+                    width: parent.width
+                    active: asker.visible
+                    sourceComponent: asker.question.content ?? null
+                }
             }
         }
         Column {
@@ -126,6 +133,7 @@ Base.Popup {
                     text: asker.question.action ?? ""
                     suggested: !asker.question.destructive
                     destructive: !!asker.question.destructive
+                    enabled: extra.item?.ready ?? true
                     onClicked: asker.accept()
                 }
             }

@@ -16,6 +16,7 @@ AppDialog {
 
     title: titles[page]
     canGoBack: trail.length > 0
+    // Also from outside, to link an account of that network again.
     function go(next) {
         trail = trail.concat([page]);
         page = next;

@@ -9,6 +9,7 @@ Base.AbstractButton {
     property bool on: false
     implicitWidth: 56
     implicitHeight: 44
+    opacity: enabled ? 1 : 0.4
     Accessible.role: Accessible.CheckBox
     Accessible.checked: on
     contentItem: Item {}

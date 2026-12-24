@@ -6,17 +6,19 @@ import Confluence
 // at all with motion off: its fading dots tell enough beside some words.
 Item {
     id: spinner
-    implicitWidth: 40
-    implicitHeight: 40
+    property int size: 40
+    implicitWidth: size
+    implicitHeight: size
     Repeater {
         model: 8
         Rectangle {
             required property int index
-            x: 17 + 15 * Math.cos(index * Math.PI / 4)
-            y: 17 + 15 * Math.sin(index * Math.PI / 4)
-            width: 6
-            height: 6
-            radius: 3
+            readonly property real part: spinner.size / 40
+            x: (17 + 15 * Math.cos(index * Math.PI / 4)) * part
+            y: (17 + 15 * Math.sin(index * Math.PI / 4)) * part
+            width: 6 * part
+            height: 6 * part
+            radius: 3 * part
             color: Theme.accentText
             opacity: 0.2 + 0.1 * index
         }

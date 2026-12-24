@@ -4,7 +4,8 @@ import QtQuick.Templates as Base
 import Confluence
 
 // A few ways, one of them in force, side by side. Each is as wide as its words
-// need; words that do not fit in one line go on in a second.
+// need; words that do not fit in one line go on in a second, and none is cut
+// while there is room for the longest one of each.
 Rectangle {
     id: choices
     // [{id, title}]
@@ -17,12 +18,15 @@ Rectangle {
     height: tall.height + 12
     radius: 10
     color: Theme.press
-    readonly property real wanted: {
-        let sum = 0;
+    function sum(part) {
+        let all = 0;
         for (let i = 0; i < rows.count; ++i)
-            sum += rows.itemAt(i)?.wanted ?? 0;
-        return sum;
+            all += rows.itemAt(i)?.[part] ?? 0;
+        return all;
     }
+    readonly property real wanted: sum("wanted")
+    readonly property real least: sum("least")
+    readonly property bool tight: wanted > width && least < width
     // As tall as the tallest way.
     Item {
         id: tall
@@ -44,13 +48,20 @@ Rectangle {
                 readonly property bool current: choices.current === modelData.id
                 // Measured in bold, so nothing moves when another is chosen.
                 readonly property real wanted: words.advanceWidth + 20
+                readonly property real least: Math.min(wanted, longest.advanceWidth + 20)
                 objectName: choices.name
-                width: choices.wanted > 0 ? choices.width * wanted / choices.wanted : 0
+                width: choices.tight ? least + (choices.width - choices.least) * (wanted - least) / (choices.wanted - choices.least)
+                    : choices.wanted > 0 ? choices.width * wanted / choices.wanted : 0
                 height: choices.height
                 Accessible.name: modelData.title
                 Accessible.role: Accessible.RadioButton
                 Accessible.checked: current
                 TextMetrics { id: words; text: way.modelData.title; font.family: label.font.family; font.pixelSize: Theme.fontSize; font.weight: Font.DemiBold }
+                TextMetrics {
+                    id: longest
+                    text: way.modelData.title.split(" ").reduce((most, word) => word.length > most.length ? word : most, "")
+                    font: words.font
+                }
                 background: Item {
                     Rectangle {
                         anchors { fill: parent; margins: 3 }

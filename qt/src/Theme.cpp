@@ -217,6 +217,7 @@ void Theme::apply()
     backgroundAccent_ = readable(accent_, background_);
     error_ = dark_ ? QColor(0xff, 0x7b, 0x72) : QColor(0xc0, 0x1c, 0x28);
     success_ = QColor(0x26, 0xa2, 0x69);
+    warning_ = dark_ ? QColor(0xf8, 0xe4, 0x5c) : QColor(0x90, 0x55, 0x00);
 
     fontSize_ = std::max(14, QFontInfo(QGuiApplication::font()).pixelSize());
     small_ = std::max(12, int(std::lround(fontSize_ * 0.85)));

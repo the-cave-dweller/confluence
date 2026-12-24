@@ -5,16 +5,28 @@
 #include <QJsonArray>
 #include <QObject>
 #include <QSet>
-#include <QVariantList>
+#include <QStringList>
+#include <functional>
 
 class Link;
+
+// How an account, or a network behind it, is doing: the colour of a dot and a
+// word beside it.
+struct Lamp {
+    // `well`, `trying`, `failed` or `off`.
+    QString light;
+    QString word;
+    bool operator==(const Lamp &) const = default;
+
+    // `paused` is what the user chose, whatever its last connection said.
+    static Lamp of(const QJsonObject &account, bool paused);
+    static Lamp ofBridge(const QJsonObject &bridge, const QJsonObject &account, bool paused);
+};
 
 // `Accounts` in QML: the linked accounts and what is wrong with them.
 class Accounts : public QObject
 {
     Q_OBJECT
-    // [{id, name, detail, icon, locked}]
-    Q_PROPERTY(QVariantList list READ list NOTIFY changed)
     Q_PROPERTY(bool empty READ empty NOTIFY changed)
     // What the header says of the connections, empty while all is well: what
     // is wrong, and with which of them unless it is with all.
@@ -28,13 +40,15 @@ class Accounts : public QObject
     Q_PROPERTY(QString noticeLocked READ noticeLocked NOTIFY changed)
     // Whether the line only says that the daemon is not there.
     Q_PROPERTY(bool unreachable READ unreachable NOTIFY changed)
+    // The ids of those that are being removed: the server may take its time to
+    // sign one out.
+    Q_PROPERTY(QStringList leaving MEMBER leaving_ NOTIFY changed)
 
 public:
     explicit Accounts(Link *link, QObject *parent = nullptr);
 
     const QJsonArray &raw() const { return accounts_; }
     QJsonObject find(const QString &id) const;
-    QVariantList list() const;
     bool empty() const { return accounts_.isEmpty(); }
     QString trouble() const { return trouble_.state; }
     QString troubled() const { return trouble_.names; }
@@ -52,6 +66,8 @@ public:
     void setLoaded();
     Q_INVOKABLE void remove(const QString &id);
     Q_INVOKABLE void unlock(const QString &id, const QString &recoveryKey);
+    // What comes of it is told as a state of the account.
+    Q_INVOKABLE void reconnect(const QString &id);
 
 Q_SIGNALS:
     void changed();
@@ -60,11 +76,12 @@ Q_SIGNALS:
 
 private:
     void refresh();
-    void act(const QJsonObject &request);
+    void act(const QJsonObject &request, const std::function<void()> &done = {});
 
     Link *link_;
     QJsonArray accounts_;
     QSet<QString> reported_;
+    QStringList leaving_;
     QString notice_, noticeAction_, noticeLocked_;
     Trouble trouble_;
     bool loaded_ = false;

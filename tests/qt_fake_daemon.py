@@ -30,6 +30,10 @@ Used by tests/qt_shots.py. Words that make it do things, sent as a text:
     bridges up    and have it again
     one network   only the first WhatsApp account is left, with its chats
     many chats    ten more chats come in on it
+    broken        the Matrix account fails, and says why
+    signed out    it has to be linked again
+    ffmpeg        is installed, which nobody is told of until the settings are
+                  asked for again
 
 What is sent has a row of its own at once, and becomes another one with the id
 of the network 0.3 seconds later. In "Envíos" there is one of everything that
@@ -49,7 +53,8 @@ that is here. Four seconds into a video call the
 contact turns the phone on its side.
 
 A setting that is not what it was made for is refused, and `storage.max_mb`
-is always.
+is always. An account that is paused goes offline, and connects again when it
+is not. One that is removed takes its time to leave.
 
 With FAKE_TROUBLE=1 a chat changes while the list is on its way, and in every
 chat the first text sent and the first request for older messages fail. In the
@@ -60,6 +65,10 @@ With FAKE_NETWORKS=1 there are two accounts more: one of Beeper with chats of
 several networks, one of them in no table, and another one of WhatsApp.
 FAKE_KEPT is the tab the settings remember. With FAKE_SLOW=SECONDS the lists of
 accounts and chats take that long, and the settings half a second more.
+
+With FAKE_STORED=1 a document was downloaded in every chat, of another size in
+each. FAKE_WITHOUT names what it cannot do of what it says otherwise, as in
+`switches,storage`.
 
 With FAKE_OLDER=1 it is a daemon from before the optional parts of the
 protocol: it names none, fetches nothing by itself, and knows no transfers,
@@ -88,14 +97,16 @@ with open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8") as manifest:
     VERSION = re.search(r'^version = "(.*)"', manifest.read(), re.M)[1]
 # What it implements of the optional parts of the protocol, by their names in
 # `ipc::feature`.
-FEATURES = ["settings", "transfers", "storage", "played", "voice_guard", "resend", "edit", "forward", "search", "recording", "replaces"]
+FEATURES = [name for name in ("settings", "transfers", "storage", "played", "voice_guard", "resend", "edit", "forward", "search", "recording", "replaces", "switches")
+            if name not in os.environ.get("FAKE_WITHOUT", "").split(",")]
 OLDER = os.environ.get("FAKE_OLDER") == "1"
 TROUBLE = os.environ.get("FAKE_TROUBLE") == "1"
 NETWORKS = os.environ.get("FAKE_NETWORKS") == "1"
+STORED = os.environ.get("FAKE_STORED") == "1"
 SLOW = float(os.environ.get("FAKE_SLOW", "0"))
 # What an older daemon does not know.
 SINCE = ("list_transfers", "cancel_transfer", "get_settings", "set_settings", "network_hint", "storage_usage", "clear_storage", "mark_played",
-         "drop_media", "set_chat_keep_media", "resend", "forward", "search_messages", "list_media")
+         "drop_media", "set_chat_keep_media", "resend", "forward", "search_messages", "list_media", "reconnect_account")
 # What the made-up networks can do, and what the last one cannot.
 ABLE = {"edit": True, "delete": True, "reply_media": True, "upload_progress": True, "recording": True}
 # Of a request that is answered once something has happened.
@@ -112,6 +123,9 @@ SETTINGS = {
     "privacy": {"read_receipts": True, "typing": True, "played": True, "online": True, "link_previews": False},
     "notifications": {"enabled": True, "preview": True, "sound": True, "groups": "all", "calls": True, "accounts": {}},
     "interface": {"tab": os.environ.get("FAKE_KEPT", "all"), "unread_only": False, "groups_only": False},
+    "service": {"background": True, "autostart": True},
+    "stickers": {"import": True, "grouping": "pack"},
+    "accounts": {"connect": {}},
 }
 WAVE = [int(20 + 75 * abs(math.sin(i / 3.1) * math.cos(i / 9))) for i in range(64)]
 
@@ -246,6 +260,8 @@ class Fake:
         self.messages[("whatsapp-1", "wide")] = self.wide()
         self.messages[("whatsapp-1", "voices")] = self.voices()
         self.messages[("whatsapp-1", "unsent")] = self.unsent()
+        if STORED:
+            self.store_some()
         packs = [("Caritas", ["whatsapp"]), ("Caritas", ["whatsapp", "telegram"]), ("Colores", ["telegram"]), ("Colores", ["telegram"]),
                  ("Colores", ["whatsapp"]), (None, []), (None, ["matrix"]), ("Un paquete de nombre largo", [])]
         words = [["😂", "risa"], ["❤️", "amor"], ["👍"], ["😢"], ["😡"], [], ["🎉"], ["😴"]]
@@ -275,6 +291,16 @@ class Fake:
             chat("loft", "Palomar", "group", 0, 130, "Han vuelto todas", "carrier-pigeon"),
             chat("flat", "Piso antiguo", "group", 4, 9000, "Adiós a todos", "telegram", archived=True),
         ]
+
+    def store_some(self):
+        """A document in every chat, that takes no room on the disk."""
+        os.makedirs(self.cache, exist_ok=True)
+        for i, chat in enumerate(self.chats):
+            path = os.path.join(self.cache, f"stored-{i}.pdf")
+            with open(path, "wb") as f:
+                f.truncate((len(self.chats) - i) * 4_100)
+            content = {"type": "media", "kind": "file", "mime": "application/pdf", "path": path, "size": os.path.getsize(path), "file_name": f"Acta {i + 1}.pdf"}
+            self.messages[(chat["account"], chat["id"])].insert(0, self.message(chat, "stored", content, chat["last_ts"] - 20 * DAY))
 
     @staticmethod
     def account(id_, protocol, label, name, **more):
@@ -572,29 +598,36 @@ class Fake:
             message["played"] = True
             self.later(0.05, self.emit, "messages", account=body["account"], chat=body["chat"], messages=[message])
 
-    def downloaded(self, classes=None):
-        """The files that came, with what they are and whose."""
+    def downloaded(self, classes=None, before=None):
+        """The files that came, by chat, with what they are."""
         for (account, chat), messages in self.messages.items():
             for message in messages:
                 content = message["content"]
                 path = content.get("path") or ""
                 # What was drawn at the start is not in a cache.
-                if content["type"] == "media" and os.path.exists(path) and os.path.dirname(path) != self.data and (classes is None or CLASSES[content["kind"]] in classes):
-                    yield account, path, CLASSES[content["kind"]]
+                if content["type"] == "media" and os.path.exists(path) and os.path.dirname(path) != self.data and (classes is None or CLASSES[content["kind"]] in classes) \
+                        and (before is None or message["ts"] < before):
+                    yield (account, chat), path, CLASSES[content["kind"]]
 
     def usage(self):
         items = {name: {"class": name, "bytes": 0, "files": 0, "clearable": True} for name in dict.fromkeys(CLASSES.values())}
-        for _, path, name in self.downloaded():
-            items[name]["bytes"] += os.path.getsize(path)
-            items[name]["files"] += 1
-        history = {"class": "history", "bytes": 102_816, "files": 3, "clearable": False}
-        return {"items": [*items.values(), history], "free": 48_000_000_000, "chats": []}
+        chats = {}
+        for key, path, name in self.downloaded():
+            chat = chats.setdefault(key, {"account": key[0], "chat": key[1], "bytes": 0, "files": 0})
+            for one in (items[name], chat):
+                one["bytes"] += os.path.getsize(path)
+                one["files"] += 1
+        kept = [{"class": name, "bytes": size, "files": files, "clearable": False} for name, size, files in
+                (("previews", 1_310_000, 24), ("library", 214_000, len(self.stickers)), ("history", 102_816, 3))]
+        return {"items": [*items.values(), *kept], "free": 48_000_000_000, "chats": sorted(chats.values(), key=lambda chat: -chat["bytes"])}
 
     def on_storage_usage(self, _):
         return {"reply": "storage", "usage": self.usage(), "freed": 0}
 
     def on_clear_storage(self, body):
-        files = [(account, path) for account, path, _ in self.downloaded(body["classes"]) if body.get("account") in (None, account)]
+        days = body.get("older_than_days", 0)
+        old = int(time.time() * 1000) - days * DAY if days else None
+        files = [(key, path) for key, path, _ in self.downloaded(body["classes"], old) if body.get("account") in (None, key[0])]
         freed = sum(os.path.getsize(path) for _, path in files)
         for _, path in files:
             os.unlink(path)
@@ -634,9 +667,37 @@ class Fake:
             merge(changed, body["changes"])
         except ValueError:
             return {"reply": "error", "message": "Could not save the settings"}
-        self.settings = changed
+        before, self.settings = self.settings["accounts"]["connect"], changed
         self.emit("settings", **self.settings_now())
+        for account in self.accounts:
+            connects = changed["accounts"]["connect"].get(account["id"], True)
+            if connects != before.get(account["id"], True):
+                self.connects(account, "connecting" if connects else "offline")
         return {"reply": "settings", **self.settings_now()}
+
+    def connects(self, account, state):
+        account["state"] = {"state": state}
+        self.later(0.05, self.emit, "account", account=dict(account))
+        if state == "connecting":
+            self.later(1.5, self.connected, account)
+
+    def connected(self, account):
+        # Unless it was paused meanwhile.
+        if account["state"]["state"] == "connecting":
+            self.connects(account, "online")
+
+    def on_reconnect_account(self, body):
+        self.connects(next(a for a in self.accounts if a["id"] == body["account"]), "connecting")
+
+    def on_remove_account(self, body):
+        self.later(1.2, self.leaves, body["account"])
+        return self.takes(1.3, {"reply": "ok"})
+
+    def leaves(self, account):
+        self.accounts = [a for a in self.accounts if a["id"] != account]
+        self.chats = [chat for chat in self.chats if chat["account"] != account]
+        self.messages = {key: messages for key, messages in self.messages.items() if key[0] != account}
+        self.emit("account_removed", account=account)
 
     def on_network_hint(self, body):
         self.status = {**self.status, "metered": body["metered"], "metered_source": "interface"}
@@ -846,7 +907,7 @@ class Fake:
 
     def on_list_media(self, body):
         every = self.messages[(body["account"], body["chat"])]
-        return self.page_of([m for m in every if m["content"].get("kind") in body["kinds"]], body)
+        return self.page_of([m for m in every if m["content"]["type"] == "media" and (not body["kinds"] or m["content"]["kind"] in body["kinds"])], body)
 
     def records(self, body):
         """The other side records, and then does not."""
@@ -885,10 +946,16 @@ class Fake:
         elif word in ("offline", "online"):
             self.accounts[2]["state"] = {"state": word}
             self.later(0.1, self.emit, "account", account=self.accounts[2])
+        elif word in ("broken", "signed out"):
+            self.accounts[2]["state"] = {"state": "error", "message": "Connection lost"} if word == "broken" else {"state": "needs_login"}
+            self.later(0.1, self.emit, "account", account=self.accounts[2])
+        elif word == "ffmpeg":
+            self.status = {**self.status, "voice_converter": word}
         elif word in ("bridges down", "bridges up"):
             beeper = next(a for a in self.accounts if a.get("bridges"))
             for bridge in beeper["bridges"]:
                 bridge["connected"] = word == "bridges up" or bridge["network"] not in ("whatsapp", "discord")
+                bridge["detail"] = None if bridge["connected"] else "Logged out from the phone"
             self.later(0.1, self.emit, "account", account=beeper)
         elif word == "one network":
             self.accounts, others = self.accounts[:1], self.accounts[1:]

@@ -11,6 +11,7 @@ class Accounts;
 class Calls;
 class Conversation;
 class Link;
+class Settings;
 
 // `App` in QML: what is not a screen's own. It keeps the bridges in step with
 // the daemon, tells it which chat is being read, and opens things outside.
@@ -24,7 +25,7 @@ class Shell : public QObject
     Q_PROPERTY(bool chatShown MEMBER chatShown_ WRITE setChatShown NOTIFY chatShownChanged)
 
 public:
-    Shell(Link *link, Accounts *accounts, ChatList *chats, Conversation *chat, Calls *calls, QObject *parent = nullptr);
+    Shell(Link *link, Accounts *accounts, Settings *settings, ChatList *chats, Conversation *chat, Calls *calls, QObject *parent = nullptr);
 
     QString version() const { return QStringLiteral(CONFLUENCE_VERSION); }
     bool visible() const;
@@ -62,16 +63,18 @@ public Q_SLOTS:
     // changes under the screen of a call with that chat: it is only to bring
     // the window up, and the conversation below stays the one it was.
     void bringChat(const QString &account, const QString &chat);
-    // One of the entries of the main menu, by its name in the GTK interface.
-    void act(const QString &name);
+    // One of the actions of the program, by its name in the GTK interface.
+    // `settings-page` is told which one.
+    void act(const QString &name, const QString &parameter = {});
 
 Q_SIGNALS:
     void visibleChanged();
     void chatShownChanged();
     // `brief`: for what the user already knows and only wants confirmed.
     void toast(const QString &text, bool brief = false);
-    // `add-account`, `accounts`, `stickers`, `appearance` or `about`.
-    void wanted(const QString &screen);
+    // `add-account`, `settings`, `stickers` or `about`. `page` is the one of the
+    // settings to open them at, and empty for the list of them.
+    void wanted(const QString &screen, const QString &page = {});
     // The window should show the conversation.
     void chatWanted();
     void quitWanted();
@@ -89,6 +92,7 @@ private:
 
     Link *link_;
     Accounts *accounts_;
+    Settings *settings_;
     ChatList *chats_;
     Conversation *chat_;
     Calls *calls_;

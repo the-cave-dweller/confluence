@@ -52,9 +52,14 @@ public:
     bool away() const { return away_; }
     // Gives it that time once more, and has one started if there is none.
     void tryAgain();
+    // Asks the daemon that is there to end, because the user wants it. The one
+    // installed then starts like any that is not there.
+    void replace();
     // Whether it has something, by its name in `ipc::feature` of the core.
     // What it lacks is not asked of it, nor shown. Nothing until `greeted`.
-    bool has(const QString &feature) const { return features_.contains(feature); }
+    bool has(const QString &feature) const { return features_ && features_->contains(feature); }
+    // All of it. Nothing while there is no daemon, or it did not answer yet.
+    const std::optional<QStringList> &features() const { return features_; }
 
     // `done` is not called once `context` is gone. A request always ends: with
     // its reply, with an error, or when the connection does. Then all that
@@ -110,7 +115,7 @@ private:
     qint64 next_ = 1;
     int attempts_ = 0;
     QList<QJsonObject> held_;
-    QStringList features_;
+    std::optional<QStringList> features_;
     // The daemon that is there is neither replaced nor started. For tests.
     const bool keep_ = qgetenv("CONFLUENCE_KEEP_SERVICE") == "1";
     // Set once a daemon was asked to end: the next one would be no better.

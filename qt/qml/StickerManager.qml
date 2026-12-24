@@ -60,35 +60,8 @@ AppDialog {
     Group {
         id: alike
         anchors { top: parent.top; left: parent.left; right: parent.right; margins: 12; topMargin: 4 }
-        ActionRow {
-            title: T.of("Keep all networks alike")
-            subtitle: Library.syncText
-            last: !undo.visible
-            Toggle {
-                objectName: "sync-toggle"
-                on: Library.syncOn
-                Accessible.name: T.of("Keep all networks alike")
-                onClicked: {
-                    if (Library.syncOn)
-                        Library.setSync(false);
-                    else
-                        Ui.ask(T.of("Keep all networks alike?"), Library.syncPlan, T.of("Synchronise"), false, () => Library.setSync(true));
-                }
-            }
-        }
-        ActionRow {
-            id: undo
-            objectName: "sync-undo"
-            visible: Library.syncCopies > 0
-            tappable: true
-            last: true
-            name: "undo"
-            title: T.of("Remove the copies")
-            onClicked: Ui.ask(T.of("Remove the copies?"),
-                T.count("The copy made by the sync will be removed from the networks. The stickers stay in the library.",
-                    "The {} copies made by the sync will be removed from the networks. The stickers stay in the library.", Library.syncCopies),
-                T.of("Remove the copies"), true, () => Library.undoSync())
-        }
+        SyncRow {}
+        SyncUndoRow {}
     }
 
     Item {

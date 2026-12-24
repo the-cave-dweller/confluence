@@ -6,6 +6,7 @@
 #include "Conversation.h"
 #include "Link.h"
 #include "Peer.h"
+#include "Settings.h"
 #include "Tests.h"
 #include "Texts.h"
 #include "Transfers.h"
@@ -23,7 +24,8 @@ class ShellTest : public QObject
         Transfers transfers{&link};
         Conversation chat{&link, &accounts, &chats, &transfers};
         Calls calls{&link};
-        Shell shell{&link, &accounts, &chats, &chat, &calls};
+        Settings settings{&link};
+        Shell shell{&link, &accounts, &settings, &chats, &chat, &calls};
     };
     std::unique_ptr<Peer> peer_;
     std::unique_ptr<Program> p_;
@@ -363,6 +365,68 @@ private Q_SLOTS:
         QTRY_VERIFY(!p_->calls.active());
         peer_->say({{"event", "open_chat"}, {"account", "a"}, {"chat", "ana"}});
         QTRY_COMPARE(p_->chat.chat(), "ana");
+    }
+
+    // The sound and the notification of a call are the daemon's; the window
+    // comes up unless the user does not want to hear of calls.
+    void aCallBringsTheWindowUpUnlessTheyAreOff()
+    {
+        QQuickWindow window;
+        p_->shell.setWindow(&window);
+        p_->link.start();
+        QTRY_COMPARE(p_->chats.rowCount(), 1);
+        peer_->say({{"event", "call"}, {"call", call("ringing")}});
+        QTRY_VERIFY(window.isVisible());
+        peer_->say({{"event", "call"}, {"call", call("ended")}});
+        QTRY_VERIFY(!p_->calls.active());
+        window.hide();
+
+        int number = 1;
+        const auto comesUp = [&](const QJsonObject &notifications) {
+            peer_->say({{"event", "settings"}, {"settings", QJsonObject{{"notifications", notifications}}}, {"status", QJsonObject{}}});
+            QJsonObject ringing = call("ringing");
+            ringing["id"] = QStringLiteral("c%1").arg(++number);
+            peer_->say({{"event", "call"}, {"call", ringing}});
+            if (!QTest::qWaitFor([&] { return p_->calls.active(); }))
+                return QStringLiteral("no call");
+            QTest::qWait(30);
+            const bool up = window.isVisible();
+            ringing["state"] = QJsonObject{{"state", "ended"}};
+            peer_->say({{"event", "call"}, {"call", ringing}});
+            if (!QTest::qWaitFor([&] { return !p_->calls.active(); }))
+                return QStringLiteral("it does not end");
+            window.hide();
+            return up ? QStringLiteral("up") : QStringLiteral("hidden");
+        };
+        QCOMPARE(comesUp({{"calls", false}}), "hidden");
+        // An account that is silenced is so for its calls too.
+        QCOMPARE(comesUp({{"calls", true}, {"accounts", QJsonObject{{"a", false}}}}), "hidden");
+        QCOMPARE(comesUp({{"calls", true}, {"accounts", QJsonObject{{"b", false}}}}), "up");
+        // The switch for messages has nothing to do with it.
+        QCOMPARE(comesUp({{"calls", true}, {"enabled", false}, {"accounts", QJsonObject{{"a", true}}}}), "up");
+        p_.reset();
+    }
+
+    // As the tray, a launcher or a script ask for them.
+    void aPageOfTheSettingsHasAName()
+    {
+        QSignalSpy wanted(&p_->shell, &Shell::wanted);
+        const auto asked = [&](const QString &name, const QString &parameter = {}) {
+            wanted.clear();
+            p_->shell.act(name, parameter);
+            QStringList out;
+            for (const QVariant &one : wanted.value(0))
+                out.append(one.toString());
+            return out;
+        };
+        QCOMPARE(asked("settings"), QStringList({"settings", ""}));
+        QCOMPARE(asked("settings-page", "storage"), QStringList({"settings", "storage"}));
+        QCOMPARE(asked("accounts"), QStringList({"settings", "accounts"}));
+        QCOMPARE(asked("appearance"), QStringList({"settings", "appearance"}));
+        // One that is not there leads to all of them.
+        QCOMPARE(asked("settings-page", "kitchen"), QStringList({"settings", ""}));
+        QCOMPARE(asked("stickers"), QStringList({"stickers", ""}));
+        QCOMPARE(asked("nothing"), QStringList());
     }
 
     // It was hidden, as while something plays, or minimized.

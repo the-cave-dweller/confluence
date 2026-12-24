@@ -20,7 +20,7 @@ constexpr int PROTOCOL = 1;
 // reads, by their names in `confluence_core::ipc::feature`.
 const QStringList UNDERSTOOD{QStringLiteral("transfers"), QStringLiteral("settings"), QStringLiteral("storage"), QStringLiteral("played"),
     QStringLiteral("resend"), QStringLiteral("edit"), QStringLiteral("forward"), QStringLiteral("search"), QStringLiteral("recording"),
-    QStringLiteral("replaces")};
+    QStringLiteral("replaces"), QStringLiteral("switches")};
 
 // The kind of reply of every request whose reply is read. One of another kind
 // would pass for an empty list or a zero.
@@ -45,6 +45,8 @@ const QHash<QString, QString> &answers()
         {"list_transfers", "transfers"},
         {"get_settings", "settings"},
         {"set_settings", "settings"},
+        {"storage_usage", "storage"},
+        {"clear_storage", "storage"},
     };
     return all;
 }
@@ -95,7 +97,7 @@ Link::Link(QObject *parent)
         limit_.stop();
         held_.clear();
         holding_ = foreign_ = false;
-        features_.clear();
+        features_.reset();
         failAll(text("the background service went away"));
         if (late_)
             giveUp();
@@ -159,6 +161,13 @@ void Link::tryAgain()
     expect();
     setAway(false);
     connectNow();
+}
+
+void Link::replace()
+{
+    replaced_ = true;
+    served();
+    send({{"method", "quit"}});
 }
 
 void Link::connectNow()
@@ -226,9 +235,7 @@ void Link::settle(const QJsonObject &hello, std::optional<qsizetype> calls)
     const Standing standing = judge(hello, calls, !keep_ && !replaced_);
     if (standing == Standing::Replace) {
         qCInfo(LOG) << "[link] the daemon is" << hello["daemon"].toString() << "and this program" << CONFLUENCE_VERSION << ": replacing it";
-        replaced_ = true;
-        served();
-        send({{"method", "quit"}});
+        replace();
         return;
     }
     foreign_ = standing == Standing::Unfit;

@@ -11,7 +11,7 @@ Item {
     property bool narrow: false
     // Where short notes go when the list is all there is: over the tabs.
     readonly property Item ground: view
-    signal wanted(string screen)
+    signal wanted(string screen, string page)
 
     function search() {
         searching.checked = true;
@@ -96,11 +96,9 @@ Item {
             name: "menu"
             text: T.of("Menu")
             onClicked: Ui.menu(more, [
-                { text: T.of("Add account"), icon: "plus", run: () => page.wanted("add-account") },
-                { text: T.of("Accounts"), icon: "person", run: () => page.wanted("accounts") },
-                { text: T.of("Sticker manager"), icon: "confluence-sticker-symbolic", run: () => page.wanted("stickers") },
-                { text: T.of("Appearance"), icon: "brush", run: () => page.wanted("appearance") },
-                { text: T.of("About Confluence"), icon: "info", run: () => page.wanted("about") },
+                { text: T.of("Settings"), icon: "settings", run: () => page.wanted("settings", "") },
+                { text: T.of("Sticker manager"), icon: "confluence-sticker-symbolic", run: () => page.wanted("stickers", "") },
+                { text: T.of("About Confluence"), icon: "info", run: () => page.wanted("about", "") },
             ])
         }
     }
@@ -142,14 +140,13 @@ Item {
                 plain: true
                 text: Accounts.noticeAction
                 // A locked account goes straight to its recovery key; anything
-                // else is sorted out in the accounts list.
+                // else is sorted out in the list of accounts.
                 onClicked: {
                     const locked = Accounts.noticeLocked;
                     if (locked)
-                        Ui.prompt(T.of("Unlock encrypted history"), T.of("Enter the account's recovery key to read encrypted messages on this device."),
-                            T.of("Recovery key"), true, T.of("Unlock"), key => Accounts.unlock(locked, key));
+                        Ui.unlock(locked);
                     else
-                        page.wanted("accounts");
+                        page.wanted("settings", "accounts");
                 }
             }
         }
@@ -206,7 +203,7 @@ Item {
         readonly property var about: ({
             "away": { icon: "offline", title: T.of("Confluence is not running"), action: T.of("Try again"), run: () => App.tryAgain() },
             "no-accounts": { icon: "chat", title: T.of("No accounts yet"), words: T.of("Link a Matrix or WhatsApp account to start."),
-                action: T.of("Add account"), suggested: true, run: () => page.wanted("add-account") },
+                action: T.of("Add account"), suggested: true, run: () => page.wanted("add-account", "") },
             "no-chats": { icon: "chat", title: T.of("No chats yet"), words: T.of("Chats appear here as they sync.") },
             "nothing": { icon: Chats.icon, title: Chats.nothing, action: T.of("Show all"), run: () => Chats.showAll() },
         })[Chats.state] ?? null

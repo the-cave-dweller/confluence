@@ -19,11 +19,13 @@
 #include "Outgoing.h"
 #include "Pictures.h"
 #include "Player.h"
+#include "Preferences.h"
 #include "SeekLine.h"
 #include "Settings.h"
 #include "Shell.h"
 #include "SignIn.h"
 #include "StickerView.h"
+#include "Storage.h"
 #include "Targets.h"
 #include "Texts.h"
 #include "Theme.h"
@@ -121,7 +123,9 @@ int main(int argc, char **argv)
     Calls calls(&link);
     Recorder recorder(&chats, &chat, &calls);
     Player player(&link, &chat, &settings, &calls, &recorder);
-    Shell shell(&link, &accounts, &chats, &chat, &calls);
+    Shell shell(&link, &accounts, &settings, &chats, &chat, &calls);
+    Storage storage(&link, &accounts, &chats);
+    Preferences preferences(&link, &accounts, &settings, &storage);
 
     const auto say = [&shell](const QString &text) { Q_EMIT shell.toast(text); };
     QObject::connect(&accounts, &Accounts::complaint, &shell, say);
@@ -130,6 +134,7 @@ int main(int argc, char **argv)
     QObject::connect(&calls, &Calls::toast, &shell, &Shell::toast);
     QObject::connect(&signIn, &SignIn::toast, &shell, say);
     QObject::connect(&settings, &Settings::toast, &shell, say);
+    QObject::connect(&storage, &Storage::toast, &shell, say);
     QObject::connect(&signIn, &SignIn::copy, &shell, &Shell::copy);
     QObject::connect(&signIn, &SignIn::openAddress, &shell, &Shell::openAddress);
     QObject::connect(&recorder, &Recorder::toast, &shell, say);
@@ -160,6 +165,8 @@ int main(int argc, char **argv)
     bridge("Recorder", &recorder);
     bridge("Player", &player);
     bridge("Settings", &settings);
+    bridge("Preferences", &preferences);
+    bridge("Storage", &storage);
     bridge("Gallery", &gallery);
     bridge("Shared", &shared);
     bridge("Found", &found);

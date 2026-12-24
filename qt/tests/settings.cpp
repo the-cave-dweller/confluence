@@ -94,6 +94,32 @@ private Q_SLOTS:
         QTRY_VERIFY(!settings_->known());
     }
 
+    // As when the screen opens: a converter was installed since.
+    void askingAgainShowsWhatIsNew()
+    {
+        settings_->ask();
+        greet();
+        QTRY_VERIFY(settings_->known());
+        QCOMPARE(peer_->asked("get_settings").size(), 1);
+        QVERIFY(!settings_->status()["metered"].toBool());
+        answer_ = {};
+        settings_->set("storage.images_days", 7);
+        peer_->settings = told("reply", true, 30, true);
+        settings_->ask();
+        QTRY_VERIFY(settings_->status()["metered"].toBool());
+        QCOMPARE(peer_->asked("get_settings").size(), 2);
+        QVERIFY(shown());
+        // What was changed and waits is not taken back by that.
+        QCOMPARE(settings_->value("storage.images_days").toInt(), 7);
+
+        // One that has none is not asked.
+        peer_->hello["features"] = QJsonArray{"transfers"};
+        greet();
+        settings_->ask();
+        QTest::qWait(30);
+        QCOMPARE(peer_->asked("get_settings").size(), 2);
+    }
+
     void anEventSendsNothing()
     {
         greet();
@@ -140,6 +166,81 @@ private Q_SLOTS:
         QCOMPARE(settings_->value("storage.sent_too").toBool(), false);
         QTest::qWait(30);
         QCOMPARE(peer_->asked("set_settings").size(), 1);
+    }
+
+    // Each answer holds all the settings: that of the first change must not
+    // take the second one back while it waits.
+    void changesGoOneAfterTheOther()
+    {
+        greet();
+        QTRY_VERIFY(settings_->known());
+        answer_ = {};
+        settings_->set("storage.images_days", 7);
+        settings_->set("storage.sent_too", true);
+        QCOMPARE(settings_->value("storage.images_days").toInt(), 7);
+        QVERIFY(shown());
+        QTRY_COMPARE(peer_->asked("set_settings").size(), 1);
+        QTest::qWait(30);
+        QCOMPARE(peer_->asked("set_settings").size(), 1);
+        peer_->reply(peer_->idOf("set_settings"), told("reply", false, 7));
+        QTRY_COMPARE(peer_->asked("set_settings").size(), 2);
+        QCOMPARE(peer_->asked("set_settings").last()["changes"].toObject(), (QJsonObject{{"storage", QJsonObject{{"sent_too", true}}}}));
+        QVERIFY(shown());
+        // What is reported meanwhile does not, either.
+        peer_->say(told("event", false, 7, true));
+        QTRY_VERIFY(settings_->status()["metered"].toBool());
+        QVERIFY(shown());
+        // One that is refused goes back by itself; the other one stays.
+        peer_->reply(peer_->idOf("set_settings"), {{"reply", "error"}, {"message", "Could not save the settings"}});
+        QTRY_VERIFY(!shown());
+        QCOMPARE(settings_->value("storage.images_days").toInt(), 7);
+    }
+
+    void aControlThatGoesBackAndForthEndsWhereItWasLeft()
+    {
+        greet();
+        QTRY_VERIFY(settings_->known());
+        answer_ = {};
+        for (int i = 0; i < 3; ++i)
+            QVERIFY(QMetaObject::invokeMethod(control_.get(), "move"));
+        for (int i = 1; i <= 3; ++i) {
+            QTRY_COMPARE(peer_->asked("set_settings").size(), i);
+            const bool on = i % 2 == 1;
+            QCOMPARE(peer_->asked("set_settings").last()["changes"].toObject()["storage"].toObject()["sent_too"].toBool(), on);
+            peer_->reply(peer_->idOf("set_settings"), told("reply", on, 30));
+            QTest::qWait(20);
+            QVERIFY(shown());
+        }
+        // The value there is already is no change.
+        settings_->set("storage.sent_too", true);
+        QTest::qWait(30);
+        QCOMPARE(peer_->asked("set_settings").size(), 3);
+    }
+
+    void whatWaitsIsForgottenWithTheDaemon()
+    {
+        greet();
+        QTRY_VERIFY(settings_->known());
+        answer_ = {};
+        QSignalSpy toasts(settings_.get(), &Settings::toast);
+        settings_->set("storage.images_days", 7);
+        settings_->set("storage.sent_too", true);
+        QTRY_COMPARE(peer_->asked("set_settings").size(), 1);
+        answer_ = {{"reply", "ok"}};
+        greet();
+        QTRY_VERIFY(settings_->known());
+        QTest::qWait(30);
+        QCOMPARE(toasts.size(), 1);
+        QVERIFY(!shown());
+        QCOMPARE(peer_->asked("set_settings").size(), 1);
+    }
+
+    void anAccountIsOnePartHoweverItIsCalled()
+    {
+        QCOMPARE(Settings::parts("storage.images_days"), QStringList({"storage", "images_days"}));
+        QCOMPARE(Settings::parts("auto_download.metered.max_mb"), QStringList({"auto_download", "metered", "max_mb"}));
+        QCOMPARE(Settings::parts("notifications.accounts.matrix-@a:b.org"), QStringList({"notifications", "accounts", "matrix-@a:b.org"}));
+        QCOMPARE(Settings::parts("accounts.connect.a.b"), QStringList({"accounts", "connect", "a.b"}));
     }
 
     void theDaemonHearsOfAMeteredConnection()

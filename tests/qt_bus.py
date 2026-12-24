@@ -122,9 +122,11 @@ def main():
         wait(lambda: '"chat": "pablo"' in log())
         print(f"a second start with --chat hands over and ends in {time.time() - started:.1f} s")
         assert subprocess.run([app], env=env, timeout=10).returncode == 0
-        for name in ("add-account", "accounts", "stickers", "appearance", "about"):
-            called = gdbus("ActivateAction", name, "[]", "{}")
+        for name, *parameter in (("add-account",), ("settings",), ("settings-page", "storage"), ("settings-page", "kitchen"), ("accounts",), ("stickers",), ("appearance",), ("about",)):
+            called = gdbus("ActivateAction", name, "[" + ", ".join(f"<'{one}'>" for one in parameter) + "]", "{}")
             assert called.returncode == 0, called.stderr
+        # Only the settings ask for it.
+        wait(lambda: '"storage_usage"' in log())
         assert gdbus("Activate", "{}").returncode == 0
         assert gdbus("Open", "[]", "{}").returncode == 0
         bad = gdbus("ActivateAction", "open-chat", "[<'one'>]", "{}")

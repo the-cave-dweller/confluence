@@ -19,7 +19,7 @@ Item {
     function wait(ms) { return [() => {}, ms]; }
     function until(check) { return [() => check() ? undefined : false, 350]; }
     function hold(name, nth) { return [[() => { tour.press(name, nth ?? 0); }, 1000], [() => { tour.release(); }, 250]]; }
-    function act(name) { return [() => { App.act(name); }, 500]; }
+    function act(name, parameter) { return [() => { App.act(name, parameter ?? ""); }, 500]; }
     function closeDialog() { return tap(narrow ? "dialog-back" : "dialog-close"); }
     function check(what, ok) {
         return [() => {
@@ -31,9 +31,9 @@ Item {
         }, 10];
     }
     // Scrolls the page to it.
-    function reveal(name) {
+    function reveal(name, nth) {
         return [() => {
-            let page = tour.find(name);
+            let page = tour.find(name, nth ?? 0);
             const item = page;
             while (page && page.contentY === undefined)
                 page = page.parent;
@@ -55,8 +55,8 @@ Item {
         let photo = "", before = 0;
         return [
             wait(900), shot("01-empty"),
-            tap("main-menu"), shot("02-menu"),
-            tap("menu-entry", 0), shot("03-networks"),
+            tap("main-menu"), shot("02-menu"), key(Qt.Key_Escape),
+            tap("instead-action"), shot("03-networks"),
             tap("net-telegram"), wait(300), shot("04-telegram"), tap("dialog-back"),
             tap("net-whatsapp"), shot("05-whatsapp"), tap("dialog-back"),
             tap("net-matrix"), shot("06-matrix"), tap("dialog-back"),
@@ -114,9 +114,180 @@ Item {
             act("stickers"), wait(300), tap("manager-cell", 1), tap("manager-cell", 2), shot("18-manager"), closeDialog(),
             tap("call-voice"), wait(400), shot("19-call-dialing"), wait(2500), shot("20-call-active"),
             tap("call-hangup"), wait(500), check("call over", () => !Calls.active),
-            act("accounts"), shot("21-accounts"), closeDialog(),
-            act("appearance"), shot("22-appearance"), closeDialog(),
             act("about"), shot("23-about"), closeDialog(),
+
+            // The settings, with what the daemon really takes and downloads.
+            act("settings"), until(() => Preferences.about.storage.summary !== ""), shot("24-settings"),
+            check("every page", () => Preferences.pages.join() === "general,notifications,media,storage,privacy,appearance,accounts"),
+            ...turnTo("general"), shot("24a-general"),
+            // Off and on again in the same row, with nothing started anew.
+            ...turnTo("notifications"), tap("notifications.enabled"), wait(400), check("off", () => Settings.value("notifications.enabled") === false && Preferences.rows["notifications.sound"].greyed), shot("24b-notifications-off"),
+            tap("notifications.enabled"), wait(400), check("and on", () => Settings.value("notifications.enabled") === true && !Preferences.rows["notifications.sound"].greyed), shot("24c-notifications"),
+            ...turnTo("media"), tap("auto_download.metered"), wait(200), shot("24d-media"),
+            ...turnTo("storage"), until(() => count("conversation") > 0), shot("24e-storage"), reveal("clear"), tap("clear"), shot("24f-clear"), tap("ask-cancel"),
+            reveal("conversation"), tap("conversation"), wait(200), reveal("conversation-empty"), shot("24g-conversation"), tap("conversation-empty"), shot("24h-empty"), [() => { root.said = []; before = Storage.conversations.length; }, 10],
+            tap("ask-accept"), until(() => root.said.length > 0), check("they are gone", () => Storage.conversations.length === before - 1), wait(300), shot("24i-emptied"),
+            ...turnTo("privacy"), shot("24j-privacy"),
+            ...turnTo("appearance"), shot("24k-appearance"),
+            ...turnTo("accounts"), shot("24l-accounts"),
+            tap("accounts.connect.demo-1"), until(() => Preferences.accounts["demo-1"].light === "off"), wait(200), shot("24m-paused"), tap("accounts.connect.demo-1"), until(() => Preferences.accounts["demo-1"].light === "well"),
+            tap("account"), wait(300), shot("24n-account"), tap("reconnect"), wait(500), until(() => Preferences.accounts["demo-1"].light === "well"), shot("24o-connected"), closeAll(),
+
+            // One that fails, and one that is signed out. The demo account does
+            // what it is told in a chat.
+            open("ana"), [() => { Chat.sendText("/error The server at example.org does not answer: connection refused (os error 111)"); }, 300], ...leaveChat(),
+            act("accounts"), until(() => Preferences.accounts["demo-1"].light === "failed"), shot("24p-failed"), tap("account"), wait(300), shot("24q-why"), check("the whole of it", () => tour.find("account-problem").text.endsWith("(os error 111)") && count("relink") === 1),
+            tap("reconnect"), until(() => Preferences.accounts["demo-1"].light === "well"), check("it is over", () => count("relink") === 0), closeAll(),
+            open("ana"), [() => { Chat.sendText("/logout"); }, 300], ...leaveChat(),
+            act("accounts"), until(() => Preferences.accounts["demo-1"].word === T.of("Needs to be linked again")), shot("24r-signed-out"), tap("account"), wait(300), shot("24s-link-again"), closeAll(),
+        ];
+    }
+
+    // Goes to a page of the settings, which are open.
+    function turnTo(page) {
+        return [[() => {
+            if (!narrow || tour.find("page-" + page))
+                return;
+            tour.tap("dialog-back");
+            return false;
+        }, 300], tap("page-" + page), wait(200), rowsFit(page)];
+    }
+    function rowsFit(where) {
+        return check("every row is as wide as its page: " + where, () => {
+            for (let n = 0; tour.find("rows", n); ++n)
+                if (tour.overflow("rows", n) !== "") {
+                    console.warn("[tour]", tour.overflow("rows", n));
+                    return false;
+                }
+            return true;
+        });
+    }
+    // Out of all of them, however deep.
+    function closeAll() {
+        return [() => {
+            const out = narrow ? "dialog-back" : "dialog-close";
+            if (!tour.find(out))
+                return;
+            tour.tap(out);
+            return false;
+        }, 300];
+    }
+    // The one key of the settings that was sent last, and to what.
+    function changes() { return tour.read(tour.option("LOG")).split("\n").filter(line => line.includes('"method": "set_settings"')).map(line => JSON.parse(line.slice(line.indexOf("{"))).changes); }
+    function changed(name, value) {
+        const all = changes();
+        let sent = all[all.length - 1];
+        for (const part of Settings.parts(name)) {
+            if (Object.keys(sent).join() !== part)
+                return false;
+            sent = sent[part];
+        }
+        return sent === value;
+    }
+    function rowOn(name) { return Preferences.rows[name]; }
+    function shownIn(name, nth) {
+        const text = tour.find(name, nth ?? 0);
+        return text?.text ?? "";
+    }
+
+    // Every page of the settings, with accounts of many networks.
+    function settings() {
+        const wants = (name, value) => check("only " + name, () => Settings.value(name) === value && changed(name, value));
+        const talk = word => [[() => { App.openChat("matrix-1", "room"); }, 700], [() => { Chat.sendText(word); }, 500], ...leaveChat()];
+        const light = (id, name) => until(() => Preferences.accounts[id]?.light === name);
+        const greyed = (reason, ...names) => check("they wait: " + names.join(), () => names.every(name => rowOn(name).greyed && rowOn(name).note === T.of(reason) && tour.find(name)?.subtitle === T.of(reason)));
+        let sent = 0;
+        return [
+            until(() => count("chat-row") >= 6), tap("main-menu"), shot("s0-menu"), check("three things", () => count("menu-entry") === 3), tap("menu-entry", 0),
+            until(() => Preferences.about.storage.summary !== ""), shot("s1-index"),
+            check("seven pages", () => Preferences.pages.every(page => tour.find("page-" + page)) && Preferences.pages.length === 7), check("large enough", () => fingers("page-general")),
+            check("nothing was changed", () => changes().length === 0),
+
+            ...turnTo("general"), tap("service.background"), wait(300), wants("service.background", false), greyed("Needs \"Stay connected with the window closed\"", "service.autostart"), shot("s2-general"),
+            tap("service.autostart"), check("it cannot be touched", () => changes().length === 1),
+            ...turnTo("notifications"), check("only while the window is open", () => rowOn("notifications.enabled").note === T.of("Only while the window is open") && !rowOn("notifications.enabled").greyed), shot("s3-notifications"),
+            ...turnTo("general"), tap("service.background"), wait(300), wants("service.background", true), check("it can again", () => !rowOn("service.autostart").greyed), tap("service.autostart"), wait(300), wants("service.autostart", false), tap("service.autostart"), wait(300), wants("service.autostart", true),
+
+            ...turnTo("notifications"), tap("notifications.enabled"), wait(300), wants("notifications.enabled", false),
+            greyed("Message notifications are off", "notifications.preview", "notifications.sound", "notifications.groups", "notifications.accounts.whatsapp-1"), check("not the calls", () => !rowOn("notifications.calls").greyed), shot("s3a-off"),
+            [() => { sent = changes().length; }, 10], tap("notifications.preview"), tap("notifications.groups"), check("nothing happens", () => changes().length === sent && count("menu-entry") === 0),
+            tap("notifications.enabled"), wait(300), wants("notifications.enabled", true),
+            tap("notifications.groups"), shot("s3b-groups"), check("three ways", () => count("menu-entry") === 3), tap("menu-entry", 1), wait(200), wants("notifications.groups", "mentions"), shot("s3c-mentions"),
+            tap("notifications.calls"), wait(200), wants("notifications.calls", false),
+            reveal("notifications.accounts.whatsapp-2"), tap("notifications.accounts.whatsapp-2"), wait(200), wants("notifications.accounts.whatsapp-2", false), shot("s3d-accounts"),
+
+            ...turnTo("media"), shot("s4-media"), check("what goes over each", () => shownSubtitle("auto_download.unmetered").startsWith(T.of("Pictures") + ", ")),
+            tap("auto_download.unmetered"), wait(300), rowsFit("with its rules"), shot("s4a-unmetered"), tap("auto_download.unmetered.images"), wait(300), wants("auto_download.unmetered.images", false), reveal("auto_download.unmetered.max_mb"), tap("auto_download.unmetered.max_mb"), shot("s4b-largest"),
+            tap("menu-entry", 2), wait(200), wants("auto_download.unmetered.max_mb", 5), check("and the line says so", () => shownSubtitle("auto_download.unmetered").endsWith("5 MB")), tap("auto_download.unmetered"), wait(300),
+            tap("auto_download.metered"), wait(300), shot("s4c-metered"), tap("auto_download.metered"), wait(300), reveal("sync-toggle"), shot("s4d-stickers"),
+            tap("stickers.import"), wait(200), wants("stickers.import", false), tap("playback.continue_next"), wait(200), wants("playback.continue_next", false),
+            // The same as in the sticker manager.
+            tap("sync-toggle"), shot("s4e-sync"), tap("ask-accept"), wait(300), check("on", () => Library.syncOn && Library.syncCopies === 14), reveal("sync-undo"), shot("s4f-synced"),
+            closeAll(), act("stickers"), check("there too", () => count("sync-undo") === 1 && Library.syncOn), closeDialog(),
+            // What was installed since is found when they are opened again.
+            ...talk("ffmpeg"), check("nobody was told", () => !Settings.status.voice_converter), act("settings-page", "media"), check("straight to the page", () => tour.find("converter") !== null), until(() => shownSubtitle("converter") === "ffmpeg"), shot("s4g-converter"), reveal("sync-toggle"), tap("sync-undo"), tap("ask-accept"), until(() => Library.syncCopies === 0 && !Library.syncOn),
+
+            ...turnTo("storage"), shot("s5-storage"), check("the bar has its parts", () => tour.find("storage-bar").parts.length > 3 && Storage.widths(100).every(part => part >= 3)),
+            reveal("clear"), shot("s5a-usage"), tap("clear"), wait(200), rowsFit("which files"), shot("s5b-clear"), check("all but the unnamed ones", () => tour.find("ask-accept").enabled), tap("clear-files"), tap("clear-age"), tap("menu-entry", 2), wait(200), shot("s5c-chosen"),
+            [() => { root.said = []; }, 10], tap("ask-accept"), until(() => root.said.length > 0), check("what was asked for", () => cleared("images,videos,voice", 30)), check("it says how much", () => root.said[0].startsWith(T.of("Freed {}").replace("{}", ""))), wait(200), shot("s5d-cleared"),
+            reveal("storage.images_days"), tap("storage.images_days"), shot("s5e-ages"), tap("menu-entry", 3), wait(200), shot("s5f-asks"), tap("ask-cancel"), check("not without a yes", () => Settings.value("storage.images_days") === 0),
+            tap("storage.images_days"), tap("menu-entry", 3), wait(200), tap("ask-accept"), wait(300), wants("storage.images_days", 7),
+            tap("storage.images_days"), tap("menu-entry", 5), wait(300), check("a longer time needs no question", () => count("ask-accept") === 0), wants("storage.images_days", 90),
+            // One the daemon does not keep: what there was is back.
+            reveal("storage.max_mb"), tap("storage.max_mb"), tap("menu-entry", 2), wait(200), shot("s5g-ceiling"), [() => { root.said = []; }, 10], tap("ask-accept"), wait(400), check("back to what it was", () => saidLast("Could not save the settings") && Settings.value("storage.max_mb") === 0 && tour.find("storage.max_mb").value === 0), shot("s5h-refused"),
+            tap("storage.include_sent"), wait(200), wants("storage.include_sent", true),
+            reveal("conversations-all"), shot("s5i-conversations"), check("the first ones", () => count("conversation") === 8), tap("conversations-all"), wait(200), check("all of them", () => count("conversation") === Storage.conversations.length && count("conversations-all") === 0),
+            reveal("conversation"), tap("conversation"), wait(300), reveal("conversation-empty"), shot("s5j-conversation"), tap("conversation-keep"), wait(400), check("they stay", () => Storage.about[Storage.conversations[0]].keep), shot("s5k-kept"),
+            [() => { root.other = Storage.conversations[1]; }, 10], reveal("conversation", 1), tap("conversation", 1), wait(300), check("two are open", () => unfolded().join() === Storage.conversations.slice(0, 2).join()), reveal("conversation"),
+            tap("conversation-empty"), wait(200), shot("s5l-empty"), [() => { root.said = []; sent = Storage.conversations.length; }, 10], tap("ask-accept"), until(() => root.said.length > 0), check("one less", () => Storage.conversations.length === sent - 1), check("the other is still open", () => unfolded().join() === root.other), wait(300), shot("s5m-emptied"),
+
+            ...turnTo("privacy"), shot("s6-privacy"), check("what Telegram asks for", () => shownSubtitle("privacy.typing") === T.of("Telegram's terms ask apps to show it") && !rowOn("privacy.typing").greyed),
+            ...["read_receipts", "typing", "played", "online"].reduce((all, name) => all.concat([tap("privacy." + name), wait(200), wants("privacy." + name, false)]), []), shot("s6a-all-off"),
+            tap("privacy.typing"), wait(200), wants("privacy.typing", true),
+
+            ...turnTo("appearance"), shot("s7-appearance"), reveal("network-mark"), shot("s7a-chat-list"),
+
+            closeAll(), ...talk("bridges down"), ...talk("signed out"),
+            act("accounts"), light("matrix-1", "failed"), rowsFit("with longer words"), shot("s8-accounts"), check("which need something", () => Preferences.about.accounts.summary.includes(T.of("1 needs attention"))), check("large enough", () => fingers("account")),
+            tap("accounts.connect.telegram-1"), light("telegram-1", "off"), wait(200), wants("accounts.connect.telegram-1", false), check("paused", () => Preferences.accounts["telegram-1"].word === T.of("Paused")), shot("s8a-paused"),
+            tap("account", 1), wait(300), shot("s8b-paused-account"), check("it cannot be connected here", () => Preferences.accounts["telegram-1"].rows.reconnect.greyed), tap("dialog-back"), wait(200),
+            tap("accounts.connect.telegram-1"), light("telegram-1", "trying"), wait(100), shot("s8c-connecting"), light("telegram-1", "well"),
+            tap("account", 3), wait(300), rowsFit("an account"), shot("s8d-beeper"), check("two networks are off", () => Preferences.accounts["beeper-1"].networks.filter(one => one.light === "failed").length === 2 && count("bridge") === 5),
+            reveal("reconnect"), tap("reconnect"), light("beeper-1", "trying"), light("beeper-1", "well"), check("asked once", () => asked("reconnect_account") === 1), tap("dialog-back"), wait(200),
+            tap("account", 2), wait(300), shot("s8e-signed-out"), check("there is a way back", () => count("relink") === 1 && count("unlock") === 1), tap("relink"), wait(300), shot("s8f-link-again"), closeDialog(), wait(200), ...(narrow ? [closeDialog(), wait(200)] : []),
+            reveal("unlock"), tap("unlock"), wait(200), shot("s8g-unlock"), tap("ask-cancel"), closeAll(), ...talk("broken"),
+            act("accounts"), tap("account", 2), wait(300), shot("s8h-broken"), check("the whole of what is wrong", () => shownIn("account-problem") === T.of("Connection lost")), tap("dialog-back"), wait(200),
+            tap("account", 4), wait(300), reveal("remove-account"), tap("remove-account"), wait(200), shot("s8i-remove"), tap("ask-accept"), wait(300), shot("s8j-leaving"), check("it is leaving", () => Accounts.leaving.length === 1),
+            until(() => Preferences.accountIds.length === 4), wait(300), check("its page went with it", () => count("account-state") === 0 && count("account") === 4), shot("s8k-removed"),
+            tap("add-account"), wait(300), shot("s8l-add"), closeDialog(), closeAll(), key(Qt.Key_Comma, Qt.ControlModifier), wait(300), check("with the keys", () => tour.find("page-general") !== null), closeAll(),
+        ];
+    }
+    property string other
+    // The conversations whose rows are open.
+    function unfolded() {
+        const open = [];
+        for (let n = 0; tour.find("conversation", n); ++n)
+            if (tour.find("conversation", n).parent.open)
+                open.push(tour.find("conversation", n).parent.key);
+        return open;
+    }
+    function shownSubtitle(name) { return tour.find(name)?.subtitle ?? ""; }
+    // What was asked to be cleared the last time.
+    function cleared(kinds, days) {
+        const lines = tour.read(tour.option("LOG")).split("\n").filter(line => line.includes('"method": "clear_storage"'));
+        const last = JSON.parse(lines[lines.length - 1].slice(lines[lines.length - 1].indexOf("{")));
+        return last.classes.join() === kinds && last.older_than_days === days;
+    }
+
+    // A daemon that has settings but not the switches, and keeps no storage.
+    function limited() {
+        return [
+            until(() => count("chat-row") >= 6), act("settings"), until(() => Settings.known), wait(300), shot("t0-index"),
+            check("only the pages with something in them", () => Preferences.pages.join() === "media,privacy,appearance,accounts" && ["general", "notifications", "storage"].every(page => count("page-" + page) === 0)),
+            ...turnTo("media"), reveal("sync-toggle"), shot("t1-media"), check("nor the rows", () => count("stickers.import") === 0 && count("playback.continue_next") === 1),
+            ...turnTo("privacy"), shot("t2-privacy"), check("two of them", () => count("privacy.read_receipts") + count("privacy.typing") + count("privacy.played") === 3 && count("privacy.online") === 0),
+            ...turnTo("accounts"), shot("t3-accounts"), tap("account"), wait(300), shot("t4-account"), check("it can be removed", () => count("remove-account") === 1 && count("reconnect") === 0), closeAll(),
+            act("settings-page", "general"), check("a page that is not there leads to the list", () => count("page-media") === 1), closeAll(),
         ];
     }
     property int sentBefore: 0
@@ -170,7 +341,7 @@ Item {
             [() => { SignIn.cancel(); SignIn.begin({ kind: "matrix_password", homeserver: "example.org", user: "a", password: "b" }); }, 1000], shot("62-failed"),
             [() => { SignIn.cancel(); }, 100], tap("dialog-back"), tap("dialog-back"), tap("dialog-back"), closeDialogIfAny(),
             tap("attach"), tap("menu-entry", 1), wait(600), check("the file dialog opens", () => Ui.host.files.item !== null), [() => { Ui.host.files.item.close(); }, 400],
-            act("accounts"), shot("63-accounts"), tap("remove-account", 0), shot("64-remove"), tap("ask-cancel"), closeDialog(),
+            act("accounts"), shot("63-accounts"), tap("account", 0), wait(300), reveal("remove-account"), tap("remove-account"), shot("64-remove"), tap("ask-cancel"), closeAll(),
             tap("entry"), type("video"), key(Qt.Key_Return), until(() => Calls.ringing), wait(300), shot("65-ringing"),
             tap("call-accept"), wait(2500), shot("66-video"), tap("call-mute"), shot("67-muted"),
             wait(2500), shot("67b-turned"), tap("call-hangup"), wait(500),
@@ -693,9 +864,9 @@ Item {
             [() => { App.openChat("matrix-1", "room"); }, 700], say("online"), say("bridges up"), ...leaveChat(), check("all is well", () => connections() === ""),
 
             // The other mark, in the settings of the appearance.
-            act("appearance"), reveal("network-mark"), shot("f8-appearance"), tap("network-mark", 1), closeDialog(), check("at the side", () => badges() === 0 && having("network-edge") === all() && tour.read(tour.option("LOOK")).includes('"edge"')), shot("f8b-edge"),
+            act("appearance"), reveal("network-mark"), shot("f8-appearance"), tap("network-mark", 1), closeAll(), check("at the side", () => badges() === 0 && having("network-edge") === all() && tour.read(tour.option("LOOK")).includes('"edge"')), shot("f8b-edge"),
             [() => { Theme.set("scheme", Theme.dark ? "light" : "dark"); }, 300], shot("f8c-edge-other-scheme"),
-            act("appearance"), reveal("network-mark"), tap("network-mark", 0), closeDialog(), check("and back", () => badges() === all()), shot("f8d-badge-other-scheme"),
+            act("appearance"), reveal("network-mark"), tap("network-mark", 0), closeAll(), check("and back", () => badges() === all()), shot("f8d-badge-other-scheme"),
             [() => { Theme.set("scheme", Theme.dark ? "light" : "dark"); Theme.set("text_percent", 200); }, 400], pickTab("whatsapp"), shot("f9-large-text"), check("in its place", () => tour.overflow("chats") === "" && tour.overflow("chat-row") === ""),
             check("still large enough", () => fingers("network-tab") && fingers("account-tab")), [() => { Theme.set("text_percent", 100); }, 300],
 
@@ -735,6 +906,11 @@ Item {
             check("and nothing with the conversation", () => tour.find("chat-menu") === null),
             [() => { Outgoing.offer(Outgoing.here(), [App.fileUrl(tour.option("PHOTO"))], false); }, 700], tap("send-files-go"), wait(900), check("a file has one row", () => tour.find("messages").count === 29 && newest().status === "read"), shot("d6-sent"),
             check("it only got what it knows", () => asked("fetch_media") === 2 && asked("list_transfers") + asked("cancel_transfer") + asked("get_settings") + asked("network_hint") + asked("quit") === 0),
+
+            // Its settings are of this program only, until it is another one.
+            ...leaveChat(), act("settings"), wait(300), shot("d7-settings"), ...turnTo("storage"), check("it says why", () => count("settings-older") === 1), shot("d8-older-service"),
+            ...turnTo("accounts"), check("everywhere", () => count("settings-older") === 1), ...turnTo("appearance"), check("but here", () => count("settings-older") === 0 && count("scheme") === 3), ...turnTo("general"),
+            until(() => Preferences.replaceable), tap("settings-restart"), until(() => count("settings-away") === 1), check("it was asked to leave", () => asked("quit") === 1 && asked("storage_usage") + asked("get_settings") + asked("set_settings") === 0), wait(300), shot("d9-gone"), closeAll(),
         ];
     }
 
@@ -747,6 +923,8 @@ Item {
             check("it was asked to leave, once", () => asked("hello") === 1 && asked("list_calls") >= 1 && asked("quit") === 1),
             check("and for nothing it does not know", () => asked("get_settings") + asked("list_transfers") + asked("network_hint") === 0),
             check("nothing is wrong now", () => Accounts.notice === "" && count("chat-row") === 0),
+            // It starts with every row on show, whatever the accounts are.
+            act("settings"), until(() => Preferences.about.accounts.summary !== ""), shot("e1-no-accounts"), ...turnTo("privacy"), shot("e2-every-row"), check("also that of a network", () => count("privacy.online") === 1), closeAll(),
         ];
     }
 
@@ -879,27 +1057,27 @@ Item {
         return [
             until(() => count("chat-row") >= 6), tap("chat-row", 0), until(() => count("bubble") > 3), wait(300),
             act("appearance"), tap("scheme", 1), shot("70-light"),
-            tap("preset", 5), shot("71-rose"), closeDialog(), shot("72-rose-chat"),
-            act("appearance"), tap("preset", 1), closeDialog(), shot("73-ocean-chat"),
-            act("appearance"), tap("scheme", 2), tap("preset", 3), closeDialog(), shot("74-sunset-chat"),
+            tap("preset", 5), shot("71-rose"), closeAll(), shot("72-rose-chat"),
+            act("appearance"), tap("preset", 1), closeAll(), shot("73-ocean-chat"),
+            act("appearance"), tap("scheme", 2), tap("preset", 3), closeAll(), shot("74-sunset-chat"),
             [() => { Theme.applyPreset("System"); Theme.set("wallpaper", tour.option("PHOTO")); Theme.set("text_percent", 130); Theme.set("radius", 4); }, 500], shot("75-wallpaper-large-text"),
             check("the accent of Plasma", () => String(Theme.accent) === "#c83c8c"),
-            act("appearance"), tap("color-accent"), shot("76-colour"), tap("color-cancel"), closeDialog(),
+            act("appearance"), tap("color-accent"), shot("76-colour"), tap("color-cancel"), closeAll(),
 
             // The animations, with the switch and as the system has them.
             [() => { Theme.applyPreset("System"); Theme.set("wallpaper", undefined); Theme.set("text_percent", 100); Theme.set("radius", undefined); }, 300],
             check("they move at first", () => Motion.on && Motion.normal === 180 && Motion.media === "always" && count("moving-picture") === 1),
             act("appearance"), reveal("media-motion"), shot("77-motion"), tap("motion", 2),
-            check("off", () => !Motion.on && Motion.quick + Motion.normal + Motion.slow === 0 && Motion.media === "tap"), shot("77b-motion-off"), closeDialog(),
+            check("off", () => !Motion.on && Motion.quick + Motion.normal + Motion.slow === 0 && Motion.media === "tap"), shot("77b-motion-off"), closeAll(),
             check("the sticker waits", () => count("moving-picture") === 0 && count("play-mark") === 1), shot("78-sticker-waits"),
             tap("play-mark"), check("a tap plays it", () => count("moving-picture") === 1 && count("play-mark") === 0), shot("78b-sticker-plays"),
             until(() => count("play-mark") === 1), check("three times", () => count("moving-picture") === 0),
-            act("appearance"), reveal("media-motion"), tap("media-motion", 2), closeDialog(),
+            act("appearance"), reveal("media-motion"), tap("media-motion", 2), closeAll(),
             check("never", () => Motion.media === "never" && count("moving-picture") + count("play-mark") === 0), shot("79-sticker-still"),
             [() => { Theme.set("media_motion", undefined); Theme.set("motion", "system"); }, 300], check("on again", () => Motion.on),
             [() => { tour.write(tour.option("PLASMA"), "[Colors:Selection]\nBackgroundNormal=200,60,140\n[KDE]\nAnimationDurationFactor=0\n"); }, 300],
             until(() => !Motion.on), act("appearance"), reveal("media-motion"), check("it says that the system has them off", () => tour.find("choice-subtitle") !== null), shot("79b-system-off"),
-            tap("motion", 1), check("the user wins", () => Motion.on && Motion.quick === 120 && tour.find("choice-subtitle") === null), closeDialog(),
+            tap("motion", 1), check("the user wins", () => Motion.on && Motion.quick === 120 && tour.find("choice-subtitle") === null), closeAll(),
             // The other interface saves the file while this one is open.
             [() => { tour.write(tour.option("LOOK"), JSON.stringify({ scheme: "light", accent: "#123456", text_percent: 130, radius: 4, other: "kept" })); }, 500],
             check("a change from outside", () => !Theme.dark && String(Theme.accent) === "#123456"),
@@ -913,7 +1091,7 @@ Item {
         const scene = tour.option("SCENE");
         const motion = tour.option("MOTION");
         run([check("the motion asked for", () => !motion || Motion.choice === motion && Motion.on === (motion === "on")), scheme(tour.option("SCHEME") || "dark")]);
-        run(scene === "demo" ? demo() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "absent" ? absent() : scene === "trouble" ? trouble() : full());
+        run(scene === "demo" ? demo() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "trouble" ? trouble() : full());
         run([[() => { tour.finish(0); }, 100]]);
         next.start();
     }

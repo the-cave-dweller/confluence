@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 pragma Singleton
 import QtQuick
+import Confluence
 
 // What any screen can ask of the window: questions, menus and files.
 QtObject {
@@ -31,6 +32,16 @@ QtObject {
     // The same with a line to write in, given to `yes`.
     function prompt(title, text, label, secret, action, yes) {
         host.asker.start({ title: title, text: text, action: action, label: label, secret: secret, yes: yes });
+    }
+    // The same with something to choose in it. `content` makes an item with an
+    // `answer`, given to `yes`, and says in `ready` whether there is one.
+    function askWith(content, title, text, action, destructive, yes) {
+        host.asker.start({ title: title, text: text, action: action, content: content, destructive: destructive, yes: yes });
+    }
+    // The recovery key of an account whose encrypted history is locked.
+    function unlock(account) {
+        prompt(T.of("Unlock encrypted history"), T.of("Enter the account's recovery key to read encrypted messages on this device."),
+            T.of("Recovery key"), true, T.of("Unlock"), key => Accounts.unlock(account, key));
     }
     // Two ways to do something that cannot be undone: `ways` is
     // [{text, run}], the last one the farthest-reaching.

@@ -26,7 +26,7 @@ class ChatsTest : public QObject
         Transfers transfers{&link};
         Conversation chat{&link, &accounts, &chats, &transfers};
         Calls calls{&link};
-        Shell shell{&link, &accounts, &chats, &chat, &calls};
+        Shell shell{&link, &accounts, &settings, &chats, &chat, &calls};
     };
     std::unique_ptr<Peer> peer_;
     std::unique_ptr<Program> p_;

@@ -7,7 +7,9 @@
 #include "Link.h"
 #include "Log.h"
 #include "Media.h"
+#include "Pages.h"
 #include "Pictures.h"
+#include "Settings.h"
 #include "Texts.h"
 
 #include <QClipboard>
@@ -22,10 +24,11 @@
 #include <QGuiApplication>
 #include <QStandardPaths>
 
-Shell::Shell(Link *link, Accounts *accounts, ChatList *chats, Conversation *chat, Calls *calls, QObject *parent)
+Shell::Shell(Link *link, Accounts *accounts, Settings *settings, ChatList *chats, Conversation *chat, Calls *calls, QObject *parent)
     : QObject(parent)
     , link_(link)
     , accounts_(accounts)
+    , settings_(settings)
     , chats_(chats)
     , chat_(chat)
     , calls_(calls)
@@ -46,8 +49,11 @@ Shell::Shell(Link *link, Accounts *accounts, ChatList *chats, Conversation *chat
         present();
     });
     connect(calls, &Calls::changed, this, [this, was = false]() mutable {
-        // A call that rings needs its screen.
-        if (!was && calls_->ringing())
+        // A call that rings needs its screen, unless calls are not to be told
+        // of, or nothing of its account: then it is only in a window that is
+        // there already.
+        const auto told = [this](const QString &setting) { return pages::value(setting, settings_->raw()).toBool(true); };
+        if (!was && calls_->ringing() && told(QStringLiteral("notifications.calls")) && told(QStringLiteral("notifications.accounts.") + calls_->account()))
             present();
         was = calls_->active();
     });
@@ -269,14 +275,20 @@ QString Shell::clock(qint64 ms) const
     return media::clock(ms);
 }
 
-void Shell::act(const QString &name)
+void Shell::act(const QString &name, const QString &parameter)
 {
-    static const QStringList screens{QStringLiteral("add-account"), QStringLiteral("accounts"), QStringLiteral("stickers"), QStringLiteral("appearance"), QStringLiteral("about")};
+    static const QStringList screens{QStringLiteral("add-account"), QStringLiteral("settings"), QStringLiteral("stickers"), QStringLiteral("about")};
+    // Two pages of the settings had a screen of their own once.
+    static const QStringList pagesOnce{QStringLiteral("accounts"), QStringLiteral("appearance")};
     if (name == QLatin1String("quit")) {
         Q_EMIT quitWanted();
     } else if (screens.contains(name)) {
         present();
         Q_EMIT wanted(name);
+    } else if (name == QLatin1String("settings-page") || pagesOnce.contains(name)) {
+        const QString page = pagesOnce.contains(name) ? name : parameter;
+        present();
+        Q_EMIT wanted(QStringLiteral("settings"), pages::ids().contains(page) ? page : QString());
     } else {
         qCWarning(LOG) << "[app] unknown action" << name;
     }

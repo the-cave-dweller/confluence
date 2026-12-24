@@ -31,6 +31,7 @@ public:
     ~Calls() override;
 
     bool active() const { return !call_.isEmpty(); }
+    QString account() const { return call_["account"].toString(); }
     QString name() const { return call_["peer_name"].toString(); }
     QString status() const;
     bool ringing() const { return state() == QLatin1String("ringing"); }

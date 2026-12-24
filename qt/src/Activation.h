@@ -21,7 +21,7 @@ public:
 Q_SIGNALS:
     void activated(const QString &token);
     void chatRequested(const QString &account, const QString &chat);
-    void actionRequested(const QString &name);
+    void actionRequested(const QString &name, const QString &parameter);
 };
 
 class ApplicationAdaptor : public QDBusAbstractAdaptor

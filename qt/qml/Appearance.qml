@@ -4,11 +4,8 @@ import QtQuick.Templates as Base
 import Confluence
 
 // The look of the program. Every change shows and is kept at once.
-AppDialog {
-    id: dialog
-    title: T.of("Appearance")
-    wide: 520
-    tall: 700
+Item {
+    id: page
 
     component ColorRow: ActionRow {
         id: line

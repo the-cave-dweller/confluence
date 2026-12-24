@@ -19,6 +19,8 @@ QStringList linked(const QJsonArray &accounts);
 
 // The network of one account, by the name the user knows it by.
 QString accountName(const QJsonObject &account);
+// The page of `AddAccount` that links it again; empty when it has none.
+QString signInPage(const QJsonObject &account);
 // What to call an account beside others: its address, or "Beeper" when that
 // says which one it is.
 QString shortLabel(const QJsonObject &account, const QJsonArray &accounts);

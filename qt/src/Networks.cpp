@@ -123,6 +123,12 @@ QString accountName(const QJsonObject &account)
     return isBeeper(account) ? text("Beeper") : name(account["protocol"].toString());
 }
 
+QString signInPage(const QJsonObject &account)
+{
+    const QString protocol = account["protocol"].toString();
+    return isBeeper(account) ? QStringLiteral("beeper") : known(protocol) ? protocol : QString();
+}
+
 QString shortLabel(const QJsonObject &account, const QJsonArray &accounts)
 {
     const auto beepers = std::count_if(accounts.begin(), accounts.end(), [](const QJsonValue &a) { return isBeeper(a.toObject()); });

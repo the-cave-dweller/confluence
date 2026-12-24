@@ -40,6 +40,7 @@ class Theme : public QObject
     Q_PROPERTY(QColor onPlate MEMBER onPlate_ NOTIFY changed)
     Q_PROPERTY(QColor error MEMBER error_ NOTIFY changed)
     Q_PROPERTY(QColor success MEMBER success_ NOTIFY changed)
+    Q_PROPERTY(QColor warning MEMBER warning_ NOTIFY changed)
     Q_PROPERTY(QString wallpaper READ wallpaper NOTIFY changed)
     // Factor of the text of messages.
     Q_PROPERTY(qreal messageScale READ messageScale NOTIFY changed)
@@ -95,6 +96,6 @@ private:
     QFileSystemWatcher watcher_;
     QJsonObject look_;
     bool dark_ = false, applying_ = false;
-    QColor window_, card_, text_, dim_, line_, hover_, press_, accent_, onAccent_, accentText_, mine_, onMine_, theirs_, onTheirs_, mineAccent_, theirsAccent_, backgroundAccent_, background_, onBackground_, plate_, onPlate_, error_, success_;
+    QColor window_, card_, text_, dim_, line_, hover_, press_, accent_, onAccent_, accentText_, mine_, onMine_, theirs_, onTheirs_, mineAccent_, theirsAccent_, backgroundAccent_, background_, onBackground_, plate_, onPlate_, error_, success_, warning_;
     int fontSize_ = 15, small_ = 13;
 };

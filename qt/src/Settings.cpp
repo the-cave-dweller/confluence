@@ -9,6 +9,22 @@ namespace {
 
 const QString FEATURE = QStringLiteral("settings");
 
+// What becomes of `settings` with `changes`, as the daemon does it: null takes
+// a key away.
+QJsonObject merged(QJsonObject settings, const QJsonObject &changes)
+{
+    for (auto change = changes.begin(); change != changes.end(); ++change) {
+        const QString key = change.key();
+        if (change->isObject())
+            settings[key] = merged(settings[key].toObject(), change->toObject());
+        else if (change->isNull())
+            settings.remove(key);
+        else
+            settings[key] = *change;
+    }
+    return settings;
+}
+
 } // namespace
 
 Settings::Settings(Link *link, QObject *parent)
@@ -17,15 +33,8 @@ Settings::Settings(Link *link, QObject *parent)
 {
     connect(link, &Link::upChanged, this, [this] { take({}); });
     connect(link, &Link::greeted, this, [this] {
-        if (!link_->has(FEATURE))
-            return;
         hint();
-        link_->request({{"method", "get_settings"}}, this, [this](const QJsonObject &reply, const QString &error) {
-            if (error.isEmpty())
-                take(reply);
-            else
-                qCWarning(LOG) << "[settings] asking for them:" << error;
-        });
+        ask();
     });
     connect(link, &Link::event, this, [this](const QJsonObject &event) {
         if (event["event"].toString() == QLatin1String("settings"))
@@ -33,54 +42,114 @@ Settings::Settings(Link *link, QObject *parent)
     });
 }
 
+void Settings::ask()
+{
+    if (!link_->has(FEATURE))
+        return;
+    link_->request({{"method", "get_settings"}}, this, [this](const QJsonObject &reply, const QString &error) {
+        if (error.isEmpty())
+            take(reply);
+        else
+            qCWarning(LOG) << "[settings] asking for them:" << error;
+    });
+}
+
 void Settings::take(const QJsonObject &told)
 {
-    values_ = told["settings"].toObject();
+    inForce_ = told["settings"].toObject();
     status_ = told["status"].toObject();
+    // Nothing is left to be done without a daemon.
+    if (inForce_.isEmpty())
+        waiting_.clear();
+    show();
+}
+
+void Settings::show()
+{
+    values_ = inForce_;
+    // Before they are told there is nothing to change.
+    if (known())
+        for (const Change &change : std::as_const(waiting_))
+            values_ = merged(values_, change.changes);
     Q_EMIT changed();
+}
+
+QStringList Settings::parts(const QString &name)
+{
+    for (const QLatin1String each : {QLatin1String("notifications.accounts."), QLatin1String("accounts.connect.")})
+        if (name.startsWith(each))
+            return each.toString().chopped(1).split(QLatin1Char('.')) << name.sliced(each.size());
+    return name.split(QLatin1Char('.'));
+}
+
+QJsonValue Settings::at(const QString &name) const
+{
+    QJsonValue at = values_;
+    const QStringList path = parts(name);
+    for (const QString &key : path)
+        at = at[key];
+    return at;
 }
 
 QVariant Settings::value(const QString &name) const
 {
-    QJsonValue at = values_;
-    const QStringList path = name.split(QLatin1Char('.'));
-    for (const QString &key : path)
-        at = at[key];
-    return at.toVariant();
+    return at(name).toVariant();
 }
 
 void Settings::set(const QString &name, const QJsonValue &value)
 {
-    QStringList path = name.split(QLatin1Char('.'));
+    if (known() && at(name) == value) {
+        Q_EMIT changed();
+        return;
+    }
+    QStringList path = parts(name);
     QJsonObject changes{{path.takeLast(), value}};
     while (!path.isEmpty())
         changes = {{path.takeLast(), changes}};
-    change(changes, false);
+    change({changes, false});
 }
 
 void Settings::remember(const QString &group, const QJsonObject &values)
 {
-    change({{group, values}}, true);
+    change({{{group, values}}, true});
 }
 
 // The others are not sent, so that two interfaces, or one that knows fewer of
 // them than the daemon, cannot undo what they did not mean to touch.
-void Settings::change(const QJsonObject &changes, bool quietly)
+void Settings::change(const Change &change)
 {
     if (!link_->has(FEATURE)) {
         Q_EMIT changed();
         return;
     }
-    link_->request({{"method", "set_settings"}, {"changes", changes}}, this, [this, quietly](const QJsonObject &reply, const QString &error) {
+    waiting_.append(change);
+    show();
+    next();
+}
+
+// One after the other: each answer holds all the settings, and those of the
+// changes behind it are not in it yet.
+void Settings::next()
+{
+    if (asking_ || waiting_.isEmpty())
+        return;
+    asking_ = true;
+    link_->request({{"method", "set_settings"}, {"changes", waiting_.first().changes}}, this, [this](const QJsonObject &reply, const QString &error) {
+        asking_ = false;
+        const Change change = waiting_.isEmpty() ? Change{} : waiting_.takeFirst();
         if (error.isEmpty()) {
             take(reply);
-            return;
+        } else {
+            qCWarning(LOG) << "[settings] changing them:" << error;
+            // One word about it is enough.
+            if (!link_->up())
+                waiting_.clear();
+            // What there was is still in force: the controls go back to it.
+            show();
+            if (!change.quietly)
+                Q_EMIT toast(daemonText(error));
         }
-        qCWarning(LOG) << "[settings] changing them:" << error;
-        // What there was is still in force: the controls go back to it.
-        Q_EMIT changed();
-        if (!quietly)
-            Q_EMIT toast(daemonText(error));
+        next();
     });
 }
 

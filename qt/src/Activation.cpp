@@ -103,7 +103,7 @@ void ApplicationAdaptor::ActivateAction(const QString &name, const QVariantList 
     if (name != QLatin1String("open-chat")) {
         if (const QString token = platform[QStringLiteral("activation-token")].toString(); !token.isEmpty())
             qputenv("XDG_ACTIVATION_TOKEN", token.toUtf8());
-        Q_EMIT owner_->actionRequested(name);
+        Q_EMIT owner_->actionRequested(name, parameter.value(0).toString());
         return;
     }
     const QVariant value = parameter.value(0);

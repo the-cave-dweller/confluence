@@ -43,9 +43,10 @@ On Debian:
 show stays when its message goes), `Shared` (all that was sent in it, by
 kinds), `Found` (what was looked for in it), `Targets` (where a message can be
 forwarded to), `Outgoing` (files that are looked at before they are sent),
-`Settings` (the ones the daemon keeps),
-`Library`, `SignIn`, `Calls`, `Recorder` and `Player` (the only one there is:
-what plays goes on whatever is on show).
+`Settings` (the ones the daemon keeps), `Preferences` (what the settings screen
+shows of them), `Storage` (what the files take, and clearing them), `Library`,
+`SignIn`, `Calls`, `Recorder` and `Player` (the only one there is: what plays
+goes on whatever is on show).
 `Chats` is the list as it is shown: the tab of a network, the toggles, the
 account that narrows it down, or what is looked for. `Choice` and `Overview`, in
 `Tabs`, are the rules of that, and the same as in the GTK interface. What the
@@ -65,12 +66,13 @@ it. `EmojiView` is the list of `emoji.txt`, by groups or by what the user looks
 for. `Track` is a voice message or an audio file to play, and
 `Queue` the voice messages that follow it. `SeekLine` draws the bars or the line
 of one, and moves the position. `Activation` is the program on the session bus:
-one instance, `--gapplication-service`, `--chat ACCOUNT CHAT`. Without a bus it
-runs as a plain window. `Mpris` shows the player to the system as
-`org.mpris.MediaPlayer2.confluence` while something is loaded, for the media
-keys and the lock screen. `Background` hides the window instead of closing it
-while something plays, and ends the program after it; paused, it waits ten
-minutes.
+one instance, `--gapplication-service`, `--chat ACCOUNT CHAT`, and the actions
+of the application, among them `settings`, `settings-page` with the id of a
+page and `stickers`. Without a bus it runs as a plain window. `Mpris` shows the
+player to the system as `org.mpris.MediaPlayer2.confluence` while something is
+loaded, for the media keys and the lock screen. `Background` hides the window
+instead of closing it while something plays, and ends the program after it;
+paused, it waits ten minutes.
 
 `qml/` holds the screens, drawn over `QtQuick.Templates` with the colours of
 `Theme`. `Ui` lets any screen ask for a question, a menu or a file. File
@@ -134,7 +136,25 @@ and in the viewer. `EmojiGrid` is any emoji, to put anywhere. `SharedMedia` and
   here, waiting, downloading, remote, failed or gone.
 - **Settings** of the daemon are read with `Settings.values` and changed one at
   a time with `Settings.set("storage.images_days", 30)`. The control shows what
-  is in `values`, which comes back when the daemon refuses a change.
+  is in `values`, which comes back when the daemon refuses a change. They are
+  asked for again (`Settings.ask`) whenever their screen opens, because only
+  then does the daemon look for a converter that was installed since.
+- **The settings screen** (`SettingsDialog`) is an index and seven pages:
+  `general`, `notifications`, `media`, `storage`, `privacy`, `appearance` and
+  `accounts`. In a wide window the index stays at the side. Which pages and rows
+  there are is said by one function without a window, `pages::sheet`, from what
+  the daemon can do, the settings and the accounts; it follows the same rules as
+  the one of the GTK interface. A row that is a setting goes by the name of the
+  setting. What the daemon or the networks cannot do is not there; what waits
+  for another row is greyed, and its line says for which. `Preferences.rows`
+  has the ones there are, and `SwitchRow` and `PickRow` need only the `setting`
+  and a title. A value that deletes files at once is asked about first
+  (`choices::question`). With a daemon that has no settings every page but
+  Appearance offers to restart it, while there is no call.
+  `CONFLUENCE_SHOW_ALL_ROWS=1` shows also the rows that need an account of
+  another network.
+- **Accounts** are a page of it. `Lamp` gives the colour and the few words for
+  how one is doing, and for each network behind it.
 - **Playing**: a voice message that came in is reported as listened to once,
   when it sounds. The ones after it follow by themselves where the setting says
   so, and are fetched when they are not here. The speed is the one of the
@@ -194,7 +214,9 @@ microphone, a camera or a sound card. The second drives the program with
 falls short: files in every state, a daemon that fails, and an older one, which
 stays (`older`) or gives way to the real one (`replaced`). The scene `tabs` has
 accounts of many networks and then of one, and in `absent` there is no daemon at
-first. The scene `voice` has
+first. The scene `settings` goes through every page of the settings, changes
+what is on them and looks at what the daemon was sent; in `limited` the daemon
+has settings but neither the switches nor the storage. The scene `voice` has
 voice messages in every state, the player and its bar, and `messages` has the
 menu, what is sent, what does not leave and what is looked for. An error of QML in
 the log makes a scene fail. With `--motion off` the pictures are of a program

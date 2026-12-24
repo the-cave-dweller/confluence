@@ -7,23 +7,33 @@
 
 #include <QJsonObject>
 
-namespace {
-
-QString stateText(const QJsonObject &state)
+Lamp Lamp::of(const QJsonObject &account, bool paused)
 {
-    const QString name = state["state"].toString();
-    if (name == QLatin1String("offline"))
-        return text("Offline");
-    if (name == QLatin1String("connecting"))
-        return text("Connecting…");
-    if (name == QLatin1String("online"))
-        return text("Online");
-    if (name == QLatin1String("needs_login"))
-        return text("Needs to be linked again");
-    return daemonText(state["message"].toString());
+    if (paused)
+        return {QStringLiteral("off"), text("Paused")};
+    const QString state = account["state"]["state"].toString();
+    if (state == QLatin1String("online"))
+        return {QStringLiteral("well"), text("Online")};
+    if (state == QLatin1String("connecting"))
+        return {QStringLiteral("trying"), text("Connecting…")};
+    if (state == QLatin1String("needs_login"))
+        return {QStringLiteral("failed"), text("Needs to be linked again")};
+    // The whole of it is on the page of the account.
+    if (state == QLatin1String("error"))
+        return {QStringLiteral("failed"), text("Error")};
+    return {QStringLiteral("off"), text("Offline")};
 }
 
-} // namespace
+// Through an account that is not connected nothing is, whatever was told last.
+Lamp Lamp::ofBridge(const QJsonObject &bridge, const QJsonObject &account, bool paused)
+{
+    const QString state = account["state"]["state"].toString();
+    if (paused || (state != QLatin1String("online") && state != QLatin1String("connecting")))
+        return {QStringLiteral("off"), text("Offline")};
+    if (bridge["connected"].toBool())
+        return {QStringLiteral("well"), text("Online")};
+    return {QStringLiteral("failed"), text("Offline")};
+}
 
 Accounts::Accounts(Link *link, QObject *parent)
     : QObject(parent)
@@ -65,23 +75,6 @@ QJsonObject Accounts::find(const QString &id) const
         if (a["id"].toString() == id)
             return a.toObject();
     return {};
-}
-
-QVariantList Accounts::list() const
-{
-    QVariantList out;
-    for (const QJsonValue &value : accounts_) {
-        const QJsonObject a = value.toObject();
-        const QString name = a["display_name"].toString(), label = a["label"].toString(), protocol = a["protocol"].toString();
-        out.append(QVariantMap{
-            {"id", a["id"].toString()},
-            {"name", name.isEmpty() ? label : name},
-            {"detail", QStringLiteral("%1 · %2 · %3").arg(networks::nameFor(protocol, {a}), label, stateText(a["state"].toObject()))},
-            {"icon", networks::icon(protocol)},
-            {"locked", a["needs_verification"].toBool()},
-        });
-    }
-    return out;
 }
 
 bool Accounts::unreachable() const
@@ -128,7 +121,7 @@ void Accounts::refresh()
         if (locked.isEmpty() && a["needs_verification"].toBool())
             locked = a["id"].toString();
         if (error.isEmpty() && state["state"].toString() == QLatin1String("error"))
-            error = stateText(state);
+            error = daemonText(state["message"].toString());
     }
     // What is known of the accounts is of when the daemon was there.
     trouble_ = link_->up() ? Trouble::of(accounts_) : Trouble();
@@ -150,17 +143,31 @@ void Accounts::refresh()
     Q_EMIT changed();
 }
 
-void Accounts::act(const QJsonObject &request)
+void Accounts::act(const QJsonObject &request, const std::function<void()> &done)
 {
-    link_->request(request, this, [this](const QJsonObject &, const QString &error) {
+    link_->request(request, this, [this, done](const QJsonObject &, const QString &error) {
         if (!error.isEmpty())
             Q_EMIT complaint(daemonText(error));
+        if (done)
+            done();
     });
 }
 
 void Accounts::remove(const QString &id)
 {
-    act({{"method", "remove_account"}, {"account", id}});
+    if (leaving_.contains(id))
+        return;
+    leaving_.append(id);
+    Q_EMIT changed();
+    act({{"method", "remove_account"}, {"account", id}}, [this, id] {
+        leaving_.removeAll(id);
+        Q_EMIT changed();
+    });
+}
+
+void Accounts::reconnect(const QString &id)
+{
+    act({{"method", "reconnect_account"}, {"account", id}});
 }
 
 void Accounts::unlock(const QString &id, const QString &recoveryKey)

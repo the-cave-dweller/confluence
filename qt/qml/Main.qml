@@ -39,10 +39,13 @@ Base.ApplicationWindow {
         inChat = false;
         list.deselect();
     }
-    function show(screen) {
-        const known = { "add-account": addAccount, "accounts": accounts, "stickers": stickers, "appearance": appearance, "about": about };
+    // `page`: where to open it, for a screen that has several.
+    function show(screen, page) {
+        const known = { "add-account": addAccount, "settings": settings, "stickers": stickers, "about": about };
         if (!known[screen].item?.opened)
-            known[screen].start();
+            known[screen].start(page);
+        else if (screen === "settings")
+            settings.item.go(page);
     }
 
     // Shows a picture or a video, among those of the conversation or of `list`.
@@ -67,7 +70,7 @@ Base.ApplicationWindow {
     Connections {
         target: App
         function onToast(text, brief) { toaster.show(text, brief); }
-        function onWanted(screen) { window.show(screen); }
+        function onWanted(screen, page) { window.show(screen, page); }
         function onChatWanted() { window.inChat = true; }
     }
     Connections {
@@ -97,6 +100,11 @@ Base.ApplicationWindow {
         onActivated: conversation.over !== "" ? conversation.uncover() : window.leaveChat()
     }
     Shortcut { sequences: [StandardKey.Quit]; onActivated: App.act("quit") }
+    Shortcut {
+        sequence: "Ctrl+,"
+        enabled: !window.covered
+        onActivated: App.act("settings")
+    }
     Shortcut {
         sequences: [StandardKey.Find]
         enabled: (!window.narrow || !window.inChat) && !viewer.active
@@ -144,7 +152,7 @@ Base.ApplicationWindow {
         visible: !window.narrow || conversation.x > 0
         enabled: !viewer.active
         narrow: window.narrow
-        onWanted: screen => window.show(screen)
+        onWanted: (screen, page) => window.show(screen, page)
         Behavior on x {
             enabled: window.narrow
             NumberAnimation { duration: Motion.normal; easing.type: Easing.OutCubic }
@@ -215,8 +223,11 @@ Base.ApplicationWindow {
     component Screen: Loader {
         id: screen
         active: false
-        function start() {
+        // `page`: where it opens, for one that has several.
+        function start(page) {
             active = true;
+            if (page)
+                item.go(page);
             item.open();
         }
         Connections {
@@ -226,9 +237,16 @@ Base.ApplicationWindow {
         }
     }
     Screen { id: addAccount; sourceComponent: Component { AddAccount {} } }
-    Screen { id: accounts; sourceComponent: Component { AccountsDialog { onAdd: window.show("add-account") } } }
+    Screen {
+        id: settings
+        sourceComponent: Component {
+            SettingsDialog {
+                onAdd: window.show("add-account")
+                onRelink: page => window.show("add-account", page)
+            }
+        }
+    }
     Screen { id: stickers; sourceComponent: Component { StickerManager {} } }
-    Screen { id: appearance; sourceComponent: Component { Appearance {} } }
     Screen { id: about; sourceComponent: Component { About {} } }
     Screen { id: forwarding; sourceComponent: Component { ForwardDialog {} } }
     Screen { id: detailing; sourceComponent: Component { Details {} } }
