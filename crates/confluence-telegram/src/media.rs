@@ -5,20 +5,26 @@ use std::pin::Pin;
 use std::task::Poll;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Error, Result, bail};
 use grammers_client::InvocationError;
 use grammers_tl_types as tl;
 use image::{AnimationDecoder, ImageFormat};
+use confluence_core::backend::MediaGone;
 use confluence_core::model::*;
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 
-use crate::link::{Link, is};
+use crate::link::{Link, flood, is};
 use crate::shared::Shared;
 use crate::{convert, dialogs, stickers, updates};
 
 /// Bytes asked for at once; the most the server gives.
 const CHUNK: i32 = 512 * 1024;
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
+/// Longest pause, in seconds, that a download sits out between two parts, and
+/// how often before one of them. The daemon gives up on a download it has not
+/// heard of for 90, so each is told before and after.
+const CHUNK_WAIT: u32 = 60;
+const CHUNK_WAITS: u32 = 3;
 /// What Telegram takes from an account without a subscription.
 const MAX_UPLOAD: u64 = 2000 * 1024 * 1024;
 /// Limits of what is sent as a photo and not as a file.
@@ -26,6 +32,9 @@ const MAX_PHOTO: usize = 10 * 1024 * 1024;
 const MAX_PHOTO_SIDES: u32 = 10_000;
 /// Longest side of a photo Telegram keeps.
 const PHOTO_SIDE: u32 = 2560;
+/// What a voice message is to Telegram, whatever its recorder calls it.
+const VOICE_MIME: &str = "audio/ogg";
+const VOICE_NAME: &str = "voice.ogg";
 
 /// File extension for a type, preferring the one the sender used.
 fn extension(mime: &str, file_name: Option<&str>) -> String {
@@ -84,61 +93,142 @@ fn guess_mime(path: &Path, kind: MediaKind) -> &'static str {
 struct Source {
     dc: i32,
     location: tl::enums::InputFileLocation,
+    /// Its bytes, when the server says so.
+    size: Option<u64>,
 }
 
-fn document_source(d: &tl::types::Document, thumb_size: &str) -> Source {
+fn document_source(d: &tl::types::Document, thumb_size: &str, size: i64) -> Source {
     let location = tl::types::InputDocumentFileLocation {
         id: d.id,
         access_hash: d.access_hash,
         file_reference: d.file_reference.clone(),
         thumb_size: thumb_size.to_string(),
     };
-    Source { dc: d.dc_id, location: location.into() }
+    Source { dc: d.dc_id, location: location.into(), size: u64::try_from(size).ok().filter(|s| *s > 0) }
 }
 
 fn source(media: &tl::enums::MessageMedia) -> Option<Source> {
     if let tl::enums::MessageMedia::Photo(m) = media {
         let Some(tl::enums::Photo::Photo(p)) = &m.photo else { return None };
+        let largest = convert::largest(&p.sizes)?;
         let location = tl::types::InputPhotoFileLocation {
             id: p.id,
             access_hash: p.access_hash,
             file_reference: p.file_reference.clone(),
-            thumb_size: convert::largest(&p.sizes)?.name,
+            thumb_size: largest.name,
         };
-        return Some(Source { dc: p.dc_id, location: location.into() });
+        let size = u64::try_from(largest.bytes).ok().filter(|s| *s > 0);
+        return Some(Source { dc: p.dc_id, location: location.into(), size });
     }
-    convert::document_of(media).map(|d| document_source(d, ""))
+    convert::document_of(media).map(|d| document_source(d, "", d.size))
+}
+
+/// Hears how many bytes of a file got through so far.
+pub type Told<'a> = &'a (dyn Fn(u64) + Send + Sync);
+
+/// For files whose way nobody follows.
+pub fn unheard(_: u64) {}
+
+/// Who hands over a file in parts.
+trait Parts: Sync {
+    /// The data centre that knows the account from the start.
+    fn home(&self) -> i32;
+    fn introduce(&self, dc: i32) -> impl Future<Output = Result<(), InvocationError>> + Send;
+    fn part(
+        &self,
+        dc: i32,
+        request: &tl::functions::upload::GetFile,
+    ) -> impl Future<Output = Result<tl::enums::upload::File, InvocationError>> + Send;
+}
+
+impl Parts for Link {
+    fn home(&self) -> i32 {
+        Link::home(self)
+    }
+    async fn introduce(&self, dc: i32) -> Result<(), InvocationError> {
+        Link::introduce(self, dc).await
+    }
+    async fn part(
+        &self,
+        dc: i32,
+        request: &tl::functions::upload::GetFile,
+    ) -> Result<tl::enums::upload::File, InvocationError> {
+        self.client.invoke_in_dc(dc, request).await
+    }
+}
+
+/// A file that is not whole yet, under a name that says so. It goes away with
+/// this, also when whoever writes it is given up on, unless it got its own name.
+pub struct Aside(PathBuf);
+
+impl Aside {
+    /// A name next to `path` that nobody else uses.
+    pub fn of(path: &Path) -> Self {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".{}.part", crate::link::random_id()));
+        Aside(name.into())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub async fn finish(self, path: &Path) -> std::io::Result<()> {
+        tokio::fs::rename(&self.0, path).await
+    }
+}
+
+impl Drop for Aside {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Downloads a file, written aside so that a cut download never looks like a
 /// finished one.
-pub async fn download(link: &Link, dc: i32, location: tl::enums::InputFileLocation, path: &Path) -> Result<()> {
-    let mut part = path.as_os_str().to_owned();
-    part.push(format!(".{}.part", crate::link::random_id()));
-    let part = PathBuf::from(part);
-    let result = write(link, dc, location, &part).await;
-    match result {
-        Ok(()) => Ok(tokio::fs::rename(&part, path).await?),
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&part).await;
-            Err(e)
-        }
-    }
+pub async fn download(
+    link: &Link,
+    dc: i32,
+    location: tl::enums::InputFileLocation,
+    path: &Path,
+    told: Told<'_>,
+) -> Result<()> {
+    take(link, dc, location, path, told).await
 }
 
-async fn write(link: &Link, mut dc: i32, location: tl::enums::InputFileLocation, part: &Path) -> Result<()> {
+async fn take(
+    from: &impl Parts,
+    dc: i32,
+    location: tl::enums::InputFileLocation,
+    path: &Path,
+    told: Told<'_>,
+) -> Result<()> {
+    let part = Aside::of(path);
+    write(from, dc, location, part.path(), told).await?;
+    Ok(part.finish(path).await?)
+}
+
+async fn write(
+    from: &impl Parts,
+    mut dc: i32,
+    location: tl::enums::InputFileLocation,
+    part: &Path,
+    told: Told<'_>,
+) -> Result<()> {
     let mut file = tokio::fs::File::create(part).await?;
     let mut request =
         tl::functions::upload::GetFile { precise: false, cdn_supported: false, location, offset: 0, limit: CHUNK };
-    let (mut moves, mut introduced) = (0, false);
+    let (mut moves, mut introduced, mut waits) = (0, false, 0);
     loop {
-        let answer = tokio::time::timeout(CHUNK_TIMEOUT, link.client.invoke_in_dc(dc, &request))
+        let answer = tokio::time::timeout(CHUNK_TIMEOUT, from.part(dc, &request))
             .await
             .map_err(|_| InvocationError::Dropped("the download stalled"))?;
         match answer {
             Ok(tl::enums::upload::File::File(f)) => {
                 file.write_all(&f.bytes).await?;
                 request.offset += f.bytes.len() as i64;
+                waits = 0;
+                told(request.offset as u64);
                 if f.bytes.len() < CHUNK as usize {
                     break;
                 }
@@ -149,11 +239,23 @@ async fn write(link: &Link, mut dc: i32, location: tl::enums::InputFileLocation,
                 moves += 1;
             }
             // Only the account's own data centre knows us from the start.
-            Err(InvocationError::Rpc(e)) if e.code == 401 && dc != link.home() && !introduced => {
-                link.introduce(dc).await?;
+            Err(InvocationError::Rpc(e)) if e.code == 401 && dc != from.home() && !introduced => {
+                from.introduce(dc).await?;
                 introduced = true;
             }
-            Err(e) => return Err(e.into()),
+            // Whoever asked waits and asks again, unless part of the file is
+            // here: starting over would run into the same pause at the same
+            // place, since the server slows long files down this way.
+            Err(e) => match flood(&e).filter(|s| request.offset > 0 && *s <= CHUNK_WAIT && waits < CHUNK_WAITS) {
+                Some(seconds) => {
+                    log::info!("[telegram] the server asks to wait {seconds} s before the rest of a file");
+                    told(request.offset as u64);
+                    tokio::time::sleep(Duration::from_secs(u64::from(seconds))).await;
+                    told(request.offset as u64);
+                    waits += 1;
+                }
+                None => return Err(e.into()),
+            },
         }
     }
     file.flush().await?;
@@ -161,6 +263,17 @@ async fn write(link: &Link, mut dc: i32, location: tl::enums::InputFileLocation,
         bail!("the server sent an empty file");
     }
     Ok(())
+}
+
+/// Whether the permit to download a file is over.
+fn is_expired(e: &Error) -> bool {
+    is(e, "FILE_REFERENCE_*") || is(e, "FILE_ID_INVALID")
+}
+
+/// What an error means once the permit is as new as it gets: a file the server
+/// still does not find is gone.
+fn gone(e: Error) -> Error {
+    if is_expired(&e) { e.context(MediaGone) } else { e }
 }
 
 /// Downloads a message's media and returns its local path.
@@ -192,15 +305,24 @@ pub async fn fetch(shared: &Shared, chat: i64, id: i32) -> Result<String> {
     }
     let path = shared.media_dir().join(format!("{chat}-{id}.{}", extension(&info.mime, info.file_name.as_deref())));
     let from = source(&media).context("this file cannot be downloaded")?;
-    if let Err(first) = download(&link, from.dc, from.location, &path).await {
-        if !is(&first, "FILE_REFERENCE_*") && !is(&first, "FILE_ID_INVALID") {
+    let told = follow(shared, chat, id, from.size);
+    if let Err(first) = download(&link, from.dc, from.location, &path, &told).await {
+        if !is_expired(&first) {
             return Err(first);
         }
         media = renew(shared, &link, chat, id).await?;
-        let from = source(&media).context("this file cannot be downloaded")?;
-        download(&link, from.dc, from.location, &path).await?;
+        let from = source(&media).ok_or(MediaGone)?;
+        let told = follow(shared, chat, id, from.size);
+        download(&link, from.dc, from.location, &path, &told).await.map_err(gone)?;
     }
     Ok(set_path(shared, chat, id, &path))
+}
+
+/// Tells the daemon how far the file of a message has come, by the number of
+/// the message, or by its name here while it is being sent.
+fn follow(shared: &Shared, chat: i64, id: impl ToString, size: Option<u64>) -> impl Fn(u64) + Send + Sync {
+    let (chat, id) = (chat.to_string(), id.to_string());
+    move |done| shared.host.transfer_progress(&shared.account, &chat, &id, done, size)
 }
 
 /// Gets a sticker of a message as a WebP the UI can draw, moving or not.
@@ -209,11 +331,12 @@ async fn fetch_sticker(shared: &Shared, link: &Link, chat: i64, id: i32, record:
     // chat does not put it in the library.
     shared.note_sticker(&record);
     let known = shared.store.sticker(record.doc)?.unwrap_or(record);
-    let path = match stickers::obtain(shared, link, &known).await {
+    let told = follow(shared, chat, id, u64::try_from(known.size).ok().filter(|s| *s > 0));
+    let path = match stickers::obtain(shared, link, &known, &told).await {
         Err(e) if is(&e, "FILE_REFERENCE_*") => {
             let media = renew(shared, link, chat, id).await?;
-            let record = convert::document_of(&media).and_then(stickers::from_document).context("not a sticker")?;
-            stickers::obtain(shared, link, &record).await?
+            let record = convert::document_of(&media).and_then(stickers::from_document).ok_or(MediaGone)?;
+            stickers::obtain(shared, link, &record, &told).await.map_err(gone)?
         }
         done => done?,
     };
@@ -237,10 +360,16 @@ pub async fn animate(shared: &Shared, link: &Link, chat: i64, id: i32) -> Result
 /// Permits to download expire after some hours; the message brings a new one.
 async fn renew(shared: &Shared, link: &Link, chat: i64, id: i32) -> Result<tl::enums::MessageMedia> {
     let message = dialogs::message(shared, link, chat, id).await?;
+    file_of(shared, message)
+}
+
+/// The file of a message read again, or word that there is none any more.
+fn file_of(shared: &Shared, message: Option<tl::enums::Message>) -> Result<tl::enums::MessageMedia> {
+    let message = message.ok_or(MediaGone)?;
     updates::keep_history(shared, std::slice::from_ref(&message));
     match message {
-        tl::enums::Message::Message(m) => m.media.context("the file is no longer available"),
-        _ => bail!("the file is no longer available"),
+        tl::enums::Message::Message(m) => Ok(m.media.ok_or(MediaGone)?),
+        _ => Err(MediaGone.into()),
     }
 }
 
@@ -265,7 +394,7 @@ pub async fn fetch_avatar(shared: &Shared, link: &Link, id: i64) -> Result<()> {
     {
         let location =
             tl::types::InputPeerPhotoFileLocation { big: false, peer: shared.input(id)?, photo_id: photo };
-        download(link, link.home(), location.into(), path).await?;
+        download(link, link.home(), location.into(), path, &unheard).await?;
     }
     shared.update_known_chat(id, |c| c.avatar = path.map(|p| p.to_string_lossy().into_owned()));
     if had != peer.photo {
@@ -291,8 +420,8 @@ pub async fn fetch_thumbnail(shared: &Shared, link: &Link, chat: i64, id: i32) -
     while !path.exists() {
         let Some(d) = convert::document_of(&media) else { return Ok(()) };
         let Some(size) = convert::largest(d.thumbs.as_deref().unwrap_or_default()) else { return Ok(()) };
-        let from = document_source(d, &size.name);
-        match download(link, from.dc, from.location, &path).await {
+        let from = document_source(d, &size.name, i64::from(size.bytes));
+        match download(link, from.dc, from.location, &path, &unheard).await {
             Err(e) if is(&e, "FILE_REFERENCE_*") && !renewed => {
                 media = renew(shared, link, chat, id).await?;
                 renewed = true;
@@ -420,16 +549,19 @@ fn read_boxes(mut data: &[u8], info: &mut Mp4) {
 }
 
 /// A file on its way up. The next part is read once the server has taken one,
-/// so every read tells the link that the upload gets through.
+/// so every read tells the link that the upload gets through. What was read
+/// runs ahead of what the server has by the parts still under way.
 struct Upload<'a, R> {
     link: &'a Link,
     from: R,
+    read: u64,
+    told: Told<'a>,
 }
 
 impl<'a, R> Upload<'a, R> {
-    fn new(link: &'a Link, from: R) -> Self {
+    fn new(link: &'a Link, from: R, told: Told<'a>) -> Self {
         link.upload_started();
-        Upload { link, from }
+        Upload { link, from, read: 0, told }
     }
 }
 
@@ -446,13 +578,44 @@ impl<R: AsyncRead + Unpin> AsyncRead for Upload<'_, R> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         self.link.upload_moved();
-        Pin::new(&mut self.from).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.from).poll_read(cx, buf);
+        let new = buf.filled().len() - before;
+        if new > 0 {
+            self.read += new as u64;
+            (self.told)(self.read);
+        }
+        result
     }
 }
 
-pub async fn upload(link: &Link, bytes: Vec<u8>, name: &str) -> Result<tl::enums::InputFile> {
+/// The message a file goes up for: its chat, and its name here until it is
+/// sent. `None` when nobody follows the file.
+pub type Bound<'a> = Option<(i64, &'a str)>;
+
+pub async fn upload(
+    shared: &Shared,
+    link: &Link,
+    bytes: Vec<u8>,
+    name: &str,
+    bound: Bound<'_>,
+) -> Result<tl::enums::InputFile> {
     let size = bytes.len();
-    let mut stream = Upload::new(link, std::io::Cursor::new(bytes));
+    upload_from(shared, link, std::io::Cursor::new(bytes), size, name, bound).await
+}
+
+/// Same, for what does not have to be in memory.
+async fn upload_from(
+    shared: &Shared,
+    link: &Link,
+    from: impl AsyncRead + Unpin,
+    size: usize,
+    name: &str,
+    bound: Bound<'_>,
+) -> Result<tl::enums::InputFile> {
+    let told = bound.map(|(chat, id)| follow(shared, chat, id, Some(size as u64)));
+    let told = told.as_ref().map_or(&unheard as Told, |told| told);
+    let mut stream = Upload::new(link, from, told);
     Ok(link.client.upload_stream(&mut stream, size, name.to_string()).await.context("uploading the file")?.raw)
 }
 
@@ -478,8 +641,66 @@ pub fn uploaded_document(
     .into()
 }
 
+/// What the server has to know about a file that goes out as a document: its
+/// type and its attributes.
+fn describe(
+    media: &OutgoingMedia,
+    path: &Path,
+    name: &str,
+    gif: bool,
+    film: Mp4,
+) -> (String, Vec<tl::enums::DocumentAttribute>) {
+    let mut attributes = vec![tl::types::DocumentAttributeFilename { file_name: name.to_string() }.into()];
+    let mut mime =
+        media.mime.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| guess_mime(path, media.kind).to_string());
+    if gif {
+        mime = "image/gif".into();
+    }
+    match media.kind {
+        MediaKind::Voice | MediaKind::Audio => {
+            let voice = media.kind == MediaKind::Voice;
+            if voice {
+                // Without the codec that recorders put behind the type.
+                mime = VOICE_MIME.into();
+                attributes.clear();
+            }
+            // One that lasts no time at all looks broken.
+            let seconds = media.duration_ms.map(|ms| ms.div_ceil(1000).clamp(1, i32::MAX as u64) as i32);
+            attributes.push(
+                tl::types::DocumentAttributeAudio {
+                    voice,
+                    duration: seconds.unwrap_or(0),
+                    title: None,
+                    performer: None,
+                    waveform: convert::pack_waveform(&media.waveform).filter(|_| voice),
+                }
+                .into(),
+            );
+        }
+        MediaKind::Video => attributes.push(
+            tl::types::DocumentAttributeVideo {
+                round_message: false,
+                supports_streaming: mime == "video/mp4",
+                nosound: false,
+                duration: media.duration_ms.map_or(film.seconds, |ms| ms as f64 / 1000.0),
+                w: film.width,
+                h: film.height,
+                preload_prefix_size: None,
+                video_start_ts: None,
+                video_codec: None,
+            }
+            .into(),
+        ),
+        MediaKind::Sticker | MediaKind::Image | MediaKind::File => {}
+    }
+    (mime, attributes)
+}
+
 /// Uploads a file and describes it for the message that carries it.
-pub async fn outgoing(link: &Link, media: &OutgoingMedia) -> Result<tl::enums::InputMedia> {
+pub async fn outgoing(shared: &Shared, link: &Link, chat: i64, media: &OutgoingMedia) -> Result<tl::enums::InputMedia> {
+    if media.kind == MediaKind::Sticker {
+        bail!("stickers are sent another way");
+    }
     let path = PathBuf::from(&media.path);
     let size = tokio::fs::metadata(&path).await.with_context(|| media.path.clone())?.len();
     if size == 0 {
@@ -488,14 +709,19 @@ pub async fn outgoing(link: &Link, media: &OutgoingMedia) -> Result<tl::enums::I
     if size > MAX_UPLOAD {
         bail!("the file is too large to send ({} MB)", size / 1024 / 1024);
     }
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    let name = match media.kind {
+        MediaKind::Voice => VOICE_NAME.into(),
+        _ => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into()),
+    };
+    let bound = media.local_id.as_deref().map(|id| (chat, id));
 
     let mut gif = false;
     if media.kind == MediaKind::Image {
         let source = tokio::fs::read(&path).await?;
         gif = image::guess_format(&source).is_ok_and(|format| format == ImageFormat::Gif);
         if let Some(bytes) = tokio::task::spawn_blocking(move || prepare_picture(source)).await? {
-            let file = upload(link, bytes, "photo.jpg").await?;
+            // What goes out may be smaller than the file.
+            let file = upload(shared, link, bytes, "photo.jpg", bound).await?;
             let photo = tl::types::InputMediaUploadedPhoto {
                 spoiler: false,
                 live_photo: false,
@@ -510,60 +736,15 @@ pub async fn outgoing(link: &Link, media: &OutgoingMedia) -> Result<tl::enums::I
         // as a file.
     }
 
-    let mut attributes = vec![tl::types::DocumentAttributeFilename { file_name: name.clone() }.into()];
-    let seconds = media.duration_ms.map(|ms| ms.div_ceil(1000).min(i32::MAX as u64) as i32);
-    let mut mime =
-        media.mime.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| guess_mime(&path, media.kind).to_string());
-    if gif {
-        mime = "image/gif".into();
+    let mut film = Mp4::default();
+    if media.kind == MediaKind::Video {
+        let from = path.clone();
+        film = tokio::task::spawn_blocking(move || mp4_info(&from)).await?.unwrap_or_default();
     }
-    match media.kind {
-        MediaKind::Voice | MediaKind::Audio => {
-            let voice = media.kind == MediaKind::Voice;
-            if voice {
-                mime = "audio/ogg".into();
-                attributes.clear();
-            }
-            attributes.push(
-                tl::types::DocumentAttributeAudio {
-                    voice,
-                    duration: seconds.unwrap_or(0),
-                    title: None,
-                    performer: None,
-                    waveform: convert::pack_waveform(&media.waveform).filter(|_| voice),
-                }
-                .into(),
-            );
-        }
-        MediaKind::Video => {
-            let from = path.clone();
-            let info = tokio::task::spawn_blocking(move || mp4_info(&from)).await?.unwrap_or_default();
-            attributes.push(
-                tl::types::DocumentAttributeVideo {
-                    round_message: false,
-                    supports_streaming: mime == "video/mp4",
-                    nosound: false,
-                    duration: media.duration_ms.map_or(info.seconds, |ms| ms as f64 / 1000.0),
-                    w: info.width,
-                    h: info.height,
-                    preload_prefix_size: None,
-                    video_start_ts: None,
-                    video_codec: None,
-                }
-                .into(),
-            );
-        }
-        MediaKind::Sticker => bail!("stickers are sent another way"),
-        MediaKind::Image | MediaKind::File => {}
-    }
+    let (mime, attributes) = describe(media, &path, &name, gif, film);
     // Read from disk as it goes: videos do not fit in a phone's memory.
-    let mut stream = Upload::new(link, tokio::fs::File::open(&path).await?);
-    let file = link
-        .client
-        .upload_stream(&mut stream, usize::try_from(size)?, name)
-        .await
-        .context("uploading the file")?
-        .raw;
+    let from = tokio::fs::File::open(&path).await?;
+    let file = upload_from(shared, link, from, usize::try_from(size)?, &name, bound).await?;
     Ok(uploaded_document(file, &mime, attributes, as_file(media.kind, gif)))
 }
 
@@ -576,7 +757,7 @@ fn as_file(kind: MediaKind, gif: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::scratch;
+    use crate::tests::{bench, scratch};
 
     fn atom(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
         [&(body.len() as u32 + 8).to_be_bytes()[..], name, body].concat()
@@ -649,18 +830,223 @@ mod tests {
         assert!(!as_file(MediaKind::Video, false));
     }
 
+    fn file(kind: MediaKind) -> OutgoingMedia {
+        OutgoingMedia {
+            kind,
+            path: "/notes/recording.ogg".into(),
+            mime: Some("audio/ogg; codecs=opus".into()),
+            caption: None,
+            duration_ms: Some(2_300),
+            waveform: vec![0, 50, 100],
+            reply_to: None,
+            local_id: None,
+            entities: Vec::new(),
+            motion_path: None,
+            quality: Default::default(),
+            gif: false,
+            round: false,
+            view_once: false,
+            spoiler: false,
+        }
+    }
+
+    fn described(media: &OutgoingMedia) -> (String, Vec<tl::enums::DocumentAttribute>) {
+        describe(media, Path::new(&media.path), "recording.ogg", false, Mp4::default())
+    }
+
+    #[test]
+    fn voice_note_has_the_voice_attribute_and_plain_ogg_mime() {
+        use tl::enums::DocumentAttribute as A;
+        for mime in [Some("audio/ogg; codecs=opus"), Some("audio/x-opus+ogg"), Some(""), None] {
+            let (sent, attributes) = described(&OutgoingMedia { mime: mime.map(Into::into), ..file(MediaKind::Voice) });
+            assert_eq!(sent, "audio/ogg");
+            let [A::Audio(a)] = attributes.as_slice() else { panic!("{attributes:?}") };
+            assert!(a.voice && a.title.is_none());
+            assert_eq!((a.duration, a.waveform.as_ref().map(Vec::len)), (3, Some(63)));
+        }
+        // A song keeps its name and is no voice message.
+        let song = OutgoingMedia { mime: Some("audio/mpeg".into()), ..file(MediaKind::Audio) };
+        let (sent, attributes) = described(&song);
+        assert_eq!(sent, "audio/mpeg");
+        let [A::Filename(name), A::Audio(a)] = attributes.as_slice() else { panic!("{attributes:?}") };
+        assert_eq!((name.file_name.as_str(), a.voice, &a.waveform), ("recording.ogg", false, &None));
+    }
+
+    #[test]
+    fn voice_duration_is_never_zero() {
+        let seconds = |duration_ms| {
+            let (_, attributes) = described(&OutgoingMedia { duration_ms, ..file(MediaKind::Voice) });
+            let Some(tl::enums::DocumentAttribute::Audio(a)) = attributes.last() else { panic!() };
+            a.duration
+        };
+        assert_eq!([0, 1, 999, 1000, 1001].map(|ms| seconds(Some(ms))), [1, 1, 1, 1, 2]);
+        // Nobody knows how long this one is.
+        assert_eq!(seconds(None), 0);
+    }
+
+    /// A server that answers with what it was told to, in turn.
+    struct Script {
+        answers: std::sync::Mutex<std::collections::VecDeque<Result<usize, InvocationError>>>,
+        asked: std::sync::Mutex<Vec<(i32, i64)>>,
+        introduced: std::sync::Mutex<Vec<i32>>,
+    }
+
+    impl Script {
+        fn new(answers: impl IntoIterator<Item = Result<usize, InvocationError>>) -> Self {
+            Script {
+                answers: std::sync::Mutex::new(answers.into_iter().collect()),
+                asked: Default::default(),
+                introduced: Default::default(),
+            }
+        }
+    }
+
+    impl Parts for Script {
+        fn home(&self) -> i32 {
+            2
+        }
+        async fn introduce(&self, dc: i32) -> Result<(), InvocationError> {
+            self.introduced.lock().unwrap().push(dc);
+            Ok(())
+        }
+        async fn part(
+            &self,
+            dc: i32,
+            request: &tl::functions::upload::GetFile,
+        ) -> Result<tl::enums::upload::File, InvocationError> {
+            self.asked.lock().unwrap().push((dc, request.offset));
+            let bytes = vec![7; self.answers.lock().unwrap().pop_front().expect("asked too often")?];
+            Ok(tl::types::upload::File { r#type: tl::enums::storage::FileType::FileUnknown, mtime: 0, bytes }.into())
+        }
+    }
+
+    /// Runs a download, and gives its outcome, what was told meanwhile and the
+    /// files it left.
+    async fn run(name: &str, script: &Script) -> (Result<()>, Vec<u64>, Vec<String>) {
+        let dir = scratch(name);
+        let steps = std::sync::Mutex::new(Vec::new());
+        let told = |done| steps.lock().unwrap().push(done);
+        let location = document_source(&crate::tests::doc(4, "video/mp4", Vec::new()), "", 1).location;
+        let result = take(script, 2, location, &dir.path().join("a.mp4"), &told).await;
+        let left = std::fs::read_dir(dir.path()).unwrap();
+        let left = left.map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+        (result, steps.into_inner().unwrap(), left)
+    }
+
+    const FULL: usize = CHUNK as usize;
+
+    #[tokio::test]
+    async fn downloads_tell_how_far_they_are_after_every_part() {
+        use crate::link::tests::rpc;
+        // Sent to another data centre, which does not know us yet.
+        let script = Script::new([
+            Err(rpc(303, "FILE_MIGRATE_4")),
+            Err(rpc(401, "AUTH_KEY_UNREGISTERED")),
+            Ok(FULL),
+            Ok(FULL),
+            Ok(100),
+        ]);
+        let (result, steps, left) = run("parts", &script).await;
+        result.unwrap();
+        let full = FULL as u64;
+        assert_eq!(steps, [full, 2 * full, 2 * full + 100]);
+        assert_eq!(left, ["a.mp4"]);
+        assert_eq!(*script.introduced.lock().unwrap(), [4]);
+        let (first, second) = (FULL as i64, 2 * FULL as i64);
+        assert_eq!(*script.asked.lock().unwrap(), [(2, 0), (4, 0), (4, 0), (4, first), (4, second)]);
+    }
+
+    #[tokio::test]
+    async fn downloads_wait_only_with_part_of_the_file_here() {
+        use crate::link::{flood_wait, tests::rpc};
+        // Before the first part whoever asked waits, and asks again.
+        let (result, steps, left) = run("first", &Script::new([Err(rpc(420, "FLOOD_WAIT_30"))])).await;
+        assert_eq!((flood_wait(&result.unwrap_err()), steps, left), (Some(30), vec![], vec![]));
+        // Later the parts that are here would be lost.
+        let slowed = || Err(rpc(420, "FLOOD_PREMIUM_WAIT_0"));
+        let script = Script::new([Ok(FULL), slowed(), slowed(), Ok(FULL), slowed(), Ok(1)]);
+        let (result, steps, left) = run("later", &script).await;
+        result.unwrap();
+        assert_eq!(left, ["a.mp4"]);
+        // Each pause is told before and after, or it would pass for silence.
+        let (one, two) = (FULL as u64, 2 * FULL as u64);
+        assert_eq!(steps, [one, one, one, one, one, two, two, two, two + 1]);
+        // Not for ever, nor for long.
+        let script = Script::new([Ok(FULL), slowed(), slowed(), slowed(), slowed()]);
+        assert_eq!(flood_wait(&run("often", &script).await.0.unwrap_err()), Some(0));
+        let script = Script::new([Ok(FULL), Err(rpc(420, "FLOOD_WAIT_61"))]);
+        let (result, _, left) = run("long", &script).await;
+        assert_eq!((flood_wait(&result.unwrap_err()), left), (Some(61), vec![]));
+    }
+
+    #[tokio::test]
+    async fn downloads_leave_nothing_half_done() {
+        use crate::link::tests::rpc;
+        let (result, _, left) = run("cut", &Script::new([Ok(FULL), Err(InvocationError::Dropped("x"))])).await;
+        assert!(result.is_err() && left.is_empty());
+        let (result, _, left) = run("empty", &Script::new([Ok(0)])).await;
+        assert!(result.is_err() && left.is_empty());
+
+        // Nor when whoever asked gives up on it.
+        let dir = scratch("dropped");
+        let part = Aside::of(&dir.path().join("a.mp4"));
+        std::fs::write(part.path(), b"half").unwrap();
+        assert!(part.path().extension().is_some_and(|e| e == "part"));
+        drop(part);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        // Only a file the server does not find is gone; not one it could not
+        // be asked for.
+        let is_gone = |e: InvocationError| gone(e.into()).downcast_ref::<MediaGone>().is_some();
+        assert!(is_gone(rpc(400, "FILE_REFERENCE_EXPIRED")) && is_gone(rpc(400, "FILE_ID_INVALID")));
+        assert!(!is_gone(InvocationError::Dropped("x")) && !is_gone(rpc(420, "FLOOD_WAIT_30")));
+    }
+
+    #[tokio::test]
+    async fn transfers_are_told_under_the_name_of_their_message() {
+        let b = bench("transfers");
+        follow(&b.shared, 5, 10, Some(1000))(600);
+        follow(&b.shared, 5, "local-7", None)(20);
+        let told = |id: &str, done, size| ("5".to_string(), id.to_string(), done, size);
+        assert_eq!(b.host.transfers(), [told("10", 600, Some(1000)), told("local-7", 20, None)]);
+        // Sizes come from the server, which may not know them.
+        let document = |size| tl::types::Document { size, ..crate::tests::doc(4, "video/mp4", Vec::new()) };
+        let size = |size| source(&crate::tests::document_media(document(size))).unwrap().size;
+        assert_eq!((size(1000), size(0)), (Some(1000), None));
+    }
+
+    #[tokio::test]
+    async fn a_file_whose_message_is_gone_is_gone_too() {
+        let b = bench("file-gone");
+        let is_gone = |m| file_of(&b.shared, m).unwrap_err().downcast_ref::<MediaGone>().is_some();
+        assert!(is_gone(None));
+        assert!(is_gone(Some(tl::types::MessageEmpty { id: 10, peer_id: None }.into())));
+        // Its author took the file out and left the words.
+        assert!(is_gone(Some(crate::tests::text(10, 5, "words").into())));
+        let mut whole = crate::tests::text(11, 5, "");
+        whole.media = Some(crate::tests::document_media(crate::tests::doc(4, "video/mp4", Vec::new())));
+        assert!(file_of(&b.shared, Some(whole.into())).is_ok());
+    }
+
     #[tokio::test]
     async fn uploads_tell_the_link_while_they_are_read() {
         use tokio::io::AsyncReadExt;
         let minute = Duration::from_secs(60);
         let (link, _ends) = Link::open(&std::sync::Arc::new(crate::store::SideStore::in_memory()), 1);
-        let mut upload = Upload::new(&link, std::io::Cursor::new(vec![7u8; 100]));
+        let steps = std::sync::Mutex::new(Vec::new());
+        let told = |read| steps.lock().unwrap().push(read);
+        let mut upload = Upload::new(&link, std::io::Cursor::new(vec![7u8; 100]), &told);
         assert!(link.uploading(minute));
         let mut read = Vec::new();
+        upload.read_exact(&mut [0; 30]).await.unwrap();
         upload.read_to_end(&mut read).await.unwrap();
-        assert_eq!(read.len(), 100);
+        assert_eq!(read.len(), 70);
         drop(upload);
         assert!(!link.uploading(minute));
+        // And whoever follows it how far it is, counted from the start.
+        let steps = steps.into_inner().unwrap();
+        assert_eq!((steps.first(), steps.last()), (Some(&30), Some(&100)));
+        assert!(steps.is_sorted());
     }
 
     #[test]

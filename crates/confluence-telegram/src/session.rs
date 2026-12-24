@@ -13,8 +13,8 @@ use tokio::task::JoinHandle;
 
 use crate::api::{self, Api};
 use crate::background::Errand;
-use crate::link::{Ends, Link, is_network, is_revoked};
-use crate::shared::{Shared, check};
+use crate::link::{Ends, Link, flood, is_network, is_revoked, reason};
+use crate::shared::{Shared, check, now_ms};
 use crate::{stickers, updates};
 
 /// How often the clock is checked for a suspend.
@@ -56,7 +56,9 @@ enum End {
     Lost(String),
     /// The device slept, which leaves a dead socket behind and is no failure.
     Slept,
-    /// The server answered with an error.
+    /// The server wants to be left alone for a while, in seconds.
+    Flooded(u32, String),
+    /// The server answered with another error.
     Refused(String),
 }
 
@@ -65,7 +67,10 @@ impl From<InvocationError> for End {
         match e {
             e if is_revoked(&e) => End::Revoked,
             e if is_network(&e) => End::Lost(e.to_string()),
-            e => End::Refused(e.to_string()),
+            e => match flood(&e) {
+                Some(seconds) => End::Flooded(seconds, reason(&e).unwrap_or_else(|| e.to_string())),
+                None => End::Refused(e.to_string()),
+            },
         }
     }
 }
@@ -122,6 +127,7 @@ async fn keep_up(shared: Arc<Shared>, api: Api, mut stopped: oneshot::Receiver<(
         if end.as_ref().is_some_and(|end| was_good(end, online, started.elapsed())) {
             (wait, refusals) = (RETRY_FIRST, 0);
         }
+        let rest = end.as_ref().map_or(wait, |end| rest(end, wait));
         match end {
             None => return,
             Some(End::Revoked) => {
@@ -140,6 +146,11 @@ async fn keep_up(shared: Arc<Shared>, api: Api, mut stopped: oneshot::Receiver<(
                 log::info!("[telegram] {}: disconnected: {why}", shared.account);
                 shared.state(AccountState::Connecting);
             }
+            Some(End::Flooded(_, why)) => {
+                // Says nothing about our place in the stream, so it is kept.
+                log::warn!("[telegram] {}: disconnected: {why}", shared.account);
+                shared.state(AccountState::Error { message: why });
+            }
             Some(End::Refused(why)) => {
                 log::warn!("[telegram] {}: {why}", shared.account);
                 refusals += 1;
@@ -151,10 +162,13 @@ async fn keep_up(shared: Arc<Shared>, api: Api, mut stopped: oneshot::Receiver<(
                 shared.state(if refusals > 1 { AccountState::Error { message } } else { AccountState::Connecting });
             }
         }
+        shared.set_next_attempt(Some(now_ms() + rest.as_millis() as i64));
         let slept = tokio::select! {
-            slept = pause(wait) => slept,
-            _ = &mut stopped => return,
+            slept = pause(rest) => Some(slept),
+            _ = &mut stopped => None,
         };
+        shared.set_next_attempt(None);
+        let Some(slept) = slept else { return };
         wait = if slept { RETRY_FIRST } else { (wait * 2).min(RETRY_MAX) };
     }
 }
@@ -165,6 +179,15 @@ async fn keep_up(shared: Arc<Shared>, api: Api, mut stopped: oneshot::Receiver<(
 /// sleeps, so on a phone that wakes for a minute at a time none ever lasts.
 fn was_good(end: &End, online: bool, lasted: Duration) -> bool {
     lasted > RETRY_MAX || (online && matches!(end, End::Lost(_) | End::Slept))
+}
+
+/// How long to wait before the next attempt: `wait`, or longer when the server
+/// says so.
+fn rest(end: &End, wait: Duration) -> Duration {
+    match end {
+        End::Flooded(seconds, _) => wait.max(Duration::from_secs(u64::from(*seconds) + 1)),
+        _ => wait,
+    }
 }
 
 /// Waits before the next attempt. Returns early, and says so, when the device
@@ -327,6 +350,21 @@ mod tests {
         assert!(!was_good(&End::Lost("no answer".into()), false, short));
         assert!(!was_good(&End::Refused("no".into()), true, short));
         assert!(was_good(&End::Refused("no".into()), true, RETRY_MAX + short));
+    }
+
+    #[test]
+    fn a_flood_is_waited_for_and_is_no_refusal() {
+        use crate::link::tests::rpc;
+        let end = End::from(rpc(420, "FLOOD_WAIT_300"));
+        assert_eq!(rest(&end, RETRY_FIRST), Duration::from_secs(301));
+        let End::Flooded(300, why) = end else { panic!() };
+        assert_eq!(why, "Telegram asks to wait 5 minutes before trying again");
+        // The pause between failures grows as before, and is never cut short.
+        assert_eq!(rest(&End::from(rpc(420, "FLOOD_WAIT_5")), RETRY_MAX), RETRY_MAX);
+        let refused = End::from(rpc(400, "PERSISTENT_TIMESTAMP_INVALID"));
+        assert_eq!(rest(&refused, RETRY_FIRST), RETRY_FIRST);
+        assert!(matches!(refused, End::Refused(_)));
+        assert!(matches!(End::from(rpc(401, "SESSION_REVOKED")), End::Revoked));
     }
 
     #[tokio::test]

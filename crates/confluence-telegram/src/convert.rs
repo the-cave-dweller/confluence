@@ -506,6 +506,20 @@ mod tests {
     }
 
     #[test]
+    fn waveform_packs_to_five_bits() {
+        // As many samples as Telegram's apps expect, five bits each, whatever
+        // number the recorder gave.
+        for count in [1, 64, 100, 300] {
+            assert_eq!(pack_waveform(&vec![100; count]).unwrap().len(), (100 * 5usize).div_ceil(8), "{count}");
+        }
+        let packed = pack_waveform(&[100; 100]).unwrap();
+        assert!(packed[..62].iter().all(|b| *b == 0xff) && packed[62] == 0x0f, "{packed:?}");
+        // The loudest there is, however loud it says to be.
+        assert_eq!(pack_waveform(&[255; 100]), Some(packed));
+        assert_eq!(pack_waveform(&[0; 100]), Some(vec![0; 63]));
+    }
+
+    #[test]
     fn documents_are_told_apart_by_their_attributes() {
         use tl::enums::DocumentAttribute as A;
         let video = || {

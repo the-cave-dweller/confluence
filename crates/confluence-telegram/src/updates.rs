@@ -9,7 +9,7 @@ use confluence_core::model::*;
 use crate::background::Errand;
 use crate::convert;
 use crate::peers::{self, Kind};
-use crate::shared::{Shared, check, lock, silenced};
+use crate::shared::{Activity, Shared, check, lock, silenced};
 use crate::stickers;
 use crate::store::Entry;
 
@@ -33,7 +33,7 @@ fn compose(shared: &Shared, message: &tl::enums::Message) -> Option<(Entry, Opti
         played: false,
         error: None,
         mention: false,
-        order: 0,
+        order: i64::from(id),
         replaces: None,
         ..Default::default()
     };
@@ -52,7 +52,7 @@ fn compose(shared: &Shared, message: &tl::enums::Message) -> Option<(Entry, Opti
     match message {
         tl::enums::Message::Empty(_) => None,
         tl::enums::Message::Message(m) => {
-            let chat = peers::of(&m.peer_id);
+            let chat = shared.chat_with(&m.peer_id)?;
             let out = m.out || chat == me;
             let from = author(&m.from_id, chat, out);
             let mut body = if m.rich_message.is_some() && m.message.is_empty() && m.media.is_none() {
@@ -76,6 +76,9 @@ fn compose(shared: &Shared, message: &tl::enums::Message) -> Option<(Entry, Opti
                     }
                 }
             }
+            // Listened to: by the other side when it is an own one.
+            let voice = matches!(&body.content, Content::Media(m) if m.kind == MediaKind::Voice);
+            let played = before.as_ref().is_some_and(|b| b.played) || (voice && !m.media_unread);
             let reactions = before.map(|b| b.reactions).unwrap_or_default();
             let entry = Entry { chat, id: m.id, out, media: body.media };
             let message = Message {
@@ -88,12 +91,13 @@ fn compose(shared: &Shared, message: &tl::enums::Message) -> Option<(Entry, Opti
                 reactions: convert::reactions(m.reactions.as_ref(), &reactions),
                 status: if out { status(chat, m.id) } else { Delivery::Sent },
                 edited: m.edit_date.is_some() && !m.edit_hide,
+                played,
                 ..base(chat, m.id)
             };
             Some((entry, Some(message)))
         }
         tl::enums::Message::Service(m) => {
-            let chat = peers::of(&m.peer_id);
+            let chat = shared.chat_with(&m.peer_id)?;
             let from = author(&m.from_id, chat, m.out);
             let channel = shared.peer(chat).is_some_and(|p| p.kind == Kind::Channel);
             let content =
@@ -178,7 +182,7 @@ pub fn receive(shared: &Arc<Shared>, message: &tl::enums::Message, notify: bool)
         check("saving a chat", shared.store.set_counted(chat, id));
     }
     if fresh && !message.outgoing && let Ok(from) = message.sender.parse() {
-        shared.typing(chat, from, false);
+        shared.doing(chat, from, None);
     }
     if fresh && matches!(&message.content, Content::Media(m) if m.kind == MediaKind::Sticker && !convert::drawable(&m.mime))
     {
@@ -238,9 +242,45 @@ fn edited(shared: &Shared, message: &tl::enums::Message) {
     }
 }
 
-fn deleted(shared: &Shared, channel: Option<i64>, ids: &[i32]) {
+/// Shows the changes of this sort that an answer carries right away, and tells
+/// whether there were any. The same news also comes with the others.
+pub fn apply(shared: &Arc<Shared>, answer: &tl::enums::Updates, wanted: fn(&tl::enums::Update) -> bool) -> bool {
+    shared.learn_from(answer);
+    let updates = match answer {
+        tl::enums::Updates::Updates(u) => u.updates.as_slice(),
+        tl::enums::Updates::Combined(u) => u.updates.as_slice(),
+        tl::enums::Updates::UpdateShort(u) => std::slice::from_ref(&u.update),
+        _ => &[],
+    };
+    let mut any = false;
+    for update in updates.iter().filter(|u| wanted(u)) {
+        handle(shared, update);
+        any = true;
+    }
+    any
+}
+
+/// Shows an own message the way the server has it after an edit, or with the
+/// text it was given when the answer does not say.
+pub fn keep_edit(shared: &Arc<Shared>, chat: i64, id: i32, body: &str, answer: &tl::enums::Updates) {
+    use tl::enums::Update as U;
+    if !apply(shared, answer, |u| matches!(u, U::EditMessage(_) | U::EditChannelMessage(_))) {
+        change(shared, chat, id, |m| {
+            match &mut m.content {
+                // The text of a file is its caption.
+                Content::Media(info) => info.caption = Some(body.to_string()).filter(|c| !c.is_empty()),
+                content => *content = Content::Text { body: body.to_string() },
+            }
+            m.edited = true;
+        });
+    }
+}
+
+/// Removes messages that were deleted for everybody. Those outside channels
+/// may come without their chat.
+pub fn deleted(shared: &Shared, chat: Option<i64>, ids: &[i32]) {
     for id in ids {
-        let Some(chat) = channel.or_else(|| check("reading a message", shared.store.chat_of(*id))) else { continue };
+        let Some(chat) = chat.or_else(|| check("reading a message", shared.store.chat_of(*id))) else { continue };
         if !check("reading a message", shared.store.has(chat, *id)) {
             continue;
         }
@@ -261,6 +301,8 @@ pub fn change(shared: &Shared, chat: i64, id: i32, change: impl FnOnce(&mut Mess
     let mut new = old.clone();
     change(&mut new);
     if new != old {
+        // Those stored by earlier versions have none.
+        new.order = i64::from(id);
         shared.host.upsert_message(new, false);
     }
 }
@@ -286,15 +328,36 @@ fn react(shared: &Shared, u: &tl::types::UpdateMessageReactions) {
     change(shared, peers::of(&u.peer), u.msg_id, |m| m.reactions = convert::reactions(Some(&u.reactions), &m.reactions));
 }
 
-fn typing(shared: &Arc<Shared>, chat: i64, user: i64, action: &tl::enums::SendMessageAction) {
+/// Voice messages that were listened to: here by this account on another
+/// device, there by the other side.
+fn played(shared: &Shared, channel: Option<i64>, ids: &[i32]) {
+    let _guard = lock(&shared.messages);
+    for id in ids {
+        let Some(chat) = channel.or_else(|| check("reading a message", shared.store.chat_of(*id))) else { continue };
+        let (name, number) = (chat.to_string(), id.to_string());
+        // The same news come for mentions and reactions that were seen.
+        let voice = shared
+            .host
+            .get_message(&shared.account, &name, &number)
+            .is_some_and(|m| matches!(m.content, Content::Media(m) if m.kind == MediaKind::Voice));
+        if voice {
+            shared.host.message_played(&shared.account, &name, &number);
+        }
+    }
+}
+
+fn doing(shared: &Arc<Shared>, chat: i64, user: i64, action: &tl::enums::SendMessageAction) {
     use tl::enums::SendMessageAction as A;
     if user == shared.me() {
         return;
     }
     match action {
         A::SpeakingInGroupCallAction | A::SendMessageEmojiInteraction(_) | A::SendMessageEmojiInteractionSeen(_) => {}
-        A::SendMessageCancelAction => shared.typing(chat, user, false),
-        _ => shared.typing(chat, user, true),
+        A::SendMessageCancelAction => shared.doing(chat, user, None),
+        A::SendMessageRecordAudioAction | A::SendMessageUploadAudioAction(_) => {
+            shared.doing(chat, user, Some(Activity::Recording));
+        }
+        _ => shared.doing(chat, user, Some(Activity::Typing)),
     }
 }
 
@@ -333,9 +396,11 @@ pub fn handle(shared: &Arc<Shared>, update: &tl::enums::Update) {
         U::ReadChannelInbox(u) => read_here(shared, peers::channel(u.channel_id), u.max_id, u.still_unread_count),
         U::ReadHistoryOutbox(u) => read_there(shared, peers::of(&u.peer), u.max_id),
         U::ReadChannelOutbox(u) => read_there(shared, peers::channel(u.channel_id), u.max_id),
-        U::UserTyping(u) => typing(shared, u.user_id, u.user_id, &u.action),
-        U::ChatUserTyping(u) => typing(shared, -u.chat_id, peers::of(&u.from_id), &u.action),
-        U::ChannelUserTyping(u) => typing(shared, peers::channel(u.channel_id), peers::of(&u.from_id), &u.action),
+        U::ReadMessagesContents(u) => played(shared, None, &u.messages),
+        U::ChannelReadMessagesContents(u) => played(shared, Some(peers::channel(u.channel_id)), &u.messages),
+        U::UserTyping(u) => doing(shared, u.user_id, u.user_id, &u.action),
+        U::ChatUserTyping(u) => doing(shared, -u.chat_id, peers::of(&u.from_id), &u.action),
+        U::ChannelUserTyping(u) => doing(shared, peers::channel(u.channel_id), peers::of(&u.from_id), &u.action),
         U::NotifySettings(u) => notify_settings(shared, u),
         U::UserName(u) => {
             if let Some(mut peer) = shared.peer(u.user_id) {

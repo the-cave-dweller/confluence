@@ -19,7 +19,7 @@ use confluence_core::model::*;
 use tokio::sync::mpsc;
 
 use crate::background::{PAUSE, persist, retry_after};
-use crate::link::{Link, cause, is};
+use crate::link::{Link, cause, flood_wait, is};
 use crate::shared::{Shared, check, now_ms};
 use crate::{media, mirror};
 use crate::store::Pack;
@@ -408,7 +408,7 @@ pub fn resume(shared: &Shared) {
 
 async fn read_favorites(shared: &Shared, link: &Link, missing: Missing) -> Result<()> {
     let hash = shared.store.number("faved_hash")?.unwrap_or(0);
-    match link.call(&tl::functions::messages::GetFavedStickers { hash }).await? {
+    match link.call_now(&tl::functions::messages::GetFavedStickers { hash }).await? {
         tl::enums::messages::FavedStickers::NotModified => {}
         tl::enums::messages::FavedStickers::Stickers(s) => {
             shared.on_favorites(&s.stickers, missing);
@@ -421,7 +421,7 @@ async fn read_favorites(shared: &Shared, link: &Link, missing: Missing) -> Resul
 
 async fn read_recents(shared: &Shared, link: &Link, again: bool) -> Result<()> {
     let hash = if again { 0 } else { shared.store.number("recent_hash")?.unwrap_or(0) };
-    match link.call(&tl::functions::messages::GetRecentStickers { attached: false, hash }).await? {
+    match link.call_now(&tl::functions::messages::GetRecentStickers { attached: false, hash }).await? {
         tl::enums::messages::RecentStickers::NotModified => {}
         tl::enums::messages::RecentStickers::Stickers(s) => {
             shared.on_recents(&s.stickers, &s.dates);
@@ -463,7 +463,7 @@ async fn read_pack(shared: &Shared, link: &Link, set: (i64, i64)) -> Result<()> 
 
 async fn read_pack_unguarded(shared: &Shared, link: &Link, set: (i64, i64)) -> Result<()> {
     let stickerset = tl::types::InputStickerSetId { id: set.0, access_hash: set.1 }.into();
-    match link.call(&tl::functions::messages::GetStickerSet { stickerset, hash: 0 }).await? {
+    match link.call_now(&tl::functions::messages::GetStickerSet { stickerset, hash: 0 }).await? {
         tl::enums::messages::StickerSet::NotModified => {}
         // Someone else's pack, read only for its permits, does not become one
         // of the user's.
@@ -479,7 +479,9 @@ async fn read_pack_unguarded(shared: &Shared, link: &Link, set: (i64, i64)) -> R
     Ok(())
 }
 
-/// Gets a new permit for a sticker from the list it came from.
+/// Gets a new permit for a sticker from the list it came from. Does not wait
+/// for the server, like the lists it reads: the background work does so by
+/// itself, and so does the daemon for what it asked for.
 pub async fn renew(shared: &Shared, link: &Link, old: &Record) -> Result<Record> {
     if let Some(set) = old.set {
         read_pack(shared, link, set).await?;
@@ -529,10 +531,10 @@ pub fn deliver(shared: &Shared, doc: i64, path: &Path) -> Result<()> {
 }
 
 async fn get(shared: &Shared, link: &Link, record: Record) -> Result<PathBuf> {
-    match obtain(shared, link, &record).await {
+    match obtain(shared, link, &record, &media::unheard).await {
         Err(e) if is(&e, "FILE_REFERENCE_*") => {
             let record = renew(shared, link, &record).await?;
-            obtain(shared, link, &record).await
+            obtain(shared, link, &record, &media::unheard).await
         }
         done => done,
     }
@@ -554,7 +556,7 @@ pub fn is_unconvertible(e: &anyhow::Error) -> bool {
 
 /// Gets the WebP file of a sticker: the one here, or else downloaded and, when
 /// it is in a moving format, converted.
-pub async fn obtain(shared: &Shared, link: &Link, record: &Record) -> Result<PathBuf> {
+pub async fn obtain(shared: &Shared, link: &Link, record: &Record, told: media::Told<'_>) -> Result<PathBuf> {
     if let Some(path) = shared.store.sticker(record.doc)?.and_then(|s| s.path).filter(|p| Path::new(p).exists()) {
         return Ok(path.into());
     }
@@ -568,7 +570,7 @@ pub async fn obtain(shared: &Shared, link: &Link, record: &Record) -> Result<Pat
             file_reference: record.reference.clone(),
             thumb_size: String::new(),
         };
-        tokio::time::timeout(FETCH_TIMEOUT, media::download(link, record.dc, location.into(), &original))
+        tokio::time::timeout(FETCH_TIMEOUT, media::download(link, record.dc, location.into(), &original, told))
             .await
             .context("the download took too long")??;
     }
@@ -586,9 +588,9 @@ pub async fn finish(shared: &Shared, doc: i64, kind: Option<Animated>, original:
             let webp = tokio::task::spawn_blocking(move || confluence_convert::to_webp(&from, kind))
                 .await?
                 .map_err(|e| e.context(Unconvertible))?;
-            let part = path.with_extension("part");
-            tokio::fs::write(&part, webp).await?;
-            tokio::fs::rename(&part, path).await?;
+            let part = media::Aside::of(path);
+            tokio::fs::write(part.path(), webp).await?;
+            part.finish(path).await?;
         }
     }
     let bytes = tokio::fs::read(path).await?;
@@ -655,10 +657,10 @@ async fn send_uploads(shared: &Shared, link: &Link) -> Result<()> {
 /// remembers which document it became.
 pub async fn document(shared: &Shared, link: &Link, path: &Path, hash: &str) -> Result<Record> {
     let bytes = tokio::fs::read(path).await.with_context(|| path.display().to_string())?;
-    let media = upload(shared, link, path, bytes).await?;
+    let media = upload(shared, link, path, bytes, None).await?;
     let request =
         tl::functions::messages::UploadMedia { business_connection_id: None, peer: tl::enums::InputPeer::PeerSelf, media };
-    let answer = link.call(&request).await?;
+    let answer = link.call_now(&request).await?;
     let record = crate::convert::document_of(&answer)
         .and_then(from_document)
         .context("Telegram does not take this file as a sticker")?;
@@ -675,10 +677,16 @@ pub async fn document(shared: &Shared, link: &Link, path: &Path, hash: &str) -> 
 
 /// Uploads a file in the format Telegram has for it: WebP for still stickers
 /// and WebM for moving ones.
-async fn upload(shared: &Shared, link: &Link, path: &Path, bytes: Vec<u8>) -> Result<tl::enums::InputMedia> {
+async fn upload(
+    shared: &Shared,
+    link: &Link,
+    path: &Path,
+    bytes: Vec<u8>,
+    bound: media::Bound<'_>,
+) -> Result<tl::enums::InputMedia> {
     let (bytes, info) = tokio::task::spawn_blocking(move || prepare(bytes)).await??;
     if !info.animated {
-        return upload_as(link, bytes, "image/webp", (info.width, info.height)).await;
+        return upload_as(shared, link, bytes, "image/webp", (info.width, info.height), bound).await;
     }
     let from = path.to_path_buf();
     let webm = {
@@ -687,12 +695,19 @@ async fn upload(shared: &Shared, link: &Link, path: &Path, bytes: Vec<u8>) -> Re
             .await?
             .map_err(|e| e.context(Unconvertible))?
     };
-    upload_as(link, webm, "video/webm", (SIDE, SIDE)).await
+    upload_as(shared, link, webm, "video/webm", (SIDE, SIDE), bound).await
 }
 
-async fn upload_as(link: &Link, bytes: Vec<u8>, mime: &str, size: (u32, u32)) -> Result<tl::enums::InputMedia> {
+async fn upload_as(
+    shared: &Shared,
+    link: &Link,
+    bytes: Vec<u8>,
+    mime: &str,
+    size: (u32, u32),
+    bound: media::Bound<'_>,
+) -> Result<tl::enums::InputMedia> {
     let name = if mime == "video/webm" { "sticker.webm" } else { "sticker.webp" };
-    let file = media::upload(link, bytes, name).await?;
+    let file = media::upload(shared, link, bytes, name, bound).await?;
     let attributes = vec![
         tl::types::DocumentAttributeImageSize { w: size.0 as i32, h: size.1 as i32 }.into(),
         tl::types::DocumentAttributeSticker {
@@ -740,33 +755,48 @@ fn known_document(record: &Record) -> tl::enums::InputMedia {
 }
 
 /// Uses the document Telegram has for this file, or uploads it.
-pub async fn outgoing(shared: &Shared, link: &Link, path: &str, reuse: bool) -> Result<Outgoing> {
+pub async fn outgoing(
+    shared: &Shared,
+    link: &Link,
+    path: &str,
+    reuse: bool,
+    bound: media::Bound<'_>,
+) -> Result<Outgoing> {
     let bytes = tokio::fs::read(path).await.with_context(|| path.to_string())?;
     let hash = file_hash(&bytes);
     if reuse && let Some(record) = shared.store.stickers_with(&hash)?.first() {
         return Ok(Outgoing { media: known_document(record), doc: Some(record.doc), hash: Some(hash) });
     }
-    match upload(shared, link, Path::new(path), bytes.clone()).await {
+    match upload(shared, link, Path::new(path), bytes.clone(), bound).await {
         Err(e) if is_unconvertible(&e) => {
             log::info!("[telegram] sending the first frame of a sticker: {e:#}");
             let still = tokio::task::spawn_blocking(move || first_frame(&bytes)).await??;
-            Ok(Outgoing { media: upload(shared, link, Path::new(path), still).await?, doc: None, hash: None })
+            let media = upload(shared, link, Path::new(path), still, bound).await?;
+            Ok(Outgoing { media, doc: None, hash: None })
         }
         media => Ok(Outgoing { media: media?, doc: None, hash: Some(hash) }),
     }
 }
 
 /// Same, after the server refused an old permit.
-pub async fn outgoing_again(shared: &Shared, link: &Link, path: &str, doc: i64) -> Result<Outgoing> {
+pub async fn outgoing_again(
+    shared: &Shared,
+    link: &Link,
+    path: &str,
+    doc: i64,
+    bound: media::Bound<'_>,
+) -> Result<Outgoing> {
     if let Some(record) = shared.store.sticker(doc)? {
         match renew(shared, link, &record).await {
             Ok(record) => {
                 return Ok(Outgoing { media: known_document(&record), doc: Some(doc), hash: record.hash });
             }
+            // Uploading would run into the same pause.
+            Err(e) if flood_wait(&e).is_some() => return Err(e),
             Err(e) => log::info!("[telegram] uploading a sticker again: {e:#}"),
         }
     }
-    outgoing(shared, link, path, false).await
+    outgoing(shared, link, path, false, bound).await
 }
 
 /// Remembers the number a sticker got, so that it is uploaded only once.
@@ -806,6 +836,25 @@ mod tests {
         assert_eq!((info.width, info.height), (512, 512));
         assert_eq!(prepare(bytes.clone()).unwrap().0, bytes);
         assert!(prepare(b"text".to_vec()).is_err());
+    }
+
+    #[tokio::test]
+    async fn stickers_on_their_way_up_are_followed_by_name() {
+        let b = crate::tests::bench("sticker-up");
+        let path = b.shared.media_dir().join("a.webp");
+        let picture = crate::tests::webp(20, 10);
+        std::fs::write(&path, &picture).unwrap();
+        let path = path.to_str().unwrap();
+        // A connection that is over: the file is read, and nothing leaves.
+        let (link, ends) = Link::open(&Arc::new(crate::store::SideStore::in_memory()), 1);
+        drop(ends);
+        assert!(outgoing(&b.shared, &link, path, true, None).await.is_err());
+        assert!(b.host.transfers().is_empty());
+        assert!(outgoing(&b.shared, &link, path, true, Some((5, "local-7"))).await.is_err());
+        // What goes up is the square made of it, and its size is what counts.
+        let size = prepare(picture).unwrap().0.len() as u64;
+        let whole = ("5".to_string(), "local-7".to_string(), size, Some(size));
+        assert_eq!(b.host.transfers().last(), Some(&whole));
     }
 
     #[test]

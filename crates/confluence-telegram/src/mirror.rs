@@ -17,6 +17,7 @@ use grammers_tl_types as tl;
 
 use crate::background::PAUSE;
 use crate::link::{Link, cause, explain, is};
+use crate::media;
 use crate::shared::Shared;
 use crate::stickers::{self, Record, file_hash};
 use crate::store::{MARK, OwnSet, mark};
@@ -185,7 +186,8 @@ pub async fn add(shared: &Shared, link: &Link, file: &Path, keywords: &[String])
 }
 
 /// Takes the copy just added out again when the set already had one of the
-/// same file: another device put it there in the meantime.
+/// same file: another device put it there in the meantime. The copy counts as
+/// made from here on, so nobody would ask for this again: it may take a while.
 async fn undouble(shared: &Shared, link: &Link, hash: &str, answer: &tl::types::messages::StickerSet) -> Result<()> {
     let Some((ours, _)) = shared.store.mirrored(hash)? else { return Ok(()) };
     let twin = marks(answer).iter().any(|(theirs, doc)| *doc != ours && theirs == mark(hash));
@@ -223,7 +225,7 @@ async fn place(shared: &Shared, link: &Link, record: &Record, emoji: &str, mark:
             stickers: vec![item(record, emoji, mark)],
             software: None,
         };
-        match link.call(&request).await {
+        match link.call_now(&request).await {
             Ok(answer) => {
                 let answer = contents(answer)?;
                 let set = own(&answer, number);
@@ -273,7 +275,7 @@ async fn survey(shared: &Shared, link: &Link) -> Result<()> {
     seek(shared, link).await?;
     for set in shared.store.own_sets()? {
         let request = tl::functions::messages::GetStickerSet { stickerset: input(&set), hash: 0 };
-        match link.call(&request).await {
+        match link.call_now(&request).await {
             Ok(answer) => learn(shared, &contents(answer)?)?,
             Err(e) if e.is("STICKERSET_INVALID") => shared.store.drop_own_set(set.id)?,
             Err(e) => return Err(explain(e)),
@@ -293,7 +295,7 @@ async fn trace(shared: &Shared, link: &Link, hash: &str, size: usize) -> Result<
         let Some(set) = own.into_iter().find(|s| candidate.set.is_some_and(|(id, _)| id == s.id)) else { continue };
         // Read first, for a fresh permit and to see whether it is still there.
         let request = tl::functions::messages::GetStickerSet { stickerset: input(&set), hash: 0 };
-        let now = match link.call(&request).await {
+        let now = match link.call_now(&request).await {
             Ok(answer) => contents(answer)?,
             Err(e) if e.is("STICKERSET_INVALID") => {
                 shared.store.drop_own_set(set.id)?;
@@ -306,7 +308,7 @@ async fn trace(shared: &Shared, link: &Link, hash: &str, size: usize) -> Result<
         else {
             continue;
         };
-        stickers::obtain(shared, link, &record).await?;
+        stickers::obtain(shared, link, &record, &media::unheard).await?;
         let Some(read) = shared.store.sticker(record.doc)?.and_then(|s| s.hash) else { continue };
         shared.store.set_mirrored(&read, record.doc, set.id)?;
         if read == hash {
@@ -345,7 +347,7 @@ pub fn learn(shared: &Shared, answer: &tl::types::messages::StickerSet) -> Resul
 /// Looks for own sets among the installed ones. Returns whether there were
 /// any new.
 async fn seek(shared: &Shared, link: &Link) -> Result<bool> {
-    match link.call(&tl::functions::messages::GetAllStickers { hash: 0 }).await.map_err(explain)? {
+    match link.call_now(&tl::functions::messages::GetAllStickers { hash: 0 }).await.map_err(explain)? {
         tl::enums::messages::AllStickers::Stickers(s) => adopt(shared, &s.sets),
         tl::enums::messages::AllStickers::NotModified => Ok(false),
     }
@@ -381,7 +383,7 @@ async fn extend(
 ) -> Result<Option<tl::types::messages::StickerSet>> {
     let request =
         tl::functions::stickers::AddStickerToSet { stickerset: input(set), sticker: item(record, emoji, mark) };
-    match link.call(&request).await {
+    match link.call_now(&request).await {
         Ok(answer) => Ok(Some(contents(answer)?)),
         Err(e) if e.is("STICKERSET_INVALID") => {
             shared.store.drop_own_set(set.id)?;
@@ -398,7 +400,7 @@ async fn extend(
 /// Looks up a name we asked for; `None` when somebody else has it.
 async fn find(shared: &Shared, link: &Link, short_name: String, number: i32) -> Result<Option<OwnSet>> {
     let stickerset = tl::types::InputStickerSetShortName { short_name }.into();
-    let answer = match link.call(&tl::functions::messages::GetStickerSet { stickerset, hash: 0 }).await {
+    let answer = match link.call_now(&tl::functions::messages::GetStickerSet { stickerset, hash: 0 }).await {
         Ok(answer) => contents(answer)?,
         Err(e) if e.is("STICKERSET_INVALID") => return Ok(None),
         Err(e) => return Err(explain(e)),
@@ -413,7 +415,7 @@ async fn find(shared: &Shared, link: &Link, short_name: String, number: i32) -> 
     Ok(Some(set))
 }
 
-/// Shows the set in the user's apps.
+/// Shows the set in the user's apps. Nobody would ask for this again either.
 async fn install(link: &Link, set: &OwnSet) {
     let request = tl::functions::messages::InstallStickerSet { stickerset: input(set), archived: false };
     if let Err(e) = link.call(&request).await {
@@ -476,7 +478,7 @@ pub async fn remove(shared: &Shared, link: &Link, file: &Path) -> Result<()> {
     };
     // Read first, for a fresh permit and to see whether it is still there.
     let request = tl::functions::messages::GetStickerSet { stickerset: input(&set), hash: 0 };
-    let now = match link.call(&request).await {
+    let now = match link.call_now(&request).await {
         Ok(answer) => contents(answer)?,
         Err(e) if e.is("STICKERSET_INVALID") => return shared.store.drop_own_set(set.id),
         Err(e) => return Err(explain(e)),
@@ -486,7 +488,7 @@ pub async fn remove(shared: &Shared, link: &Link, file: &Path) -> Result<()> {
         left -= 1;
         if left > 0 {
             let request = tl::functions::stickers::RemoveStickerFromSet { sticker: sticker.into() };
-            link.call(&request).await.map_err(explain)?;
+            link.call_now(&request).await.map_err(explain)?;
         }
     }
     if left > 0 {
@@ -494,7 +496,7 @@ pub async fn remove(shared: &Shared, link: &Link, file: &Path) -> Result<()> {
         return shared.store.save_own_set(&OwnSet { count: left, ..set });
     }
     // Nothing else is in it.
-    match link.call(&tl::functions::stickers::DeleteStickerSet { stickerset: input(&set) }).await {
+    match link.call_now(&tl::functions::stickers::DeleteStickerSet { stickerset: input(&set) }).await {
         Err(e) if !e.is("STICKERSET_INVALID") => Err(explain(e)),
         _ => shared.store.drop_own_set(set.id),
     }

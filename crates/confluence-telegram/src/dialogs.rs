@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use grammers_tl_types as tl;
 
 use crate::background::Errand;
@@ -310,17 +310,16 @@ pub async fn older(shared: &Shared, link: &Link, chat: i64, limit: u32) -> Resul
     Ok(!messages.is_empty())
 }
 
-/// Asks for one message again, for a fresh permit to download its file.
-pub async fn message(shared: &Shared, link: &Link, chat: i64, id: i32) -> Result<tl::enums::Message> {
+/// Asks for one message again, for a fresh permit to download its file. `None`
+/// when the server has it no more.
+pub async fn message(shared: &Shared, link: &Link, chat: i64, id: i32) -> Result<Option<tl::enums::Message>> {
     let ids = vec![tl::types::InputMessageId { id }.into()];
-    let answer = if peers::as_channel(chat).is_some() {
-        let channel = shared.peer(chat).and_then(|p| p.input_channel()).context("this chat is not known yet")?;
-        link.call(&tl::functions::channels::GetMessages { channel, id: ids }).await
-    } else {
-        link.call(&tl::functions::messages::GetMessages { id: ids }).await
+    let answer = match shared.input_channel(chat)? {
+        Some(channel) => link.call_now(&tl::functions::channels::GetMessages { channel, id: ids }).await,
+        None => link.call_now(&tl::functions::messages::GetMessages { id: ids }).await,
     };
     let messages = take_messages(shared, answer.map_err(explain)?);
-    messages.into_iter().find(|m| position(m).is_some_and(|p| p.1 == id)).context("the message is gone")
+    Ok(messages.into_iter().find(|m| position(m).is_some_and(|p| p.1 == id)))
 }
 
 #[cfg(test)]

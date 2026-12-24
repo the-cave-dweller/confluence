@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use grammers_tl_types as tl;
 use confluence_convert::Animated;
-use confluence_core::backend::Host;
+use confluence_core::backend::{Host, SendFailed};
 use confluence_core::model::*;
 use tl::{Deserializable, Identifiable};
 use tokio::sync::mpsc;
@@ -158,8 +158,11 @@ pub fn webp(width: u32, height: u32) -> Vec<u8> {
 
 // The daemon
 
+/// Chat, message, bytes so far and all of them.
+type Transfer = (String, String, u64, Option<u64>);
+
 #[derive(Default)]
-struct Daemon {
+pub struct Daemon {
     dir: PathBuf,
     chats: Mutex<BTreeMap<String, Chat>>,
     messages: Mutex<HashMap<(String, String), Message>>,
@@ -168,8 +171,20 @@ struct Daemon {
     pages: Mutex<Vec<Vec<String>>>,
     states: Mutex<Vec<AccountState>>,
     typing: Mutex<Vec<Vec<String>>>,
+    recording: Mutex<Vec<Vec<String>>>,
+    transfers: Mutex<Vec<Transfer>>,
     stickers: Mutex<Vec<(PathBuf, StickerInfo)>>,
     unstarred: Mutex<Vec<String>>,
+}
+
+impl Daemon {
+    pub fn at(dir: &Scratch) -> Arc<Self> {
+        Arc::new(Daemon { dir: dir.path().into(), ..Daemon::default() })
+    }
+
+    pub fn transfers(&self) -> Vec<Transfer> {
+        lock(&self.transfers).clone()
+    }
 }
 
 impl Host for Daemon {
@@ -209,6 +224,12 @@ impl Host for Daemon {
     fn typing(&self, _: &str, _: &str, users: Vec<String>) {
         lock(&self.typing).push(users);
     }
+    fn recording(&self, _: &str, _: &str, users: Vec<String>) {
+        lock(&self.recording).push(users);
+    }
+    fn transfer_progress(&self, _: &str, chat: &str, message: &str, done: u64, total: Option<u64>) {
+        lock(&self.transfers).push((chat.into(), message.into(), done, total));
+    }
     fn call(&self, _: CallInfo) {}
     fn login_step(&self, _: u64, _: LoginStep) {}
     fn add_sticker(&self, _: &Path, _: bool, _: Timestamp) {
@@ -232,9 +253,9 @@ impl Host for Daemon {
     }
 }
 
-struct Bench {
-    host: Arc<Daemon>,
-    shared: Arc<Shared>,
+pub struct Bench {
+    pub host: Arc<Daemon>,
+    pub shared: Arc<Shared>,
     errands: mpsc::UnboundedReceiver<Errand>,
     stickers: mpsc::UnboundedReceiver<stickers::Errand>,
     _dir: Scratch,
@@ -243,9 +264,9 @@ struct Bench {
 const ME: i64 = 1;
 const ANA: i64 = 5;
 
-fn bench(name: &str) -> Bench {
+pub fn bench(name: &str) -> Bench {
     let dir = scratch(name);
-    let host = Arc::new(Daemon { dir: dir.path().into(), ..Daemon::default() });
+    let host = Daemon::at(&dir);
     let (errands, todo) = mpsc::unbounded_channel();
     let (sticker_errands, stickers) = mpsc::unbounded_channel();
     let shared = Arc::new(Shared::new(host.clone(), "tg-1", SideStore::in_memory(), errands, sticker_errands));
@@ -301,11 +322,13 @@ fn dialog(chat: i64, top: i32, read: i32, unread: i32) -> tl::types::Dialog {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unlinked_session_asks_for_a_login() {
     let dir = scratch("session");
-    let host = Arc::new(Daemon { dir: dir.path().into(), ..Daemon::default() });
+    let host = Daemon::at(&dir);
     let backend = crate::restore(host.clone(), "tg-1").await.unwrap();
     backend.connect().await.unwrap();
     assert_eq!(*lock(&host.states), [AccountState::Connecting, AccountState::NeedsLogin]);
-    assert!(backend.send_text("5", "hi", None).await.is_err());
+    // Waits for a connection instead of failing for good.
+    let e = backend.send_text("5", "hi", None).await.unwrap_err();
+    assert_eq!(e.downcast_ref::<SendFailed>().unwrap().code, fail::OFFLINE);
     backend.disconnect().await;
     assert_eq!(lock(&host.states).last(), Some(&AccountState::Offline));
 }
@@ -414,6 +437,174 @@ async fn typing_shows_until_the_message_comes() {
     b.update(tl::types::UpdateUserTyping { user_id: ANA, top_msg_id: None, action });
     b.live(text(10, ANA, "hi"));
     assert_eq!(*lock(&b.host.typing), [vec!["Ana".to_string()], vec![]]);
+}
+
+#[tokio::test]
+async fn recording_is_told_apart_from_typing() {
+    use tl::enums::SendMessageAction as A;
+    let b = bench("recording");
+    let acts = |action| b.update(tl::types::UpdateUserTyping { user_id: ANA, top_msg_id: None, action });
+    let told = |list: &Mutex<Vec<Vec<String>>>| std::mem::take(&mut *lock(list));
+    let ana = || vec!["Ana".to_string()];
+    acts(A::SendMessageTypingAction);
+    // One person is in one of the two lists only.
+    acts(A::SendMessageRecordAudioAction);
+    acts(A::SendMessageRecordAudioAction);
+    acts(tl::types::SendMessageUploadAudioAction { progress: 0 }.into());
+    assert_eq!((told(&b.host.typing), told(&b.host.recording)), (vec![ana(), vec![]], vec![ana()]));
+    acts(A::SendMessageCancelAction);
+    assert_eq!((told(&b.host.typing), told(&b.host.recording)), (vec![], vec![vec![]]));
+
+    // In a group, two at a time.
+    b.shared.learn(&[user(6, "Leo").into()], &[]);
+    let in_group = |user_id, action| {
+        let from_id = tl::types::PeerUser { user_id }.into();
+        b.update(tl::types::UpdateChannelUserTyping { channel_id: 9, top_msg_id: None, from_id, action });
+    };
+    in_group(ANA, A::SendMessageRecordAudioAction);
+    in_group(6, A::SendMessageTypingAction);
+    in_group(ME, A::SendMessageTypingAction);
+    assert_eq!((told(&b.host.typing), told(&b.host.recording)), (vec![vec!["Leo".into()]], vec![ana()]));
+}
+
+/// A voice message from this user, listened to or not.
+fn voice(id: i32, chat: i64, unheard: bool) -> tl::types::Message {
+    let audio =
+        tl::types::DocumentAttributeAudio { voice: true, duration: 3, title: None, performer: None, waveform: None };
+    let mut m = text(id, chat, "");
+    m.media = Some(document_media(doc(i64::from(id), "audio/ogg", vec![audio.into()])));
+    m.media_unread = unheard;
+    m
+}
+
+#[tokio::test]
+async fn media_unread_maps_to_not_played() {
+    let b = bench("heard");
+    let played = |id| b.message(ANA, id).unwrap().played;
+    b.live(voice(10, ANA, true));
+    b.live(voice(11, ANA, false));
+    b.live(text(12, ANA, "hi"));
+    let mut own = voice(13, ANA, true);
+    own.out = true;
+    b.live(own);
+    // Texts are not listened to.
+    assert_eq!([10, 11, 12, 13].map(played), [false, true, false, false]);
+
+    // Heard on the phone, and by Ana.
+    let messages = vec![10, 12, 13, 99];
+    b.update(tl::types::UpdateReadMessagesContents { messages, pts: 0, pts_count: 0, date: None });
+    assert_eq!([10, 12, 13].map(played), [true, false, true]);
+    // An older version of it does not take that back.
+    b.live(voice(10, ANA, true));
+    assert!(played(10));
+}
+
+#[tokio::test]
+async fn voice_messages_of_a_group_are_heard_there_only() {
+    let b = bench("heard-group");
+    let mut m = voice(10, 0, true);
+    m.peer_id = tl::types::PeerChannel { channel_id: 9 }.into();
+    m.from_id = Some(tl::types::PeerUser { user_id: ANA }.into());
+    b.update(tl::types::UpdateNewChannelMessage { message: m.into(), pts: 0, pts_count: 0 });
+    // Another message of the same number.
+    b.live(voice(10, ANA, true));
+    b.update(tl::types::UpdateChannelReadMessagesContents {
+        channel_id: 9,
+        top_msg_id: None,
+        saved_peer_id: None,
+        messages: vec![10],
+    });
+    assert!(b.message(channel(9), 10).unwrap().played && !b.message(ANA, 10).unwrap().played);
+}
+
+#[tokio::test]
+async fn notes_to_self_never_make_a_chat_without_a_number() {
+    let b = bench("self");
+    // As the library completes the answer to a text sent to Saved Messages:
+    // it does not know the own number and leaves a zero.
+    let mut note = text(10, 0, "note");
+    note.out = true;
+    b.live(note.clone());
+    let kept = b.message(ME, 10).unwrap();
+    assert_eq!((kept.outgoing, kept.status, kept.sender_name.as_str()), (true, Delivery::Read, "Me"));
+    assert_eq!(b.chat(ME).unwrap().name, "Saved Messages");
+    // The same with the number.
+    b.live(text(11, ME, "another"));
+    assert!(b.message(ME, 11).unwrap().outgoing);
+    // Nothing else makes one either.
+    let mut lost = text(12, 0, "x");
+    lost.peer_id = tl::types::PeerChat { chat_id: 0 }.into();
+    b.live(lost);
+    b.shared.update_chat(0, |_| {});
+    assert_eq!(lock(&b.host.chats).keys().collect::<Vec<_>>(), ["1"]);
+    assert_eq!(lock(&b.host.messages).len(), 2);
+    assert!(crate::shared::chat_id("0").is_err());
+
+    // Before anybody is signed in there is no telling whose it is.
+    let dir = scratch("nobody");
+    let host = Daemon::at(&dir);
+    let (errands, _todo) = mpsc::unbounded_channel();
+    let (sticker_errands, _stickers) = mpsc::unbounded_channel();
+    let shared = Arc::new(Shared::new(host.clone(), "tg-1", SideStore::in_memory(), errands, sticker_errands));
+    updates::receive(&shared, &note.into(), true);
+    assert!(lock(&host.chats).is_empty() && lock(&host.messages).is_empty());
+}
+
+#[tokio::test]
+async fn every_message_carries_its_number_as_its_order() {
+    let b = bench("order");
+    let order = |id| b.message(ANA, id).unwrap().order;
+    b.live(text(20, ANA, "live"));
+    let page: Vec<tl::enums::Message> = [12, 11, 10].map(|id| text(id, ANA, "x").into()).into();
+    updates::keep_history(&b.shared, &page);
+    let mut own = text(21, ANA, "own");
+    own.out = true;
+    updates::keep_sent(&b.shared, &own.into(), None);
+    assert_eq!([10, 11, 12, 20, 21].map(order), [10, 11, 12, 20, 21]);
+    assert_eq!(*lock(&b.host.pages), [["10", "11", "12"]]);
+
+    let pinned = tl::types::MessageService {
+        out: false,
+        mentioned: false,
+        media_unread: false,
+        reactions_are_possible: false,
+        silent: false,
+        post: false,
+        legacy: false,
+        id: 23,
+        from_id: None,
+        peer_id: tl::types::PeerUser { user_id: ANA }.into(),
+        saved_peer_id: None,
+        reply_to: None,
+        date: 1_700_000_023,
+        action: tl::enums::MessageAction::PinMessage,
+        reactions: None,
+        ttl_period: None,
+    };
+    updates::receive(&b.shared, &pinned.into(), false);
+    assert_eq!(order(23), 23);
+
+    // One stored by an earlier version gets its own when it changes.
+    let old = Message { order: 0, ..b.message(ANA, 10).unwrap() };
+    b.host.upsert_message(old, false);
+    updates::change(&b.shared, ANA, 10, |_| {});
+    assert_eq!(order(10), 0);
+    updates::change(&b.shared, ANA, 10, |m| m.edited = true);
+    assert_eq!(order(10), 10);
+}
+
+#[tokio::test]
+async fn a_message_deleted_for_everybody_goes_away_here_too() {
+    let b = bench("deleted");
+    b.live(text(10, ANA, "a"));
+    let mut own = text(11, ANA, "b");
+    own.out = true;
+    b.live(own);
+    updates::deleted(&b.shared, Some(ANA), &[11]);
+    assert_eq!((b.message(ANA, 11), b.chat(ANA).unwrap().unread), (None, 1));
+    // The news of it may come all the same.
+    b.update(tl::types::UpdateDeleteMessages { messages: vec![11], pts: 0, pts_count: 0 });
+    assert_eq!(b.chat(ANA).unwrap().unread, 1);
 }
 
 #[tokio::test]

@@ -10,6 +10,7 @@ mod backend;
 mod background;
 mod convert;
 mod dialogs;
+mod errors;
 mod link;
 mod login;
 mod media;

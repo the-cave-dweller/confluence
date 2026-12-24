@@ -2,12 +2,13 @@
 //! with the operations on chats and names all of them need.
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use grammers_tl_types as tl;
 use confluence_core::backend::HostRef;
 use confluence_core::model::*;
@@ -19,9 +20,19 @@ use crate::peers::{self, Kind, Peer};
 use crate::stickers;
 use crate::store::SideStore;
 
-/// How long a "typing" notice lasts without a new one. Telegram repeats it
-/// every five seconds.
-const TYPING_LIFETIME: Duration = Duration::from_secs(7);
+/// How long a "typing" or "recording" notice lasts without a new one. Telegram
+/// repeats it every five seconds.
+const ACTIVITY_LIFETIME: Duration = Duration::from_secs(7);
+
+/// What somebody is doing in a chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activity {
+    Typing,
+    Recording,
+}
+
+/// By person, what they do and when that was last told.
+type Doing = HashMap<i64, (Activity, Instant)>;
 
 pub struct Shared {
     pub host: HostRef,
@@ -33,6 +44,8 @@ pub struct Shared {
     stickers: mpsc::UnboundedSender<stickers::Errand>,
     pub runtime: tokio::runtime::Handle,
     link: watch::Sender<Option<Arc<Link>>>,
+    /// When the next connection is tried, during the pause before it.
+    next_attempt: Mutex<Option<Timestamp>>,
     me: AtomicI64,
     /// Serializes read-modify-write of the daemon's chats.
     chats: Mutex<()>,
@@ -43,7 +56,8 @@ pub struct Shared {
     pub own_sets: tokio::sync::Mutex<()>,
     /// Conversions keep a phone's processor busy: one at a time.
     pub converting: tokio::sync::Mutex<()>,
-    typing: Mutex<HashMap<i64, HashMap<i64, Instant>>>,
+    /// By chat, what its people are doing.
+    active: Mutex<HashMap<i64, Doing>>,
     /// Whether people, groups and channels are silent unless told otherwise.
     muted: Mutex<[bool; 3]>,
 }
@@ -66,7 +80,10 @@ pub fn check<T: Default>(what: &str, result: Result<T>) -> T {
 }
 
 pub fn chat_id(chat: &str) -> Result<i64> {
-    chat.parse().with_context(|| format!("not a Telegram chat: {chat}"))
+    let id = chat.parse().with_context(|| format!("not a Telegram chat: {chat}"))?;
+    // Nobody has this number.
+    ensure!(id != 0, "not a Telegram chat: {chat}");
+    Ok(id)
 }
 
 pub fn message_id(id: &str) -> Result<i32> {
@@ -108,12 +125,13 @@ impl Shared {
             stickers,
             runtime: tokio::runtime::Handle::current(),
             link: watch::Sender::new(None),
+            next_attempt: Mutex::new(None),
             me: AtomicI64::new(me),
             chats: Mutex::new(()),
             messages: Mutex::new(()),
             own_sets: tokio::sync::Mutex::new(()),
             converting: tokio::sync::Mutex::new(()),
-            typing: Mutex::new(HashMap::new()),
+            active: Mutex::new(HashMap::new()),
             muted: Mutex::new([false; 3]),
         }
     }
@@ -127,6 +145,16 @@ impl Shared {
 
     pub fn set_link(&self, link: Option<Arc<Link>>) {
         self.link.send_replace(link);
+    }
+
+    /// When the next connection is tried; `None` while one is being opened and
+    /// when none will be.
+    pub fn next_attempt(&self) -> Option<Timestamp> {
+        *lock(&self.next_attempt)
+    }
+
+    pub fn set_next_attempt(&self, at: Option<Timestamp>) {
+        *lock(&self.next_attempt) = at;
     }
 
     /// For waiting until there is a connection.
@@ -179,6 +207,15 @@ impl Shared {
         }
     }
 
+    /// Same, for the answer to something that changed.
+    pub fn learn_from(&self, answer: &tl::enums::Updates) {
+        match answer {
+            tl::enums::Updates::Updates(u) => self.learn(&u.users, &u.chats),
+            tl::enums::Updates::Combined(u) => self.learn(&u.users, &u.chats),
+            _ => {}
+        }
+    }
+
     pub fn learn_peer(&self, peer: &Peer) {
         let Some((old, new)) = check("saving a peer", self.store.learn(peer)) else { return };
         if old.as_ref().is_none_or(|o| o.name != new.name) {
@@ -215,6 +252,26 @@ impl Shared {
         self.store.peer(id)?.and_then(|p| p.input()).context("this chat is not known yet")
     }
 
+    /// A channel or supergroup as the requests of their own name it; `None` for
+    /// the other chats, whose messages share one numbering.
+    pub fn input_channel(&self, id: i64) -> Result<Option<tl::enums::InputChannel>> {
+        if peers::as_channel(id).is_none() {
+            return Ok(None);
+        }
+        self.store.peer(id)?.and_then(|p| p.input_channel()).map(Some).context("this chat is not known yet")
+    }
+
+    /// The chat that messages with this peer are filed under. The library calls
+    /// the own user number 0 when it completes the answer to a text sent to
+    /// Saved Messages. `None` when that user is not known yet.
+    pub fn chat_with(&self, peer: &tl::enums::Peer) -> Option<i64> {
+        let id = match peer {
+            tl::enums::Peer::User(p) if p.user_id == 0 => self.me(),
+            peer => peers::of(peer),
+        };
+        (id != 0).then_some(id)
+    }
+
     /// Name of a person or, for messages signed by one, of a chat.
     pub fn person(&self, id: i64) -> String {
         if id == self.me() {
@@ -233,6 +290,10 @@ impl Shared {
 
     /// Changes a chat, creating it first when it is new.
     pub fn update_chat(&self, id: i64, change: impl FnOnce(&mut Chat)) {
+        if id == 0 {
+            log::warn!("[telegram] news of a chat that has no number");
+            return;
+        }
         let _guard = lock(&self.chats);
         let known = self.host.get_chat(&self.account, &id.to_string());
         let created = known.is_none();
@@ -276,52 +337,67 @@ impl Shared {
         lock(&self.muted)[default_slot(kind)] = muted;
     }
 
-    // Typing
+    // Who is writing or recording
 
-    pub fn typing(self: &Arc<Self>, chat: i64, user: i64, active: bool) {
-        {
-            let mut typing = lock(&self.typing);
-            let users = typing.entry(chat).or_default();
-            let changed =
-                if active { users.insert(user, Instant::now()).is_none() } else { users.remove(&user).is_some() };
-            if !changed {
-                return;
+    /// Notes what somebody is doing in a chat; `None` when it is over. One
+    /// person does one thing at a time: a recording takes the place of writing.
+    pub fn doing(self: &Arc<Self>, chat: i64, user: i64, what: Option<Activity>) {
+        let before = {
+            let mut active = lock(&self.active);
+            let users = active.entry(chat).or_default();
+            let before = match what {
+                Some(what) => users.insert(user, (what, Instant::now())),
+                None => users.remove(&user),
+            };
+            if users.is_empty() {
+                active.remove(&chat);
             }
+            before.map(|(what, _)| what)
+        };
+        if before == what {
+            return;
         }
-        self.report_typing(chat);
-        if active {
+        before.into_iter().chain(what).for_each(|what| self.report(chat, what));
+        if before.is_none() {
             // Telegram does not say when someone just stops.
             let shared = self.clone();
             self.runtime.spawn(async move {
-                while shared.still_typing(chat, user) {
-                    tokio::time::sleep(TYPING_LIFETIME).await;
+                loop {
+                    match shared.overdue(chat, user) {
+                        ControlFlow::Continue(()) => tokio::time::sleep(ACTIVITY_LIFETIME).await,
+                        ControlFlow::Break(Some(what)) => return shared.report(chat, what),
+                        ControlFlow::Break(None) => return,
+                    }
                 }
-                shared.report_typing(chat);
             });
         }
     }
 
-    /// Drops the user's typing mark once it is too old.
-    fn still_typing(&self, chat: i64, user: i64) -> bool {
-        let mut typing = lock(&self.typing);
-        let Some(users) = typing.get_mut(&chat) else { return false };
-        match users.get(&user) {
-            Some(last) if last.elapsed() < TYPING_LIFETIME => true,
-            _ => {
-                users.remove(&user);
-                false
-            }
+    /// Drops what the user was doing, and tells it, once it is too old. Breaks
+    /// also when there is nothing any more.
+    fn overdue(&self, chat: i64, user: i64) -> ControlFlow<Option<Activity>> {
+        let mut active = lock(&self.active);
+        let Some(users) = active.get_mut(&chat) else { return ControlFlow::Break(None) };
+        if users.get(&user).is_some_and(|(_, last)| last.elapsed() < ACTIVITY_LIFETIME) {
+            return ControlFlow::Continue(());
         }
+        let old = users.remove(&user).map(|(what, _)| what);
+        if users.is_empty() {
+            active.remove(&chat);
+        }
+        ControlFlow::Break(old)
     }
 
-    fn report_typing(&self, chat: i64) {
+    fn report(&self, chat: i64, what: Activity) {
         let users: Vec<i64> = {
-            let mut typing = lock(&self.typing);
-            let users = typing.get(&chat).map(|u| u.keys().copied().collect()).unwrap_or_default();
-            typing.retain(|_, u| !u.is_empty());
-            users
+            let active = lock(&self.active);
+            let doing = active.get(&chat).into_iter().flatten().filter(|(_, (now, _))| *now == what);
+            doing.map(|(user, _)| *user).collect()
         };
         let names = users.iter().map(|u| self.person(*u)).collect();
-        self.host.typing(&self.account, &chat.to_string(), names);
+        match what {
+            Activity::Typing => self.host.typing(&self.account, &chat.to_string(), names),
+            Activity::Recording => self.host.recording(&self.account, &chat.to_string(), names),
+        }
     }
 }
