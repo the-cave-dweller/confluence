@@ -13,6 +13,7 @@ use confluence_core::model::*;
 use crate::bubbles;
 use crate::client::Client;
 use crate::i18n::tr;
+use crate::toasts::Toast;
 use crate::video::VideoLink;
 
 struct Active {
@@ -30,7 +31,9 @@ struct Active {
 
 pub struct CallScreen {
     client: Client,
-    toast: Rc<dyn Fn(String)>,
+    toast: Toast,
+    /// For what is no news to the user: gone sooner.
+    brief: Toast,
     active: RefCell<Option<Active>>,
     me: Weak<CallScreen>,
 }
@@ -61,8 +64,8 @@ fn round_toggle(icon: &str, tooltip: &str) -> gtk::ToggleButton {
 }
 
 impl CallScreen {
-    pub fn new(client: Client, toast: Rc<dyn Fn(String)>) -> Rc<CallScreen> {
-        Rc::new_cyclic(|me| CallScreen { client, toast, active: RefCell::new(None), me: me.clone() })
+    pub fn new(client: Client, toast: Toast, brief: Toast) -> Rc<CallScreen> {
+        Rc::new_cyclic(|me| CallScreen { client, toast, brief, active: RefCell::new(None), me: me.clone() })
     }
 
     fn act(&self, account: &str, action: CallAction) {
@@ -94,7 +97,7 @@ impl CallScreen {
     pub fn replace(&self, window: &adw::ApplicationWindow, calls: Vec<CallInfo>) {
         let current = self.active.borrow().as_ref().map(|a| a.info.id.clone());
         if !still_there(current.as_deref(), &calls) && self.close() {
-            (self.toast)(tr("Call ended").to_string());
+            (self.brief)(tr("Call ended").to_string());
         }
         for call in calls {
             self.update(window, call);
@@ -106,7 +109,7 @@ impl CallScreen {
         if let CallState::Ended { .. } = call.state {
             let ended = self.active.borrow().as_ref().is_some_and(|a| a.info.id == call.id);
             if ended && self.close() {
-                (self.toast)(tr("Call ended").to_string());
+                (self.brief)(tr("Call ended").to_string());
             }
             return;
         }

@@ -1,0 +1,104 @@
+/* Everything that moves, apart from what the toolkit moves by itself.
+ * motion.rs loads this sheet while motion is on and empties it otherwise, so a
+ * widget must look finished without any rule of this file.
+ *
+ * Only opacity and transform change here: neither lays anything out again.
+ * Keyframes have only a start, or a middle; the end is the widget's own style. */
+
+/* Messages */
+@keyframes m-arrive {
+  from { opacity: 0; transform: translateY(14px) scale(0.94); }
+}
+.m-arrive-mine {
+  transform-origin: 100% 100%;
+  animation: m-arrive 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.m-arrive-theirs {
+  transform-origin: 0% 100%;
+  animation: m-arrive 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes m-flash {
+  30% { opacity: 0.45; }
+}
+.m-flash {
+  animation: m-flash 900ms ease-in-out;
+}
+
+/* Small things that appear or change */
+@keyframes m-pop {
+  from { opacity: 0.3; transform: scale(0.6); }
+}
+.m-pop {
+  animation: m-pop 180ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+@keyframes m-fade {
+  from { opacity: 0; }
+}
+.m-fade {
+  animation: m-fade 120ms ease-out;
+}
+@keyframes m-swap {
+  from { opacity: 0; transform: rotate(-35deg) scale(0.6); }
+}
+.m-swap {
+  animation: m-swap 120ms ease-out;
+}
+
+/* A sticker held down grows out of its place */
+@keyframes m-grow {
+  from { opacity: 0.4; transform: scale(0.35); }
+}
+.sticker-preview .m-grow {
+  transform-origin: 50% 100%;
+  animation: m-grow 180ms cubic-bezier(0.34, 1.3, 0.64, 1);
+}
+
+/* A picture or a video opened over everything */
+@keyframes m-open {
+  from { opacity: 0; transform: scale(0.92); }
+}
+.m-open {
+  animation: m-open 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Under the finger */
+.composer button.circular,
+.sticker-cell,
+.reaction-pick,
+.call-button {
+  transition: transform 90ms ease-out, background-color 120ms ease-out;
+}
+.composer button.circular:active,
+.sticker-cell:active,
+.reaction-pick:active,
+.call-button:active {
+  transform: scale(0.92);
+}
+
+/* Someone is writing. It ends by itself if the end is never reported. */
+@keyframes m-dot {
+  30% { opacity: 1; transform: translateY(-3px); }
+  60% { transform: none; }
+}
+.m-dot-1 { animation: m-dot 1100ms ease-in-out 60; }
+.m-dot-2 { animation: m-dot 1100ms ease-in-out 160ms 60; }
+.m-dot-3 { animation: m-dot 1100ms ease-in-out 320ms 60; }
+
+/* Recording. The class is on only while something is being recorded. */
+@keyframes m-pulse {
+  50% { opacity: 0.25; }
+}
+.recording-dot.m-live {
+  animation: m-pulse 1000ms ease-in-out infinite;
+}
+
+/* A call that rings. On the two rings behind the picture, while it rings. */
+@keyframes m-ring {
+  50% { opacity: 0.35; transform: scale(1.08); }
+}
+.call-ring.m-live {
+  animation: m-ring 1600ms ease-in-out infinite;
+}
+.call-ring.outer.m-live {
+  animation-delay: 200ms;
+}

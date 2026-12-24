@@ -3,8 +3,6 @@
 //! through the toolkit.
 
 use std::io::{BufReader, Read};
-use std::rc::Rc;
-use std::time::Duration;
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
@@ -23,7 +21,7 @@ pub struct Frame {
 }
 
 /// Longest side animated frames are kept at; they are shown smaller.
-const FRAME_SIDE: u32 = 256;
+const FRAME_SIDE: u32 = 192;
 /// Frames kept of one animation, to bound its memory.
 const FRAME_LIMIT: usize = 120;
 
@@ -81,6 +79,11 @@ pub fn texture(pixels: Pixels) -> gdk::Texture {
     gdk::MemoryTexture::new(pixels.width as i32, pixels.height as i32, gdk::MemoryFormat::R8g8b8a8, &bytes, stride).upcast()
 }
 
+/// A decoded frame as the toolkit wants it, and how long it stays.
+pub fn frame_texture(frame: Frame) -> (gdk::Texture, u32) {
+    (texture(frame.pixels), frame.delay_ms)
+}
+
 /// Loads a picture file of any supported format.
 pub fn load(path: &str) -> Option<gdk::Texture> {
     if is_webp(path) {
@@ -100,39 +103,4 @@ pub async fn thumbnail(path: String, max: u32) -> Option<gdk::Texture> {
     .await
     .ok()??;
     Some(texture(pixels))
-}
-
-fn next_frame(picture: glib::WeakRef<gtk::Picture>, frames: Rc<Vec<(gdk::Texture, u32)>>, index: usize) {
-    // Browsers treat very short delays as a tenth of a second; so do we.
-    let delay = if frames[index].1 < 20 { 100 } else { frames[index].1 };
-    glib::timeout_add_local_once(Duration::from_millis(delay as u64), move || {
-        // The animation ends with its picture.
-        let Some(shown) = picture.upgrade() else { return };
-        if !shown.is_mapped() {
-            // Off screen: nothing to draw, look again later.
-            let frames_again = frames.clone();
-            glib::timeout_add_local_once(Duration::from_millis(400), move || next_frame(picture, frames_again, index));
-            return;
-        }
-        let next = (index + 1) % frames.len();
-        shown.set_paintable(Some(&frames[next].0));
-        next_frame(picture, frames, next);
-    });
-}
-
-/// Plays an animated WebP in a picture that already shows its first frame.
-pub fn animate(picture: &gtk::Picture, path: &str) {
-    if !is_animated(path) {
-        return;
-    }
-    let path = path.to_string();
-    let weak = picture.downgrade();
-    glib::spawn_future_local(async move {
-        let Ok(Some(frames)) = gio::spawn_blocking(move || decode_frames(&path)).await else { return };
-        if frames.len() < 2 {
-            return;
-        }
-        let frames: Vec<(gdk::Texture, u32)> = frames.into_iter().map(|f| (texture(f.pixels), f.delay_ms)).collect();
-        next_frame(weak, Rc::new(frames), 0);
-    });
 }

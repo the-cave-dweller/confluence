@@ -6,6 +6,7 @@
 //! and, where the toolkit knows it, its accent colour.
 
 use std::cell::{Cell, RefCell};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -15,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use confluence_core::paths;
 
 use crate::i18n::tr;
+use crate::motion::{self, MediaMotion, Motion};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +42,15 @@ pub struct Appearance {
     pub text_percent: u32,
     /// Corner radius of bubbles, in pixels.
     pub radius: Option<u32>,
+    /// Whether things move.
+    pub motion: Motion,
+    /// How animated stickers play; `None` follows `motion`.
+    #[serde(deserialize_with = "motion::read_media")]
+    pub media_motion: Option<MediaMotion>,
+    /// What only the other interface, or a newer version, knows of: the file
+    /// is one for all of them, so it is written back as it was.
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Ready-made combinations: name, accent, own bubble, others' bubble,
@@ -82,9 +93,56 @@ fn mix(a: (u8, u8, u8), b: (u8, u8, u8), share: f64) -> (u8, u8, u8) {
     (blend(a.0, b.0), blend(a.1, b.1), blend(a.2, b.2))
 }
 
+/// Contrast between two colours, from 1 to 21, as WCAG defines it.
+fn contrast(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+    let luminance = |(r, g, b): (u8, u8, u8)| {
+        let linear = |v: u8| {
+            let v = v as f64 / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// `color`, as little changed as possible, so that it reads as text on `on`:
+/// taken towards white on a dark ground and towards black on a light one.
+fn readable(color: (u8, u8, u8), on: (u8, u8, u8)) -> (u8, u8, u8) {
+    let (white, black) = ((255, 255, 255), (0, 0, 0));
+    // On some grounds of a middling lightness not even white reads.
+    let ends = if lightness(on) <= 0.6 { [white, black] } else { [black, white] };
+    ends.into_iter()
+        .flat_map(|end| (0..=10).map(move |step| mix(color, end, step as f64 / 10.0)))
+        .find(|mixed| contrast(*mixed, on) >= 4.5)
+        .unwrap_or(ends[0])
+}
+
+/// The accent to write with inside the user's own bubbles and the others'.
+/// Bubbles of the theme are not known here, only the toolkit's usual colours
+/// for them, which is near enough.
+fn bubble_accents(look: &Appearance, dark: bool, system_accent: (u8, u8, u8)) -> [(u8, u8, u8); 2] {
+    let chosen = |color: &Option<String>| color.as_deref().and_then(parse);
+    let accent = chosen(&look.accent).unwrap_or(system_accent);
+    let window = if dark { (0x22, 0x22, 0x26) } else { (0xfa, 0xfa, 0xfb) };
+    // A picture hides the colour.
+    let ground = if look.wallpaper.is_some() { None } else { chosen(&look.background) };
+    let mine = chosen(&look.bubble_mine).unwrap_or(mix(ground.unwrap_or(window), accent, 0.24));
+    let theirs = chosen(&look.bubble_theirs).or(ground.map(card_on));
+    let theirs = theirs.unwrap_or(if dark { mix(window, (255, 255, 255), 0.08) } else { (255, 255, 255) });
+    [readable(accent, mine), readable(accent, theirs)]
+}
+
+/// The others' bubbles on a chosen background: a shade apart from it, as
+/// cards are.
+fn card_on(ground: (u8, u8, u8)) -> (u8, u8, u8) {
+    mix(ground, (255, 255, 255), if lightness(ground) > 0.6 { 0.6 } else { 0.1 })
+}
+
 /// The style sheet for a set of choices. `dark` is whether the interface is
 /// dark right now: the accent used for text has to stand out against it.
-pub fn css(look: &Appearance, dark: bool) -> String {
+/// `system_accent` is the one in use while none is chosen.
+pub fn css(look: &Appearance, dark: bool, system_accent: (u8, u8, u8)) -> String {
     let mut out = String::new();
     if let Some(accent) = look.accent.as_deref().and_then(parse) {
         // As text, the accent is lightened on dark and darkened on light.
@@ -113,8 +171,7 @@ pub fn css(look: &Appearance, dark: bool) -> String {
             }
             (None, "theirs") => match background {
                 Some(ground) => {
-                    // A shade apart from the background, as cards are.
-                    let card = mix(ground, (255, 255, 255), if lightness(ground) > 0.6 { 0.6 } else { 0.1 });
+                    let card = card_on(ground);
                     (hex(card), text_on(card))
                 }
                 None => continue,
@@ -124,6 +181,19 @@ pub fn css(look: &Appearance, dark: bool) -> String {
             (None, _) => continue,
         };
         out += &format!("{} {{ background-color: {fill}; color: {text}; }}\n", bubble(class));
+    }
+    // The accent inside a bubble. Left to the theme, both go together.
+    if [&look.accent, &look.bubble_mine, &look.bubble_theirs, &look.background].iter().any(|c| c.as_deref().and_then(parse).is_some()) {
+        let [mine, theirs] = bubble_accents(look, dark, system_accent).map(hex);
+        out += &format!("@define-color bubble_mine_accent {mine};\n@define-color bubble_theirs_accent {theirs};\n");
+    }
+    // A sticker stands on the background, with its sender's name; over a
+    // picture it has a bubble like any other.
+    if wallpaper.is_some() {
+        out += ".bubble.mine.sticker .accent { color: @bubble_mine_accent; }\n.bubble.theirs.sticker .accent { color: @bubble_theirs_accent; }\n";
+    } else if let Some(ground) = background {
+        let accent = look.accent.as_deref().and_then(parse).unwrap_or(system_accent);
+        out += &format!(".bubble.sticker .accent {{ color: {}; }}\n", hex(readable(accent, ground)));
     }
     if let Some(color) = background {
         // What stands on the background itself (days, service lines, the
@@ -153,46 +223,137 @@ fn file() -> PathBuf {
     paths::config_dir().join("appearance.json")
 }
 
+/// The saved choices. `None` when there are none, or they cannot be read:
+/// the file may be half written.
+fn read() -> Option<Appearance> {
+    serde_json::from_str(&std::fs::read_to_string(file()).ok()?).ok()
+}
+
+/// The accent colour of the system. Only newer toolkits have one, so it is
+/// reached by name; the others use the blue below.
+const ACCENT: &str = "accent-color-rgba";
+
+fn system_accent(manager: &adw::StyleManager) -> (u8, u8, u8) {
+    let usual = (0x35, 0x84, 0xe4);
+    if manager.find_property(ACCENT).is_none() {
+        return usual;
+    }
+    manager.property_value(ACCENT).get::<gdk::RGBA>().map(bytes).unwrap_or(usual)
+}
+
+fn bytes(c: gdk::RGBA) -> (u8, u8, u8) {
+    let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    (to(c.red()), to(c.green()), to(c.blue()))
+}
+
 pub struct Theme {
     look: RefCell<Appearance>,
     provider: gtk::CssProvider,
     /// Set while the dialog's controls are being filled in by the program,
     /// so that is not taken for the user changing them.
     filling: Cell<bool>,
+    /// Shows the choices again in the dialog, while it is open.
+    refresh: RefCell<Option<Rc<dyn Fn()>>>,
+    /// Tells when the file changes. It works for as long as it is held.
+    monitor: RefCell<Option<gio::FileMonitor>>,
 }
 
 impl Theme {
     /// Reads the saved choices and applies them.
     pub fn load() -> Rc<Theme> {
-        let look = std::fs::read_to_string(file())
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
-        let theme = Rc::new(Theme { look: RefCell::new(look), provider: gtk::CssProvider::new(), filling: Cell::new(false) });
+        let theme = Rc::new(Theme {
+            look: RefCell::new(read().unwrap_or_default()),
+            provider: gtk::CssProvider::new(),
+            filling: Cell::new(false),
+            refresh: RefCell::new(None),
+            monitor: RefCell::new(None),
+        });
         if let Some(display) = gdk::Display::default() {
             // Above the application's own style sheet.
             gtk::style_context_add_provider_for_display(&display, &theme.provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
         }
         // The accent used for text depends on light or dark.
+        let manager = adw::StyleManager::default();
         let weak = Rc::downgrade(&theme);
-        adw::StyleManager::default().connect_dark_notify(move |_| {
+        manager.connect_dark_notify(move |_| {
             if let Some(theme) = weak.upgrade() {
                 theme.apply();
             }
         });
+        if manager.find_property(ACCENT).is_some() {
+            let weak = Rc::downgrade(&theme);
+            manager.connect_notify_local(Some(ACCENT), move |_, _| {
+                if let Some(theme) = weak.upgrade() {
+                    theme.apply();
+                }
+            });
+        }
         theme.apply();
+        // The rows about motion say what the system has.
+        let weak = Rc::downgrade(&theme);
+        motion::on_change(move || {
+            if let Some(theme) = weak.upgrade() {
+                theme.show_again();
+            }
+        });
+        theme.watch();
         theme
     }
 
+    /// Follows the file: the other interface writes the same one, and may be
+    /// open at the same time.
+    fn watch(self: &Rc<Self>) {
+        // A folder that is not there cannot be watched.
+        if let Err(e) = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(paths::config_dir()) {
+            log::warn!("[ui] creating the settings folder: {e}");
+        }
+        let monitor = gio::File::for_path(file()).monitor_file(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE);
+        let monitor = match monitor {
+            Ok(monitor) => monitor,
+            Err(e) => {
+                log::warn!("[ui] watching the appearance: {e}");
+                return;
+            }
+        };
+        let weak = Rc::downgrade(self);
+        monitor.connect_changed(move |_, _, _, _| {
+            if let Some(theme) = weak.upgrade() {
+                theme.reread();
+            }
+        });
+        *self.monitor.borrow_mut() = Some(monitor);
+    }
+
+    /// Takes what the file says now, unless it is what is applied already, as
+    /// after every change made here.
+    fn reread(&self) {
+        let Some(look) = read() else { return };
+        if *self.look.borrow() == look {
+            return;
+        }
+        *self.look.borrow_mut() = look;
+        self.apply();
+        self.show_again();
+    }
+
+    fn show_again(&self) {
+        let refresh = self.refresh.borrow().clone();
+        if let Some(refresh) = refresh {
+            refresh();
+        }
+    }
+
     fn apply(&self) {
-        let look = self.look.borrow();
+        // Copied: what listens to the changes made here reads the choices.
+        let look = self.look.borrow().clone();
+        motion::configure(look.motion, look.media_motion);
         let manager = adw::StyleManager::default();
         manager.set_color_scheme(match look.scheme {
             Scheme::System => adw::ColorScheme::Default,
             Scheme::Light => adw::ColorScheme::ForceLight,
             Scheme::Dark => adw::ColorScheme::ForceDark,
         });
-        self.provider.load_from_string(&css(&look, manager.is_dark()));
+        self.provider.load_from_string(&css(&look, manager.is_dark(), system_accent(&manager)));
     }
 
     fn change(&self, change: impl FnOnce(&mut Appearance)) {
@@ -206,7 +367,14 @@ impl Theme {
             .parent()
             .map(std::fs::create_dir_all)
             .transpose()
-            .and_then(|_| std::fs::write(&path, serde_json::to_string_pretty(&*self.look.borrow()).unwrap_or_default()));
+            .map_err(|e| e.to_string())
+            .and_then(|_| {
+                let text = serde_json::to_string_pretty(&*self.look.borrow()).map_err(|e| e.to_string())?;
+                // In one piece: the other interface reads it as it changes.
+                gio::File::for_path(&path)
+                    .replace_contents(text.as_bytes(), None, false, gio::FileCreateFlags::NONE, gio::Cancellable::NONE)
+                    .map_err(|e| e.to_string())
+            });
         if let Err(e) = saved {
             log::warn!("[ui] saving the appearance: {e}");
         }
@@ -260,9 +428,8 @@ impl Theme {
             if theme.filling.get() {
                 return;
             }
-            let c = b.rgba();
-            let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-            theme.change(|look| set(look, Some(hex((to(c.red()), to(c.green()), to(c.blue()))))));
+            let color = hex(bytes(b.rgba()));
+            theme.change(|look| set(look, Some(color)));
             if !theme.filling.get() {
                 shown();
             }
@@ -276,6 +443,70 @@ impl Theme {
         (row, show)
     }
 
+    /// The rows about motion, and what shows the choices in them.
+    pub fn motion_group(self: &Rc<Self>) -> (adw::PreferencesGroup, Rc<dyn Fn()>) {
+        let group = adw::PreferencesGroup::new();
+        group.set_title(tr("Motion"));
+        let general = adw::ComboRow::new();
+        general.set_title(tr("Animations"));
+        general.set_model(Some(&gtk::StringList::new(&[tr("Follow the system"), tr("Always on"), tr("Off")])));
+        let media = adw::ComboRow::new();
+        media.set_title(tr("Animated stickers"));
+        media.set_model(Some(&gtk::StringList::new(&[tr("Always play"), tr("Play on tap"), tr("Never play")])));
+
+        let show: Rc<dyn Fn()> = {
+            let (theme, general, media) = (Rc::downgrade(self), general.downgrade(), media.downgrade());
+            Rc::new(move || {
+                let (Some(theme), Some(general), Some(media)) = (theme.upgrade(), general.upgrade(), media.upgrade()) else { return };
+                let choice = theme.look.borrow().motion;
+                theme.filling.set(true);
+                general.set_selected(match choice {
+                    Motion::System => 0,
+                    Motion::On => 1,
+                    Motion::Off => 2,
+                });
+                let still = choice == Motion::System && !motion::is_on();
+                general.set_subtitle(if still { tr("The system has them off") } else { "" });
+                media.set_selected(match motion::media() {
+                    MediaMotion::Always => 0,
+                    MediaMotion::Tap => 1,
+                    MediaMotion::Never => 2,
+                });
+                theme.filling.set(false);
+            })
+        };
+        show();
+
+        let theme = self.clone();
+        general.connect_selected_notify(move |row| {
+            if theme.filling.get() {
+                return;
+            }
+            let chosen = match row.selected() {
+                1 => Motion::On,
+                2 => Motion::Off,
+                _ => Motion::System,
+            };
+            // What stickers do may follow from it: both rows are shown again.
+            theme.change(|look| look.motion = chosen);
+        });
+        let theme = self.clone();
+        media.connect_selected_notify(move |row| {
+            if theme.filling.get() {
+                return;
+            }
+            let chosen = match row.selected() {
+                0 => MediaMotion::Always,
+                1 => MediaMotion::Tap,
+                _ => MediaMotion::Never,
+            };
+            theme.change(|look| look.media_motion = Some(chosen));
+        });
+        group.add(&general);
+        group.add(&media);
+        (group, show)
+    }
+
     pub fn show_dialog(self: &Rc<Self>, parent: &impl IsA<gtk::Widget>) {
         let dialog = adw::PreferencesDialog::new();
         dialog.set_title(tr("Appearance"));
@@ -287,11 +518,6 @@ impl Theme {
         let scheme = adw::ComboRow::new();
         scheme.set_title(tr("Light or dark"));
         scheme.set_model(Some(&gtk::StringList::new(&[tr("Follow the system"), tr("Light"), tr("Dark")])));
-        scheme.set_selected(match self.look.borrow().scheme {
-            Scheme::System => 0,
-            Scheme::Light => 1,
-            Scheme::Dark => 2,
-        });
         let theme = self.clone();
         scheme.connect_selected_notify(move |row| {
             let chosen = match row.selected() {
@@ -421,8 +647,6 @@ impl Theme {
         let text = adw::SpinRow::with_range(70.0, 200.0, 5.0);
         text.set_title(tr("Text size"));
         text.set_subtitle("%");
-        let current = self.look.borrow().text_percent;
-        text.set_value(if current == 0 { 100.0 } else { current as f64 });
         let theme = self.clone();
         text.connect_value_notify(move |row| {
             let value = row.value().round() as u32;
@@ -431,18 +655,47 @@ impl Theme {
         messages.add(&text);
         let radius = adw::SpinRow::with_range(0.0, 28.0, 1.0);
         radius.set_title(tr("Bubble corners"));
-        radius.set_value(self.look.borrow().radius.unwrap_or(16) as f64);
         let theme = self.clone();
         radius.connect_value_notify(move |row| {
             let value = row.value().round() as u32;
             theme.change(|look| look.radius = if value == 16 { None } else { Some(value) });
         });
         messages.add(&radius);
+        let (motion, show_motion) = self.motion_group();
+
+        // The choices, in every control.
+        let theme = self.clone();
+        let fill: Rc<dyn Fn()> = Rc::new(move || {
+            let look = theme.look.borrow().clone();
+            theme.filling.set(true);
+            scheme.set_selected(match look.scheme {
+                Scheme::System => 0,
+                Scheme::Light => 1,
+                Scheme::Dark => 2,
+            });
+            text.set_value(if look.text_percent == 0 { 100.0 } else { look.text_percent as f64 });
+            radius.set_value(look.radius.unwrap_or(16) as f64);
+            theme.filling.set(false);
+            for show in &refresh {
+                show();
+            }
+            show_wallpaper();
+            show_motion();
+        });
+        fill();
+        *self.refresh.borrow_mut() = Some(fill);
+        let weak = Rc::downgrade(self);
+        dialog.connect_closed(move |_| {
+            if let Some(theme) = weak.upgrade() {
+                theme.refresh.borrow_mut().take();
+            }
+        });
 
         page.add(&scheme_group);
         page.add(&presets);
         page.add(&colors);
         page.add(&messages);
+        page.add(&motion);
         dialog.add(&page);
         dialog.present(Some(parent));
     }
@@ -451,6 +704,89 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the toolkit's own accent.
+    fn css(look: &Appearance, dark: bool) -> String {
+        super::css(look, dark, (0x35, 0x84, 0xe4))
+    }
+
+    #[test]
+    fn the_accent_reads_on_any_bubble() {
+        // Six steps of each of the three.
+        let level = |step: u8| step * 0x33;
+        let all: Vec<_> = (0..216u8).map(|i| (level(i / 36), level(i / 6 % 6), level(i % 6))).collect();
+        for on in &all {
+            for color in &all {
+                assert!(contrast(readable(*color, *on), *on) >= 4.5, "{color:?} on {on:?}");
+            }
+        }
+        // One that reads already is left as it is.
+        assert_eq!(readable((0x1a, 0x5f, 0xb4), (255, 255, 255)), (0x1a, 0x5f, 0xb4));
+        // Lighter on a dark ground, darker on a light one.
+        assert!(lightness(readable((0x1c, 0x71, 0xd8), (0x26, 0x3a, 0x52))) > lightness((0x1c, 0x71, 0xd8)));
+        assert!(lightness(readable((0xff, 0xee, 0x00), (255, 255, 255))) < lightness((0xff, 0xee, 0x00)));
+    }
+
+    #[test]
+    fn contrast_is_that_of_the_guidelines() {
+        assert!((contrast((0, 0, 0), (255, 255, 255)) - 21.0).abs() < 1e-9);
+        assert!((contrast((9, 9, 9), (9, 9, 9)) - 1.0).abs() < 1e-9);
+        // The grey known as the lightest that reads on white.
+        assert!((contrast((0x76, 0x76, 0x76), (255, 255, 255)) - 4.54).abs() < 0.01);
+    }
+
+    #[test]
+    fn bubbles_get_an_accent_of_their_own() {
+        let written = |sheet: &str, name: &str| {
+            let from = sheet.split(&format!("@define-color {name} ")).nth(1)?;
+            parse(from.split(';').next()?)
+        };
+        // Every ready-made theme, light and dark: ticks, names and quotes
+        // read on both bubbles.
+        for (name, colors) in PRESETS {
+            let Some([accent, mine, theirs, background]) = colors else { continue };
+            let look = Appearance {
+                accent: Some(accent.into()),
+                bubble_mine: Some(mine.into()),
+                bubble_theirs: Some(theirs.into()),
+                background: Some(background.into()),
+                ..Appearance::default()
+            };
+            for dark in [true, false] {
+                let sheet = css(&look, dark);
+                for (color, bubble) in [("bubble_mine_accent", mine), ("bubble_theirs_accent", theirs)] {
+                    let color = written(&sheet, color).unwrap_or_else(|| panic!("{name}: {sheet}"));
+                    assert!(contrast(color, parse(bubble).unwrap()) >= 4.5, "{name}: {sheet}");
+                }
+            }
+        }
+        // One colour alone is enough for them to be worked out, and the
+        // accent is then the system's.
+        let look = Appearance { bubble_mine: Some("#c64600".into()), ..Appearance::default() };
+        let red = super::css(&look, false, (0xe6, 0x2d, 0x42));
+        assert_ne!(written(&red, "bubble_theirs_accent"), written(&css(&look, false), "bubble_theirs_accent"));
+        // Sizes and pictures leave the theme's.
+        let look = Appearance { wallpaper: Some("/a.jpg".into()), radius: Some(4), ..Appearance::default() };
+        assert!(!css(&look, true).contains("@define-color"));
+    }
+
+    #[test]
+    fn the_name_over_a_sticker_reads_on_the_background() {
+        let on = |sheet: &str| parse(sheet.split(".bubble.sticker .accent { color: ").nth(1)?.split(';').next()?);
+        for (name, colors) in PRESETS {
+            let Some([accent, _, _, background]) = colors else { continue };
+            let look = Appearance { accent: Some(accent.into()), background: Some(background.into()), ..Appearance::default() };
+            for dark in [true, false] {
+                let sheet = css(&look, dark);
+                assert!(contrast(on(&sheet).unwrap(), parse(background).unwrap()) >= 4.5, "{name}: {sheet}");
+            }
+        }
+        // Over a picture the sticker has a bubble, and its accent.
+        let look = Appearance { wallpaper: Some("/a.jpg".into()), background: Some("#101a26".into()), ..Appearance::default() };
+        let sheet = css(&look, false);
+        assert!(on(&sheet).is_none(), "{sheet}");
+        assert!(sheet.contains(".bubble.theirs.sticker .accent { color: @bubble_theirs_accent; }"), "{sheet}");
+    }
 
     #[test]
     fn defaults_add_no_rules() {
@@ -559,5 +895,25 @@ mod tests {
         assert_eq!(serde_json::from_str::<Appearance>(&text).unwrap(), look);
         // A file from a version with fewer settings still loads.
         assert_eq!(serde_json::from_str::<Appearance>(r#"{"scheme":"light"}"#).unwrap().scheme, Scheme::Light);
+    }
+
+    #[test]
+    fn words_not_known_yet_lose_nothing() {
+        // A choice of a newer version is as if there were none, and the rest
+        // of the file stands.
+        let look: Appearance = serde_json::from_str(r#"{"scheme":"dark","motion":"later","media_motion":"backwards"}"#).unwrap();
+        assert_eq!((look.scheme, look.motion, look.media_motion), (Scheme::Dark, Motion::System, None));
+        let look: Appearance = serde_json::from_str(r#"{"motion":"off","media_motion":"always"}"#).unwrap();
+        assert_eq!((look.motion, look.media_motion), (Motion::Off, Some(MediaMotion::Always)));
+    }
+
+    #[test]
+    fn what_another_interface_saved_is_written_back() {
+        let look: Appearance = serde_json::from_str(r#"{"radius":8,"pattern":"dots","tails":{"drawn":true}}"#).unwrap();
+        assert_eq!(look.radius, Some(8));
+        let text = serde_json::to_string(&Appearance { radius: None, ..look }).unwrap();
+        let back: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((back["pattern"].as_str(), back["tails"]["drawn"].as_bool()), (Some("dots"), Some(true)));
+        assert!(back["radius"].is_null());
     }
 }

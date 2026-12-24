@@ -13,7 +13,8 @@ use confluence_core::model::{Account, Protocol, Sticker};
 
 use crate::client::Client;
 use crate::i18n::{tr, trf};
-use crate::{network, pictures};
+use crate::toasts::Toast;
+use crate::{motion, network, pictures, stage};
 
 /// Side of a sticker in the grid, in pixels.
 const CELL: i32 = 60;
@@ -78,7 +79,7 @@ pub struct StickerPanel {
     pages: gtk::Stack,
     empty: gtk::Label,
     client: Client,
-    toast: Rc<dyn Fn(String)>,
+    toast: Toast,
     on_pick: Rc<dyn Fn(String)>,
     state: RefCell<State>,
     /// A reload is on its way.
@@ -133,7 +134,7 @@ fn in_source(sticker: &Sticker, source: &Source) -> bool {
 
 impl StickerPanel {
     /// `on_pick` receives the id of the sticker to send.
-    pub fn new(client: Client, toast: Rc<dyn Fn(String)>, on_pick: Rc<dyn Fn(String)>) -> Rc<StickerPanel> {
+    pub fn new(client: Client, toast: Toast, on_pick: Rc<dyn Fn(String)>) -> Rc<StickerPanel> {
         let sources = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         sources.set_hexpand(true);
 
@@ -624,7 +625,7 @@ impl StickerPanel {
             if let Some(texture) = pictures::load(&path) {
                 shown.set_paintable(Some(&texture));
             }
-            pictures::animate(&shown, &path);
+            stage::animate(&shown, &path, stage::Role::Opened);
         });
         column.append(&frame);
 
@@ -698,6 +699,7 @@ impl StickerPanel {
                 });
             }
         });
+        motion::grow(&frame);
         popover.popup();
     }
 

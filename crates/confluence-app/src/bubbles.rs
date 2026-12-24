@@ -10,7 +10,7 @@ use confluence_core::model::*;
 use crate::audio::Player;
 use crate::client::Client;
 use crate::i18n::{tr, trf};
-use crate::{network, pictures};
+use crate::{network, pictures, stage};
 
 /// Longest side of an inline picture, in pixels.
 const PICTURE_MAX: f64 = 260.0;
@@ -174,22 +174,40 @@ fn picture(path: &str, media: &Media) -> Option<gtk::Widget> {
     let scale = (limit / w).min(limit / h).min(1.0);
     let picture = gtk::Picture::for_paintable(&texture);
     picture.set_can_shrink(true);
-    picture.set_size_request((w * scale) as i32, (h * scale) as i32);
-    picture.set_halign(gtk::Align::Start);
     picture.add_css_class("bubble-picture");
     picture.set_overflow(gtk::Overflow::Hidden);
-    if media.kind == MediaKind::Sticker {
-        pictures::animate(&picture, path);
-    }
     let click = gtk::GestureClick::new();
-    let path = path.to_string();
+    let file = path.to_string();
     click.connect_released(move |g, _, _, _| {
-        if let Some(w) = g.widget() {
-            open_file(&w, &path);
+        if let Some(picture) = g.widget().and_downcast::<gtk::Picture>()
+            && !stage::tapped(&picture)
+        {
+            open_file(&picture, &file);
         }
     });
     picture.add_controller(click);
-    Some(picture.upcast())
+    // A picture asks for the size of its image, and the frames of a sticker
+    // are smaller than its file. Laid over a box of a fixed size it takes
+    // that size, whatever it shows and however much room there is.
+    let area = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    area.set_size_request((w * scale) as i32, (h * scale) as i32);
+    let framed = gtk::Overlay::new();
+    framed.set_child(Some(&area));
+    framed.add_overlay(&picture);
+    framed.set_halign(gtk::Align::Start);
+    if media.kind != MediaKind::Sticker || !pictures::is_animated(path) {
+        return Some(framed.upcast());
+    }
+    stage::animate(&picture, path, stage::Role::Listed);
+    let mark = gtk::Image::from_icon_name("media-playback-start-symbolic");
+    mark.add_css_class("play-mark");
+    mark.set_halign(gtk::Align::End);
+    mark.set_valign(gtk::Align::End);
+    // A tap on it is one on the sticker.
+    mark.set_can_target(false);
+    stage::mark(&picture, &mark);
+    framed.add_overlay(&mark);
+    Some(framed.upcast())
 }
 
 /// Draws the waveform with the played part in the accent colour.

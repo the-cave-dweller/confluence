@@ -9,10 +9,15 @@ mod chat_view;
 mod client;
 mod i18n;
 mod login;
+// Not every movement it has is used yet.
+#[allow(dead_code)]
+mod motion;
 mod network;
 mod pictures;
+mod stage;
 mod sticker_manager;
 mod sticker_panel;
+mod toasts;
 mod video;
 mod window;
 

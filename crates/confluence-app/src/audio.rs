@@ -15,6 +15,36 @@ use confluence_core::paths;
 /// Samples of a voice message's waveform, as the protocols carry it.
 const WAVEFORM_POINTS: usize = 64;
 
+/// The GStreamer element that `CONFLUENCE_MICROPHONE` names to record from
+/// instead of the microphone. Tests set it: they must reach no real one.
+fn microphone(named: Option<String>) -> String {
+    named.filter(|text| !text.trim().is_empty()).unwrap_or_else(|| "autoaudiosrc".into())
+}
+
+/// Mono 48 kHz Opus at voice bitrate is what both WhatsApp and the Matrix
+/// voice-message convention expect.
+fn recording_pipeline(source: &str) -> String {
+    format!(
+        "{source} ! audioconvert ! audioresample \
+             ! audio/x-raw,format=S16LE,rate=48000,channels=1 ! tee name=t \
+             t. ! queue ! opusenc bitrate=24000 audio-type=voice ! oggmux ! filesink name=out \
+             t. ! queue leaky=downstream ! appsink name=meter sync=false"
+    )
+}
+
+/// The element that `CONFLUENCE_AUDIO_SINK` names to play into instead of
+/// the sound card, for the same reason. One that cannot be made is left out.
+fn audio_sink() -> Option<gst::Element> {
+    let text = std::env::var("CONFLUENCE_AUDIO_SINK").ok().filter(|text| !text.trim().is_empty())?;
+    match gst::parse::bin_from_description(&text, true) {
+        Ok(sink) => Some(sink.upcast()),
+        Err(e) => {
+            log::warn!("[audio] CONFLUENCE_AUDIO_SINK is not a GStreamer element: {e}");
+            None
+        }
+    }
+}
+
 /// Loudness of one tenth of a second of 16-bit samples, 0–100.
 fn loudness(sum_squares: f64, count: usize) -> u8 {
     if count == 0 {
@@ -86,13 +116,8 @@ impl Recorder {
         let stamp = glib::DateTime::now_local().and_then(|d| d.format("%Y%m%d-%H%M%S")).map(|s| s.to_string());
         let path = dir.join(format!("voice-{}.ogg", stamp.unwrap_or_else(|_| "now".into())));
 
-        // Mono 48 kHz Opus at voice bitrate is what both WhatsApp and the
-        // Matrix voice-message convention expect.
-        let description = "autoaudiosrc ! audioconvert ! audioresample \
-             ! audio/x-raw,format=S16LE,rate=48000,channels=1 ! tee name=t \
-             t. ! queue ! opusenc bitrate=24000 audio-type=voice ! oggmux ! filesink name=out \
-             t. ! queue leaky=downstream ! appsink name=meter sync=false";
-        let pipeline = gst::parse::launch(description)?
+        let source = microphone(std::env::var("CONFLUENCE_MICROPHONE").ok());
+        let pipeline = gst::parse::launch(&recording_pipeline(&source))?
             .downcast::<gst::Pipeline>()
             .map_err(|_| anyhow!("the recording pipeline is not a pipeline"))?;
         pipeline
@@ -197,6 +222,9 @@ impl Player {
         let playbin = gst::ElementFactory::make("playbin").build().ok();
         if playbin.is_none() {
             log::error!("[audio] GStreamer has no playbin; audio playback is off");
+        }
+        if let (Some(playbin), Some(sink)) = (&playbin, audio_sink()) {
+            playbin.set_property("audio-sink", &sink);
         }
         let player = Rc::new(Player {
             playbin,
@@ -314,6 +342,14 @@ mod tests {
         // -25 dB sits in the middle.
         let amp = 32768.0 * 10f64.powf(-25.0 / 20.0);
         assert_eq!(loudness(amp * amp * 10.0, 10), 50);
+    }
+
+    #[test]
+    fn the_microphone_can_be_replaced() {
+        assert_eq!(microphone(None), "autoaudiosrc");
+        assert_eq!(microphone(Some(" ".into())), "autoaudiosrc");
+        let source = microphone(Some("audiotestsrc is-live=true".into()));
+        assert!(recording_pipeline(&source).starts_with("audiotestsrc is-live=true ! audioconvert ! "));
     }
 
     #[test]

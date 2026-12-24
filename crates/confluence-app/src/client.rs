@@ -7,13 +7,27 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use gtk::glib;
-use confluence_core::ipc::{Event, Frame, PROTOCOL_VERSION, Reply, Request};
+use gtk::{gio, glib};
+use confluence_core::ipc::{Event, Frame, PROTOCOL_VERSION, Reply, Request, feature};
 use confluence_core::paths;
+
+/// Names of `ipc::feature` whose replies and events this program reads. The
+/// daemon is told at every connection, and sends the others in a form that
+/// is understood without them.
+const UNDERSTANDS: &[&str] = &[];
+
+/// Where the package puts the programs. Only from there is the systemd unit
+/// the one that goes with this program.
+const INSTALLED: &str = "/usr/bin";
+const UNIT: &str = "confluenced.service";
+/// How long the unit has to bring the daemon up.
+const UNIT_LIMIT: Duration = Duration::from_secs(2);
+const LOOK_AGAIN: Duration = Duration::from_millis(100);
 
 /// What is wrong with the daemon's answer to `Request::Hello`, if anything.
 /// The daemon outlives the window, so after an update the one running can
@@ -27,6 +41,41 @@ pub fn version_problem(reply: &Reply) -> Option<String> {
         }
         _ => Some("the daemon did not say which protocol it speaks".into()),
     }
+}
+
+/// What to do about the daemon that answered.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Standing {
+    /// It goes with this program, or does well enough.
+    Fits,
+    /// It is of another version, and nothing keeps it from being replaced.
+    Replace,
+    /// It lacks what this program needs and stays as it is: the user is
+    /// told.
+    Unfit,
+}
+
+/// Judges a daemon. `complete` is whether it has all this program counts on,
+/// `same` whether it is of this very version; `calls` are those under way,
+/// `None` when it did not say.
+fn judge(complete: bool, same: bool, calls: Option<usize>, may_replace: bool) -> Standing {
+    if complete && same {
+        Standing::Fits
+    } else if may_replace && calls == Some(0) {
+        Standing::Replace
+    } else if complete {
+        Standing::Fits
+    } else {
+        Standing::Unfit
+    }
+}
+
+/// Whether the daemon that systemd was asked for may still come up. `state`
+/// is the `ActiveState` of its unit, `None` when systemd does not answer. The
+/// unit can end at once and well: the user may have chosen not to have the
+/// service start with the session.
+fn still_starting(state: Option<&str>, waited: Duration) -> bool {
+    waited < UNIT_LIMIT && matches!(state, Some("active" | "activating" | "reloading"))
 }
 
 /// What to make of a line from the daemon that is not a frame known here.
@@ -50,6 +99,13 @@ struct Inner {
     writer: RefCell<Option<UnixStream>>,
     pending: RefCell<HashMap<u64, async_channel::Sender<Reply>>>,
     next: Cell<u64>,
+    /// What the connected daemon says it can do; empty until it answered.
+    features: RefCell<Vec<String>>,
+    /// Set once a daemon of another version was asked to quit. Another one
+    /// would be no better.
+    replaced: Cell<bool>,
+    /// The daemon that is there is neither replaced nor started. For tests.
+    keep: bool,
     on_event: RefCell<Option<EventHandler>>,
     on_link: RefCell<Option<LinkHandler>>,
 }
@@ -59,10 +115,17 @@ pub struct Client(Rc<Inner>);
 
 impl Client {
     pub fn new() -> Self {
+        Client::keeping(std::env::var_os("CONFLUENCE_KEEP_SERVICE").is_some_and(|v| v == "1"))
+    }
+
+    fn keeping(keep: bool) -> Self {
         Client(Rc::new(Inner {
             writer: RefCell::new(None),
             pending: RefCell::new(HashMap::new()),
             next: Cell::new(1),
+            features: RefCell::new(Vec::new()),
+            replaced: Cell::new(false),
+            keep,
             on_event: RefCell::new(None),
             on_link: RefCell::new(None),
         }))
@@ -78,26 +141,51 @@ impl Client {
         *self.0.on_link.borrow_mut() = Some(Box::new(f));
     }
 
+    /// What to say to a daemon first.
+    pub fn hello() -> Request {
+        Request::Hello { understands: UNDERSTANDS.iter().map(|name| name.to_string()).collect() }
+    }
+
+    /// Whether the connected daemon has something, by its name in
+    /// `ipc::feature`. What it lacks is not asked of it, nor shown.
+    pub fn has(&self, feature: &str) -> bool {
+        self.0.features.borrow().iter().any(|f| f == feature)
+    }
+
+    /// What to do about the daemon that answered `hello`, with `calls` under
+    /// way.
+    pub fn standing(&self, hello: &Reply, calls: Option<usize>) -> Standing {
+        let complete = version_problem(hello).is_none() && self.has(feature::TRANSFERS);
+        let same = matches!(hello, Reply::Hello { daemon, .. } if daemon == env!("CARGO_PKG_VERSION"));
+        judge(complete, same, calls, !self.0.keep && !self.0.replaced.get())
+    }
+
+    /// Asks the daemon to end. The connection goes down with it, and the one
+    /// installed is then started like any daemon that is not there.
+    pub fn replace_daemon(&self) {
+        log::info!("[client] the daemon is of another version: replacing it");
+        self.0.replaced.set(true);
+        self.send(Request::Quit);
+    }
+
     /// Connects and keeps connected for the life of the app.
     pub fn start(&self) {
         let this = self.clone();
         glib::spawn_future_local(async move {
-            let mut spawned = false;
+            let mut asked = false;
             loop {
-                let stream = match UnixStream::connect(paths::socket_path()) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        if !spawned {
-                            spawn_daemon();
-                            spawned = true;
-                        }
-                        glib::timeout_future(Duration::from_millis(300)).await;
-                        continue;
-                    }
+                let mut stream = UnixStream::connect(paths::socket_path()).ok();
+                if stream.is_none() && !asked && !this.0.keep {
+                    asked = true;
+                    stream = start_daemon().await;
+                }
+                let Some(stream) = stream else {
+                    glib::timeout_future(Duration::from_millis(300)).await;
+                    continue;
                 };
                 this.run(stream).await;
                 // The daemon went away; a new one may need starting.
-                spawned = false;
+                asked = false;
                 glib::timeout_future(Duration::from_secs(1)).await;
             }
         });
@@ -129,6 +217,7 @@ impl Client {
         while let Ok(frame) = rx.recv().await {
             match frame {
                 Frame::Res { id, body } => {
+                    self.learn(&body);
                     let waiter = self.0.pending.borrow_mut().remove(&id);
                     if let Some(tx) = waiter {
                         let _ = tx.try_send(body);
@@ -153,9 +242,17 @@ impl Client {
         }
 
         *self.0.writer.borrow_mut() = None;
+        self.0.features.borrow_mut().clear();
         // Dropping the senders fails the requests still waiting.
         self.0.pending.borrow_mut().clear();
         self.link(false);
+    }
+
+    /// Remembers what the daemon can do, from its answer to `hello`.
+    fn learn(&self, reply: &Reply) {
+        if let Reply::Hello { features, .. } = reply {
+            *self.0.features.borrow_mut() = features.clone();
+        }
     }
 
     fn link(&self, up: bool) {
@@ -198,6 +295,48 @@ impl Client {
     }
 }
 
+/// Has a daemon started. Returns the connection to it when it is already up.
+async fn start_daemon() -> Option<UnixStream> {
+    let installed = std::env::current_exe().is_ok_and(|exe| exe.parent() == Some(Path::new(INSTALLED)));
+    if installed && let Some(stream) = start_unit().await {
+        return Some(stream);
+    }
+    spawn_daemon();
+    None
+}
+
+/// Starts the systemd unit, which looks after the daemon better than this
+/// program can, and waits for the daemon to answer. `None` when it does not:
+/// there may be no systemd here, or the unit has nothing to do.
+async fn start_unit() -> Option<UnixStream> {
+    let asked = Instant::now();
+    glib::future_with_timeout(UNIT_LIMIT, systemctl(&["start", UNIT])).await.ok()??;
+    loop {
+        if let Ok(stream) = UnixStream::connect(paths::socket_path()) {
+            log::info!("[client] systemd started {UNIT}");
+            return Some(stream);
+        }
+        let state = glib::future_with_timeout(UNIT_LIMIT, systemctl(&["show", "--property=ActiveState", "--value", UNIT]));
+        let state = state.await.ok().flatten();
+        if !still_starting(state.as_deref(), asked.elapsed()) {
+            log::info!("[client] {UNIT} did not bring the daemon up ({})", state.as_deref().unwrap_or("no answer"));
+            return None;
+        }
+        glib::timeout_future(LOOK_AGAIN).await;
+    }
+}
+
+/// Asks systemd something about the user's units. `None` when it is not
+/// there or refuses.
+async fn systemctl(args: &[&str]) -> Option<String> {
+    let mut argv = vec![std::ffi::OsStr::new("systemctl"), "--user".as_ref()];
+    argv.extend(args.iter().map(std::ffi::OsStr::new));
+    let flags = gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_SILENCE;
+    let process = gio::Subprocess::newv(&argv, flags).ok()?;
+    let (out, _) = process.communicate_utf8_future(None).await.ok()?;
+    process.is_successful().then(|| out.unwrap_or_default().trim().to_string())
+}
+
 /// Starts the daemon detached, so it outlives the window.
 fn spawn_daemon() {
     let binary = std::env::current_exe()
@@ -231,6 +370,71 @@ mod tests {
         // Neither is something that is not a frame at all.
         assert!(unreadable("not json", "x").is_none());
         assert!(unreadable(r#"{"t":"res","body":{}}"#, "x").is_none());
+    }
+
+    fn hello(version: u32, daemon: &str, features: &[&str]) -> Reply {
+        Reply::Hello { version, daemon: daemon.into(), features: features.iter().map(|f| f.to_string()).collect() }
+    }
+
+    #[test]
+    fn a_daemon_of_another_version_is_replaced_once() {
+        const OWN: &str = env!("CARGO_PKG_VERSION");
+        let client = Client::keeping(false);
+        let standing = |reply: &Reply, calls| {
+            client.learn(reply);
+            client.standing(reply, calls)
+        };
+        let good = hello(PROTOCOL_VERSION, OWN, &[feature::TRANSFERS]);
+        assert_eq!(standing(&good, Some(0)), Standing::Fits);
+        // Of this version by its number, but without what came since.
+        let old = hello(PROTOCOL_VERSION, OWN, &[]);
+        assert_eq!(standing(&old, Some(0)), Standing::Replace);
+        // Never during a call, nor without knowing whether there is one.
+        assert_eq!(standing(&old, Some(1)), Standing::Unfit);
+        assert_eq!(standing(&old, None), Standing::Unfit);
+        // Another version that has all that is needed: worth replacing, not
+        // worth a word when it cannot be.
+        let near = hello(PROTOCOL_VERSION, "0.0.1", &[feature::TRANSFERS]);
+        assert_eq!(standing(&near, Some(0)), Standing::Replace);
+        assert_eq!(standing(&near, Some(1)), Standing::Fits);
+        let foreign = hello(PROTOCOL_VERSION + 1, OWN, &[feature::TRANSFERS]);
+        assert_eq!(standing(&foreign, Some(0)), Standing::Replace);
+
+        // The next one is no better: nothing more is tried.
+        client.0.replaced.set(true);
+        assert_eq!(standing(&old, Some(0)), Standing::Unfit);
+        assert_eq!(standing(&foreign, Some(0)), Standing::Unfit);
+        assert_eq!(standing(&near, Some(0)), Standing::Fits);
+        assert_eq!(standing(&good, Some(0)), Standing::Fits);
+    }
+
+    #[test]
+    fn a_daemon_to_be_kept_is_not_replaced() {
+        let client = Client::keeping(true);
+        assert_eq!(client.standing(&hello(PROTOCOL_VERSION, "0.0.1", &[]), Some(0)), Standing::Unfit);
+    }
+
+    #[test]
+    fn what_a_daemon_can_do_is_known_once_it_answered() {
+        let client = Client::keeping(false);
+        assert!(!client.has(feature::TRANSFERS));
+        client.learn(&hello(PROTOCOL_VERSION, "0.2.0", &[feature::TRANSFERS, "something_new"]));
+        assert!(client.has(feature::TRANSFERS) && !client.has(feature::SETTINGS));
+        // Other answers say nothing about it.
+        client.learn(&Reply::Ok);
+        assert!(client.has(feature::TRANSFERS));
+    }
+
+    #[test]
+    fn the_unit_is_waited_for_only_while_it_runs() {
+        let soon = Duration::from_millis(300);
+        assert!(still_starting(Some("active"), soon));
+        assert!(still_starting(Some("activating"), soon));
+        // It ended, well or not, or there is no systemd.
+        assert!(!still_starting(Some("inactive"), soon));
+        assert!(!still_starting(Some("failed"), soon));
+        assert!(!still_starting(None, soon));
+        assert!(!still_starting(Some("active"), UNIT_LIMIT));
     }
 
     #[test]

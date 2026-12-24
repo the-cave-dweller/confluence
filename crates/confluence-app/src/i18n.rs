@@ -493,6 +493,16 @@ const ES: &[(&str, &str)] = &[
     ("Disappearing voice message, open it on the phone", "Mensaje de voz temporal, ábrelo en el teléfono"),
     ("Disappearing video, open it on the phone", "Vídeo temporal, ábrelo en el teléfono"),
     ("Disappearing file, open it on the phone", "Archivo temporal, ábrelo en el teléfono"),
+    ("Motion", "Movimiento"),
+    ("Animations", "Animaciones"),
+    ("Always on", "Siempre activadas"),
+    ("Off", "Desactivadas"),
+    ("The system has them off", "El sistema las tiene desactivadas"),
+    ("Animated stickers", "Stickers animados"),
+    ("Always play", "Reproducir siempre"),
+    ("Play on tap", "Reproducir al tocar"),
+    ("Never play", "No reproducir"),
+    ("Downloading…", "Descargando…"),
 ];
 
 fn spanish() -> bool {

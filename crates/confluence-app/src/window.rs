@@ -13,9 +13,11 @@ use confluence_core::model::*;
 use crate::audio::Player;
 use crate::call::CallScreen;
 use crate::chat_view::ChatView;
-use crate::client::Client;
+use crate::client::{Client, Standing};
 use crate::i18n::tr;
 use crate::login::{self, LoginListener};
+use crate::stage;
+use crate::toasts::{self, Toast};
 
 type Key = (String, String);
 
@@ -37,7 +39,9 @@ struct ChatRow {
 
 pub struct MainWindow {
     pub window: adw::ApplicationWindow,
-    toasts: adw::ToastOverlay,
+    /// Shows a text over the conversation, or over the list when there is
+    /// none on screen.
+    toast: Toast,
     split: adw::NavigationSplitView,
     sidebar: gtk::Stack,
     empty: adw::StatusPage,
@@ -62,7 +66,8 @@ pub struct MainWindow {
     held: Held,
     /// Counts the fetches of the lists, one per connection to the daemon.
     fetch: Cell<u64>,
-    /// Set when the daemon speaks another version of the protocol.
+    /// Set when the daemon is of a version that lacks what is needed here,
+    /// or speaks another protocol, and could not be replaced.
     mismatch: Cell<bool>,
     me: Weak<MainWindow>,
 }
@@ -98,15 +103,6 @@ impl Held {
     fn release(&self) -> Vec<Event> {
         self.0.borrow_mut().take().unwrap_or_default()
     }
-}
-
-/// A toast that shows `text` as it is. Much of what toasts tell comes from
-/// the daemon and the networks, where `&` and `<` are ordinary characters
-/// and not markup.
-fn plain_toast(text: &str) -> adw::Toast {
-    let toast = adw::Toast::new(text);
-    toast.set_use_markup(false);
-    toast
 }
 
 fn row_key(row: &gtk::ListBoxRow) -> Option<Key> {
@@ -145,14 +141,13 @@ fn state_text(state: &AccountState) -> String {
 
 impl MainWindow {
     pub fn new(app: &adw::Application, client: Client) -> Rc<MainWindow> {
-        let toasts = adw::ToastOverlay::new();
-        let toast: Rc<dyn Fn(String)> = {
-            let toasts = toasts.clone();
-            Rc::new(move |text: String| toasts.add_toast(plain_toast(&text)))
-        };
+        let everywhere = adw::ToastOverlay::new();
+        let conversation = adw::ToastOverlay::new();
+        let lasting = |seconds| toasts::over(&conversation, seconds, toasts::on(&everywhere, seconds));
+        let toast = lasting(toasts::USUAL);
         let player = Player::new();
-        let chat_view = ChatView::new(client.clone(), player, toast.clone());
-        let call_screen = CallScreen::new(client.clone(), toast);
+        let chat_view = ChatView::new(client.clone(), player, &conversation, toast.clone());
+        let call_screen = CallScreen::new(client.clone(), toast.clone(), lasting(toasts::BRIEF));
 
         // Sidebar: header, banner, search, list.
         let menu = gio::Menu::new();
@@ -219,13 +214,13 @@ impl MainWindow {
         split.set_content(Some(&chat_view.page));
         split.set_min_sidebar_width(280.0);
         split.set_max_sidebar_width(380.0);
-        toasts.set_child(Some(&split));
+        everywhere.set_child(Some(&split));
 
         let window = adw::ApplicationWindow::new(app);
         window.set_title(Some("Confluence"));
         window.set_default_size(400, 720);
         window.set_size_request(300, 360);
-        window.set_content(Some(&toasts));
+        window.set_content(Some(&everywhere));
         // Below tablet width the list and the conversation take turns.
         let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
             adw::BreakpointConditionLengthType::MaxWidth,
@@ -233,11 +228,24 @@ impl MainWindow {
             adw::LengthUnit::Sp,
         ));
         narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
+        // For sizes that suit a finger and would be too much on a desktop.
+        let weak = window.downgrade();
+        narrow.connect_apply(move |_| {
+            if let Some(window) = weak.upgrade() {
+                window.add_css_class("narrow");
+            }
+        });
+        let weak = window.downgrade();
+        narrow.connect_unapply(move |_| {
+            if let Some(window) = weak.upgrade() {
+                window.remove_css_class("narrow");
+            }
+        });
         window.add_breakpoint(narrow);
 
         let this = Rc::new_cyclic(|me| MainWindow {
             window,
-            toasts,
+            toast,
             split,
             sidebar,
             empty,
@@ -298,6 +306,8 @@ impl MainWindow {
                 this.report_focus();
             }
         });
+        // Nothing plays in a window nobody sees.
+        this.window.connect_suspended_notify(|_| stage::moved());
         let weak = this.me.clone();
         this.split.connect_show_content_notify(move |_| {
             if let Some(this) = weak.upgrade() {
@@ -319,16 +329,12 @@ impl MainWindow {
             let reconnect = this.accounts.borrow().iter().any(|a| a.state == AccountState::NeedsLogin);
             let locked = this.accounts.borrow().iter().find(|a| a.needs_verification).map(|a| a.id.clone());
             match locked {
-                Some(account) if !reconnect => this.ask_recovery_key(&this.window, &account),
+                Some(account) if !reconnect => this.ask_recovery_key(&this.window, &account, this.toast.clone()),
                 _ => this.show_accounts(),
             }
         });
         this.refresh_status();
         this
-    }
-
-    pub fn toast(&self, text: &str) {
-        self.toasts.add_toast(plain_toast(text));
     }
 
     /// Called when the conversation page comes into view or leaves it. A
@@ -382,7 +388,7 @@ impl MainWindow {
         });
         let (client, weak) = (self.client.clone(), self.me.clone());
         glib::spawn_future_local(async move {
-            let hello = client.request(Request::Hello { understands: Vec::new() }).await;
+            let hello = client.request(Client::hello()).await;
             let accounts = client.request(Request::ListAccounts).await;
             let chats = client.request(Request::ListChats { account: None }).await;
             let calls = client.request(Request::ListCalls).await;
@@ -392,11 +398,23 @@ impl MainWindow {
                 // for since then are the ones that count.
                 return;
             }
+            let mut replace = false;
             match hello {
                 Ok(reply) => {
                     if let Some(problem) = crate::client::version_problem(&reply) {
                         log::error!("[client] {problem}");
-                        this.mismatch.set(true);
+                    }
+                    let under_way = match &calls {
+                        Ok(Reply::Calls { calls }) => Some(calls.len()),
+                        _ => None,
+                    };
+                    match client.standing(&reply, under_way) {
+                        Standing::Fits => {}
+                        Standing::Replace => replace = true,
+                        Standing::Unfit => {
+                            log::warn!("[client] the daemon is of another version and stays");
+                            this.mismatch.set(true);
+                        }
                     }
                 }
                 Err(e) => log::warn!("[client] asking the daemon for its version: {e:#}"),
@@ -409,6 +427,10 @@ impl MainWindow {
             }
             if let Ok(Reply::Calls { calls }) = calls {
                 this.call_screen.replace(&this.window, calls);
+            }
+            if replace {
+                this.await_next_daemon();
+                return;
             }
             // What was on screen may have changed while the daemon was out
             // of reach, and none of it was reported.
@@ -424,6 +446,24 @@ impl MainWindow {
             }
             this.report_focus();
         });
+    }
+
+    /// Shows what the daemon told and has it end, so that the one installed
+    /// takes its place. A chat still to be opened waits for that one: this
+    /// one has no more answers to give.
+    fn await_next_daemon(&self) {
+        for event in self.held.release() {
+            match event {
+                Event::OpenChat { account, chat } => {
+                    *self.pending_open.borrow_mut() = Some((account, chat));
+                    self.window.present();
+                }
+                event => self.apply(event),
+            }
+        }
+        self.refresh_status();
+        self.refresh_accounts_dialog();
+        self.client.replace_daemon();
     }
 
     fn replace_chats(&self, chats: Vec<Chat>) {
@@ -532,6 +572,8 @@ impl MainWindow {
             *self.pending_open.borrow_mut() = Some(key.clone());
             return;
         };
+        // The last chat asked for is the one that counts.
+        self.pending_open.borrow_mut().take();
         if self.chat_view.key().as_ref() != Some(key) {
             let accounts = self.accounts.borrow();
             self.chat_view.open(chat, accounts.iter().find(|a| a.id == key.0));
@@ -657,12 +699,8 @@ impl MainWindow {
         if self.login_listener.borrow().is_some() {
             return;
         }
-        let toast: Rc<dyn Fn(String)> = {
-            let toasts = self.toasts.clone();
-            Rc::new(move |text: String| toasts.add_toast(plain_toast(&text)))
-        };
         let weak = self.me.clone();
-        let listener = login::present(&self.window, self.client.clone(), toast, move || {
+        let listener = login::present(&self.window, self.client.clone(), self.toast.clone(), move || {
             if let Some(this) = weak.upgrade() {
                 *this.login_listener.borrow_mut() = None;
             }
@@ -678,13 +716,7 @@ impl MainWindow {
     }
 
     pub fn show_stickers(&self) {
-        let weak = self.me.clone();
-        let toast: Rc<dyn Fn(String)> = Rc::new(move |text| {
-            if let Some(this) = weak.upgrade() {
-                this.toast(&text);
-            }
-        });
-        let manager = crate::sticker_manager::StickerManager::new(self.client.clone(), &self.accounts.borrow(), toast);
+        let manager = crate::sticker_manager::StickerManager::new(self.client.clone(), &self.accounts.borrow(), self.toast.clone());
         let weak = self.me.clone();
         manager.on_closed(move || {
             if let Some(this) = weak.upgrade() {
@@ -715,7 +747,10 @@ impl MainWindow {
         let view = adw::ToolbarView::new();
         view.add_top_bar(&adw::HeaderBar::new());
         view.set_content(Some(&scroll));
-        dialog.set_child(Some(&view));
+        let overlay = adw::ToastOverlay::new();
+        overlay.set_child(Some(&view));
+        dialog.set_child(Some(&overlay));
+        let toast = toasts::over(&overlay, toasts::USUAL, self.toast.clone());
 
         let weak = self.me.clone();
         let holder = group_holder.clone();
@@ -742,10 +777,10 @@ impl MainWindow {
                     let unlock = gtk::Button::with_label(tr("Unlock"));
                     unlock.set_valign(gtk::Align::Center);
                     unlock.add_css_class("suggested-action");
-                    let (weak, id, parent) = (this.me.clone(), account.id.clone(), parent.clone());
+                    let (weak, id, parent, toast) = (this.me.clone(), account.id.clone(), parent.clone(), toast.clone());
                     unlock.connect_clicked(move |_| {
                         if let (Some(this), Some(parent)) = (weak.upgrade(), parent.upgrade()) {
-                            this.ask_recovery_key(&parent, &id);
+                            this.ask_recovery_key(&parent, &id, toast.clone());
                         }
                     });
                     row.add_suffix(&unlock);
@@ -754,10 +789,10 @@ impl MainWindow {
                 remove.set_tooltip_text(Some(tr("Remove")));
                 remove.set_valign(gtk::Align::Center);
                 remove.add_css_class("flat");
-                let (weak, id, parent) = (this.me.clone(), account.id.clone(), parent.clone());
+                let (weak, id, parent, toast) = (this.me.clone(), account.id.clone(), parent.clone(), toast.clone());
                 remove.connect_clicked(move |_| {
                     if let (Some(this), Some(parent)) = (weak.upgrade(), parent.upgrade()) {
-                        this.confirm_remove(&parent, &id);
+                        this.confirm_remove(&parent, &id, toast.clone());
                     }
                 });
                 row.add_suffix(&remove);
@@ -792,7 +827,7 @@ impl MainWindow {
         dialog.present(Some(&self.window));
     }
 
-    fn confirm_remove(&self, parent: &adw::Dialog, account: &str) {
+    fn confirm_remove(&self, parent: &adw::Dialog, account: &str, toast: Toast) {
         let alert = adw::AlertDialog::new(
             Some(tr("Remove account?")),
             Some(tr("This signs the account out here and deletes its messages from this device.")),
@@ -801,24 +836,22 @@ impl MainWindow {
         alert.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
         alert.set_default_response(Some("cancel"));
         alert.set_close_response("cancel");
-        let (client, account, weak) = (self.client.clone(), account.to_string(), self.me.clone());
+        let (client, account) = (self.client.clone(), account.to_string());
         alert.connect_response(None, move |_, response| {
             if response != "remove" {
                 return;
             }
-            let (client, account, weak) = (client.clone(), account.clone(), weak.clone());
+            let (client, account, toast) = (client.clone(), account.clone(), toast.clone());
             glib::spawn_future_local(async move {
-                if let Err(e) = client.request(Request::RemoveAccount { account }).await
-                    && let Some(this) = weak.upgrade()
-                {
-                    this.toast(&format!("{e:#}"));
+                if let Err(e) = client.request(Request::RemoveAccount { account }).await {
+                    toast(format!("{e:#}"));
                 }
             });
         });
         alert.present(Some(parent));
     }
 
-    fn ask_recovery_key(&self, parent: &impl IsA<gtk::Widget>, account: &str) {
+    fn ask_recovery_key(&self, parent: &impl IsA<gtk::Widget>, account: &str, toast: Toast) {
         let alert = adw::AlertDialog::new(
             Some(tr("Unlock encrypted history")),
             Some(tr("Enter the account's recovery key to read encrypted messages on this device.")),
@@ -832,18 +865,16 @@ impl MainWindow {
         alert.set_response_appearance("unlock", adw::ResponseAppearance::Suggested);
         alert.set_default_response(Some("unlock"));
         alert.set_close_response("cancel");
-        let (client, account, weak) = (self.client.clone(), account.to_string(), self.me.clone());
+        let (client, account) = (self.client.clone(), account.to_string());
         alert.connect_response(None, move |_, response| {
             let recovery_key = entry.text().trim().to_string();
             if response != "unlock" || recovery_key.is_empty() {
                 return;
             }
-            let (client, account, weak) = (client.clone(), account.clone(), weak.clone());
+            let (client, account, toast) = (client.clone(), account.clone(), toast.clone());
             glib::spawn_future_local(async move {
-                if let Err(e) = client.request(Request::Verify { account, recovery_key }).await
-                    && let Some(this) = weak.upgrade()
-                {
-                    this.toast(&format!("{e:#}"));
+                if let Err(e) = client.request(Request::Verify { account, recovery_key }).await {
+                    toast(format!("{e:#}"));
                 }
             });
         });

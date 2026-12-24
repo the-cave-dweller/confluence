@@ -11,6 +11,8 @@ use confluence_core::model::{LoginStart, LoginStep, Protocol};
 
 use crate::client::Client;
 use crate::i18n::{tr, tr_dyn};
+use crate::motion;
+use crate::toasts::{self, Toast};
 
 /// Where the window forwards `Event::Login` while a dialog is open.
 pub type LoginListener = Rc<dyn Fn(u64, &LoginStep)>;
@@ -43,7 +45,10 @@ struct Dialog {
     flow: RefCell<Option<Flow>>,
     /// Flows started so far.
     attempts: Cell<u64>,
-    toast: Rc<dyn Fn(String)>,
+    /// Shows a text in the dialog.
+    toast: Toast,
+    /// Shows one in the window behind it, for when the dialog closes.
+    behind: Toast,
     /// The code being asked for goes to the WhatsApp of the Android container.
     android: Cell<bool>,
     /// The network of the flow under way: it decides how a QR code is
@@ -185,11 +190,9 @@ impl Dialog {
     }
 
     fn working(&self, message: &str) {
-        let spinner = gtk::Spinner::new();
-        spinner.set_spinning(true);
-        spinner.set_size_request(32, 32);
-        spinner.set_halign(gtk::Align::Center);
-        self.set_progress(&[spinner.upcast(), wrapped(message).upcast()]);
+        let busy = motion::busy(32);
+        busy.set_halign(gtk::Align::Center);
+        self.set_progress(&[busy, wrapped(message).upcast()]);
     }
 
     /// Starts a flow and shows the progress page.
@@ -355,7 +358,7 @@ impl Dialog {
             }
             LoginStep::Done { .. } => {
                 *self.flow.borrow_mut() = None;
-                (self.toast)(tr("Linked").to_string());
+                (self.behind)(tr("Linked").to_string());
                 self.dialog.close();
             }
             LoginStep::Failed { message } => self.failed(message),
@@ -368,7 +371,7 @@ impl Dialog {
 pub fn present(
     parent: &impl IsA<gtk::Widget>,
     client: Client,
-    toast: Rc<dyn Fn(String)>,
+    behind: Toast,
     on_closed: impl Fn() + 'static,
 ) -> LoginListener {
     let dialog = adw::Dialog::new();
@@ -376,7 +379,10 @@ pub fn present(
     dialog.set_content_width(440);
     dialog.set_content_height(620);
     let nav = adw::NavigationView::new();
-    dialog.set_child(Some(&nav));
+    let overlay = adw::ToastOverlay::new();
+    overlay.set_child(Some(&nav));
+    dialog.set_child(Some(&overlay));
+    let toast = toasts::over(&overlay, toasts::USUAL, behind.clone());
     let progress = column();
     progress.set_valign(gtk::Align::Center);
     let this =
@@ -388,6 +394,7 @@ pub fn present(
             flow: RefCell::new(None),
             attempts: Cell::new(0),
             toast,
+            behind,
             android: Cell::new(false),
             protocol: Cell::new(Protocol::Demo),
         });

@@ -13,6 +13,7 @@ use confluence_core::model::{Account, AccountState, Protocol, Sticker, StickerSy
 
 use crate::client::Client;
 use crate::i18n::{tr, trf, trn};
+use crate::toasts::{self, Toast};
 use crate::{network, pictures};
 
 /// Side of a sticker in the grid, in pixels.
@@ -53,7 +54,7 @@ pub struct StickerManager {
     add_box: gtk::Box,
     remove_box: gtk::Box,
     client: Client,
-    toast: Rc<dyn Fn(String)>,
+    toast: Toast,
     state: RefCell<State>,
     /// Set while the program itself moves the controls.
     filling: Cell<bool>,
@@ -113,7 +114,9 @@ fn menu_button(label: &str, content: &gtk::Box) -> gtk::MenuButton {
 }
 
 impl StickerManager {
-    pub fn new(client: Client, accounts: &[Account], toast: Rc<dyn Fn(String)>) -> Rc<StickerManager> {
+    /// `behind` shows a text in the window, for what ends after the dialog was
+    /// closed.
+    pub fn new(client: Client, accounts: &[Account], behind: Toast) -> Rc<StickerManager> {
         // Keeping the networks alike.
         let sync_row = adw::SwitchRow::new();
         sync_row.set_title(tr("Keep all networks alike"));
@@ -196,7 +199,10 @@ impl StickerManager {
         dialog.set_title(tr("Sticker manager"));
         dialog.set_content_width(560);
         dialog.set_content_height(640);
-        dialog.set_child(Some(&view));
+        let overlay = adw::ToastOverlay::new();
+        overlay.set_child(Some(&view));
+        dialog.set_child(Some(&overlay));
+        let toast = toasts::over(&overlay, toasts::USUAL, behind);
 
         let this = Rc::new_cyclic(|me| StickerManager {
             dialog,

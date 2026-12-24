@@ -15,6 +15,8 @@ use crate::bubbles::{self, Action};
 use crate::client::Client;
 use crate::i18n::{tr, tr_dyn, trf};
 use crate::sticker_panel::StickerPanel;
+use crate::toasts::Toast;
+use crate::{motion, stage};
 
 /// Messages fetched from the store per page.
 const PAGE: u32 = 40;
@@ -156,7 +158,7 @@ pub struct ChatView {
     stickers: Rc<StickerPanel>,
     client: Client,
     player: Rc<Player>,
-    toast: Rc<dyn Fn(String)>,
+    toast: Toast,
     state: RefCell<State>,
     stick: Cell<bool>,
     /// Height of the list before older messages were inserted above.
@@ -174,7 +176,9 @@ fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
 }
 
 impl ChatView {
-    pub fn new(client: Client, player: Rc<Player>, toast: Rc<dyn Fn(String)>) -> Rc<ChatView> {
+    /// `toasts` is put around the messages, above the composer; `toast` shows
+    /// a text there.
+    pub fn new(client: Client, player: Rc<Player>, toasts: &adw::ToastOverlay, toast: Toast) -> Rc<ChatView> {
         let title = adw::WindowTitle::new("", "");
         let header = adw::HeaderBar::new();
         header.set_title_widget(Some(&title));
@@ -197,6 +201,7 @@ impl ChatView {
         scroller.set_vexpand(true);
         scroller.set_child(Some(&clamp));
         scroller.add_css_class("chat-background");
+        toasts.set_child(Some(&scroller));
 
         // Composer: reply bar on top, then either the text row or the recorder.
         let reply_label = gtk::Label::new(None);
@@ -275,6 +280,7 @@ impl ChatView {
         bottom.append(&composer);
         let sticker_reveal = gtk::Revealer::new();
         sticker_reveal.set_transition_type(gtk::RevealerTransitionType::SlideUp);
+        sticker_reveal.set_transition_duration(motion::NORMAL);
         bottom.append(&sticker_reveal);
         let bottom_clamp = adw::Clamp::new();
         bottom_clamp.set_maximum_size(760);
@@ -282,7 +288,7 @@ impl ChatView {
 
         let view = adw::ToolbarView::new();
         view.add_top_bar(&header);
-        view.set_content(Some(&scroller));
+        view.set_content(Some(toasts));
         view.add_bottom_bar(&bottom_clamp);
 
         // Shown in the wide layout while no chat is selected.
@@ -432,6 +438,7 @@ impl ChatView {
         let adjustment = this.scroller.vadjustment();
         let weak = this.me.clone();
         adjustment.connect_value_changed(move |adj| {
+            stage::moved();
             let Some(this) = weak.upgrade() else { return };
             this.stick.set(adj.value() + adj.page_size() >= adj.upper() - STICK_MARGIN);
             // Only a list taller than the view can be scrolled towards its start.
@@ -441,6 +448,7 @@ impl ChatView {
         });
         let weak = this.me.clone();
         adjustment.connect_changed(move |adj| {
+            stage::moved();
             let Some(this) = weak.upgrade() else { return };
             let before = this.prepend_from.take();
             // This runs while the list is being laid out, when a new position

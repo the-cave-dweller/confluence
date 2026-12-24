@@ -1,3 +1,8 @@
+/* The accent as text inside a bubble. The look the user chose replaces them
+ * where the plain accent would not read. */
+@define-color bubble_mine_accent @accent_color;
+@define-color bubble_theirs_accent @accent_color;
+
 /* Message bubbles */
 .bubble {
   padding: 7px 11px;
@@ -14,6 +19,7 @@
   border-bottom-right-radius: 4px;
 }
 .bubble.sticker {
+  color: inherit;
   background-color: transparent;
   box-shadow: none;
   padding: 2px 4px;
@@ -24,11 +30,32 @@
 .bubble-picture {
   border-radius: 10px;
 }
+.play-mark {
+  min-width: 28px;
+  min-height: 28px;
+  margin: 4px;
+  border-radius: 14px;
+  color: white;
+  background-color: rgba(0, 0, 0, 0.55);
+}
 .quote {
   padding: 3px 8px;
   border-left: 3px solid @accent_color;
   border-radius: 4px;
   background-color: alpha(currentColor, 0.07);
+}
+.bubble.mine .quote {
+  border-left-color: @bubble_mine_accent;
+}
+.bubble.theirs .quote {
+  border-left-color: @bubble_theirs_accent;
+}
+/* What stands around a sticker is on the background, not on a bubble. */
+.bubble.mine:not(.sticker) .accent {
+  color: @bubble_mine_accent;
+}
+.bubble.theirs:not(.sticker) .accent {
+  color: @bubble_theirs_accent;
 }
 .reaction {
   padding: 1px 6px;
