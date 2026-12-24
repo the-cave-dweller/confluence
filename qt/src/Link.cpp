@@ -18,7 +18,9 @@ constexpr int PROTOCOL = 1;
 
 // The optional parts of the protocol whose replies and events this program
 // reads, by their names in `confluence_core::ipc::feature`.
-const QStringList UNDERSTOOD{QStringLiteral("transfers"), QStringLiteral("settings"), QStringLiteral("played")};
+const QStringList UNDERSTOOD{QStringLiteral("transfers"), QStringLiteral("settings"), QStringLiteral("storage"), QStringLiteral("played"),
+    QStringLiteral("resend"), QStringLiteral("edit"), QStringLiteral("forward"), QStringLiteral("search"), QStringLiteral("recording"),
+    QStringLiteral("replaces")};
 
 // The kind of reply of every request whose reply is read. One of another kind
 // would pass for an empty list or a zero.
@@ -30,6 +32,8 @@ const QHash<QString, QString> &answers()
         {"list_calls", "calls"},
         {"get_messages", "messages"},
         {"load_older", "messages"},
+        {"search_messages", "messages"},
+        {"list_media", "messages"},
         {"login", "flow"},
         {"telegram_api", "flag"},
         {"list_stickers", "stickers"},

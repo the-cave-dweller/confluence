@@ -11,12 +11,10 @@ Row {
     // Of what stands out: a message that was read, and one that was not sent.
     property color accent: Theme.accentText
     property color failed: Theme.error
-    // Where there is little room, only the sign says that it was not sent.
-    property bool brief: false
 
     spacing: 5
     Txt {
-        text: (stamp.message.edited ? T.of("edited") + " · " : "") + stamp.message.time
+        text: (stamp.message.edited && stamp.message.kind !== "deleted" ? T.of("edited") + " · " : "") + stamp.message.time
         color: stamp.dim
         font.pixelSize: stamp.px
         wrapMode: Text.NoWrap
@@ -31,9 +29,11 @@ Row {
         color: stamp.message.played ? stamp.accent : stamp.dim
     }
     Txt {
-        readonly property var signs: ({ pending: "◷", sent: "✓", delivered: "✓✓", read: "✓✓", failed: stamp.brief ? "⚠" : "⚠ " + T.of("Not sent") })
+        readonly property var signs: ({ pending: "◷", sent: "✓", delivered: "✓✓", read: "✓✓", failed: "⚠" })
         visible: text !== ""
+        // What waits to be sent says so under it.
         text: signs[stamp.message.status] ?? ""
+        Accessible.name: stamp.message.status === "failed" ? T.of("Not sent") : text
         color: stamp.message.status === "failed" ? stamp.failed : stamp.message.status === "read" ? stamp.accent : stamp.dim
         font.pixelSize: stamp.px
         font.letterSpacing: text === "✓✓" ? -4 : 0

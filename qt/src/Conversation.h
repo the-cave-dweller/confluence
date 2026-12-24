@@ -2,6 +2,7 @@
 #pragma once
 #include "ChatList.h"
 #include "Media.h"
+#include "MessageMenu.h"
 #include "Paging.h"
 
 #include <QAbstractListModel>
@@ -10,6 +11,7 @@
 #include <QTimer>
 #include <QVariantList>
 #include <functional>
+#include <optional>
 
 class Accounts;
 class Link;
@@ -31,8 +33,19 @@ class Conversation : public QAbstractListModel
     Q_PROPERTY(bool more READ more NOTIFY loadingChanged)
     // Whether a download can be stopped.
     Q_PROPERTY(bool stoppable READ stoppable NOTIFY stoppableChanged)
+    // Whether a message to go to is being looked for in older pages.
+    Q_PROPERTY(bool hunting READ hunting NOTIFY huntingChanged)
+    // What the daemon offers for the whole conversation.
+    Q_PROPERTY(bool searchable READ searchable NOTIFY stoppableChanged)
+    Q_PROPERTY(bool keepable READ keepable NOTIFY stoppableChanged)
+    // Whether its media are never deleted by age.
+    Q_PROPERTY(bool keepMedia READ keepMedia NOTIFY headerChanged)
     // {id, who, what} of the message being replied to, or empty.
     Q_PROPERTY(QVariantMap reply READ reply NOTIFY replyChanged)
+    // Whether the entry has the text of a message that is being changed, and
+    // {who, what} for the line over it: of that message or of `reply`.
+    Q_PROPERTY(bool editing READ editing NOTIFY replyChanged)
+    Q_PROPERTY(QVariantMap bar READ bar NOTIFY replyChanged)
     // What stands in the entry. It stays with its conversation when another is
     // opened: at `opened`, the entry shows the draft of the new one.
     Q_PROPERTY(QString draft READ draft WRITE setDraft)
@@ -40,7 +53,8 @@ class Conversation : public QAbstractListModel
 public:
     enum Role {
         IdRole = Qt::UserRole + 1, KindRole, OutgoingRole, BodyRole, SenderRole, TimeRole, DayRole, StatusRole, EditedRole, ReactionsRole,
-        QuotedRole, QuoteWhoRole, QuoteWhatRole,
+        // Of the message it answers, and the one a tap on that goes to, if any.
+        QuotedRole, QuoteWhoRole, QuoteWhatRole, QuotePictureRole, QuoteLeadsRole,
         // Of its media: where the file is or was, the small preview that came
         // with it, and what the interface shows of the two: `here`,
         // `remote`, `waiting`, `downloading`, `failed` or `gone`.
@@ -52,10 +66,29 @@ public:
         // loaded, who sent it, whether the user has yet to listen to it, and
         // whether the other side listened to the user's own.
         CaptionRole, WhoRole, UnheardRole, PlayedRole,
-        // Why it was not sent, when the network says so.
-        ProblemRole,
+        // Why it was not sent, when the network says so, whether it can be
+        // tried again, and what one that waits waits for.
+        ProblemRole, RetryRole, WaitRole,
+        // Whether its file is on its way out, and whether what is on its way
+        // can be stopped.
+        UploadRole, StoppableRole,
         MenuRole,
     };
+
+    // A message as it is shown.
+    struct Item {
+        QJsonObject message;
+        Place place;
+        // Of the picture, as it is known before it is here; empty when
+        // nobody knows.
+        QSize size;
+        // Whether the file that is here can be drawn. True until then.
+        bool drawable = true;
+        bool animated = false;
+        // Whether its file is really there: the cache may have been emptied.
+        bool here = false;
+    };
+    static Item itemOf(const QJsonObject &message);
 
     Conversation(Link *link, Accounts *accounts, ChatList *chats, Transfers *transfers, QObject *parent = nullptr);
 
@@ -74,7 +107,13 @@ public:
     bool loading() const { return loading_; }
     bool stoppable() const;
     bool more() const { return paging_.more(); }
+    bool hunting() const { return !hunt_.id().isEmpty(); }
+    bool searchable() const;
+    bool keepable() const;
+    bool keepMedia() const { return chat_["keep_media"].toBool(); }
     QVariantMap reply() const { return reply_; }
+    bool editing() const { return editing_.has_value(); }
+    QVariantMap bar() const;
     QString draft() const { return draft_; }
     void setDraft(const QString &draft) { draft_ = draft; }
 
@@ -91,22 +130,47 @@ public:
     // Whether something is being written, for the other side to see.
     Q_INVOKABLE void writing(bool active);
     Q_INVOKABLE void replyTo(const QString &message);
-    // One the daemon does not take comes back in `returned`.
+    // Has the entry change the text of a message. What was being written comes
+    // back afterwards.
+    Q_INVOKABLE void edit(const QString &message);
+    // Closes the line over the entry: nothing is replied to, or the message
+    // that was being changed stays as it is.
+    Q_INVOKABLE void leaveBar();
+    // One the daemon does not take comes back in `returned`. While a message is
+    // being changed, this is its new text.
     Q_INVOKABLE void sendText(const QString &body);
     // The text of the entry with the messages in it that `returned` tells of.
     // All that came back stand first, in the order they were sent, and after
     // them what was written since.
     Q_INVOKABLE QString restored(const QString &written);
-    // To the conversation it was chosen in, whichever is on screen by now.
-    Q_INVOKABLE void sendFile(const QUrl &file, const QString &account, const QString &chat);
     Q_INVOKABLE void sendSticker(const QString &sticker);
     // One the daemon does not take comes back in `recordingRefused`.
     void sendRecording(const QString &account, const QString &chat, const QJsonObject &media);
+    // Hands a request that sends something to the daemon. `done` gets what went
+    // wrong, or nothing.
+    void deliver(const QJsonObject &request, const std::function<void(const QString &error)> &done);
+    // The message something for a conversation answers, which is not answered
+    // any more after that. Empty when that one is not on screen.
+    QVariantMap takeReply(const ChatKey &of);
+    // Whether it is the one that is being replied to.
+    bool isAnswered(const QString &message) const;
+    // What answered it was not sent: it is replied to again, unless the user
+    // went on to something else.
+    void replyAgain(const ChatKey &of, const QVariantMap &reply);
+    // The id to give media that answer a message; null where the network or the
+    // daemon has no such thing.
+    QJsonValue quotable(const QString &account, const QVariantMap &reply) const;
+    // A voice message is being recorded for the conversation on screen, or no
+    // longer: the other side sees it.
+    void recording(bool active);
     Q_INVOKABLE void call(bool video);
     // The user touched the media of a message: it opens, or it is asked for,
     // or it is no longer. A video and a file open when they come, if nothing
     // else happened meanwhile.
     Q_INVOKABLE void touch(const QString &message);
+    // The same for the file of a message that may not be loaded, and does not
+    // open.
+    void touch(const Item &item);
     // Asks for the file of a message, without a word when it does not come:
     // what shows it says so.
     Q_INVOKABLE void fetch(const QString &message);
@@ -124,14 +188,41 @@ public:
     // `reached` tells where it is.
     Q_INVOKABLE void reach(const QString &message);
     // {who, when, text}: what a viewer says about a message.
-    QVariantMap about(const QString &message) const;
+    QVariantMap about(const QJsonObject &message) const;
+    // What a role says of a message of this conversation, loaded or not. The
+    // one of its day needs the message before it, and is empty here.
+    QVariant look(const Item &item, int role) const;
+    const QList<Item> &items() const { return items_; }
+    // Opens what is here: in the viewer, or with the program for such files.
+    void present(const Item &item, bool late);
+    // Has what is on its way stop, if it can.
+    void stopFile(const Item &item);
     // The place a picture of a message takes; see `media::box`.
     Q_INVOKABLE QSize box(int width, int height, bool wide) const { return media::box({width, height}, wide); }
+    // Everything below names a message of the conversation on screen, loaded or
+    // not. One that was sent while its menu was open is the one that took its
+    // place.
+    //
+    // Gives a reaction, or takes it back when it is given already.
     Q_INVOKABLE void react(const QString &message, const QString &emoji);
     Q_INVOKABLE void saveSticker(const QString &message, const QString &network);
-    // {text, mine, keep: [{network, title, icon}]}: what the menu of a
-    // message offers beyond replying.
+    // Sends one again that did not leave. `asFile`: a voice message as an audio
+    // file.
+    Q_INVOKABLE void resend(const QString &message, bool asFile);
+    Q_INVOKABLE void remove(const QString &message, bool forEveryone);
+    // Takes the file of a message off this device. The message stays.
+    Q_INVOKABLE void dropFile(const QString &message);
+    // Copies a file to where the user chose.
+    Q_INVOKABLE void saveCopy(const QString &from, const QUrl &to);
+    // To another conversation, whichever is on screen by now.
+    Q_INVOKABLE void forward(const QString &account, const QString &chat, const QString &message, const QString &toAccount, const QString &toChat);
+    Q_INVOKABLE void setKeepMedia(bool keep);
+    // What the menu of a message offers: {account, chat, message,
+    // entries: [{name, text, icon}], reacts, mine: the emoji given, text, path,
+    // copyName, line, everyone, atOnce, details: [{name, value}],
+    // keep: [{network, title, icon}]}.
     Q_INVOKABLE QVariantMap menuOf(const QString &message) const;
+    QVariantMap menuOf(const QJsonObject &message) const;
 
 Q_SIGNALS:
     void chatChanged();
@@ -153,6 +244,9 @@ Q_SIGNALS:
     void sent();
     // Texts that were not sent belong in the entry again: see `restored`.
     void returned();
+    // The entry is to have this text: of a message to be changed, or what was
+    // there before.
+    void rewritten(const QString &text);
     void recordingRefused(const QString &account, const QString &chat, const QJsonObject &media);
     // Media is to be shown: in the viewer, or by the program for such files.
     // `late` when it was touched a while ago and only now is here.
@@ -162,22 +256,15 @@ Q_SIGNALS:
     void reached(int row, const QString &message);
     // Something arrived from the other side.
     void received();
+    void huntingChanged();
+    // What there is to show of the file of a message changed; of any of them,
+    // when it names none.
+    void fileChanged(const QString &message);
+    // What `dropFile` was asked for is done.
+    void fileDropped(const QString &message);
     void toast(const QString &text);
 
 private:
-    struct Item {
-        QJsonObject message;
-        // It is sorted by this one: a change of the message does not move it.
-        qint64 time = 0;
-        // Of the picture, as it is known before it is here; empty when
-        // nobody knows.
-        QSize size;
-        // Whether the file that is here can be drawn. True until then.
-        bool drawable = true;
-        bool animated = false;
-        // Whether its file is really there: the cache may have been emptied.
-        bool here = false;
-    };
     struct Unsent {
         // Goes up with every text that is sent.
         int turn;
@@ -188,20 +275,32 @@ private:
         QString text;
         QVariantMap reply;
         QList<Unsent> returned;
+        // A message that was being changed, and the text it had by then.
+        QJsonObject edit;
+        QString edited;
+    };
+    // A message whose text is being changed in the entry.
+    struct Editing {
+        QJsonObject message;
+        // What was being written before.
+        QString before;
     };
     int find(const QString &id) const;
-    QList<qint64> times() const;
-    int put(const QJsonObject &message, const std::function<int(const QList<qint64> &)> &place);
+    // The row of the message, or of the one that took its place, and its id.
+    int now(const QString &id) const;
+    QString nameNow(const QString &id) const;
+    QJsonObject features(const QString &account) const;
+    void put(const QJsonObject &message, const rows::Way &way);
     void apply(const QJsonObject &event);
     void clear();
     void leave();
     void loadNewest(bool again);
     void take(const QString &id);
-    static Item itemOf(const QJsonObject &message);
     void lookAgain();
+    void toldOf(const QString &message);
+    void count();
     media::State stateOf(const Item &item) const;
     void ask(const QString &message, bool said);
-    void present(const Item &item, bool late);
     void changedAt(int row, const QList<int> &roles = {});
     void setLoading(bool loading);
     void lookFor();
@@ -209,8 +308,14 @@ private:
     void rest(int ms, bool good, bool again);
     void takeOver();
     void complain(const QString &error);
-    void deliver(const QJsonObject &request, const std::function<void(const QString &error)> &refused);
-    void sendMedia(const ChatKey &to, const QJsonObject &media, const std::function<void()> &refused);
+    void endHunt();
+    void startEdit(const QJsonObject &message, const QString &text);
+    QJsonObject stopEdit();
+    void sendEdit(const QString &body);
+    void leaveEditOf(const QString &message);
+    void keepDrafts(const QJsonObject &event);
+    // Asks for something that shows by itself once it is done.
+    void act(const QJsonObject &request);
     void giveBack(const ChatKey &key, const QList<Unsent> &unsent);
     static void sort(QList<Unsent> &unsent);
     static QString textOf(const QList<Unsent> &unsent);
@@ -221,17 +326,16 @@ private:
     Transfers *transfers_;
     QJsonObject chat_;
     QList<Item> items_;
-    QStringList typing_;
+    QStringList typing_, recording_;
     QVariantMap reply_;
+    std::optional<Editing> editing_;
     // The messages whose file was asked for and has no answer yet, and those
     // whose answer was an error.
     QSet<QString> asking_, refused_;
     // The one that opens when it comes.
     QString expected_;
-    // The one asked for in `reach`, and how many pages it is still looked for
-    // in.
-    QString sought_;
-    int pages_ = 0;
+    // The one asked for in `reach`.
+    Hunt hunt_;
     Paging paging_;
     // Runs after every request for older messages, still as `loading_`: until
     // it ends no other is made.
@@ -252,6 +356,12 @@ private:
     // Of the conversations that were left.
     QHash<ChatKey, Draft> drafts_;
     int turn_ = 0;
+    // Runs while a message on the list waits for some seconds to pass.
+    QTimer countdown_;
+    // Where a voice message is being recorded, and what says it again: what the
+    // other side shows of it goes by itself after a few seconds.
+    ChatKey recordingIn_;
+    QTimer notice_;
     bool opening_ = false, loading_ = false, writing_ = false;
     // Goes up with every change of chat and with every time it is loaded
     // again, so late replies are dropped.

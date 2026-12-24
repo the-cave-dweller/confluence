@@ -25,6 +25,10 @@ struct State {
     View view = View::NotHere;
     // Of a download, in bytes; `total` is -1 when the server does not tell.
     qint64 done = 0, total = -1;
+    // The file is on its way out, and not here.
+    bool up = false;
+    // Whether what is on its way can be stopped.
+    bool stoppable = true;
 
     // Whether a tap stops a download instead of asking for one.
     bool coming() const { return view == View::Waiting || view == View::Downloading; }
@@ -38,6 +42,12 @@ struct State {
 // what its content says and whether the file it names is there. A download
 // under way says more than the message; an upload says nothing about the file.
 State stateOf(const QJsonObject &transfer, const QJsonObject &content, bool exists);
+// Whether the file of a message of the user's is on its way out: until it has
+// left, a ring stands on it.
+bool goesUp(const QJsonObject &message);
+// How far the file of such a message is. `tells`: its account says how much has
+// left; of any other, only that it is on its way.
+State uploadOf(const QJsonObject &transfer, bool tells);
 
 // 0:07
 QString clock(qint64 ms);

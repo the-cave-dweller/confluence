@@ -35,7 +35,7 @@ Base.AbstractButton {
             name: row.name
             path: row.avatar
         }
-        // The network of the account, on a corner of the picture.
+        // Its network, on a corner of the picture.
         Rectangle {
             anchors { right: face.right; bottom: face.bottom; rightMargin: -5; bottomMargin: -3 }
             width: 20

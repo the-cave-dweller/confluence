@@ -6,6 +6,23 @@
 #include <QPainter>
 #include <cmath>
 
+DashesItem::DashesItem(QQuickItem *parent)
+    : QQuickPaintedItem(parent)
+{
+    connect(this, &DashesItem::repaint, this, [this] { update(); });
+}
+
+void DashesItem::paint(QPainter *painter)
+{
+    constexpr qreal thickness = 2;
+    QPen pen(color_, thickness);
+    // In units of the thickness: 8 on, 6 off.
+    pen.setDashPattern({4, 3});
+    painter->setRenderHint(QPainter::Antialiasing);
+    painter->setPen(pen);
+    painter->drawRoundedRect(QRectF(thickness / 2, thickness / 2, width() - thickness, height() - thickness), radius_, radius_);
+}
+
 RingItem::RingItem(QQuickItem *parent)
     : QQuickPaintedItem(parent)
 {

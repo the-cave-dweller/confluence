@@ -8,9 +8,38 @@ Item {
     id: page
     property bool canGoBack: false
     readonly property int most: 760
+    // What is in the place of the messages: `search`, `media` or nothing.
+    property string over
     // Where short notes about the conversation go: over its messages.
-    readonly property alias ground: view
+    readonly property Item ground: covering.item ?? view
     signal back()
+
+    function search() {
+        if (!Chat.searchable || !Chat.open)
+            return;
+        if (over === "search") {
+            field.forceActiveFocus();
+            return;
+        }
+        cover("search");
+        field.forceActiveFocus();
+    }
+    function cover(what) {
+        composer.rest();
+        over = what;
+    }
+    function uncover() {
+        if (over === "search")
+            Found.query = "";
+        over = "";
+    }
+    Connections {
+        target: Chat
+        function onOpened() { page.uncover(); }
+        function onClosed() { page.uncover(); }
+        // A message is to be shown.
+        function onHuntingChanged() { if (Chat.hunting) page.uncover(); }
+    }
 
     Rectangle {
         anchors.fill: parent
@@ -37,15 +66,31 @@ Item {
         IconButton {
             id: leave
             objectName: "chat-back"
-            visible: page.canGoBack
+            visible: page.canGoBack || page.over !== ""
             x: 4
             anchors.verticalCenter: parent.verticalCenter
             name: "back"
             text: T.of("Back")
-            onClicked: page.back()
+            onClicked: page.over ? page.uncover() : page.back()
+        }
+        SearchField {
+            id: field
+            objectName: "chat-search"
+            visible: page.over === "search"
+            anchors { left: leave.right; leftMargin: 4; right: parent.right; rightMargin: 8; verticalCenter: parent.verticalCenter }
+            hint: T.of("Search in this chat")
+            onTextChanged: Found.query = text
+            Connections { target: page; function onOverChanged() { if (page.over !== "search") field.clear(); } }
+        }
+        Column {
+            visible: page.over === "media"
+            anchors { left: leave.right; leftMargin: 6; right: parent.right; rightMargin: 12; verticalCenter: parent.verticalCenter }
+            Txt { width: parent.width; text: T.of("Media"); font.weight: Font.DemiBold; wrapMode: Text.NoWrap; elide: Text.ElideRight }
+            Txt { width: parent.width; text: Chat.name; color: Theme.dim; font.pixelSize: Theme.small; wrapMode: Text.NoWrap; elide: Text.ElideRight }
         }
         Avatar {
             id: face
+            visible: page.over === ""
             x: page.canGoBack ? 50 : 14
             anchors.verticalCenter: parent.verticalCenter
             size: 36
@@ -53,6 +98,7 @@ Item {
             path: Chat.avatar
         }
         Column {
+            visible: page.over === ""
             anchors { left: face.right; leftMargin: 12; right: buttons.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
             Txt {
                 width: parent.width
@@ -73,9 +119,27 @@ Item {
         }
         Row {
             id: buttons
+            visible: page.over === ""
             anchors { right: parent.right; rightMargin: 6; verticalCenter: parent.verticalCenter }
             IconButton { visible: Chat.calls; objectName: "call-video"; name: "camera"; text: T.of("Video call"); onClicked: Chat.call(true) }
             IconButton { visible: Chat.calls; objectName: "call-voice"; name: "phone"; text: T.of("Voice call"); onClicked: Chat.call(false) }
+            IconButton {
+                id: more
+                objectName: "chat-menu"
+                visible: Chat.searchable || Chat.keepable
+                name: "more"
+                text: T.of("Menu")
+                onClicked: {
+                    const entries = [];
+                    if (Chat.searchable) {
+                        entries.push({ text: T.of("Media"), icon: "pictures", run: () => page.cover("media") });
+                        entries.push({ text: T.of("Search in this chat"), icon: "search", run: () => page.search() });
+                    }
+                    if (Chat.keepable)
+                        entries.push({ text: T.of("Keep the media of this conversation"), icon: "star", checked: Chat.keepMedia, run: () => Chat.setKeepMedia(!Chat.keepMedia) });
+                    Ui.menu(more, entries);
+                }
+            }
         }
         Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.line }
     }
@@ -109,7 +173,13 @@ Item {
         }
 
         visible: Chat.open
+        enabled: page.over === ""
         anchors { top: header.bottom; left: parent.left; right: parent.right; bottom: composer.top }
+        // Out of the way of the menu of a message.
+        transform: Translate {
+            y: -Ui.lift
+            Behavior on y { NumberAnimation { duration: Motion.normal; easing.type: Easing.OutCubic } }
+        }
         model: Chat
         // The first of the model is the newest, at the bottom.
         verticalLayoutDirection: ListView.BottomToTop
@@ -142,9 +212,8 @@ Item {
             function onReloaded() { view.toEnd(); }
             function onReached(row, message) {
                 view.stuck = false;
-                // Again, when it is the one of before.
-                view.sought = "";
                 view.sought = message;
+                light.restart();
                 Qt.callLater(view.goTo, row);
             }
             // A page that did not fill the view asks for the next one.
@@ -152,12 +221,68 @@ Item {
         }
     }
 
+    // The one that was asked for stands out for a second.
+    Timer { id: light; interval: 1000; onTriggered: view.sought = "" }
+
+    // It is being looked for in older pages.
+    Rectangle {
+        visible: Chat.hunting && Chat.loading
+        objectName: "hunting"
+        anchors { horizontalCenter: view.horizontalCenter; top: view.top; topMargin: 12 }
+        width: 44
+        height: 44
+        radius: 22
+        color: Theme.card
+        border.width: 1
+        border.color: Theme.line
+        Spinner { anchors.centerIn: parent }
+    }
+
     Composer {
         id: composer
         visible: Chat.open
+        enabled: page.over === ""
         anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
         height: visible ? implicitHeight : 0
         most: page.most
+    }
+
+    Loader {
+        id: covering
+        anchors { top: header.bottom; left: parent.left; right: parent.right; bottom: parent.bottom }
+        active: page.over !== ""
+        sourceComponent: page.over === "search" ? found : media
+    }
+    Component {
+        id: found
+        ChatSearch {
+            most: page.most
+            onWanted: message => Chat.reach(message)
+        }
+    }
+    Component { id: media; SharedMedia { most: page.most } }
+
+    // Files over the conversation, from another program.
+    DropSpot {
+        id: spot
+        objectName: "drop-spot"
+        anchors { top: header.bottom; left: parent.left; right: parent.right; bottom: parent.bottom }
+        visible: Chat.open && page.over === ""
+        Rectangle {
+            objectName: "drop-frame"
+            visible: spot.over
+            anchors.fill: parent
+            color: Qt.alpha(Theme.window, 0.85)
+            DashesItem { anchors { fill: parent; margins: 12 } radius: 16; color: Theme.accentText }
+            Txt {
+                anchors.centerIn: parent
+                width: Math.min(implicitWidth, parent.width - 64)
+                text: T.fill("Drop to send to {}", Chat.name)
+                font.pixelSize: Theme.fontSize + 3
+                font.weight: Font.DemiBold
+                horizontalAlignment: Text.AlignHCenter
+            }
+        }
     }
 
     // Beside the list, while no chat is chosen.

@@ -28,7 +28,9 @@ Item {
     property bool starting: false
 
     readonly property bool video: kind === "video"
-    readonly property bool here: fileState === "here"
+    // One that is on its way out is here, too.
+    required property bool goesUp
+    readonly property bool here: fileState === "here" || goesUp
     // The file on show. It stays until the page is left, also when it is
     // deleted meanwhile.
     property string held
@@ -233,7 +235,7 @@ Item {
             start();
         } else {
             plays = true;
-            Chat.touch(message);
+            Gallery.touch(message);
         }
     }
 

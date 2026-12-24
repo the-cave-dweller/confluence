@@ -19,6 +19,9 @@ Row {
     readonly property bool coming: !open && (message.fileState === "waiting" || message.fileState === "downloading")
     readonly property bool broken: !open && message.fileState === "here" && Player.broken.includes(name)
 
+    // From a part of its length.
+    function play(from) { Player.play(message.message, from, holder.list ?? null); }
+
     spacing: 8
     Item {
         width: 44
@@ -37,9 +40,9 @@ Row {
                 if (note.open)
                     Player.toggle();
                 else if (note.coming)
-                    Chat.touch(note.message.message);
+                    (note.holder.list ?? Chat).touch(note.message.message);
                 else
-                    Player.play(note.message.message);
+                    note.play(0);
             }
             MediaMark {
                 id: mark
@@ -47,6 +50,8 @@ Row {
                 anchors.fill: parent
                 view: note.message.fileState
                 percent: note.message.percent
+                stoppable: note.message.stoppable
+                up: note.message.goesUp
                 fill: "transparent"
                 ink: parent.ink
             }
@@ -118,7 +123,7 @@ Row {
                         if (note.open)
                             Player.seek(part);
                         else
-                            Player.play(note.message.message, part);
+                            note.play(part);
                     }
                     line.held = -1;
                 }
@@ -164,7 +169,6 @@ Row {
                 id: stamp
                 anchors { right: parent.right; bottom: parent.bottom }
                 message: note.message
-                brief: true
                 px: note.holder.smallPx
                 dim: note.holder.dim
                 accent: note.holder.accent

@@ -3,7 +3,8 @@ import QtQuick
 import QtQuick.Templates as Base
 import Confluence
 
-// A question with two answers, and a line to write in when it asks for one.
+// A question with two answers, or more of them one over the other, and a line
+// to write in when it asks for one.
 Base.Popup {
     id: asker
     property var question: ({})
@@ -25,6 +26,13 @@ Base.Popup {
         const yes = question.yes;
         close();
         yes(text);
+    }
+
+    function go(way) {
+        answered = true;
+        const run = way.run;
+        close();
+        run();
     }
 
     parent: Base.Overlay.overlay
@@ -61,7 +69,13 @@ Base.Popup {
                     font.weight: Font.DemiBold
                     horizontalAlignment: Text.AlignHCenter
                 }
-                Txt { width: parent.width; text: asker.question.text ?? ""; horizontalAlignment: Text.AlignHCenter }
+                Txt {
+                    width: parent.width
+                    text: asker.question.text ?? ""
+                    horizontalAlignment: Text.AlignHCenter
+                    maximumLineCount: 12
+                    elide: Text.ElideRight
+                }
                 Group {
                     visible: !!asker.question.label
                     Field {
@@ -74,23 +88,46 @@ Base.Popup {
                 }
             }
         }
-        Row {
+        Column {
             id: buttons
             anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
-            spacing: 12
+            spacing: 8
+            Repeater {
+                model: asker.question.ways ?? []
+                TextButton {
+                    required property var modelData
+                    objectName: "ask-way"
+                    width: buttons.width
+                    text: modelData.text
+                    destructive: true
+                    onClicked: asker.go(modelData)
+                }
+            }
             TextButton {
                 objectName: "ask-cancel"
-                width: (parent.width - 12) / 2
+                visible: asker.question.ways !== undefined
+                width: parent.width
                 text: T.of("Cancel")
                 onClicked: asker.close()
             }
-            TextButton {
-                objectName: "ask-accept"
-                width: (parent.width - 12) / 2
-                text: asker.question.action ?? ""
-                suggested: !asker.question.destructive
-                destructive: !!asker.question.destructive
-                onClicked: asker.accept()
+            Row {
+                visible: asker.question.ways === undefined
+                width: parent.width
+                spacing: 12
+                TextButton {
+                    objectName: "ask-cancel"
+                    width: (parent.width - 12) / 2
+                    text: T.of("Cancel")
+                    onClicked: asker.close()
+                }
+                TextButton {
+                    objectName: "ask-accept"
+                    width: (parent.width - 12) / 2
+                    text: asker.question.action ?? ""
+                    suggested: !asker.question.destructive
+                    destructive: !!asker.question.destructive
+                    onClicked: asker.accept()
+                }
             }
         }
     }

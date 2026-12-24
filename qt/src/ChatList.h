@@ -33,6 +33,7 @@ public:
     bool empty() const { return all_.isEmpty(); }
     bool contains(const ChatKey &key) const { return all_.contains(key); }
     QJsonObject find(const ChatKey &key) const { return all_.value(key); }
+    QList<QJsonObject> all() const { return all_.values(); }
     // The list the daemon gave. A chat it has reported since the connection was
     // made is newer than the list, and stays as it is.
     void replace(const QJsonArray &chats);

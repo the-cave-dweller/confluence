@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 import QtQuick
+import QtQuick.Templates as Base
 import Confluence
 
 Rectangle {
@@ -32,6 +33,8 @@ Rectangle {
     // The most a line of text can take, and what is attached.
     readonly property int inside: most - 2 * pad
     readonly property int room: most - 2 * edge
+    // One in the list of a page, not loaded by itself.
+    readonly property var list: null
     // What is written under a picture or a sound does not make it wider.
     readonly property int across: (pictured || sound) && attachment.item ? attachment.width + 2 * (edge - pad) : inside
     readonly property int px: Math.round(Theme.fontSize * Theme.messageScale)
@@ -48,13 +51,12 @@ Rectangle {
     function openMenu(position) {
         if (!message.hasMenu)
             return;
-        const id = message.message, about = Chat.menuOf(id);
-        const entries = [{ text: T.of("Reply"), icon: "reply", run: () => Chat.replyTo(id) }];
-        if (about.text)
-            entries.push({ text: T.of("Copy"), icon: "copy", run: () => App.copy(about.text) });
-        for (const place of about.keep)
-            entries.push({ text: place.title, icon: place.icon, run: () => Chat.saveSticker(id, place.network) });
-        Ui.menu(bubble, entries, position, { mine: about.mine, run: emoji => Chat.react(id, emoji) });
+        const about = Chat.menuOf(message.message);
+        Ui.menu(bubble, Acts.entriesOf(Chat, message.message), position, {
+            sheet: true,
+            message: about.message,
+            reactions: about.reacts ? { mine: about.mine, run: emoji => { if (Acts.isHere(about)) Chat.react(about.message, emoji); } } : null
+        });
     }
 
     TapHandler {
@@ -69,7 +71,7 @@ Rectangle {
     Column {
         id: content
         readonly property real wanted: 2 * bubble.pad + Math.max(who.visible ? who.width : 0, quote.item?.width ?? 0,
-            words.visible ? words.width : 0, foot.visible ? foot.width : 0, problem.visible ? problem.width : 0)
+            words.visible ? words.width : 0, foot.visible ? foot.width : 0, problem.visible ? problem.width : 0, waits.visible ? waits.width : 0)
         width: parent.width
         y: bubble.bare ? 2 : bubble.pictured && !who.visible && !quote.visible ? bubble.edge : 8
         spacing: 4
@@ -91,36 +93,62 @@ Rectangle {
             x: bubble.pad
             active: bubble.message.quoted
             visible: active
-            sourceComponent: Rectangle {
-                width: Math.min(bubble.across, Math.max(quoteWho.implicitWidth, quoteWhat.implicitWidth) + 22)
-                height: lines.height + 8
-                radius: 5
-                color: Qt.alpha(bubble.ink, 0.09)
-                Rectangle { width: 3; height: parent.height; radius: 1.5; color: bubble.accent }
-                Column {
-                    id: lines
-                    x: 11
-                    y: 4
-                    width: parent.width - 19
-                    Txt {
-                        id: quoteWho
-                        visible: text !== ""
-                        width: parent.width
-                        text: bubble.message.quoteWho
-                        color: bubble.ink
-                        font.pixelSize: bubble.smallPx
-                        font.weight: Font.Bold
-                        wrapMode: Text.NoWrap
-                        elide: Text.ElideRight
+            sourceComponent: Base.AbstractButton {
+                id: answered
+                readonly property bool pictured: bubble.message.quotePicture !== ""
+                readonly property int beside: pictured ? 11 + 36 + 8 : 11
+                objectName: "quote"
+                width: Math.min(bubble.across, Math.max(quoteWho.implicitWidth, quoteWhat.implicitWidth) + beside + 11)
+                height: Math.max(lines.height + 8, pictured ? 44 : 0)
+                enabled: bubble.message.quoteLeads !== ""
+                Accessible.name: bubble.message.quoteWho + ", " + bubble.message.quoteWhat
+                onClicked: Chat.reach(bubble.message.quoteLeads)
+                onPressAndHold: bubble.openMenu(mapToItem(bubble, pressX, pressY))
+                // As high as a finger needs, whatever is drawn.
+                containmentMask: Item { y: (answered.height - height) / 2; width: answered.width; height: Math.max(44, answered.height) }
+                background: Rectangle {
+                    radius: 5
+                    color: Qt.alpha(bubble.ink, answered.pressed ? 0.18 : 0.09)
+                    border.width: answered.visualFocus ? 2 : 0
+                    border.color: bubble.accent
+                    Rectangle { width: 3; height: parent.height; radius: 1.5; color: bubble.accent }
+                }
+                contentItem: Item {
+                    Image {
+                        objectName: "quote-picture"
+                        visible: answered.pictured
+                        x: 11
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 36
+                        height: 36
+                        source: answered.pictured ? App.cover(bubble.message.quotePicture, Math.round(5 * Screen.devicePixelRatio)) : ""
+                        sourceSize: Qt.size(Math.ceil(36 * Screen.devicePixelRatio), Math.ceil(36 * Screen.devicePixelRatio))
                     }
-                    Txt {
-                        id: quoteWhat
-                        width: parent.width
-                        text: bubble.message.quoteWhat
-                        color: bubble.ink
-                        font.pixelSize: bubble.smallPx
-                        wrapMode: Text.NoWrap
-                        elide: Text.ElideRight
+                    Column {
+                        id: lines
+                        x: answered.beside
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: parent.width - x - 8
+                        Txt {
+                            id: quoteWho
+                            visible: text !== ""
+                            width: parent.width
+                            text: bubble.message.quoteWho
+                            color: bubble.ink
+                            font.pixelSize: bubble.smallPx
+                            font.weight: Font.Bold
+                            wrapMode: Text.NoWrap
+                            elide: Text.ElideRight
+                        }
+                        Txt {
+                            id: quoteWhat
+                            width: parent.width
+                            text: bubble.message.quoteWhat
+                            color: bubble.ink
+                            font.pixelSize: bubble.smallPx
+                            wrapMode: Text.NoWrap
+                            elide: Text.ElideRight
+                        }
                     }
                 }
             }
@@ -160,16 +188,26 @@ Rectangle {
                 id: chips
                 model: bubble.message.reactions
                 Rectangle {
+                    id: given
                     required property var modelData
-                    width: chip.width + 14
+                    // One of the network's own pictures, which are not shown
+                    // here: a sign stands for it, and not its name.
+                    readonly property bool custom: modelData.emoji.startsWith("emoji:")
+                    readonly property string sign: custom ? "" : modelData.emoji
+                    objectName: custom ? "custom-reaction" : ""
+                    width: (custom ? face.width + (chip.text ? 4 : 0) : 0) + chip.width + 14
                     height: bubble.smallPx + 9
                     radius: height / 2
                     color: modelData.mine ? Qt.alpha(Theme.accent, 0.45) : Qt.alpha(bubble.ink, 0.11)
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: (custom ? T.of("Custom emoji") : modelData.emoji) + (modelData.count > 1 ? " " + modelData.count : "")
+                    Icon { id: face; visible: given.custom; x: 7; anchors.verticalCenter: parent.verticalCenter; name: "emoji"; size: bubble.smallPx + 2; color: bubble.ink }
                     Txt {
                         id: chip
-                        anchors.centerIn: parent
+                        x: given.width - width - 7
+                        anchors.verticalCenter: parent.verticalCenter
                         width: Math.min(implicitWidth, bubble.across - 14)
-                        text: modelData.count > 1 ? modelData.emoji + " " + modelData.count : modelData.emoji
+                        text: [given.sign, given.modelData.count > 1 ? given.modelData.count : ""].filter(part => part !== "").join(" ")
                         color: bubble.ink
                         font.pixelSize: bubble.smallPx
                         wrapMode: Text.NoWrap
@@ -187,23 +225,50 @@ Rectangle {
                 failed: bubble.failed
             }
         }
-        // Why it was not sent.
+        // What it waits for.
+        Txt {
+            id: waits
+            objectName: "waits"
+            visible: text !== ""
+            x: bubble.width - bubble.pad - width
+            text: bubble.message.waits
+            width: Math.min(Math.ceil(implicitWidth), bubble.across)
+            color: bubble.dim
+            font.pixelSize: bubble.smallPx
+            horizontalAlignment: Text.AlignRight
+        }
+        // That it was not sent, and why. A tap sends it again, if it can be.
         Column {
             id: problem
-            // Beside a sound there is only room for a sign.
-            readonly property bool named: bubble.sound && bubble.message.status === "failed"
-            visible: named || why.text !== ""
+            visible: bubble.message.status === "failed" || why.text !== ""
             x: bubble.width - bubble.pad - width
-            width: Math.max(named ? unsent.width : 0, why.text !== "" ? why.width : 0)
-            Txt {
+            width: Math.max(unsent.visible ? unsent.width : 0, why.text !== "" ? why.width : 0)
+            Base.AbstractButton {
                 id: unsent
-                visible: problem.named
+                objectName: "retry"
+                visible: bubble.message.status === "failed"
                 anchors.right: parent.right
-                text: T.of("Not sent")
-                width: Math.min(Math.ceil(implicitWidth), bubble.across)
-                color: bubble.failed
-                font.pixelSize: bubble.smallPx
-                horizontalAlignment: Text.AlignRight
+                enabled: bubble.message.retry
+                width: label.width
+                height: bubble.message.retry ? Math.max(32, label.height) : label.height
+                Accessible.name: label.text
+                onClicked: Chat.resend(bubble.message.message, false)
+                onPressAndHold: bubble.openMenu(mapToItem(bubble, pressX, pressY))
+                containmentMask: Item { x: -12; y: (unsent.height - height) / 2; width: unsent.width + 24; height: Math.max(44, unsent.height) }
+                contentItem: Item {
+                    Txt {
+                        id: label
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: bubble.message.retry ? T.of("Not sent. Tap to retry") : T.of("Not sent")
+                        width: Math.min(Math.ceil(implicitWidth), bubble.across)
+                        color: bubble.failed
+                        opacity: unsent.pressed ? 0.6 : 1
+                        font.pixelSize: bubble.smallPx
+                        font.weight: Font.DemiBold
+                        font.underline: unsent.visualFocus
+                        horizontalAlignment: Text.AlignRight
+                    }
+                }
             }
             Txt {
                 id: why

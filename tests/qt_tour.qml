@@ -15,7 +15,7 @@ Item {
     function tap(name, nth) { return [() => { tour.tap(name, nth ?? 0); }, 450]; }
     function shot(name) { return [() => { tour.shot(name); }, 30]; }
     function type(text) { return [() => { tour.type(text); }, 150]; }
-    function key(k) { return [() => { tour.key(k); }, 350]; }
+    function key(k, held) { return [() => { tour.key(k, held ?? 0); }, 350]; }
     function wait(ms) { return [() => {}, ms]; }
     function until(check) { return [() => check() ? undefined : false, 350]; }
     function hold(name, nth) { return [[() => { tour.press(name, nth ?? 0); }, 1000], [() => { tour.release(); }, 250]]; }
@@ -50,6 +50,9 @@ Item {
     // The real daemon with its demo account. Nothing here starts a sign-in on
     // a network: only the pages are opened.
     function demo() {
+        const open = chat => [() => { App.openChat("demo-1", chat); }, 700];
+        const lit = () => tour.find("messages").sought;
+        let photo = "", before = 0;
         return [
             wait(900), shot("01-empty"),
             tap("main-menu"), shot("02-menu"),
@@ -58,11 +61,11 @@ Item {
             tap("net-whatsapp"), shot("05-whatsapp"), tap("dialog-back"),
             tap("net-matrix"), shot("06-matrix"), tap("dialog-back"),
             tap("net-demo"),
-            until(() => count("chat-row") === 4 && !tour.find("net-demo")), shot("07-list"),
-            tap("chat-row", 0), until(() => count("bubble") > 1), shot("08-family"), ...leaveChat(),
+            until(() => count("chat-row") >= 4 && !tour.find("net-demo")), wait(600), shot("07-list"),
+            open("family"), until(() => count("bubble") > 1), shot("08-family"), ...leaveChat(),
 
             // The daemon fetches by its own rules; the rest waits for a tap.
-            tap("chat-row", 3), until(() => count("bubble") > 1), shot("08a-media"),
+            open("media"), until(() => count("bubble") > 1), shot("08a-media"),
             until(() => viewOf("m-photo") === "here" && viewOf("m-video") === "here" && viewOf("m-song") === "here" && viewOf("m-voice-2") === "here" && viewOf("m-gone") === "gone"),
             check("a document waits", () => viewOf("m-doc") === "remote" && viewOf("m-flaky") === "remote" && viewOf("m-big") === "remote"), shot("08b-media-here"),
             ...tapMessage("file-button", "m-flaky"), until(() => viewOf("m-flaky") === "failed"), shot("08c-failed"), check("it says why", () => saidLast("Connection lost")),
@@ -76,10 +79,28 @@ Item {
             tap("viewer-close"), check("closed again", () => !tour.find("viewer-pages")),
             ...tapMessage("play", "m-song"), wait(800), check("the sound plays", () => Player.playing && Player.position > 200), shot("08h-song"), ...tapMessage("play", "m-song"),
             check("it waits, and its bar stays", () => !Player.playing && Player.message === "m-song" && tour.find("player-bar")), tap("bar-close"), check("closed", () => Player.track === "" && !tour.find("player-bar")),
+            // All the files of it, page after page, and the words.
+            tap("chat-menu"), shot("08i-chat-menu"), pick("Media"), until(() => count("media-look") > 2), wait(300), shot("08j-shared"), tap("media-tab", 1), until(() => count("shared-row") > 0), shot("08k-shared-files"), tap("chat-back"),
+            tap("chat-menu"), pick("Search in this chat"), type("e"), until(() => count("found-row") > 3), wait(200), shot("08l-search"), tap("found-row", 2), until(() => lit() !== ""), check("it goes there", () => nthOf("bubble", lit()) >= 0), shot("08m-found"),
+            // A picture of it, sent once more with some words.
+            [() => { photo = Chat.menuOf("m-photo").path; before = rows("Otra vez"); }, 10],
             ...leaveChat(),
-            tap("chat-row", 1), until(() => count("bubble") > 1), shot("09-ana"),
+            open("ana"), until(() => count("bubble") > 1), shot("09-ana"),
+            // Quotes of messages that are not loaded: one comes with older
+            // ones, the other never does.
+            check("they say what they know", () => messageOf("demo-quote-text").quoteLeads === "demo-old" && rowOf("demo-old") < 0), ...goTo("demo-quote-text"), shot("09a-quotes"),
+            ...tapMessage("quote", "demo-quote-text"), until(() => lit() === "demo-old"), check("it went to the original", () => nthOf("bubble", "demo-old") >= 0), shot("09b-original"),
+            [() => { root.said = []; }, 10], ...tapMessage("quote", "demo-quote-lost"), until(() => root.said.length > 0), check("it is too far back", () => saidLast("That message is too far back to show here")), shot("09c-too-far"),
+            [() => { tour.find("messages").toEnd(); }, 3000],
             tap("entry"), type("Hola, probando"), shot("10-typed"), key(Qt.Key_Return),
-            until(() => Chat.detail !== ""), shot("11-writing"), wait(2600), shot("12-reply"),
+            until(() => Chat.detail !== ""), shot("11-writing"), wait(2600), shot("12-reply"), check("what was sent has one row", () => rows("Hola, probando") === 1),
+            // Its menu, and its text changed.
+            ...menuOf(() => saying("Hola, probando").message), shot("12a-menu"), pick("Edit"), type(" otra vez"), key(Qt.Key_Return), until(() => rows("Hola, probando otra vez") === 1), check("changed", () => saying("Hola, probando otra vez").edited && rows("Hola, probando") === 0), shot("12b-edited"),
+            // One that does not leave, and is not lost.
+            tap("entry"), type("/fail"), key(Qt.Key_Return), until(() => saying("/fail")?.status === "failed"), wait(200), shot("12c-failed"), check("one row", () => rows("/fail") === 1),
+            ...tapMessage("retry", () => saying("/fail").message), wait(1500), until(() => saying("/fail")?.status === "failed"), check("still one", () => rows("/fail") === 1), ...menuOf(() => saying("/fail").message), shot("12d-failed-menu"), pick("Delete"), until(() => rows("/fail") === 0),
+            // A look at a file first.
+            [() => { Outgoing.offer(Outgoing.here(), [App.fileUrl(photo)], false); }, 700], tap("send-words"), type("Otra vez"), shot("12e-preview"), tap("send-files-go"), until(() => saying("Otra vez") !== null), until(() => ["sent", "delivered", "read"].includes(saying("Otra vez").status) && !saying("Otra vez").message.startsWith("local-")), wait(300), check("one row", () => rows("Otra vez") === 1), shot("12f-sent"),
             tap("stickers"), until(() => tour.find("sticker-cell")), wait(400), shot("13-stickers"),
             ...hold("sticker-cell"), shot("14-hold"), key(Qt.Key_Escape),
             [() => { root.sentBefore = count("bubble"); }, 10],
@@ -95,6 +116,7 @@ Item {
         ];
     }
     property int sentBefore: 0
+    property int at0: 0
 
     // The stand-in daemon: several networks, all kinds of messages, sign-ins
     // and calls with video.
@@ -114,7 +136,7 @@ Item {
             check("every message is there", () => tour.find("messages").count === 104), shot("35-oldest"),
             [() => { tour.find("messages").toEnd(); }, 400],
             ...hold("bubble", -1), shot("36-message-menu"),
-            check("the menu has reply and copy", () => count("menu-entry") === 2),
+            check("the menu has what can be done", () => count("menu-entry") === 5),
             tap("reaction-pick", 1), wait(300), shot("37-reacted"),
             ...hold("bubble", -4), wait(100), shot("38-sticker-menu"),
             key(Qt.Key_Escape),
@@ -143,7 +165,7 @@ Item {
             [() => { SignIn.cancel(); SignIn.begin({ kind: "matrix_sso", homeserver: "example.org" }); }, 1000], shot("61-browser"),
             [() => { SignIn.cancel(); SignIn.begin({ kind: "matrix_password", homeserver: "example.org", user: "a", password: "b" }); }, 1000], shot("62-failed"),
             [() => { SignIn.cancel(); }, 100], tap("dialog-back"), tap("dialog-back"), tap("dialog-back"), closeDialogIfAny(),
-            tap("attach"), wait(600), check("the file dialog opens", () => Ui.host.files.item !== null), [() => { Ui.host.files.item.close(); }, 400],
+            tap("attach"), tap("menu-entry", 1), wait(600), check("the file dialog opens", () => Ui.host.files.item !== null), [() => { Ui.host.files.item.close(); }, 400],
             act("accounts"), shot("63-accounts"), tap("remove-account", 0), shot("64-remove"), tap("ask-cancel"), closeDialog(),
             tap("entry"), type("video"), key(Qt.Key_Return), until(() => Calls.ringing), wait(300), shot("65-ringing"),
             tap("call-accept"), wait(2500), shot("66-video"), tap("call-mute"), shot("67-muted"),
@@ -162,6 +184,13 @@ Item {
             required property string kind
             required property string fileState
             required property int percent
+            required property string body
+            required property string status
+            required property bool edited
+            required property string waits
+            required property string quoteLeads
+            required property bool goesUp
+            required property bool stoppable
         }
     }
     function rowOf(message) {
@@ -170,13 +199,15 @@ Item {
                 return row;
         return -1;
     }
+    // One that gets its id on the way is asked for by a function.
+    function idOf(message) { return typeof message === "function" ? message() : message; }
     // Twice: rows that come into being on the way have their height a frame
     // later, and move what is above them.
     function goTo(message) {
         const go = () => {
             const view = tour.find("messages");
             view.stuck = false;
-            view.positionViewAtIndex(rowOf(message), ListView.Center);
+            view.positionViewAtIndex(rowOf(idOf(message)), ListView.Center);
         };
         return [[go, 150], [go, 150]];
     }
@@ -193,7 +224,7 @@ Item {
     }
     function messageOf(id) { return every.objectAt(rowOf(id)); }
     function viewOf(id) { return messageOf(id)?.fileState; }
-    function tapMessage(name, message) { return [...goTo(message), [() => { tour.tap(name, nthOf(name, message)); }, 350]]; }
+    function tapMessage(name, message) { return [...goTo(message), [() => { tour.tap(name, nthOf(name, idOf(message))); }, 350]]; }
 
     // The viewer.
     function film() { return tour.find("film"); }
@@ -229,6 +260,141 @@ Item {
                 console.warn("[tour]", found.join("\n"));
             return found.length === 0;
         });
+    }
+
+    // The menu of a message, held under a finger, and one of its entries.
+    function menuOf(message) { return [...goTo(message), [() => { tour.press("bubble", nthOf("bubble", idOf(message))); }, 1000], [() => { tour.release(); }, 400]]; }
+    function entries() { const out = []; for (let n = 0, item; (item = tour.find("menu-entry", n)); ++n) out.push(item.text); return out; }
+    function offers(what, english) {
+        return check(what, () => {
+            const there = entries(), wanted = english.map(text => T.of(text));
+            if (String(there) === String(wanted))
+                return true;
+            console.warn("[tour]", there, "instead of", wanted);
+            return false;
+        });
+    }
+    function pick(english) { return [() => { tour.tap("menu-entry", entries().indexOf(T.of(english))); }, 500]; }
+    // How many messages of the conversation say this, and the last of them.
+    function rows(text) { let n = 0; for (let row = 0; row < every.count; ++row) n += every.objectAt(row).body === text; return n; }
+    function saying(text) { for (let row = 0; row < every.count; ++row) if (every.objectAt(row).body === text) return every.objectAt(row); return null; }
+    function newest() { return every.objectAt(0); }
+    // What is chosen so far in the dialog for files.
+    function chosen() { return String(Ui.host.files.item?.chosen ?? ""); }
+    // It is a window of its own, and there is no window manager here to give
+    // the keyboard back.
+    function closeFiles() { return [() => { Ui.host.files.item.close(); Ui.host.requestActivate(); }, 300]; }
+    // The entries of a menu that stays open.
+    property var held: []
+
+    // What can be done with a message, what goes out and what is found again.
+    function messages() {
+        const open = (chat, account) => [() => { App.openChat(account ?? "whatsapp-1", chat); }, 700];
+        const photo = tour.option("PHOTO"), folder = photo.slice(0, photo.lastIndexOf("/") + 1);
+        const offer = (...names) => [() => { Outgoing.offer(Outgoing.here(), names.map(name => App.fileUrl(folder + name)), false); }, 700];
+        const view = () => tour.find("messages");
+        const shows = message => nthOf("bubble", message) >= 0;
+        const lit = () => view().sought;
+        let before = 0;
+        return [
+            until(() => count("chat-row") >= 9), open("team"), until(() => view().count === 40), wait(300),
+
+            // The menu, by who sent it and what it is.
+            ...menuOf("m1"), shot("m01-menu"), offers("a text of somebody else", ["Reply", "Copy", "Forward", "Details", "Delete"]),
+            check("its bubble stands out", () => Ui.marked === "m1" && shows("m1")), check("where the thumb is", () => (tour.find("menu-sheet") !== null) === root.narrow),
+            tap("reaction-more"), check("any emoji", () => count("emoji-cell") > 20), shot("m02-emoji"),
+            tap("emoji-field"), type("gato"), shot("m03-emoji-search"), tap("emoji-cell"), wait(200), check("it was given", () => !tour.find("emoji-cell") && Chat.menuOf("m1").mine === "😺"), ...goTo("m1"), shot("m04-reacted"),
+            ...menuOf("m11"), offers("the user's own", ["Reply", "Copy", "Forward", "Edit", "Details", "Delete"]), pick("Details"), check("what is known of it", () => count("detail") >= 1), shot("m05-details"), tap("details-close"),
+            ...menuOf("m3"), offers("a picture", ["Reply", "Copy", "Forward", "Save a copy…", "Open with another application", "Save to stickers", "Details", "Delete"]), shot("m06-picture"),
+            pick("Save a copy…"), check("it starts where downloads go", () => /\/Downloads\/[^\/]+\.(png|jpe?g)$/.test(root.chosen())), closeFiles(), ...menuOf("m3"),
+            pick("Save to stickers"), check("in which network", () => count("menu-entry") > 1 && tour.find("menu-back")), shot("m07-keep"), tap("menu-back"), check("and back", () => entries().length === 8), key(Qt.Key_Escape),
+            check("a custom emoji is a sign", () => tour.find("custom-reaction")?.Accessible.name === T.of("Custom emoji") + " 3"), ...goTo("m3"), shot("m08-custom-emoji"),
+            ...menuOf("m6"), check("nothing of one that was deleted", () => entries().length === 0),
+
+            // Anything can answer a message, and is one row in the end.
+            ...menuOf("m3"), pick("Reply"), check("the bar", () => tour.find("bar") !== null), shot("m09-reply"),
+            tap("stickers"), until(() => tour.find("sticker-cell")), wait(300), [() => { before = view().count; }, 10], tap("sticker-cell"), wait(700), tap("stickers"),
+            check("the sticker answers it", () => view().count === before + 1 && newest().quoteLeads === "m3" && newest().status === "read" && tour.find("bar") === null), shot("m10-sticker-answers"),
+            ...menuOf("m13"), pick("Reply"), offer("photo.jpg"), check("the look before sending", () => tour.find("send-files") !== null), wait(300), shot("m11-preview"), check("the keyboard does not cover it", () => tour.find("send-words").activeFocus === !root.narrow), tap("send-words"), type("Aquí la tienes"), shot("m12-caption"), key(Qt.Key_Return), wait(900),
+            check("the picture answers it, with its words", () => view().count === before + 2 && newest().quoteLeads === "m13" && newest().body === "Aquí la tienes" && tour.find("bar") === null), shot("m13-picture-answers"),
+            // A picture that is quoted is shown small; a tap goes there.
+            ...tapMessage("quote", "m13"), check("it went to the original", () => shows("m3") && lit() === "m3"), shot("m14-original"), wait(1300), check("the light goes", () => lit() === ""),
+
+            // The text of a message, once more in the entry.
+            tap("entry"), type("a medias"), ...menuOf("m11"), pick("Edit"), check("its text is in the entry", () => tour.find("entry").text === "Yo llevo la comida, y el café" && Chat.editing && !tour.find("attach").enabled), shot("m15-editing"),
+            type(" y té"), key(Qt.Key_Return), until(() => messageOf("m11").body === "Yo llevo la comida, y el café y té"), check("it says so", () => messageOf("m11").edited && !Chat.editing), check("what was being written is back", () => tour.find("entry").text === "a medias"), [() => { tour.find("entry").clear(); }, 50], ...goTo("m11"), shot("m16-edited"),
+            ...menuOf("m11"), pick("Delete"), check("for whom", () => count("ask-way") === 2), shot("m17-delete"), tap("ask-way", 1), until(() => messageOf("m11").kind === "deleted"), wait(200), ...goTo("m11"), shot("m18-deleted"),
+
+            // Forwarded to a chat of another account.
+            ...menuOf("m1"), pick("Forward"), check("everywhere there is", () => count("forward-row") > 4), shot("m19-forward"), tap("forward-field"), type("pabl"), check("found", () => count("forward-row") === 1), shot("m20-forward-search"), [() => { root.said = []; }, 10], tap("forward-row"), until(() => saidLast("Sent")), wait(100), shot("m21-forwarded"),
+            open("pablo", "telegram-1"), check("it is there", () => rows("¿Quién se apunta a la ruta del sábado? Son unos 14 km, con parada para comer junto al río y vuelta antes de que anochezca.") === 1),
+
+            // What did not leave.
+            open("unsent"), until(() => view().count === 8), ...pages("n0-unsent-", 2),
+            check("it is counted down", () => /8:\d\d$/.test(messageOf("local-6").waits)), check("or waits for the network", () => messageOf("local-5").waits === T.of("Waiting for connection")),
+            ...menuOf("local-1"), offers("a text that did not leave", ["Try again", "Copy", "Details", "Delete"]), shot("n1-failed-menu"), key(Qt.Key_Escape),
+            ...menuOf("local-3"), offers("one that cannot leave", ["Copy", "Details", "Delete"]), key(Qt.Key_Escape),
+            ...menuOf("local-6"), offers("one that waits", ["Copy", "Details", "Delete"]), pick("Delete"), wait(200), check("it goes at once", () => rowOf("local-6") < 0 && !tour.find("ask-way")),
+            [() => { root.held = Acts.entriesOf(Chat, "local-1"); }, 10], ...tapMessage("retry", "local-1"), until(() => rowOf("local-1") < 0), wait(200), check("sent, and one row, in its place", () => rows("Esto no salió") === 1 && rowOf(saying("Esto no salió").message) === rowOf("in") - 1), shot("n2-retried"),
+            // The menu that was open since before it was sent: it is the other
+            // side's too now, and there is nothing to try again.
+            [() => { before = asked("resend"); root.held.find(entry => entry.text === T.of("Try again")).run(); }, 400], check("it is not sent twice", () => asked("resend") === before),
+            [() => { root.held.find(entry => entry.text === T.of("Delete")).run(); }, 400], check("it asks for whom", () => count("ask-way") === 2 && rows("Esto no salió") === 1), key(Qt.Key_Escape), check("and nothing was deleted", () => !tour.find("ask-way") && rows("Esto no salió") === 1),
+            ...menuOf("local-2"), offers("a voice message that did not leave", ["Try again", "Send as an audio file", "Save a copy…", "Open with another application", "Details", "Delete"]), shot("n3-voice-menu"), pick("Send as an audio file"), until(() => rowOf("local-2") < 0 && newest().kind === "audio" && newest().status === "read"), shot("n4-as-audio"),
+            [() => { Chat.sendText("fail"); }, 700], tap("entry"), type("No te pierdas"), key(Qt.Key_Return), until(() => saying("No te pierdas")?.status === "failed"), wait(200), shot("n5-failed"), check("one row, with its reason", () => rows("No te pierdas") === 1 && tour.find("problem") !== null),
+            ...tapMessage("retry", () => saying("No te pierdas").message), until(() => saying("No te pierdas").status === "read"), check("still one row", () => rows("No te pierdas") === 1),
+
+            // Files on their way out: how far they are, and one that is stopped.
+            tap("attach"), offers("what can be attached", ["Photos and videos", "File", "Audio"]), shot("o1-attach"), key(Qt.Key_Escape),
+            [() => { Chat.sendText("slow"); }, 700], offer("photo.jpg"), tap("send-files-go"), until(() => newest().goesUp && newest().percent >= 25), shot("o2-goes-up"),
+            check("it can be stopped", () => newest().stoppable && newest().kind === "image"), [() => { before = view().count; tour.tap("media-tile", nthOf("media-tile", newest().message)); }, 500],
+            check("it stays, as one that was not sent", () => view().count === before && newest().status === "failed" && !newest().goesUp), shot("o3-stopped"), wait(600), check("and stays so", () => newest().status === "failed"),
+            ...tapMessage("retry", () => newest().message), until(() => newest().status === "read"), check("sent after all, and one row", () => view().count === before),
+            offer("photo.jpg", "tall.jpg", "clip.webm", "voice.ogg", "file.bin"), check("each with its name", () => count("send-card") >= 3 && Outgoing.count === 5), shot("o4-several"),
+            tap("send-remove", 1), check("one less", () => Outgoing.count === 4), [() => { before = view().count; root.at0 = root.asked("send_media"); }, 10], tap("send-files-go"), until(() => view().count === before + 4 && newest().status === "read"), check("one row each, in order", () => newest().kind === "file" && asked("send_media") === root.at0 + 4 && !tour.find("send-files")), shot("o5-sent"),
+            // What cannot be a voice message without a converter.
+            offer("voice.ogg"), check("this one can be a voice message", () => Outgoing.sounds && Outgoing.voiceAllowed && tour.find("send-as-voice").enabled), tap("send-as-voice"), check("on", () => Outgoing.asVoice), shot("o6-voice"), tap("send-files-go"), until(() => newest().kind === "voice"),
+            [() => { tour.write(folder + "song.mp3", "ID3 no sound at all"); }, 10], offer("song.mp3"), check("this one cannot", () => Outgoing.sounds && !tour.find("send-as-voice").enabled), shot("o7-no-converter"), closeDialog(), check("nothing was sent", () => newest().kind === "voice"),
+
+            // What is not taken is offered again, with its words.
+            [() => { Chat.sendText("refuse"); before = 0; }, 700], offer("photo.jpg", "tall.jpg"), tap("send-words"), type("Con sus palabras"), tap("send-files-go"), until(() => saidLast("Could not send the file")), wait(500),
+            check("all of it is there", () => Outgoing.count === 2 && tour.find("send-words").text === "Con sus palabras" && count("send-card") === 2), shot("o8-again"), wait(3000), tap("send-files-go"), wait(900), check("and leaves this time", () => rows("Con sus palabras") === 1 && !tour.find("send-files")),
+
+            // From the clipboard, and dropped.
+            tap("entry"), [() => { tour.copyPicture(photo); }, 100], key(Qt.Key_V, Qt.ControlModifier), wait(300), check("a picture is looked at first", () => tour.find("send-files") !== null && Outgoing.looks), shot("p1-pasted"), closeDialog(),
+            // Wherever the keyboard is.
+            [() => { tour.copyFiles([folder + "file.bin"]); view().forceActiveFocus(); }, 100], key(Qt.Key_V, Qt.ControlModifier), wait(300), check("and so is a file", () => Outgoing.count === 1 && !Outgoing.looks), closeDialog(),
+            tap("entry"), [() => { App.copy("un texto"); }, 100], key(Qt.Key_V, Qt.ControlModifier), check("a text is only written", () => tour.find("entry").text === "un texto" && !tour.find("send-files")), [() => { tour.find("entry").clear(); }, 50],
+            [() => { tour.carry("drop-spot", [photo, folder + "tall.jpg"]); }, 300], check("where it goes", () => tour.find("drop-frame") !== null), shot("p2-dropping"), [() => { tour.letDrop(); }, 700], check("looked at first, too", () => Outgoing.count === 2 && !tour.find("drop-frame")), shot("p3-dropped"), closeDialog(),
+            tap("entry"), type("Mira: "), [() => { tour.carryText("drop-spot", "un texto"); }, 300], check("a text is not sent: no frame", () => !tour.find("drop-frame")), [() => { tour.letDrop(); }, 400], check("it is written", () => tour.find("entry").text === "Mira: un texto" && !tour.find("send-files")), shot("p4-dropped-text"), [() => { tour.find("entry").clear(); }, 50],
+
+            // Somebody who records, on both sides.
+            [() => { Chat.sendText("recording"); }, 700], until(() => Chat.detail === T.fill("{} is recording a voice message…", "Envíos") || Chat.detail === T.of("Recording a voice message…")), shot("q1-recording"),
+            tap("send"), wait(700), check("and is told that the user does", () => tour.read(tour.option("LOG")).includes('"voice": true')), tap("record-discard"), wait(300),
+            check("and that it is over", () => /"active": false[^\n]*"voice": true/.test(tour.read(tour.option("LOG")))),
+
+            // Everything that was sent here, by kinds.
+            open("files"), tap("chat-menu"), offers("of a conversation", ["Media", "Search in this chat", "Keep the media of this conversation"]), shot("r1-chat-menu"), pick("Media"), until(() => count("media-look") > 8), wait(300), shot("r2-looks"),
+            check("in order, with the composer away", () => Shared.looks !== null && !tour.find("send-files") && tour.find("media-look").message === "image-here"),
+            tap("media-look", 0), check("seen large", () => viewing("image-here")), key(Qt.Key_Left), check("then the next of them", () => viewing("image-remote")), shot("r3-from-there"), key(Qt.Key_Escape), check("and back there", () => count("media-look") > 8),
+            tap("media-tab", 1), check("files", () => count("shared-row") > 3), shot("r4-files"), tap("media-tab", 2), check("sounds", () => count("shared-row") > 3), shot("r5-sounds"),
+            tap("play"), wait(700), shot("r6-plays"), [() => { Player.stop(); }, 100], tap("chat-back"), check("the messages again", () => !tour.find("media-tab") && tour.find("entry") !== null),
+            tap("chat-menu"), pick("Keep the media of this conversation"), until(() => Chat.keepMedia), tap("chat-menu"), check("it says so", () => tour.find("menu-entry", 2).chosen), shot("r7-kept"), key(Qt.Key_Escape),
+
+            // Looked for in the conversation, however far back it is.
+            open("team"), [() => { before = asked("get_messages"); }, 10], tap("chat-menu"), pick("Search in this chat"), type("antiguo número 1"), until(() => count("found-row") > 5), wait(200), shot("s1-found"),
+            check("the newest first", () => tour.find("found-row").excerpt.includes("<b>")),
+            tap("found-row", 1), until(() => !Chat.hunting && lit() !== ""), check("it goes there", () => shows(lit()) && !tour.find("found-row") && asked("get_messages") > before), shot("s2-went"), wait(1500),
+            tap("chat-menu"), pick("Search in this chat"), type("xyzzy"), until(() => tour.find("found-nothing")), shot("s3-nothing"), key(Qt.Key_Escape), check("closed", () => !tour.find("found-nothing") && tour.find("entry") !== null),
+
+            // What the viewer offers of the file on show.
+            open("files"), ...tapMessage("media-tile", "image-here"), tap("viewer-menu"), offers("of a file", ["Save a copy…", "Open with another application", "Delete from this device"]), shot("t1-viewer-menu"), pick("Delete from this device"), until(() => !tour.find("viewer-pages")), until(() => viewOf("image-here") === "remote"), ...goTo("image-here"), shot("t2-let-go"),
+
+            // A network whose files answer nothing: the bar goes, and says so
+            // by going.
+            open("room", "matrix-1"), ...menuOf("a"), pick("Reply"), check("the bar", () => tour.find("bar") !== null), tap("stickers"), until(() => tour.find("sticker-cell")), wait(300), tap("sticker-cell"), wait(700),
+            check("without a quote", () => newest().kind === "sticker" && newest().quoteLeads === "" && !tour.find("bar")),
+        ];
     }
 
     // Files in every state, seen and stopped and fetched.
@@ -409,6 +575,10 @@ Item {
             ...tapMessage("media-tile", "image-remote"), check("a tap asks", () => viewOf("image-remote") === "waiting" || viewOf("image-remote") === "here"), shot("d2-coming"),
             until(() => viewOf("image-remote") === "here"), ...tapMessage("sticker-spot", "sticker-waiting"), until(() => viewOf("sticker-waiting") === "here"), wait(200), shot("d3-sticker"),
             ...tapMessage("media-tile", "image-remote"), check("the viewer works", () => viewing("image-remote")), wait(300), shot("d4-viewer"), key(Qt.Key_Escape),
+            // Only what needs nothing of it.
+            ...menuOf("image-here"), offers("little can be done", ["Reply", "Copy", "Save a copy…", "Open with another application", "Save to stickers", "Details"]), shot("d5-menu"), key(Qt.Key_Escape),
+            check("and nothing with the conversation", () => tour.find("chat-menu") === null),
+            [() => { Outgoing.offer(Outgoing.here(), [App.fileUrl(tour.option("PHOTO"))], false); }, 700], tap("send-files-go"), wait(900), check("a file has one row", () => tour.find("messages").count === 29 && newest().status === "read"), shot("d6-sent"),
             check("it only got what it knows", () => asked("fetch_media") === 2 && asked("list_transfers") + asked("cancel_transfer") + asked("get_settings") + asked("network_hint") + asked("quit") === 0),
         ];
     }
@@ -588,7 +758,7 @@ Item {
         const scene = tour.option("SCENE");
         const motion = tour.option("MOTION");
         run([check("the motion asked for", () => !motion || Motion.choice === motion && Motion.on === (motion === "on")), scheme(tour.option("SCHEME") || "dark")]);
-        run(scene === "demo" ? demo() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "trouble" ? trouble() : full());
+        run(scene === "demo" ? demo() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "trouble" ? trouble() : full());
         run([[() => { tour.finish(0); }, 100]]);
         next.start();
     }

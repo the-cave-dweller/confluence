@@ -22,6 +22,16 @@ Used by tests/qt_shots.py. Words that make it do things, sent as a text:
     revoke ID     the message with that id is deleted for everyone
     remove ID     it is deleted, and nothing is left of it
     lose ID       the same, and nobody is told
+    recording     the other side records a voice message for some seconds
+    fail          what is sent next, whatever it is, does not leave
+    refuse        what is sent next is not even taken
+    slow          a file that is sent next takes four seconds to go up
+
+What is sent has a row of its own at once, and becomes another one with the id
+of the network 0.3 seconds later. In "Envíos" there is one of everything that
+did not leave: failed ones that can be tried again or not, and some that wait.
+"Notas de voz" and "Archivos" are told apart by `list_media`, and all the chats
+can be searched.
 
 Of Pablo's chat a picture and a document are known by files that are gone;
 the picture is fetched when the chat is opened, the document once it is asked
@@ -69,11 +79,14 @@ with open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8") as manifest:
     VERSION = re.search(r'^version = "(.*)"', manifest.read(), re.M)[1]
 # What it implements of the optional parts of the protocol, by their names in
 # `ipc::feature`.
-FEATURES = ["settings", "transfers", "storage", "played"]
+FEATURES = ["settings", "transfers", "storage", "played", "voice_guard", "resend", "edit", "forward", "search", "recording", "replaces"]
 OLDER = os.environ.get("FAKE_OLDER") == "1"
 TROUBLE = os.environ.get("FAKE_TROUBLE") == "1"
 # What an older daemon does not know.
-SINCE = ("list_transfers", "cancel_transfer", "get_settings", "set_settings", "network_hint", "storage_usage", "clear_storage", "mark_played")
+SINCE = ("list_transfers", "cancel_transfer", "get_settings", "set_settings", "network_hint", "storage_usage", "clear_storage", "mark_played",
+         "drop_media", "set_chat_keep_media", "resend", "forward", "search_messages", "list_media")
+# What the made-up networks can do, and what the last one cannot.
+ABLE = {"edit": True, "delete": True, "reply_media": True, "upload_progress": True, "recording": True}
 # Of a request that is answered once something has happened.
 LATER = {}
 ASLEEP = {"reply": "error", "message": "the phone did not answer; it has to be online to send older messages"}
@@ -156,6 +169,8 @@ def pictures(data):
 class Fake:
     def __init__(self, path, data):
         self.path, self.data = path, data
+        # Where the real one keeps what it downloads.
+        self.cache = os.path.join(os.environ.get("XDG_CACHE_HOME", data), "confluence", "media", "made-up")
         self.clients = []
         self.lock = threading.RLock()
         self.server = None
@@ -168,16 +183,22 @@ class Fake:
         self.settings = json.loads(json.dumps(SETTINGS))
         self.status = {"metered": False, "metered_source": "unknown", "voice_converter": None}
         self.cut = None
+        # What happens to what is sent next.
+        self.next = None
+        self.locals = 0
         self.flow = 0
         self.login = None
         self.calls = {}
         self.sync = {"enabled": False, "running": False, "copied": 0, "failed": 0,
                      "pending": [{"network": "telegram", "count": 6}, {"network": "matrix", "count": 8}]}
         self.accounts = [
-            self.account("whatsapp-1", "whatsapp", "+34 600 000 001", "Lucía", calls=True),
-            self.account("telegram-1", "telegram", "+34 600 000 001", "Lucía"),
-            self.account("matrix-1", "matrix", "@lucia:example.org", None, needs_verification=True),
+            self.account("whatsapp-1", "whatsapp", "+34 600 000 001", "Lucía", calls=True, features=ABLE),
+            self.account("telegram-1", "telegram", "+34 600 000 001", "Lucía", features=ABLE),
+            self.account("matrix-1", "matrix", "@lucia:example.org", None, needs_verification=True, features={**ABLE, "reply_media": False, "upload_progress": False}),
         ]
+        if OLDER:
+            for account in self.accounts:
+                del account["features"]
         self.chats = [
             self.chat("whatsapp-1", "team", "Equipo de senderismo", "group", 12, 2 * MINUTE, "Marcos: ¿Salimos el sábado?"),
             self.chat("whatsapp-1", "marta", "Marta Gil", "direct", 0, 40 * MINUTE, "🎤"),
@@ -188,6 +209,7 @@ class Fake:
             self.chat("whatsapp-1", "files", "Archivos", "direct", 0, 40 * DAY, "📄 Informe.pdf"),
             self.chat("whatsapp-1", "wide", "🐾 Zelix Wolf 🐾 - Music, Tech, & Video - DENFUR", "group", 0, 41 * DAY, "https://github.com/organicmaps/organicmaps"),
             self.chat("whatsapp-1", "voices", "Notas de voz", "direct", 0, 42 * DAY, "🎤", avatar=os.path.join(data, "face.png")),
+            self.chat("whatsapp-1", "unsent", "Envíos", "direct", 0, 43 * DAY, "Esto no salió"),
         ]
         self.messages = {("whatsapp-1", "team"): self.showcase()}
         for chat in self.chats[1:]:
@@ -209,6 +231,7 @@ class Fake:
         self.messages[("whatsapp-1", "files")] = self.files()
         self.messages[("whatsapp-1", "wide")] = self.wide()
         self.messages[("whatsapp-1", "voices")] = self.voices()
+        self.messages[("whatsapp-1", "unsent")] = self.unsent()
         packs = [("Caritas", ["whatsapp"]), ("Caritas", ["whatsapp", "telegram"]), ("Colores", ["telegram"]), ("Colores", ["telegram"]),
                  ("Colores", ["whatsapp"]), (None, []), (None, ["matrix"]), ("Un paquete de nombre largo", [])]
         words = [["😂", "risa"], ["❤️", "amor"], ["👍"], ["😢"], ["😡"], [], ["🎉"], ["😴"]]
@@ -251,7 +274,9 @@ class Fake:
             self.message(chat, "m1", "¿Quién se apunta a la ruta del sábado? Son unos 14 km, con parada para comer junto al río y vuelta antes de que anochezca.", t + MINUTE,
                          who="Marcos", reactions=[{"emoji": "👍", "count": 4, "mine": True}, {"emoji": "❤️", "count": 1, "mine": False}]),
             self.message(chat, "m2", "¡Yo!", t + 2 * MINUTE, mine=True, status="read", reply_to="m1"),
-            self.message(chat, "m3", media("image", path=file("photo.jpg"), width=640, height=420, caption="Así estaba el mes pasado"), t + 3 * MINUTE, who="Nuria"),
+            self.message(chat, "m3", media("image", path=file("photo.jpg"), width=640, height=420, caption="Así estaba el mes pasado"), t + 3 * MINUTE, who="Nuria",
+                         # The second is a picture of its network, under a name.
+                         reactions=[{"emoji": "😮", "count": 1, "mine": False}, {"emoji": "emoji:5368324170671202286", "count": 3, "mine": False}]),
             self.message(chat, "m4", media("voice", path=file("voice.ogg"), duration_ms=3000, waveform=WAVE), t + 4 * MINUTE, who="Marcos"),
             self.message(chat, "m5", media("voice", path=file("voice.ogg"), duration_ms=3000, waveform=WAVE), t + 5 * MINUTE, mine=True, status="delivered"),
             self.message(chat, "m6", {"type": "deleted"}, t + 6 * MINUTE, who="Nuria"),
@@ -268,7 +293,7 @@ class Fake:
     def files(self):
         """Every kind of file in every state."""
         chat = next(c for c in self.chats if c["id"] == "files")
-        own = os.path.join(self.data, "arrived")
+        own = self.cache
         os.makedirs(own, exist_ok=True)
         small = os.path.join(self.data, "small.jpg")
         # What each is a copy of, by message.
@@ -313,7 +338,7 @@ class Fake:
     def voices(self):
         """Voice messages and sounds in every state, from both sides."""
         chat = next(c for c in self.chats if c["id"] == "voices")
-        own = os.path.join(self.data, "arrived")
+        own = self.cache
         voice = {"mime": "audio/ogg; codecs=opus", "duration_ms": 3000, "waveform": WAVE, "size": 18_400}
         plain = {"mime": "audio/ogg; codecs=opus", "duration_ms": 3000, "size": 18_400}
         song = {"mime": "audio/ogg", "duration_ms": 3000, "file_name": "Canción de la abuela con guitarra y palmas.ogg", "size": 3_200_000}
@@ -376,6 +401,27 @@ class Fake:
         start = chat["last_ts"] - len(contents) * MINUTE
         return [self.message(chat, f"w{i}", content, start + i * MINUTE, who=who, **more) for i, (content, more) in enumerate(contents)]
 
+    def unsent(self):
+        """What did not leave, and why."""
+        chat = next(c for c in self.chats if c["id"] == "unsent")
+        file = lambda name: os.path.join(self.data, name)
+        failed = lambda code, retry=True: {"status": "failed", "send": {"phase": "failed", "attempts": 3, "code": code, "retry": retry}}
+        waits = lambda **more: {"status": "pending", "send": {"phase": "waiting", "attempts": 1, "retry": True, **more}}
+        voice = {"type": "media", "kind": "voice", "mime": "audio/ogg; codecs=opus", "path": file("voice.ogg"), "duration_ms": 3000, "waveform": WAVE}
+        photo = {"type": "media", "kind": "image", "mime": "image/jpeg", "path": file("photo.jpg"), "width": 640, "height": 420}
+        rows = [
+            ("in", "¿Me lo mandas hoy?", False, {}),
+            ("local-1", "Esto no salió", True, {**failed("network"), "error": "Connection lost"}),
+            ("local-2", voice, True, {**failed("voice_format"), "error": "This audio is not Ogg/Opus and no converter is installed (ffmpeg or gstreamer1.0-tools)"}),
+            ("local-3", "Ya no estás en el grupo", True, {**failed("forbidden", False), "error": "you are no longer in this chat"}),
+            ("local-4", photo, True, {**failed("network"), "error": "Connection lost"}),
+            ("local-5", "En cuanto haya red", True, waits(code="offline", at=NOW + MINUTE)),
+            ("local-6", "Un poco más tarde", True, waits(code="slow_mode", at=NOW + 9 * MINUTE)),
+            ("local-7", "Mucho más tarde", True, waits(code="network", at=NOW + 5 * 60 * MINUTE)),
+        ]
+        start = chat["last_ts"] - len(rows) * MINUTE
+        return [self.message(chat, id_, content, start + i * MINUTE, mine=mine, **more) for i, (id_, content, mine, more) in enumerate(rows)]
+
     # Files.
 
     @staticmethod
@@ -428,7 +474,7 @@ class Fake:
     def arrive(self, key, content):
         """The file is where the message always said, or among the others."""
         source = getattr(self, "sources", {}).get(key[2], "photo.jpg")
-        path = content.get("path") or os.path.join(self.data, "arrived", key[2] + os.path.splitext(source)[1])
+        path = content.get("path") or os.path.join(self.cache, key[2] + os.path.splitext(source)[1])
         os.makedirs(os.path.dirname(path), exist_ok=True)
         shutil.copy(os.path.join(self.data, source), path)
         content["path"] = path
@@ -454,10 +500,33 @@ class Fake:
         self.begin(key)
         return LATER
 
+    def on_drop_media(self, body):
+        content = self.find_message(self.key_of(body))["content"]
+        path = content.get("path") or ""
+        if not os.path.exists(path):
+            return
+        freed = os.path.getsize(path)
+        if os.path.dirname(path) != self.data:
+            os.unlink(path)
+        content.pop("path")
+        content["state"] = "remote"
+        self.later(0.05, self.emit, "media_removed", freed=freed, files=1)
+
+    def on_set_chat_keep_media(self, body):
+        chat = self.find_chat(body)
+        chat["keep_media"] = body["keep"]
+        self.later(0.05, self.emit, "chat", chat=dict(chat))
+
     def on_cancel_transfer(self, body):
         key = self.key_of(body)
         with self.lock:
-            if key in self.transfers:
+            if key in self.transfers and self.transfers[key]["upload"]:
+                self.report(key, "cancelled")
+                # It stays as one that was not sent, and can be tried again.
+                message = self.find_message(key)
+                message.update(status="failed", error="Cancelled", send={"phase": "failed", "attempts": message["send"]["attempts"], "code": "other", "retry": True})
+                self.emit("messages", account=key[0], chat=key[1], messages=[message])
+            elif key in self.transfers:
                 self.report(key, "cancelled")
                 self.answer_waiting(key, "Cancelled")
 
@@ -632,11 +701,121 @@ class Fake:
 
     def sent(self, body, content, **more):
         chat = self.find_chat(body)
-        ts = int(time.time() * 1000)
-        message = self.message(chat, f"sent{ts}", content, ts, mine=True, who="Lucía", **more)
-        self.messages[(chat["account"], chat["id"])].append(message)
-        self.later(0.3, self.emit, "messages", account=chat["account"], chat=chat["id"], messages=[{**message, "status": "read"}])
-        return {"reply": "sent", "message": {**message, "status": "pending"}}
+        with self.lock:
+            self.locals += 1
+            message = self.message(chat, f"local-9{self.locals}", content, int(time.time() * 1000), mine=True, who="Lucía", **{**more, "status": "pending"})
+            self.messages[(chat["account"], chat["id"])].append(message)
+            self.leave(message)
+            self.emit("messages", account=chat["account"], chat=chat["id"], messages=[message])
+            return {"reply": "sent", "message": dict(message)}
+
+    def leave(self, message, tries=1):
+        """What was sent arrives, or does not."""
+        how, self.next = self.next, None
+        message.update(status="pending", error=None, send={"phase": "sending", "attempts": tries, "retry": True})
+        key = (message["account"], message["chat"], message["id"])
+        if how == "slow" and message["content"].get("type") == "media":
+            for step in range(1, 9):
+                self.later(0.5 * step, self.goes_up, key, tries, step, 8)
+        elif how == "fail":
+            self.later(0.3, self.not_sent, key, tries)
+        else:
+            self.later(0.3, self.arrived, key)
+
+    def goes_up(self, key, tries, step, steps):
+        with self.lock:
+            message = next((m for m in self.messages[key[:2]] if m["id"] == key[2]), None)
+            # It was stopped, and may be on another try since.
+            if message is None or message["status"] != "pending" or message["send"]["attempts"] != tries:
+                return
+            total = 8_000_000
+            transfer = {**self.transfer({"account": key[0], "id": key[1]}, key[2], "running" if step < steps else "done", total * step // steps, total), "upload": True}
+            if step < steps:
+                self.transfers[key] = transfer
+            else:
+                self.transfers.pop(key, None)
+            self.emit("transfer", transfer=transfer)
+            if step == steps:
+                self.arrived(key)
+
+    def not_sent(self, key, tries):
+        with self.lock:
+            message = self.find_message(key)
+            message.update(status="failed", error="Connection lost", send={"phase": "failed", "attempts": tries, "code": "network", "retry": True})
+            self.emit("messages", account=key[0], chat=key[1], messages=[message])
+
+    def arrived(self, key):
+        """It gets the id of the network: another row, which says what it was."""
+        with self.lock:
+            message = next((m for m in self.messages[key[:2]] if m["id"] == key[2]), None)
+            if message is None:
+                return
+            message.pop("send", None)
+            message.update(status="read", error=None)
+            if not OLDER:
+                message["id"] = key[2].replace("local-", "sent")
+                self.emit("messages", account=key[0], chat=key[1], messages=[{**message, "replaces": key[2]}])
+                self.emit("message_removed", account=key[0], chat=key[1], message=key[2])
+            else:
+                self.emit("messages", account=key[0], chat=key[1], messages=[message])
+
+    def on_resend(self, body):
+        with self.lock:
+            message = self.find_message(self.key_of(body))
+            if body.get("as_file"):
+                # Another message, of another kind.
+                self.messages[(body["account"], body["chat"])].remove(message)
+                self.emit("message_removed", account=body["account"], chat=body["chat"], message=message["id"])
+                content = {**message["content"], "kind": "audio", "file_name": "Audio.ogg"}
+                content.pop("waveform", None)
+                return self.sent(body, content, reply_to=message["reply_to"])
+            self.leave(message, message["send"]["attempts"] + 1)
+            self.emit("messages", account=body["account"], chat=body["chat"], messages=[message])
+            return {"reply": "sent", "message": message}
+
+    def on_edit_message(self, body):
+        message = self.find_message(self.key_of(body))
+        if body["body"] == "fail":
+            return {"reply": "error", "message": "Connection lost"}
+        message["content"] = {"type": "text", "body": body["body"]}
+        message["edited"] = True
+        self.later(0.05, self.emit, "messages", account=body["account"], chat=body["chat"], messages=[message])
+
+    def on_delete_message(self, body):
+        how = "remove" if body["message"].startswith("local-") or not body["for_everyone"] else "revoke"
+        self.later(0.05, self.drop, body, how, body["message"])
+
+    def on_forward(self, body):
+        message = self.find_message(self.key_of(body))
+        return self.sent({"account": body["to_account"], "chat": body["to_chat"]}, message["content"])
+
+    @staticmethod
+    def page_of(found, body):
+        """The newest ones first, from the one that is named."""
+        found = sorted(found, key=lambda m: (m["ts"], m["id"]), reverse=True)
+        if body.get("before") is not None:
+            found = [m for m in found if (m["ts"], m["id"]) < (body["before"], body.get("before_id") or "")]
+        return {"reply": "messages", "messages": found[:body["limit"]], "more": len(found) > body["limit"]}
+
+    def on_search_messages(self, body):
+        def words(content):
+            return (content["body"] if content["type"] == "text" else content.get("caption") if content["type"] == "media" else None) or ""
+
+        every = self.messages[(body["account"], body["chat"])]
+        return self.page_of([m for m in every if body["query"].lower() in words(m["content"]).lower()], body)
+
+    def on_list_media(self, body):
+        every = self.messages[(body["account"], body["chat"])]
+        return self.page_of([m for m in every if m["content"].get("kind") in body["kinds"]], body)
+
+    def records(self, body):
+        """The other side records, and then does not."""
+        who = {"account": body["account"], "chat": body["chat"]}
+        users = [self.find_chat(body)["name"]]
+        self.emit("typing", users=users, **who)
+        self.emit("recording", users=users, **who)
+        self.later(5, self.emit, "recording", users=[], **who)
+        self.later(5, self.emit, "typing", users=[], **who)
 
     def on_send_text(self, body):
         word = body["body"]
@@ -655,6 +834,12 @@ class Fake:
             self.later(0.5, self.go_away)
         elif word.split(" ")[0] in ("revoke", "remove", "lose"):
             self.later(0.1, self.drop, body, *word.split(" "))
+        elif word == "recording":
+            self.later(0.1, self.records, body)
+        elif word in ("fail", "slow", "refuse"):
+            answer = self.sent(body, word)
+            self.next = word
+            return answer
         elif word == "clean":
             self.later(0.1, self.on_clear_storage, {"classes": list(CLASSES.values())})
         elif word in ("offline", "online"):
@@ -676,12 +861,18 @@ class Fake:
             self.emit("message_removed", message=id_, **of)
 
     def on_send_media(self, body):
-        media = body["media"]
-        return self.sent(body, {"type": "media", **{k: v for k, v in media.items() if v is not None}})
+        if self.next == "refuse":
+            self.next = None
+            return {"reply": "error", "message": "WhatsApp is not connected"}
+        media = {k: v for k, v in body["media"].items() if v is not None}
+        reply = media.pop("reply_to", None)
+        if media["kind"] == "image":
+            media.update(width=640, height=420)
+        return self.sent(body, {"type": "media", "file_name": os.path.basename(media["path"]), "size": os.path.getsize(media["path"]), **media}, reply_to=reply)
 
     def on_send_sticker(self, body):
         sticker = next(s for s in self.stickers if s["id"] == body["sticker"])
-        return self.sent(body, {"type": "media", "kind": "sticker", "mime": "image/webp", "path": sticker["path"], "width": 160, "height": 160})
+        return self.sent(body, {"type": "media", "kind": "sticker", "mime": "image/webp", "path": sticker["path"], "width": 160, "height": 160}, reply_to=body.get("reply_to"))
 
     def on_react(self, body):
         for message in self.messages[(body["account"], body["chat"])]:

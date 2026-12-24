@@ -1,0 +1,938 @@
+# smileys
+😀 grinning smile happy|cara sonriente feliz
+😃 smile big eyes happy|sonrisa ojos feliz
+😄 smile laughing eyes|sonrisa ojos alegre
+😁 beaming grin teeth|sonrisa dientes
+😆 laughing squint|risa ojos cerrados
+😅 sweat smile relief|sonrisa sudor alivio
+🤣 rolling floor laughing rofl|risa suelo carcajada
+😂 tears of joy laugh|risa lágrimas llorar
+🙂 slight smile|sonrisa leve
+🙃 upside down|al revés cabeza abajo
+🫠 melting|derretida derretir
+😉 wink|guiño
+😊 blush smile happy|sonrisa sonrojada contenta
+😇 halo angel innocent|ángel aureola inocente
+🥰 hearts love smiling|corazones amor enamorada
+😍 heart eyes love|ojos corazón enamorado
+🤩 star struck eyes|ojos estrellas asombro
+😘 kiss blowing|beso corazón
+😗 kissing|besando
+☺️ relaxed smiling|sonrisa relajada
+😚 kissing closed eyes|beso ojos cerrados
+😙 kissing smiling eyes|beso ojos sonrientes
+🥲 smile tear|sonrisa lágrima
+😋 yum tasty delicious|rico sabroso delicioso
+😛 tongue|lengua
+😜 wink tongue joke|guiño lengua broma
+🤪 zany crazy|loca alocada
+😝 squint tongue|lengua ojos cerrados
+🤑 money mouth|dinero boca
+🤗 hug|abrazo
+🤭 hand over mouth giggle|mano boca risita
+🫢 open eyes hand mouth gasp|ojos abiertos mano boca
+🫣 peeking eye|mirar entre dedos
+🤫 shush quiet secret|silencio callar secreto
+🤔 thinking hmm|pensando pensar duda
+🫡 salute|saludo militar
+🤐 zipper mouth|boca cremallera callado
+🤨 raised eyebrow|ceja levantada duda
+😐 neutral|neutral seria
+😑 expressionless|sin expresión
+😶 no mouth silent|sin boca muda
+🫥 dotted line invisible|línea de puntos invisible
+😏 smirk|sonrisa pícara
+😒 unamused|desinterés molesto
+🙄 rolling eyes|ojos en blanco
+😬 grimace|mueca dientes
+🤥 lying pinocchio|mentira pinocho
+😌 relieved calm|alivio tranquilo
+😔 pensive sad|triste pensativo
+😪 sleepy|sueño
+🤤 drooling|baba
+😴 sleeping zzz|dormido dormir
+😷 mask sick|mascarilla enfermo
+🤒 thermometer fever sick|termómetro fiebre enfermo
+🤕 bandage hurt|venda herido
+🤢 nauseated|náuseas asco
+🤮 vomiting|vómito
+🤧 sneezing|estornudo resfriado
+🥵 hot heat|calor
+🥶 cold freezing|frío congelado
+🥴 woozy dizzy|mareado
+😵 dizzy|mareo aturdido
+🤯 exploding head mind blown|cabeza explota increíble
+🤠 cowboy hat|vaquero sombrero
+🥳 party celebrate|fiesta celebrar
+🥸 disguised|disfraz
+😎 sunglasses cool|gafas de sol genial
+🤓 nerd glasses|empollón gafas
+🧐 monocle|monóculo
+😕 confused|confundido
+🫤 diagonal mouth doubt|boca torcida duda
+😟 worried|preocupado
+🙁 frown slight sad|triste leve
+☹️ frowning sad|triste
+😮 open mouth surprised|boca abierta sorpresa
+😯 hushed surprised|sorprendido callado
+😲 astonished|asombrado
+😳 flushed embarrassed|sonrojado vergüenza
+🥺 pleading|súplica ojos tiernos
+🥹 holding back tears|aguantar lágrimas
+😦 frown open mouth|preocupado boca abierta
+😧 anguished|angustia
+😨 fearful scared|miedo
+😰 anxious sweat|ansiedad sudor
+😥 sad relieved|triste aliviado
+😢 crying sad tear|llorar triste lágrima
+😭 loud crying sob|llanto llorar mucho
+😱 screaming fear|grito miedo
+😖 confounded|frustrado
+😣 persevering|aguantar esfuerzo
+😞 disappointed|decepcionado
+😓 downcast sweat|sudor desánimo
+😩 weary tired|agotado
+😫 tired|cansado
+🥱 yawning bored|bostezo aburrido
+😤 triumph steam angry|bufido enfadado
+😡 enraged angry red|furioso enfadado rojo
+😠 angry|enfadado enojado
+🤬 swearing symbols|palabrotas insulto
+😈 smiling devil horns|diablo sonriente cuernos
+👿 angry devil imp|diablo enfadado
+💀 skull dead|calavera muerto
+☠️ skull crossbones|calavera huesos
+💩 poo|caca
+🤡 clown|payaso
+👹 ogre|ogro
+👺 goblin|duende
+👻 ghost|fantasma
+👽 alien|extraterrestre
+👾 alien monster game|monstruo juego
+🤖 robot|robot
+😺 cat smiling|gato sonriente
+😸 cat grinning|gato risa
+😹 cat tears joy|gato llorar risa
+😻 cat heart eyes|gato enamorado
+😼 cat smirk|gato pícaro
+😽 cat kissing|gato beso
+🙀 cat weary scared|gato susto
+😿 cat crying|gato llorando
+😾 cat pouting|gato enfadado
+🙈 see no evil monkey|mono no ver
+🙉 hear no evil monkey|mono no oír
+🙊 speak no evil monkey|mono no hablar
+💋 kiss mark lips|beso labios marca
+💯 hundred points|cien puntos
+💢 anger|enfado
+💥 collision boom|explosión choque
+💫 dizzy star|mareo estrella
+💦 sweat drops water|gotas agua
+💨 dash wind|viento rápido
+💤 sleep zzz|sueño dormir
+💬 speech bubble message|globo mensaje hablar
+👁️ eye|ojo
+👀 eyes look|ojos mirar
+# people
+👋+ wave hello bye|saludo hola adiós mano
+🤚+ raised back hand|dorso mano levantada
+🖐️+ hand fingers splayed|mano dedos abiertos
+✋+ raised hand stop|mano levantada alto
+🖖+ vulcan salute|saludo vulcano
+🫱+ rightwards hand|mano derecha
+🫲+ leftwards hand|mano izquierda
+👌+ ok hand|bien perfecto mano
+🤌+ pinched fingers|dedos juntos
+🤏+ pinching small|pellizco pequeño poco
+✌️+ victory peace|victoria paz
+🤞+ crossed fingers luck|dedos cruzados suerte
+🫰+ index thumb crossed heart|dedos corazón
+🤟+ love you gesture|te quiero gesto
+🤘+ horns rock|cuernos rock
+🤙+ call me|llámame
+👈+ point left|señalar izquierda
+👉+ point right|señalar derecha
+👆+ point up back|señalar arriba dorso
+👇+ point down|señalar abajo
+☝️+ point up|señalar arriba
+👍+ thumbs up yes good|pulgar arriba sí bien
+👎+ thumbs down no bad|pulgar abajo no mal
+✊+ raised fist|puño en alto
+👊+ fist punch|puño golpe
+🤛+ left fist|puño izquierda
+🤜+ right fist|puño derecha
+👏+ clapping applause|aplauso palmas
+🙌+ raising hands celebrate|manos arriba celebrar
+🫶+ heart hands|manos corazón
+👐+ open hands|manos abiertas
+🤲+ palms up together|palmas juntas
+🤝 handshake deal|apretón de manos trato
+🙏+ pray please thanks|rezar por favor gracias
+✍️+ writing hand|escribir mano
+💅+ nail polish|uñas esmalte
+🤳+ selfie|autofoto
+💪+ muscle strong arm|músculo fuerte brazo
+🦵+ leg|pierna
+🦶+ foot|pie
+👂+ ear|oreja
+👃+ nose|nariz
+🧠 brain|cerebro
+🫀 heart organ|corazón órgano
+🦷 tooth|diente muela
+👅 tongue|lengua
+👄 mouth lips|boca labios
+👶+ baby|bebé
+🧒+ child|niñez criatura
+👦+ boy|niño
+👧+ girl|niña
+🧑+ person adult|persona adulta
+👨+ man|hombre
+👩+ woman|mujer
+🧔+ beard|barba
+👱+ blond|rubio
+🧓+ older person|persona mayor
+👴+ old man grandfather|abuelo anciano
+👵+ old woman grandmother|abuela anciana
+🙍+ frowning person|persona triste
+🙅+ no gesture|gesto no
+🙆+ ok gesture|gesto bien
+💁+ tipping hand information|información mano
+🙋+ raising hand question|levantar mano pregunta
+🙇+ bowing sorry|reverencia perdón
+🤦+ facepalm|palma cara vergüenza
+🤷+ shrug|encogerse de hombros no sé
+👮+ police officer|policía
+🕵️+ detective spy|detective espía
+💂+ guard|guardia
+👷+ construction worker|obrero construcción
+🤴+ prince|príncipe
+👸+ princess|princesa
+👳+ turban|turbante
+🤵+ tuxedo|esmoquin traje
+👰+ veil wedding bride|velo novia boda
+🤰+ pregnant|embarazada
+🤱+ breast feeding|lactancia
+👼+ baby angel|angelito
+🎅+ santa christmas|papá noel navidad
+🤶+ mrs claus christmas|mamá noel navidad
+🦸+ superhero|superhéroe
+🦹+ supervillain|villano
+🧙+ mage wizard|mago hechicero
+🧚+ fairy|hada
+🧛+ vampire|vampiro
+🧜+ merperson mermaid|sirena
+🧝+ elf|elfo
+🧟 zombie|zombi
+💆+ massage|masaje
+💇+ haircut|corte de pelo
+🚶+ walking|caminar
+🧍+ standing|de pie
+🏃+ running|correr
+💃+ dancing woman|bailar mujer
+🕺+ dancing man|bailar hombre
+👯 bunny ears dancers|bailarinas
+🧖+ steamy room sauna|sauna
+🧗+ climbing|escalar
+🧘+ yoga lotus|yoga meditar
+🛌+ bed sleeping|cama dormir
+👭+ women holding hands|mujeres de la mano
+👫+ couple holding hands|pareja de la mano
+👬+ men holding hands|hombres de la mano
+💏+ kiss couple|beso pareja
+💑+ couple heart|pareja corazón
+👪 family|familia
+👤 person silhouette|silueta persona
+👥 people silhouettes|siluetas personas
+🫂 people hugging|abrazo personas
+👣 footprints|huellas pies
+👑 crown|corona
+👒 hat|sombrero
+🎩 top hat|chistera
+🎓 graduation cap|birrete graduación
+🧢 cap|gorra
+👓 glasses|gafas
+🕶️ sunglasses|gafas de sol
+👔 necktie|corbata
+👕 t-shirt|camiseta
+👖 jeans|vaqueros pantalón
+🧣 scarf|bufanda
+🧤 gloves|guantes
+🧥 coat|abrigo
+👗 dress|vestido
+👙 bikini|bikini
+👜 handbag|bolso
+🎒 backpack|mochila
+👞 shoe|zapato
+👟 sneaker running shoe|zapatilla deporte
+👠 high heel|tacón
+💄 lipstick|pintalabios
+💍 ring|anillo
+💎 gem diamond|diamante joya
+# nature
+🐶 dog face|perro cara
+🐱 cat face|gato cara
+🐭 mouse face|ratón cara
+🐹 hamster|hámster
+🐰 rabbit face|conejo cara
+🦊 fox|zorro
+🐻 bear|oso
+🐼 panda|panda
+🐻‍❄️ polar bear|oso polar
+🐨 koala|koala
+🐯 tiger face|tigre cara
+🦁 lion|león
+🐮 cow face|vaca cara
+🐷 pig face|cerdo cara
+🐸 frog|rana
+🐵 monkey face|mono cara
+🐒 monkey|mono
+🐔 chicken|gallina
+🐧 penguin|pingüino
+🐦 bird|pájaro
+🐤 chick|pollito
+🦆 duck|pato
+🦅 eagle|águila
+🦉 owl|búho
+🦇 bat|murciélago
+🐺 wolf|lobo
+🐗 boar|jabalí
+🐴 horse face|caballo cara
+🦄 unicorn|unicornio
+🐝 bee|abeja
+🐛 bug caterpillar|gusano oruga
+🦋 butterfly|mariposa
+🐌 snail|caracol
+🐞 ladybug|mariquita
+🐜 ant|hormiga
+🦟 mosquito|mosquito
+🕷️ spider|araña
+🕸️ web spider|telaraña
+🦂 scorpion|escorpión
+🐢 turtle|tortuga
+🐍 snake|serpiente
+🦎 lizard|lagarto
+🦖 dinosaur t-rex|dinosaurio
+🐙 octopus|pulpo
+🦑 squid|calamar
+🦐 shrimp|camarón gamba
+🦀 crab|cangrejo
+🐡 blowfish|pez globo
+🐠 tropical fish|pez tropical
+🐟 fish|pez
+🐬 dolphin|delfín
+🐳 whale spouting|ballena
+🦈 shark|tiburón
+🐊 crocodile|cocodrilo
+🐆 leopard|leopardo
+🦓 zebra|cebra
+🦍 gorilla|gorila
+🐘 elephant|elefante
+🦏 rhinoceros|rinoceronte
+🐪 camel|camello
+🦒 giraffe|jirafa
+🐂 ox bull|buey toro
+🐎 horse racing|caballo carrera
+🐑 sheep|oveja
+🦙 llama|llama
+🐐 goat|cabra
+🦌 deer|ciervo venado
+🐕 dog|perro
+🐈 cat|gato
+🐓 rooster|gallo
+🦃 turkey|pavo
+🦚 peacock|pavo real
+🦜 parrot|loro
+🐇 rabbit|conejo
+🐿️ squirrel chipmunk|ardilla
+🦔 hedgehog|erizo
+🐾 paw prints|huellas patas
+🐉 dragon|dragón
+🌵 cactus|cactus
+🎄 christmas tree|árbol de navidad
+🌲 evergreen tree pine|pino árbol
+🌳 tree|árbol
+🌴 palm tree|palmera
+🌱 seedling|brote planta
+🌿 herb|hierba
+☘️ shamrock|trébol
+🍀 four leaf clover luck|trébol cuatro hojas suerte
+🍁 maple leaf|hoja arce
+🍂 fallen leaf autumn|hojas otoño
+🍃 leaf wind|hojas viento
+🍄 mushroom|seta hongo
+🐚 shell|concha
+💐 bouquet flowers|ramo flores
+🌷 tulip|tulipán
+🌹 rose|rosa
+🥀 wilted flower|flor marchita
+🌺 hibiscus|hibisco
+🌸 cherry blossom|flor de cerezo
+🌼 blossom|flor
+🌻 sunflower|girasol
+🌞 sun face|sol cara
+🌝 full moon face|luna llena cara
+🌚 new moon face|luna nueva cara
+🌙 crescent moon|luna
+⭐ star|estrella
+🌟 glowing star|estrella brillante
+✨ sparkles|brillos destellos
+⚡ lightning electricity|rayo electricidad
+🔥 fire hot|fuego
+🌈 rainbow|arcoíris
+☀️ sun|sol
+⛅ sun cloud|sol nube
+☁️ cloud|nube
+🌧️ rain cloud|lluvia nube
+⛈️ storm thunder|tormenta trueno
+🌩️ lightning cloud|rayo nube
+❄️ snowflake|copo nieve
+⛄ snowman|muñeco de nieve
+🌬️ wind face|viento
+🌪️ tornado|tornado
+🌊 wave sea|ola mar
+💧 droplet water|gota agua
+☔ umbrella rain|paraguas lluvia
+🌍 earth africa europe|tierra áfrica europa
+🌎 earth americas|tierra américa
+🌏 earth asia|tierra asia
+# food
+🍏 green apple|manzana verde
+🍎 red apple|manzana roja
+🍐 pear|pera
+🍊 orange tangerine|naranja mandarina
+🍋 lemon|limón
+🍌 banana|plátano banana
+🍉 watermelon|sandía
+🍇 grapes|uvas
+🍓 strawberry|fresa
+🫐 blueberries|arándanos
+🍈 melon|melón
+🍒 cherries|cerezas
+🍑 peach|melocotón durazno
+🥭 mango|mango
+🍍 pineapple|piña
+🥥 coconut|coco
+🥝 kiwi|kiwi
+🍅 tomato|tomate
+🍆 eggplant aubergine|berenjena
+🥑 avocado|aguacate
+🥦 broccoli|brócoli
+🥬 leafy green lettuce|lechuga verdura
+🥒 cucumber|pepino
+🌶️ hot pepper chilli|chile picante
+🫑 bell pepper|pimiento
+🌽 corn|maíz elote
+🥕 carrot|zanahoria
+🧄 garlic|ajo
+🧅 onion|cebolla
+🥔 potato|patata papa
+🍠 sweet potato|batata camote
+🥐 croissant|cruasán
+🍞 bread|pan
+🥖 baguette|baguette barra pan
+🥨 pretzel|pretzel
+🧀 cheese|queso
+🥚 egg|huevo
+🍳 cooking fried egg|huevo frito cocinar
+🥞 pancakes|tortitas
+🧇 waffle|gofre
+🥓 bacon|beicon tocino
+🥩 meat steak|carne filete
+🍗 chicken leg|muslo pollo
+🍖 meat bone|carne hueso
+🌭 hot dog|perrito caliente
+🍔 burger hamburger|hamburguesa
+🍟 french fries|patatas fritas papas
+🍕 pizza|pizza
+🥪 sandwich|sándwich bocadillo
+🌮 taco|taco
+🌯 burrito|burrito
+🫔 tamale|tamal
+🥗 salad|ensalada
+🥘 paella pan|paella
+🫕 fondue|fondue
+🍝 spaghetti pasta|espaguetis pasta
+🍜 noodles ramen|fideos ramen
+🍲 stew pot|guiso olla
+🍛 curry rice|curry arroz
+🍣 sushi|sushi
+🍱 bento|bento
+🥟 dumpling|empanadilla
+🍤 fried shrimp|gamba frita
+🍚 rice|arroz
+🍿 popcorn|palomitas
+🧂 salt|sal
+🍦 ice cream soft|helado cucurucho
+🍨 ice cream|helado
+🍩 doughnut|rosquilla dona
+🍪 cookie|galleta
+🎂 birthday cake|tarta cumpleaños pastel
+🍰 cake slice|trozo tarta pastel
+🧁 cupcake|magdalena
+🥧 pie|pastel tarta
+🍫 chocolate|chocolate
+🍬 candy|caramelo dulce
+🍭 lollipop|piruleta paleta
+🍮 custard flan|flan
+🍯 honey|miel
+🥛 milk glass|leche vaso
+🍼 baby bottle|biberón
+☕ coffee tea hot|café té
+🫖 teapot|tetera
+🍵 tea cup|té taza
+🧉 mate drink|mate
+🥤 cup straw soda|refresco vaso
+🧋 bubble tea|té de burbujas
+🍶 sake|sake
+🍺 beer|cerveza
+🍻 clinking beers cheers|cervezas brindis
+🥂 clinking glasses champagne|brindis copas champán
+🍷 wine|vino copa
+🥃 whisky glass|whisky vaso
+🍸 cocktail|cóctel
+🍹 tropical drink|bebida tropical
+🍾 champagne bottle|champán botella
+🧊 ice cube|hielo
+🍴 fork knife|tenedor cuchillo
+🍽️ plate dinner|plato cena
+🥄 spoon|cuchara
+# travel
+🚗 car|coche carro auto
+🚕 taxi|taxi
+🚙 suv car|todoterreno coche
+🚌 bus|autobús
+🏎️ racing car|coche de carreras
+🚓 police car|coche policía
+🚑 ambulance|ambulancia
+🚒 fire engine|camión bomberos
+🚐 minibus van|furgoneta
+🛻 pickup truck|camioneta
+🚚 delivery truck|camión reparto
+🚛 lorry truck|camión
+🚜 tractor|tractor
+🏍️ motorcycle|moto
+🛵 scooter|escúter moto
+🚲 bicycle|bicicleta
+🛴 kick scooter|patinete
+🚦 traffic light|semáforo
+⛽ fuel petrol|gasolina
+🚨 police light alarm|sirena alarma
+🚇 metro subway|metro
+🚆 train|tren
+🚄 high speed train|tren rápido
+🚂 locomotive|locomotora
+✈️ airplane|avión
+🛫 departure plane|avión despegue
+🛬 arrival plane|avión aterrizaje
+🚁 helicopter|helicóptero
+🚀 rocket|cohete
+🛸 flying saucer ufo|platillo ovni
+⛵ sailboat|velero
+🚤 speedboat|lancha
+🛳️ passenger ship|crucero barco
+🚢 ship|barco
+⚓ anchor|ancla
+🗺️ map world|mapa mundo
+🗽 statue liberty|estatua libertad
+🗼 tower tokyo|torre
+🏰 castle|castillo
+🏟️ stadium|estadio
+🎡 ferris wheel|noria
+🎢 roller coaster|montaña rusa
+⛱️ beach umbrella|sombrilla playa
+🏖️ beach|playa
+🏝️ island|isla
+🏜️ desert|desierto
+🌋 volcano|volcán
+⛰️ mountain|montaña
+🏔️ snow mountain|montaña nieve
+🏕️ camping|acampada
+⛺ tent|tienda de campaña
+🏠 house home|casa
+🏡 house garden|casa jardín
+🏢 office building|oficina edificio
+🏥 hospital|hospital
+🏦 bank|banco
+🏨 hotel|hotel
+🏪 convenience store shop|tienda
+🏫 school|escuela
+🏭 factory|fábrica
+💒 wedding church|boda
+⛪ church|iglesia
+🕌 mosque|mezquita
+🕍 synagogue|sinagoga
+🌅 sunrise|amanecer
+🌇 sunset city|atardecer ciudad
+🌃 night city|noche ciudad
+🌉 bridge night|puente noche
+🌌 milky way|vía láctea
+🎆 fireworks|fuegos artificiales
+🎇 sparkler|bengala
+# activities
+⚽ football soccer|fútbol balón
+🏀 basketball|baloncesto
+🏈 american football|fútbol americano
+⚾ baseball|béisbol
+🎾 tennis|tenis
+🏐 volleyball|voleibol
+🏉 rugby|rugby
+🎱 billiards pool|billar
+🏓 table tennis ping pong|tenis de mesa
+🏸 badminton|bádminton
+🥅 goal net|portería red
+⛳ golf flag|golf
+🏹 bow arrow|arco flecha
+🎣 fishing|pesca
+🥊 boxing glove|boxeo guante
+🥋 martial arts|artes marciales
+🛹 skateboard|monopatín
+⛸️ ice skate|patín hielo
+🎿 ski|esquí
+🏋️+ weight lifting gym|pesas gimnasio
+🤸+ cartwheel|voltereta
+⛹️+ bouncing ball|botar balón
+🤾+ handball|balonmano
+🏌️+ golfing|golfista
+🏇+ horse racing|carrera caballos
+🏄+ surfing|surf
+🏊+ swimming|nadar
+🚴+ cycling|ciclismo
+🏆 trophy|trofeo copa
+🥇 gold medal first|medalla oro primero
+🥈 silver medal|medalla plata
+🥉 bronze medal|medalla bronce
+🏅 sports medal|medalla deporte
+🎗️ ribbon|lazo
+🎫 ticket|entrada boleto
+🎪 circus|circo
+🎭 theatre masks|teatro máscaras
+🎨 art palette paint|arte pintura paleta
+🎬 clapper cinema film|claqueta cine
+🎤 microphone sing|micrófono cantar
+🎧 headphones|auriculares
+🎼 score music|partitura música
+🎹 piano keyboard|piano teclado
+🥁 drum|tambor
+🎷 saxophone|saxofón
+🎺 trumpet|trompeta
+🎸 guitar|guitarra
+🎻 violin|violín
+🎵 music note|nota musical
+🎶 music notes|notas música
+🎲 dice game|dado juego
+♟️ chess pawn|ajedrez peón
+🎯 target bullseye|diana objetivo
+🎳 bowling|bolos
+🎮 video game|videojuego mando
+🎰 slot machine|tragaperras
+🧩 puzzle|rompecabezas
+🎉 party popper celebrate|fiesta celebrar confeti
+🎊 confetti ball|confeti bola
+🎈 balloon|globo
+🎁 gift present|regalo
+🎀 bow ribbon|lazo
+🎃 pumpkin halloween|calabaza halloween
+🪅 piñata|piñata
+🪩 mirror ball disco|bola disco
+# objects
+⌚ watch|reloj pulsera
+📱 phone mobile|teléfono móvil celular
+💻 laptop computer|portátil ordenador computadora
+⌨️ keyboard|teclado
+🖥️ desktop computer|ordenador pantalla
+🖨️ printer|impresora
+🖱️ mouse computer|ratón ordenador
+💾 floppy disk save|disquete guardar
+📷 camera photo|cámara foto
+📸 camera flash|cámara flash
+🎥 movie camera|cámara cine
+📞 telephone receiver|teléfono auricular
+☎️ telephone|teléfono
+📺 television|televisión
+📻 radio|radio
+⏰ alarm clock|despertador
+⏳ hourglass|reloj de arena
+🔋 battery|batería pila
+🔌 plug|enchufe
+💡 light bulb idea|bombilla idea
+🔦 torch flashlight|linterna
+🕯️ candle|vela
+🗑️ bin wastebasket|papelera basura
+💸 money wings|dinero vuela
+💵 dollar money|dólar dinero
+💶 euro money|euro dinero
+💰 money bag|bolsa dinero
+💳 credit card|tarjeta crédito
+🧾 receipt|recibo
+⚖️ scales balance|balanza justicia
+🔧 wrench|llave inglesa
+🔨 hammer|martillo
+🛠️ tools|herramientas
+⚙️ gear settings|engranaje ajustes
+🧲 magnet|imán
+💣 bomb|bomba
+🔪 knife kitchen|cuchillo
+🛡️ shield|escudo
+🚬 cigarette|cigarrillo
+🔮 crystal ball|bola de cristal
+🔭 telescope|telescopio
+🔬 microscope|microscopio
+💊 pill medicine|pastilla medicina
+💉 syringe|jeringa vacuna
+🩹 bandage plaster|tirita
+🩺 stethoscope|estetoscopio
+🧬 dna|adn
+🧹 broom|escoba
+🧺 basket|cesta
+🧻 toilet paper|papel higiénico
+🚿 shower|ducha
+🛁 bathtub|bañera
+🧼 soap|jabón
+🧽 sponge|esponja
+🔑 key|llave
+🚪 door|puerta
+🪑 chair|silla
+🛋️ sofa couch|sofá
+🛏️ bed|cama
+🧸 teddy bear|oso de peluche
+🖼️ picture frame|cuadro
+🛍️ shopping bags|bolsas compras
+🛒 shopping cart|carrito compra
+✉️ envelope|sobre carta
+📧 email|correo electrónico
+💌 love letter|carta de amor
+📦 package box|paquete caja
+📫 mailbox|buzón
+📜 scroll|pergamino
+📄 page document|página documento
+📊 bar chart|gráfico barras
+📈 chart up|gráfico sube
+📉 chart down|gráfico baja
+📅 calendar date|calendario fecha
+📋 clipboard|portapapeles
+📁 folder|carpeta
+📰 newspaper|periódico
+📚 books|libros
+📖 open book|libro abierto
+🔖 bookmark|marcador
+🔗 link|enlace
+📎 paperclip|clip
+📏 ruler|regla
+✂️ scissors|tijeras
+📌 pushpin|chincheta
+📍 round pin place|chincheta lugar
+✏️ pencil|lápiz
+🖊️ pen|bolígrafo
+📝 memo write|nota escribir
+🔍 search magnifying glass|buscar lupa
+🔒 locked|candado cerrado
+🔓 unlocked|candado abierto
+📢 loudspeaker|altavoz
+📣 megaphone|megáfono
+🔔 bell|campana
+🔕 bell off mute|campana silencio
+🔊 loud speaker volume|volumen altavoz
+🔇 muted speaker|sin sonido
+# symbols
+❤️ red heart love|corazón rojo amor
+🧡 orange heart|corazón naranja
+💛 yellow heart|corazón amarillo
+💚 green heart|corazón verde
+💙 blue heart|corazón azul
+🩵 light blue heart|corazón celeste
+💜 purple heart|corazón morado
+🩷 pink heart|corazón rosa
+🖤 black heart|corazón negro
+🩶 grey heart|corazón gris
+🤍 white heart|corazón blanco
+🤎 brown heart|corazón marrón
+💔 broken heart|corazón roto
+❤️‍🔥 heart on fire|corazón en llamas
+❤️‍🩹 mending heart|corazón vendado
+❣️ heart exclamation|corazón exclamación
+💕 two hearts|dos corazones
+💞 revolving hearts|corazones girando
+💓 beating heart|corazón latiendo
+💗 growing heart|corazón creciente
+💖 sparkling heart|corazón brillante
+💘 heart arrow cupid|corazón flecha cupido
+💝 heart ribbon|corazón lazo
+💟 heart decoration|corazón decoración
+☮️ peace|paz
+✝️ cross|cruz
+☪️ star crescent|estrella luna creciente
+🕉️ om|om
+✡️ star of david|estrella de david
+☯️ yin yang|yin yang
+♈ aries|aries
+♉ taurus|tauro
+♊ gemini|géminis
+♋ cancer|cáncer
+♌ leo|leo
+♍ virgo|virgo
+♎ libra|libra
+♏ scorpio|escorpio
+♐ sagittarius|sagitario
+♑ capricorn|capricornio
+♒ aquarius|acuario
+♓ pisces|piscis
+⚠️ warning|aviso advertencia
+🚫 prohibited no|prohibido
+⛔ no entry|no pasar
+❌ cross mark no|cruz no mal
+⭕ circle|círculo
+✅ check done yes|hecho sí correcto
+☑️ check box|casilla marcada
+✔️ check mark|marca correcto
+❓ question|pregunta
+❔ white question|pregunta blanca
+❗ exclamation|exclamación
+‼️ double exclamation|doble exclamación
+⁉️ exclamation question|exclamación pregunta
+➕ plus|más
+➖ minus|menos
+➗ divide|dividir
+✖️ multiply|multiplicar
+♾️ infinity|infinito
+💲 dollar sign|signo dólar
+™️ trade mark|marca registrada
+©️ copyright|derechos de autor
+®️ registered|registrado
+🔁 repeat|repetir
+🔀 shuffle|aleatorio
+▶️ play|reproducir
+⏸️ pause|pausa
+⏹️ stop|detener
+⏩ fast forward|avance rápido
+⏪ rewind|rebobinar
+🔼 up button|arriba
+🔽 down button|abajo
+➡️ right arrow|flecha derecha
+⬅️ left arrow|flecha izquierda
+⬆️ up arrow|flecha arriba
+⬇️ down arrow|flecha abajo
+↩️ return arrow|flecha volver
+🔄 counterclockwise arrows|actualizar flechas
+🆗 ok button|botón ok
+🆕 new|nuevo
+🆓 free|gratis
+🆘 sos help|socorro ayuda
+🔴 red circle|círculo rojo
+🟠 orange circle|círculo naranja
+🟡 yellow circle|círculo amarillo
+🟢 green circle|círculo verde
+🔵 blue circle|círculo azul
+🟣 purple circle|círculo morado
+⚫ black circle|círculo negro
+⚪ white circle|círculo blanco
+🟥 red square|cuadrado rojo
+🟩 green square|cuadrado verde
+🟦 blue square|cuadrado azul
+⬛ black square|cuadrado negro
+⬜ white square|cuadrado blanco
+0️⃣ zero|cero
+1️⃣ one|uno
+2️⃣ two|dos
+3️⃣ three|tres
+4️⃣ four|cuatro
+5️⃣ five|cinco
+6️⃣ six|seis
+7️⃣ seven|siete
+8️⃣ eight|ocho
+9️⃣ nine|nueve
+🔟 ten|diez
+#️⃣ hash number|almohadilla número
+♻️ recycle|reciclar
+# flags
+🏁 chequered flag finish|bandera cuadros meta
+🚩 red flag|bandera roja
+🏳️ white flag|bandera blanca
+🏴 black flag|bandera negra
+🏳️‍🌈 rainbow flag pride|bandera arcoíris orgullo
+🏴‍☠️ pirate flag|bandera pirata
+🇦🇷 argentina|argentina
+🇧🇴 bolivia|bolivia
+🇧🇷 brazil|brasil
+🇨🇱 chile|chile
+🇨🇴 colombia|colombia
+🇨🇷 costa rica|costa rica
+🇨🇺 cuba|cuba
+🇩🇴 dominican republic|república dominicana
+🇪🇨 ecuador|ecuador
+🇸🇻 el salvador|el salvador
+🇬🇶 equatorial guinea|guinea ecuatorial
+🇬🇹 guatemala|guatemala
+🇭🇳 honduras|honduras
+🇲🇽 mexico|méxico
+🇳🇮 nicaragua|nicaragua
+🇵🇦 panama|panamá
+🇵🇾 paraguay|paraguay
+🇵🇪 peru|perú
+🇵🇷 puerto rico|puerto rico
+🇪🇸 spain|españa
+🇺🇾 uruguay|uruguay
+🇻🇪 venezuela|venezuela
+🇺🇸 united states usa|estados unidos
+🇨🇦 canada|canadá
+🇯🇲 jamaica|jamaica
+🇭🇹 haiti|haití
+🇪🇺 european union|unión europea
+🇬🇧 united kingdom|reino unido
+🇮🇪 ireland|irlanda
+🇫🇷 france|francia
+🇩🇪 germany|alemania
+🇮🇹 italy|italia
+🇵🇹 portugal|portugal
+🇳🇱 netherlands|países bajos
+🇧🇪 belgium|bélgica
+🇨🇭 switzerland|suiza
+🇦🇹 austria|austria
+🇩🇰 denmark|dinamarca
+🇸🇪 sweden|suecia
+🇳🇴 norway|noruega
+🇫🇮 finland|finlandia
+🇮🇸 iceland|islandia
+🇵🇱 poland|polonia
+🇨🇿 czechia|chequia
+🇸🇰 slovakia|eslovaquia
+🇭🇺 hungary|hungría
+🇷🇴 romania|rumanía
+🇧🇬 bulgaria|bulgaria
+🇬🇷 greece|grecia
+🇹🇷 turkey|turquía
+🇺🇦 ukraine|ucrania
+🇷🇺 russia|rusia
+🇭🇷 croatia|croacia
+🇷🇸 serbia|serbia
+🇸🇮 slovenia|eslovenia
+🇪🇪 estonia|estonia
+🇱🇻 latvia|letonia
+🇱🇹 lithuania|lituania
+🇲🇦 morocco|marruecos
+🇩🇿 algeria|argelia
+🇪🇬 egypt|egipto
+🇳🇬 nigeria|nigeria
+🇰🇪 kenya|kenia
+🇪🇹 ethiopia|etiopía
+🇿🇦 south africa|sudáfrica
+🇮🇱 israel|israel
+🇵🇸 palestine|palestina
+🇱🇧 lebanon|líbano
+🇸🇦 saudi arabia|arabia saudí
+🇦🇪 united arab emirates|emiratos árabes unidos
+🇮🇷 iran|irán
+🇮🇶 iraq|irak
+🇮🇳 india|india
+🇵🇰 pakistan|pakistán
+🇧🇩 bangladesh|bangladés
+🇨🇳 china|china
+🇯🇵 japan|japón
+🇰🇷 south korea|corea del sur
+🇹🇭 thailand|tailandia
+🇻🇳 vietnam|vietnam
+🇵🇭 philippines|filipinas
+🇮🇩 indonesia|indonesia
+🇲🇾 malaysia|malasia
+🇸🇬 singapore|singapur
+🇦🇺 australia|australia
+🇳🇿 new zealand|nueva zelanda

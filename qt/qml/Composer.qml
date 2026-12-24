@@ -7,6 +7,9 @@ import Confluence
 Rectangle {
     id: composer
     property int most: 760
+    // What the file dialog shows for them.
+    readonly property string looks: "*.jpg *.jpeg *.jfif *.png *.gif *.webp *.heic *.heif *.avif *.jxl *.bmp *.svg *.tif *.tiff *.mp4 *.m4v *.mov *.webm *.mkv *.avi *.3gp *.mpg *.mpeg *.ogv"
+    readonly property string sounds: "*.mp3 *.ogg *.oga *.opus *.m4a *.aac *.flac *.wav *.wma *.amr *.3ga *.mka *.aiff"
     readonly property bool writing: entry.text.trim() !== ""
     // Recording, or with a recording that waits to be sent or discarded.
     readonly property bool recording: Recorder.active || Recorder.held
@@ -34,12 +37,45 @@ Rectangle {
         composer.fill(Chat.draft);
         panel.shown = false;
     }
+    // Something else takes the place of the conversation: nothing on screen
+    // would say that the microphone is open.
+    function rest() {
+        panel.shown = false;
+        Recorder.keep();
+    }
+    // Files and pictures of the clipboard are looked at before they are sent;
+    // a text goes where the entry has its cursor.
+    function paste() {
+        if (!Outgoing.paste())
+            entry.paste();
+    }
+    function attachFrom(filters, title, asFiles) {
+        // Another chat may be on screen by the time they are chosen.
+        const to = Outgoing.here();
+        Ui.files("several", { filters: filters, title: title }, files => Outgoing.offer(to, files, asFiles));
+    }
     Connections {
         target: Chat
         function onOpened() { composer.change(); }
         function onClosed() { composer.change(); }
         function onReplying() { entry.forceActiveFocus(); }
         function onReturned() { composer.fill(Chat.restored(entry.text)); }
+        function onRewritten(text) { composer.fill(text); }
+    }
+    Connections {
+        target: Outgoing
+        // A text was dropped on the conversation.
+        function onWritten(text) {
+            entry.remove(entry.selectionStart, entry.selectionEnd);
+            entry.insert(entry.cursorPosition, text);
+            entry.forceActiveFocus();
+        }
+    }
+    // Wherever the keyboard is in the conversation.
+    Shortcut {
+        sequences: [StandardKey.Paste]
+        enabled: composer.enabled && composer.visible && App.chatShown && Ui.covers.length === 0 && !entry.activeFocus && !Ui.host.typesElsewhere
+        onActivated: composer.paste()
     }
 
     Rectangle { width: parent.width; height: 1; color: Theme.line }
@@ -54,22 +90,24 @@ Rectangle {
         spacing: 6
 
         Item {
-            visible: Chat.reply.id !== undefined
+            objectName: "bar"
+            visible: Chat.bar.who !== undefined
             width: parent.width
             height: 46
             Rectangle { x: 4; width: 3; height: parent.height; radius: 1.5; color: Theme.accentText }
             Column {
                 anchors { left: parent.left; leftMargin: 16; right: forget.left; rightMargin: 6; verticalCenter: parent.verticalCenter }
-                Txt { width: parent.width; text: Chat.reply.who ?? ""; font.pixelSize: Theme.small; font.weight: Font.DemiBold; wrapMode: Text.NoWrap; elide: Text.ElideRight }
-                Txt { width: parent.width; text: Chat.reply.what ?? ""; font.pixelSize: Theme.small; color: Theme.dim; wrapMode: Text.NoWrap; elide: Text.ElideRight }
+                Txt { width: parent.width; text: Chat.bar.who ?? ""; font.pixelSize: Theme.small; font.weight: Font.DemiBold; wrapMode: Text.NoWrap; elide: Text.ElideRight }
+                Txt { width: parent.width; text: Chat.bar.what ?? ""; font.pixelSize: Theme.small; color: Theme.dim; wrapMode: Text.NoWrap; elide: Text.ElideRight }
             }
             IconButton {
                 id: forget
+                objectName: "bar-cancel"
                 anchors { right: parent.right; verticalCenter: parent.verticalCenter }
                 name: "close"
                 size: 18
                 text: T.of("Cancel")
-                onClicked: Chat.replyTo("")
+                onClicked: Chat.leaveBar()
             }
         }
 
@@ -83,11 +121,13 @@ Rectangle {
                 anchors.bottom: parent.bottom
                 name: "attach"
                 text: T.of("Attach a file")
-                onClicked: {
-                    // Another chat may be on screen by the time one is chosen.
-                    const account = Chat.account, chat = Chat.chat;
-                    Ui.files("open", {}, files => Chat.sendFile(files[0], account, chat));
-                }
+                // A text that is being changed takes none.
+                enabled: !Chat.editing
+                onClicked: Ui.menu(attach, [
+                    { text: T.of("Photos and videos"), icon: "pictures", run: () => composer.attachFrom([T.of("Photos and videos") + " (" + composer.looks + ")"], T.of("Photos and videos"), false) },
+                    { text: T.of("File"), icon: "file", run: () => composer.attachFrom([], T.of("File"), true) },
+                    { text: T.of("Audio"), icon: "music", run: () => composer.attachFrom([T.of("Audio") + " (" + composer.sounds + ")"], T.of("Audio"), false) },
+                ], undefined, { sheet: true })
             }
             IconButton {
                 id: stickers
@@ -96,6 +136,7 @@ Rectangle {
                 name: "confluence-sticker-symbolic"
                 text: T.of("Stickers")
                 checked: panel.shown
+                enabled: !Chat.editing
                 onClicked: {
                     panel.shown = !panel.shown;
                     // Off the entry, so an on-screen keyboard makes room.
@@ -140,11 +181,14 @@ Rectangle {
                                 Chat.writing(some);
                         }
                         onPressAndHold: event => edit.openAt(Qt.point(event.x, event.y))
-                        EditMenu { id: edit; editor: entry }
+                        EditMenu { id: edit; editor: entry; pasting: composer.paste }
                         // Shift and Enter keep their meaning of a new line.
                         Keys.onPressed: event => {
                             if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && !(event.modifiers & Qt.ShiftModifier)) {
                                 composer.send();
+                                event.accepted = true;
+                            } else if (event.matches(StandardKey.Paste)) {
+                                composer.paste();
                                 event.accepted = true;
                             }
                         }
@@ -164,8 +208,11 @@ Rectangle {
                 objectName: "send"
                 anchors { right: parent.right; bottom: parent.bottom }
                 filled: true
-                name: composer.writing ? "send" : "mic"
-                text: composer.writing ? T.of("Send") : T.of("Record a voice message")
+                name: Chat.editing ? "check" : composer.writing ? "send" : "mic"
+                text: Chat.editing || composer.writing ? T.of("Send") : T.of("Record a voice message")
+                // The text of a message cannot become nothing: that is what
+                // deleting it is for.
+                enabled: !Chat.editing || composer.writing
                 onClicked: {
                     if (composer.writing) {
                         composer.send();

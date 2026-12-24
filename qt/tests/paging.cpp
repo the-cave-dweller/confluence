@@ -30,27 +30,25 @@ Answer ask(const Store &store, const Paging::Page &page, bool cuts)
     return {store.mid(from, end - from), from > 0};
 }
 
-QList<qint64> timesOf(const Store &shown)
+QString nameOf(const Message &m)
 {
-    QList<qint64> out;
-    for (const Message &m : shown)
-        out.append(m.time);
-    return out;
+    return QString::number(m.id);
 }
 
 // Puts a page in the list on screen, which has the newest first.
 void merge(Paging &paging, Store &shown, const Store &page)
 {
-    int previous = -1;
+    rows::Way way{true, {}};
     for (const Message &m : page) {
-        int row = int(shown.indexOf(m));
-        if (row < 0) {
-            row = Paging::pageRow(timesOf(shown), previous, m.time);
-            shown.insert(row, m);
-            paging.shown(m.time);
-        }
-        previous = row;
+        QList<rows::Row> rows;
+        for (const Message &known : std::as_const(shown))
+            rows.append({nameOf(known), {known.time, 0}});
+        const rows::Put put = rows::put(rows, nameOf(m), {m.time, 0}, {}, way);
+        if (put.what == rows::Put::New)
+            shown.insert(put.to, m);
+        way.after = nameOf(m);
     }
+    paging.reaches(shown.isEmpty() ? std::nullopt : std::optional(shown.last().time));
 }
 
 qsizetype loadedOfTheOldest(const Paging &paging, const Store &shown)
@@ -83,6 +81,16 @@ class PagingTest : public QObject
         QTest::newRow("a daemon that cuts a page anywhere") << true;
         QTest::newRow("a daemon that keeps one time together") << false;
     }
+    using Put = rows::Put;
+    // Rows of these times, called by their number.
+    static QList<rows::Row> these(const QList<qint64> &times)
+    {
+        QList<rows::Row> out;
+        for (const qint64 time : times)
+            out.append({QString::number(out.size()), {time, 0}});
+        return out;
+    }
+    static Put put(const QList<rows::Row> &rows, Place place) { return rows::put(rows, "new", place, {}, {}); }
 
 private Q_SLOTS:
     void theFirstPageHasNoTime()
@@ -97,9 +105,8 @@ private Q_SLOTS:
     void thePageAfterStartsAtTheTimeOfTheOldest()
     {
         Paging paging;
-        paging.shown(9000);
-        paging.shown(7000);
-        paging.shown(8000);
+        paging.reaches(9000);
+        paging.reaches(7000);
         QCOMPARE(paging.oldest(), 7000);
         QCOMPARE(paging.next(1), (Paging::Page{7001, 41}));
         QCOMPARE(paging.next(26), (Paging::Page{7001, 66}));
@@ -157,22 +164,120 @@ private Q_SLOTS:
         const Store store{{1000, 0}, {5000, 1}, {5000, 2}, {5000, 3}, {9000, 4}};
         Paging paging;
         Store shown{{9000, 4}, {5000, 2}};
-        paging.shown(9000);
-        paging.shown(5000);
+        paging.reaches(5000);
         QCOMPARE(readAll(store, false, paging, shown), store);
-        // And one that is older than those of its time on screen goes before them.
-        QCOMPARE(Paging::pageRow({9000, 5000, 5000, 1000}, -1, 5000), 3);
-        QCOMPARE(Paging::pageRow({9000, 5000, 5000, 1000}, 3, 5000), 3);
-        QCOMPARE(Paging::pageRow({9000, 5000, 5000, 1000}, 2, 5000), 2);
-        QCOMPARE(Paging::pageRow({9000, 5000, 5000, 1000}, 3, 9500), 0);
     }
 
     void aReportedMessageGoesAfterThoseOfItsTime()
     {
-        QCOMPARE(Paging::reportedRow({}, 5), 0);
-        QCOMPARE(Paging::reportedRow({9, 5, 5, 1}, 10), 0);
-        QCOMPARE(Paging::reportedRow({9, 5, 5, 1}, 5), 1);
-        QCOMPARE(Paging::reportedRow({9, 5, 5, 1}, 0), 4);
+        const QList<rows::Row> rows = these({9, 5, 5, 1});
+        QCOMPARE(put(rows, {10}), (Put{Put::New, -1, 0}));
+        QCOMPARE(put(rows, {5}), (Put{Put::New, -1, 1}));
+        QCOMPARE(put(rows, {0}), (Put{Put::New, -1, 4}));
+        QCOMPARE(put({}, {5}), (Put{Put::New, -1, 0}));
+    }
+
+    // One that a page has goes after the one before it there, also among those
+    // of its time.
+    void aPageKeepsItsOrder()
+    {
+        const QList<rows::Row> rows = these({9000, 5000, 5000, 1000});
+        const auto paged = [&rows](const QString &after, qint64 time) { return rows::put(rows, "new", {time, 0}, {}, {true, after}); };
+        QCOMPARE(paged({}, 5000), (Put{Put::New, -1, 3}));
+        QCOMPARE(paged("3", 5000), (Put{Put::New, -1, 3}));
+        QCOMPARE(paged("2", 5000), (Put{Put::New, -1, 2}));
+        QCOMPARE(paged("3", 9500), (Put{Put::New, -1, 0}));
+    }
+
+    void amongThoseOfOneTimeTheNumberCounts()
+    {
+        const QList<rows::Row> rows{{"c", {5000, 30}}, {"a", {5000, 10}}, {"old", {1000, 90}}};
+        QCOMPARE(rows::put(rows, "b", {5000, 20}, {}, {}), (Put{Put::New, -1, 1}));
+        QCOMPARE(rows::put(rows, "d", {5000, 40}, {}, {}), (Put{Put::New, -1, 0}));
+        QCOMPARE(rows::put(rows, "z", {5000, 5}, {}, {}), (Put{Put::New, -1, 2}));
+        // Known already, and its network gave it a number only now.
+        QCOMPARE(rows::put(rows, "a", {5000, 40}, {}, {}), (Put{Put::Moves, 1, 0}));
+    }
+
+    void changedTimeMovesRow()
+    {
+        const QList<rows::Row> rows = these({9000, 7000, 5000});
+        QCOMPARE(rows::put(rows, "1", {7000, 0}, {}, {}), (Put{Put::Stays, 1, 1}));
+        QCOMPARE(rows::put(rows, "1", {8000, 0}, {}, {}), (Put{Put::Stays, 1, 1}));
+        QCOMPARE(rows::put(rows, "1", {9500, 0}, {}, {}), (Put{Put::Moves, 1, 0}));
+        QCOMPARE(rows::put(rows, "0", {4000, 0}, {}, {}), (Put{Put::Moves, 0, 2}));
+    }
+
+    void aSentMessageTakesTheRowOfThePendingOne()
+    {
+        const QList<rows::Row> rows{{"local-1", {9000, 0}}, {"m", {7000, 0}}};
+        // At its place, and where the server says that it is another one.
+        QCOMPARE(rows::put(rows, "$sent", {9100, 0}, "local-1", {}), (Put{Put::Stays, 0, 0}));
+        QCOMPARE(rows::put(rows, "$sent", {6000, 0}, "local-1", {}), (Put{Put::Moves, 0, 1}));
+    }
+
+    void aSentMessageThatIsThereAlreadyKeepsItsOwnRow()
+    {
+        const QList<rows::Row> rows{{"local-1", {9000, 0}}, {"$sent", {8000, 0}}};
+        QCOMPARE(rows::put(rows, "$sent", {8000, 0}, "local-1", {}), (Put{Put::Stays, 1, 1}));
+    }
+
+    void aMessageFarBackIsLookedForPageByPage()
+    {
+        using Source = Paging::Source;
+        Hunt hunt("old");
+        QCOMPARE(hunt.step(false, Source::Store), Hunt::Ask);
+        QCOMPARE(hunt.step(false, Source::Network), Hunt::Ask);
+        QCOMPARE(hunt.step(false, Source::Store), Hunt::Ask);
+        QCOMPARE(hunt.step(true, Source::Store), Hunt::Show);
+        // One that is loaded needs no page at all.
+        QCOMPARE(Hunt("here").step(true, Source::None), Hunt::Show);
+    }
+
+    void itGivesUpAtTheEndOfTheHistoryAndAfterTwentyPages()
+    {
+        using Source = Paging::Source;
+        QCOMPARE(Hunt("lost").step(false, Source::None), Hunt::GiveUp);
+        Hunt hunt("lost");
+        for (int page = 0; page < 20; ++page)
+            QCOMPARE(hunt.step(false, Source::Store), Hunt::Ask);
+        QCOMPARE(hunt.step(false, Source::Store), Hunt::GiveUp);
+    }
+
+    // What the network gave is in the store then: reading it from there is no
+    // page more.
+    void aPageOfTheNetworkCountsOnce()
+    {
+        using Source = Paging::Source;
+        Hunt hunt("lost");
+        int asked = 0;
+        for (bool store = false; hunt.step(false, store ? Source::Store : Source::Network) == Hunt::Ask; store = !store)
+            asked += !store;
+        QCOMPARE(asked, 20);
+    }
+
+    void aPageGoesOnBeforeTheLastMessageReceived()
+    {
+        Back back;
+        QCOMPARE(back.ask(), (Back::From{std::nullopt, {}}));
+        // Not twice at once.
+        QVERIFY(back.asking() && !back.ask());
+        back.took(Back::From{5000, "b"}, true);
+        QCOMPARE(back.ask(), (Back::From{5000, "b"}));
+        // One that did not come is asked for again.
+        back.failed();
+        QCOMPARE(back.ask(), (Back::From{5000, "b"}));
+        back.took(Back::From{4000, "a"}, false);
+        QVERIFY(back.ended() && !back.ask());
+        QCOMPARE(Back(7000, "c").ask(), (Back::From{7000, "c"}));
+    }
+
+    void itEndsWithAnEmptyPageWhateverTheServiceSays()
+    {
+        Back back;
+        QVERIFY(back.ask());
+        back.took({}, true);
+        QVERIFY(back.ended() && !back.ask());
     }
 
     void firstTheStoreThenTheNetwork()

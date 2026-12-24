@@ -19,7 +19,12 @@ QtObject {
         covers = covers.filter(other => other !== item);
     }
 
-    // `buttons.action` runs `yes`; anything else that closes it runs `no`.
+    // The message whose menu is open: its bubble stands out. And how far the
+    // messages move up so that the menu does not cover it.
+    property string marked
+    property real lift: 0
+
+    // `action` runs `yes`; anything else that closes it runs `no`.
     function ask(title, text, action, destructive, yes, no) {
         host.asker.start({ title: title, text: text, action: action, destructive: destructive, yes: yes, no: no });
     }
@@ -27,10 +32,21 @@ QtObject {
     function prompt(title, text, label, secret, action, yes) {
         host.asker.start({ title: title, text: text, action: action, label: label, secret: secret, yes: yes });
     }
-    // `entries`: [{text, icon, run, checked}], next to an item or at a point of
-    // it. `reactions`: {mine, run(emoji)} puts a row of them on top.
-    function menu(item, entries, position, reactions) {
-        host.menus.show(item, entries, position, reactions);
+    // Two ways to do something that cannot be undone: `ways` is
+    // [{text, run}], the last one the farthest-reaching.
+    function choose(title, text, ways) {
+        host.asker.start({ title: title, text: text, ways: ways });
+    }
+    // `entries`: [{text, icon, run, checked, danger}], next to an item or at a
+    // point of it. One with `entries` of its own shows those instead. `more`:
+    // `sheet`, at the foot of a narrow window; `reactions`, {mine, run(emoji)},
+    // a row of them on top; `message`, the one it is about.
+    function menu(item, entries, position, more) {
+        host.menus.show(item, entries, position, more ?? {});
+    }
+    // Any emoji there is, given to `run`.
+    function emoji(run) {
+        host.emojis.choose(run);
     }
     // `kind`: open, several, folder, save. `done` gets a list of addresses.
     function files(kind, options, done) {

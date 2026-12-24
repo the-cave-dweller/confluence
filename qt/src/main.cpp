@@ -6,7 +6,9 @@
 #include "Calls.h"
 #include "ChatList.h"
 #include "Conversation.h"
+#include "EmojiView.h"
 #include "Film.h"
+#include "Found.h"
 #include "Gallery.h"
 #include "Items.h"
 #include "Library.h"
@@ -14,6 +16,7 @@
 #include "Log.h"
 #include "Motion.h"
 #include "Mpris.h"
+#include "Outgoing.h"
 #include "Pictures.h"
 #include "Player.h"
 #include "SeekLine.h"
@@ -21,6 +24,7 @@
 #include "Shell.h"
 #include "SignIn.h"
 #include "StickerView.h"
+#include "Targets.h"
 #include "Texts.h"
 #include "Theme.h"
 #include "Tour.h"
@@ -107,7 +111,11 @@ int main(int argc, char **argv)
     Transfers transfers(&link);
     Settings settings(&link);
     Conversation chat(&link, &accounts, &chats, &transfers);
-    Gallery gallery(&chat);
+    Gallery gallery(&link, &chat);
+    Shared shared(&link, &chat);
+    Found found(&link, &chat);
+    Targets targets(&chats, &accounts);
+    Outgoing outgoing(&chat, &settings, &link);
     Library library(&link, &accounts);
     SignIn signIn(&link);
     Calls calls(&link);
@@ -126,6 +134,11 @@ int main(int argc, char **argv)
     QObject::connect(&signIn, &SignIn::openAddress, &shell, &Shell::openAddress);
     QObject::connect(&recorder, &Recorder::toast, &shell, say);
     QObject::connect(&player, &Player::toast, &shell, say);
+    QObject::connect(&shared, &Shared::toast, &shell, say);
+    QObject::connect(&found, &Found::toast, &shell, say);
+    QObject::connect(&outgoing, &Outgoing::toast, &shell, say);
+    // The other side is told that a voice message is on its way.
+    QObject::connect(&recorder, &Recorder::activeChanged, &chat, [&chat, &recorder] { chat.recording(recorder.active()); });
     // Nothing on screen would say that the microphone is open.
     QObject::connect(&shell, &Shell::chatShownChanged, &recorder, [&shell, &recorder] {
         if (!shell.chatShown())
@@ -148,10 +161,19 @@ int main(int argc, char **argv)
     bridge("Player", &player);
     bridge("Settings", &settings);
     bridge("Gallery", &gallery);
+    bridge("Shared", &shared);
+    bridge("Found", &found);
+    bridge("Targets", &targets);
+    bridge("Outgoing", &outgoing);
     StickerView::setLibrary(&library);
     VideoItem::setCalls(&calls);
+    DropSpot::setOutgoing(&outgoing);
+    qmlRegisterUncreatableType<MediaList>(uri, 1, 0, "MediaList", QStringLiteral("Shared has them"));
     qmlRegisterType<StickerView>(uri, 1, 0, "StickerView");
+    qmlRegisterType<EmojiView>(uri, 1, 0, "EmojiView");
+    qmlRegisterType<DropSpot>(uri, 1, 0, "DropSpot");
     qmlRegisterType<SeekLine>(uri, 1, 0, "SeekLine");
+    qmlRegisterType<DashesItem>(uri, 1, 0, "DashesItem");
     qmlRegisterType<RingItem>(uri, 1, 0, "RingItem");
     qmlRegisterType<FilmItem>(uri, 1, 0, "FilmItem");
     qmlRegisterType<QrItem>(uri, 1, 0, "QrItem");

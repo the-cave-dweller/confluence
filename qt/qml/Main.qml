@@ -11,6 +11,9 @@ Base.ApplicationWindow {
     readonly property alias asker: asker
     readonly property alias menus: menus
     readonly property alias files: files
+    readonly property alias emojis: emojis
+    // The keyboard is in a field that is not the one of the conversation.
+    readonly property bool typesElsewhere: activeFocusItem?.selectedText !== undefined
     // Where the list and the conversation begin: under the bar of the player.
     property real below: player.shown ? player.height : 0
     Behavior on below { NumberAnimation { duration: Motion.normal; easing.type: Easing.OutCubic } }
@@ -39,6 +42,24 @@ Base.ApplicationWindow {
             known[screen].start();
     }
 
+    // Shows a picture or a video, among those of the conversation or of `list`.
+    function view(message, list) {
+        if (viewer.active)
+            return;
+        viewer.before = activeFocusItem;
+        viewer.active = true;
+        viewer.item.open(message, list);
+    }
+    // `about`: what `menuOf` says of a message.
+    function forward(about) {
+        forwarding.start();
+        forwarding.item.about = about;
+    }
+    function details(about) {
+        detailing.start();
+        detailing.item.lines = about.details;
+    }
+
     Binding { target: App; property: "chatShown"; value: Chat.open && (!window.narrow || window.inChat) }
     Connections {
         target: App
@@ -51,11 +72,8 @@ Base.ApplicationWindow {
         function onClosed() { window.inChat = false; }
         // What was asked for a while ago opens only if nothing else did.
         function onViewerWanted(message, late) {
-            if (viewer.active || (late && !window.idle))
-                return;
-            viewer.before = window.activeFocusItem;
-            viewer.active = true;
-            viewer.item.open(message);
+            if (!late || window.idle)
+                window.view(message);
         }
         function onFileWanted(path, late) {
             if (!late || window.idle)
@@ -63,11 +81,17 @@ Base.ApplicationWindow {
         }
     }
 
-    // The mobile Back key, and Escape, go back to the list.
+    Connections {
+        target: Outgoing
+        function onOffered() { sending.start(); }
+    }
+
+    // The mobile Back key, and Escape, go back to the messages and from there
+    // to the list.
     Shortcut {
         sequences: ["Back", "Esc"]
-        enabled: window.narrow && window.inChat && !viewer.active
-        onActivated: window.leaveChat()
+        enabled: ((window.narrow && window.inChat) || conversation.over !== "") && !viewer.active
+        onActivated: conversation.over !== "" ? conversation.uncover() : window.leaveChat()
     }
     Shortcut { sequences: [StandardKey.Quit]; onActivated: App.act("quit") }
     Shortcut {
@@ -168,7 +192,8 @@ Base.ApplicationWindow {
         }
         Connections {
             target: screen.item
-            function onClosed() { Qt.callLater(() => screen.active = false); }
+            // Unless it was opened again right after.
+            function onClosed() { Qt.callLater(() => { if (!screen.item?.visible) screen.active = false; }); }
         }
     }
     Screen { id: addAccount; sourceComponent: Component { AddAccount {} } }
@@ -176,4 +201,15 @@ Base.ApplicationWindow {
     Screen { id: stickers; sourceComponent: Component { StickerManager {} } }
     Screen { id: appearance; sourceComponent: Component { Appearance {} } }
     Screen { id: about; sourceComponent: Component { About {} } }
+    Screen { id: forwarding; sourceComponent: Component { ForwardDialog {} } }
+    Screen { id: detailing; sourceComponent: Component { Details {} } }
+    Screen { id: sending; sourceComponent: Component { SendPreview {} } }
+    Screen {
+        id: emojis
+        sourceComponent: Component { EmojiDialog {} }
+        function choose(run) {
+            start();
+            item.run = run;
+        }
+    }
 }

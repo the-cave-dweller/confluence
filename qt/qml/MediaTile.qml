@@ -17,8 +17,8 @@ Base.AbstractButton {
     readonly property int corner: Math.max(2, Math.min(14, Theme.radius - 3))
     // Of what lies on it, which has no more room when the text is large.
     readonly property int px: Math.min(holder.smallPx, 15)
-    // What stands in for it, or the file itself.
-    readonly property string shown: here && !video ? message.path : message.thumbnail
+    // What stands in for it, or the file itself, which is here while it leaves.
+    readonly property string shown: (here || message.goesUp) && !video ? message.path : message.thumbnail
 
     objectName: "media-tile"
     // Smaller where there is less room.
@@ -60,7 +60,7 @@ Base.AbstractButton {
         Loader {
             id: picture
             anchors.fill: parent
-            active: tile.here && tile.message.animated && !tile.video
+            active: (tile.here || tile.message.goesUp) && tile.message.animated && !tile.video
             sourceComponent: Picture { path: tile.message.path; animated: true; cover: true }
         }
         Image {
@@ -82,6 +82,8 @@ Base.AbstractButton {
                 size: tile.video ? 52 : 44
                 view: tile.message.fileState
                 percent: tile.message.percent
+                stoppable: tile.message.stoppable
+                up: tile.message.goesUp
             }
             Pill {
                 objectName: "media-note"

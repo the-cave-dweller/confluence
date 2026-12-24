@@ -36,6 +36,26 @@ private Q_SLOTS:
         QCOMPARE(networks::icon("demo"), "flask");
     }
 
+    void aChatIsOnTheNetworkItComesFrom()
+    {
+        const auto of = [](const char *protocol, const char *network) { return networks::of(protocol, {{"network", network ? QJsonValue(network) : QJsonValue()}}); };
+        for (const char *network : {"signal", "", static_cast<const char *>(nullptr)}) {
+            QCOMPARE(of("whatsapp", network), "whatsapp");
+            QCOMPARE(of("telegram", network), "telegram");
+        }
+        for (const char *protocol : {"matrix", "demo"}) {
+            QCOMPARE(of(protocol, "whatsapp"), "whatsapp");
+            QCOMPARE(of(protocol, " WhatsApp "), "whatsapp");
+            QCOMPARE(of(protocol, "instagramgo"), "instagram");
+            QCOMPARE(of(protocol, "sh-discordgo"), "discord");
+            QCOMPARE(of(protocol, "Carrier-Pigeon"), "carrier-pigeon");
+            QCOMPARE(of(protocol, " "), "matrix");
+            QCOMPARE(of(protocol, nullptr), "matrix");
+        }
+        QCOMPARE(networks::iconOf("signal"), "confluence-signal-symbolic");
+        QCOMPARE(networks::iconOf("carrier-pigeon"), "confluence-chat-symbolic");
+    }
+
     void linkedOnesOnceInTheOrderLinked()
     {
         const QJsonArray accounts{account("telegram", "1"), account("matrix", "2"), account("telegram", "3")};

@@ -121,9 +121,9 @@ int Player::wish()
     return ++wishes_;
 }
 
-void Player::play(const QString &message, qreal from)
+void Player::play(const QString &message, qreal from, MediaList *of)
 {
-    const QList<QJsonObject> messages = conversation_->since(message);
+    const QList<QJsonObject> messages = of ? of->since(message) : conversation_->since(message);
     const auto track = messages.isEmpty() ? std::nullopt : Track::of(messages.first());
     if (!track)
         return;

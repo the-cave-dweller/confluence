@@ -17,7 +17,8 @@ Base.AbstractButton {
     height: Math.max(48, words.height)
     padding: 0
     Accessible.name: message.file + ", " + (mark.action || message.fileLine)
-    onClicked: Chat.touch(message.message)
+    // On the page of shared media its message may not be loaded.
+    onClicked: (holder.list ?? Chat).touch(message.message)
     onPressAndHold: holder.openMenu(Qt.point(pressX, pressY))
 
     background: Rectangle {
@@ -43,6 +44,8 @@ Base.AbstractButton {
                 size: 42
                 view: row.message.fileState
                 percent: row.message.percent
+                stoppable: row.message.stoppable
+                up: row.message.goesUp
                 still: row.message.fileIcon
                 lost: "warning"
                 fill: "transparent"

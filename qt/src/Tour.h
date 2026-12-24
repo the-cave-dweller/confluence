@@ -2,10 +2,12 @@
 #pragma once
 #include <QDir>
 #include <QEvent>
+#include <QMimeData>
 #include <QObject>
 #include <QPointF>
 #include <QQuickItem>
 #include <QQuickWindow>
+#include <memory>
 
 // For tests only: `tour` in the QML file CONFLUENCE_QT_TOUR names, which
 // drives the window as a hand would and saves what it shows. See
@@ -35,7 +37,14 @@ public:
     // What of an item sticks out at a side of it, or nothing.
     Q_INVOKABLE QString overflow(const QString &name, int nth = 0) const;
     Q_INVOKABLE void type(const QString &text);
-    Q_INVOKABLE void key(int key);
+    Q_INVOKABLE void key(int key, int modifiers = 0);
+    // What another program leaves in the clipboard.
+    Q_INVOKABLE void copyFiles(const QStringList &paths);
+    Q_INVOKABLE void copyPicture(const QString &path);
+    // Files, or a text, are held over the middle of an item, and let go there.
+    Q_INVOKABLE bool carry(const QString &name, const QStringList &paths);
+    Q_INVOKABLE bool carryText(const QString &name, const QString &text);
+    Q_INVOKABLE void letDrop();
     // Writes over a file, as another program would.
     Q_INVOKABLE void write(const QString &path, const QString &text);
     Q_INVOKABLE QString read(const QString &path) const;
@@ -45,9 +54,12 @@ public:
 
 private:
     void mouse(QEvent::Type type, Qt::MouseButton button, Qt::MouseButtons buttons);
+    bool carry(const QString &name, std::unique_ptr<QMimeData> data);
     QQuickWindow *window_;
     QDir out_;
     QPointF at_;
     // When the last event of the mouse happened: what tells a tap from two.
     quint64 time_ = 0;
+    // What `carry` has.
+    std::unique_ptr<QMimeData> carried_;
 };

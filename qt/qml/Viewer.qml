@@ -23,9 +23,10 @@ FocusScope {
 
     signal closed()
 
-    function open(id) {
+    // `list`: the page of shared media it was opened from, if it was.
+    function open(id, list) {
         ready = false;
-        const at = Gallery.open(id);
+        const at = Gallery.open(id, list ?? null);
         if (at < 0) {
             closed();
             return;
@@ -104,8 +105,26 @@ FocusScope {
         }
     }
 
+    // What can be done with the file on show.
+    function acts() {
+        return Acts.entriesOf(Gallery, message, ["save", "open-with", "drop"]);
+    }
+
+    // It got another name when it was sent.
+    Connections {
+        target: Gallery
+        function onShownChanged() {
+            if (viewer.ready && Gallery.shown !== "" && Gallery.rowOf(viewer.message) < 0)
+                viewer.message = Gallery.shown;
+        }
+    }
     Connections {
         target: Chat
+        // The user took the file on show off this device.
+        function onFileDropped(message) {
+            if (message === viewer.message)
+                viewer.close();
+        }
         // Another conversation, or none.
         function onOpened() { viewer.close(); }
         function onClosed() { viewer.close(); }
@@ -254,19 +273,30 @@ FocusScope {
             onClicked: viewer.close()
         }
         Column {
-            anchors { left: leave.right; leftMargin: 8; right: larger.visible ? larger.left : parent.right; rightMargin: 12; verticalCenter: parent.verticalCenter }
+            anchors { left: leave.right; leftMargin: 8; right: tools.left; rightMargin: 12; verticalCenter: parent.verticalCenter }
             Txt { objectName: "viewer-who"; width: parent.width; text: viewer.about.who ?? ""; color: "#ffffff"; font.weight: Font.DemiBold; wrapMode: Text.NoWrap; elide: Text.ElideRight }
             Txt { objectName: "viewer-when"; width: parent.width; text: viewer.about.when ?? ""; color: "#c8c8cc"; font.pixelSize: Theme.small; wrapMode: Text.NoWrap; elide: Text.ElideRight }
         }
-        Tool {
-            id: larger
-            objectName: "viewer-full"
-            // A phone shows it on all of its screen already.
-            visible: !viewer.narrow
+        Row {
+            id: tools
             anchors { right: parent.right; rightMargin: 6; verticalCenter: parent.verticalCenter }
-            name: "full-screen"
-            text: T.of("Full screen")
-            onClicked: viewer.toggleScreen()
+            Tool {
+                objectName: "viewer-full"
+                // A phone shows it on all of its screen already.
+                visible: !viewer.narrow
+                name: "full-screen"
+                text: T.of("Full screen")
+                onClicked: viewer.toggleScreen()
+            }
+            Tool {
+                id: more
+                objectName: "viewer-menu"
+                // Looked at again with everything that changes on the page.
+                visible: [viewer.about, viewer.page?.fileState, viewer.message] && viewer.acts().length > 0
+                name: "more"
+                text: T.of("Menu")
+                onClicked: Ui.menu(more, viewer.acts())
+            }
         }
     }
 

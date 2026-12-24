@@ -44,7 +44,7 @@ QString Track::label() const
 
 void Track::refresh(const QJsonObject &now)
 {
-    if (now["id"].toString() != message)
+    if (now["id"].toString() != message && now["replaces"].toString() != message)
         return;
     // One that was deleted meanwhile plays to its end.
     if (const auto track = of(now)) {
@@ -67,13 +67,13 @@ Queue::Queue(const QList<QJsonObject> &messages)
 
 void Queue::take(const QJsonObject &message, const Track &current)
 {
-    const QString id = message["id"].toString();
+    const QString id = message["id"].toString(), replaced = message["replaces"].toString();
     const auto track = Track::of(message);
     if (!track || !track->voice) {
         forget(id);
         return;
     }
-    const auto known = std::find_if(tracks_.begin(), tracks_.end(), [&id](const Track &t) { return t.message == id; });
+    const auto known = std::find_if(tracks_.begin(), tracks_.end(), [&](const Track &t) { return t.message == id || t.message == replaced; });
     if (known != tracks_.end()) {
         *known = *track;
     } else if (track->time > current.time && id != current.message && tracks_.size() < LIMIT) {

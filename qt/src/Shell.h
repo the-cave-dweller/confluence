@@ -39,6 +39,8 @@ public:
     Q_INVOKABLE void openChat(const QString &account, const QString &chat);
     Q_INVOKABLE void closeChat();
     Q_INVOKABLE void openFile(const QString &path);
+    // Lets the user choose the program.
+    Q_INVOKABLE void openWith(const QString &path);
     Q_INVOKABLE void openAddress(const QString &address);
     Q_INVOKABLE void copy(const QString &text);
     Q_INVOKABLE QString picture(const QString &path, int radius) const;
@@ -46,6 +48,8 @@ public:
     Q_INVOKABLE QString fileUrl(const QString &path) const { return QUrl::fromLocalFile(path).toString(QUrl::FullyEncoded); }
     Q_INVOKABLE QString fileName(const QString &path) const { return path.section(QLatin1Char('/'), -1); }
     Q_INVOKABLE QString localPath(const QUrl &url) const { return url.toLocalFile(); }
+    // Where a file the user keeps goes, unless another place is chosen.
+    Q_INVOKABLE QString keepingFolder() const;
     Q_INVOKABLE QString clock(qint64 ms) const;
 
 public Q_SLOTS:

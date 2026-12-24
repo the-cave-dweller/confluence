@@ -32,13 +32,18 @@ On Debian:
   `oggmux`, of the base plugins):
   `gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
   gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav`.
+  With `xdg-desktop-portal` the user chooses which application opens a file;
+  without it the usual one does.
 
 ## How it is made
 
 `src/` holds bridges, QObjects that QML sees as singletons of the module
 `Confluence`: `App`, `T` (texts), `Theme`, `Motion`, `Accounts`, `Chats`,
 `Chat`, `Gallery` (its pictures and videos while the viewer is open; the one on
-show stays when its message goes), `Settings` (the ones the daemon keeps),
+show stays when its message goes), `Shared` (all that was sent in it, by
+kinds), `Found` (what was looked for in it), `Targets` (where a message can be
+forwarded to), `Outgoing` (files that are looked at before they are sent),
+`Settings` (the ones the daemon keeps),
 `Library`, `SignIn`, `Calls`, `Recorder` and `Player` (the only one there is:
 what plays goes on whatever is on show).
 `Link` is the only one that talks to the daemon and connects again when it goes
@@ -47,7 +52,11 @@ leave, once and never during a call, and the new one is started: `Starter` does
 that with the systemd unit when the program is installed, or else runs the one
 beside it. `Transfers` knows what is being downloaded, and `Media` says how a
 file is shown because of it. `Film` draws a video. `Paging` is the arithmetic
-of older messages. `Track` is a voice message or an audio file to play, and
+of older messages: where a row goes, which page is asked for next and, in
+`Hunt`, how far back a message is looked for. `Messages` says a message in
+words, `MessageMenu` what can be done with it and `OneFile` what may leave with
+it. `EmojiView` is the list of `emoji.txt`, by groups or by what the user looks
+for. `Track` is a voice message or an audio file to play, and
 `Queue` the voice messages that follow it. `SeekLine` draws the bars or the line
 of one, and moves the position. `Activation` is the program on the session bus:
 one instance, `--gapplication-service`, `--chat ACCOUNT CHAT`. Without a bus it
@@ -61,6 +70,9 @@ minutes.
 `Theme`. `Ui` lets any screen ask for a question, a menu or a file. File
 dialogs are the desktop's own where there are any. What covers the window tells
 it (`Ui.cover`), so that a short note is shown over what the user looks at.
+`Acts` does what the entries of the menu of a message say, in the conversation
+and in the viewer. `EmojiGrid` is any emoji, to put anywhere. `SharedMedia` and
+`ChatSearch` take the place of the messages in `ChatPage` (`over`).
 
 - **Texts** come from the table in `crates/confluence-app/src/i18n.rs`, read by
   `tools/texts.py` during the build. What only this interface says is in
@@ -80,10 +92,27 @@ it (`Ui.cover`), so that a short note is shown over what the user looks at.
 - **Animated stickers** use the WebP plugin of Qt (`AnimatedImage`), and stop
   while the window is not visible. `Picture` plays them always, three times
   after a tap, or never, as `Motion.media` says.
+- **Menus** have only what can be done: an entry is there when the daemon has
+  the request (`Link::has`), the account can do it (`features` of the account)
+  and the message allows it. The one of a message is at the foot of a narrow
+  window, and the message moves up to stay in sight. What is picked is done
+  when the menu has gone, so that it can take the keyboard, and to the message
+  as it is by then.
+- **What is sent** has a row at once, with an id that starts with `local-`; the
+  message that comes back says in `replaces` which row it is. Whatever keeps an
+  id (the reply, the text being changed, the viewer, the player) follows it.
+  One that failed keeps its reason and is sent again in its place.
+- **A quote and a result of the search** go to a message through `Chat.reach`,
+  which asks for older pages, twenty at most.
+- **Files to send** are looked at first, however they come: chosen, pasted or
+  dropped. What the daemon does not take is offered again, with its words. A
+  text that is dropped goes to the entry.
+- **Files that are kept** start in the folder for downloads, in the dialog that
+  asks where.
 - **Files** of messages are the daemon's: it alone decides what is fetched,
   keeps it and deletes it. This interface asks for one when it is tapped or its
   page of the viewer is shown, says that it is in use when it is opened, and
-  never writes or removes any. `Chat` has the state of each as `fileState`:
+  never writes or removes any by itself. `Chat` has the state of each as `fileState`:
   here, waiting, downloading, remote, failed or gone.
 - **Settings** of the daemon are read with `Settings.values` and changed one at
   a time with `Settings.set("storage.images_days", 30)`. The control shows what
@@ -146,7 +175,8 @@ microphone, a camera or a sound card. The second drives the program with
 `tests/qt_fake_daemon.py` stands in for the daemon where the demo account
 falls short: files in every state, a daemon that fails, and an older one, which
 stays (`older`) or gives way to the real one (`replaced`). The scene `voice` has
-voice messages in every state, the player and its bar. An error of QML in
+voice messages in every state, the player and its bar, and `messages` has the
+menu, what is sent, what does not leave and what is looked for. An error of QML in
 the log makes a scene fail. With `--motion off` the pictures are of a program
 that does not move. Variables of the program that tests set:
 
@@ -158,7 +188,5 @@ that does not move. Variables of the program that tests set:
 
 ## Not there yet
 
-- Deleting or editing a sent message: the protocol has requests for both, and
-  this interface does not make them yet.
 - When the other side of a call asks for a key picture, none is made at once;
   there is one every two seconds.

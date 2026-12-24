@@ -46,7 +46,7 @@ ChatList::ChatList(Link *link, Accounts *accounts, QObject *parent)
             remove(key);
         }
     });
-    // The mark of the network is the account's.
+    // The mark of the network depends on what the account is.
     connect(accounts, &Accounts::changed, this, [this] {
         if (!shown_.isEmpty())
             Q_EMIT dataChanged(index(0), index(int(shown_.size()) - 1), {NetworkIconRole});
@@ -90,7 +90,7 @@ QVariant ChatList::data(const QModelIndex &index, int role) const
     case PinnedRole:
         return chat["pinned"].toBool();
     case NetworkIconRole:
-        return networks::icon(accounts_->find(chat["account"].toString())["protocol"].toString());
+        return networks::iconOf(networks::of(accounts_->find(chat["account"].toString())["protocol"].toString(), chat));
     }
     return {};
 }

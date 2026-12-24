@@ -18,6 +18,9 @@ Item {
     required property bool quoted
     required property string quoteWho
     required property string quoteWhat
+    required property string quotePicture
+    // The message a tap on the quote goes to, if any.
+    required property string quoteLeads
     required property string path
     required property string thumbnail
     required property string fileState
@@ -37,10 +40,16 @@ Item {
     required property bool unheard
     required property bool played
     required property string problem
+    required property bool retry
+    required property string waits
+    required property bool goesUp
+    required property bool stoppable
     required property bool hasMenu
     property int most: 760
     // The one the user asked for: it stands out for a moment.
     property bool sought: false
+    // Its menu is open.
+    readonly property bool marked: Ui.marked === message
 
     readonly property bool service: kind === "service"
     readonly property int side: Math.max(8, (width - most) / 2)
@@ -88,13 +97,12 @@ Item {
             color: "transparent"
             border.width: 3
             border.color: Theme.accentText
-            opacity: 0
-            NumberAnimation on opacity {
-                running: row.sought
-                from: 1
-                to: 0
-                duration: 6 * Motion.slow
-                easing.type: Easing.InQuad
+            visible: opacity > 0
+            opacity: row.marked || row.sought ? 1 : 0
+            Behavior on opacity {
+                // It is there at once, and goes slowly.
+                enabled: !row.marked && !row.sought
+                NumberAnimation { duration: Motion.slow }
             }
         }
     }

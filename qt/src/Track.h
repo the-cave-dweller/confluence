@@ -32,7 +32,8 @@ struct Track {
     bool here() const;
     // What it is called where the sender is named beside it.
     QString label() const;
-    // Takes over what the message says by now, when it is this one.
+    // Takes over what the message says by now, when it is this one, also with
+    // the name it got when it was sent.
     void refresh(const QJsonObject &now);
 };
 

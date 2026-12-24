@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 #pragma once
+#include "MediaList.h"
 #include "Track.h"
 
 #include <QElapsedTimer>
@@ -11,7 +12,6 @@
 #include <optional>
 
 class Calls;
-class Conversation;
 class Link;
 class QAudioBufferOutput;
 class QAudioOutput;
@@ -88,8 +88,9 @@ public:
     QStringList broken() const { return broken_; }
 
     // Plays a message of the conversation on screen from a part of its length,
-    // and then the voice messages after it.
-    Q_INVOKABLE void play(const QString &message, qreal from = 0);
+    // and then the voice messages after it: the loaded ones, or those of a
+    // list the message was found in.
+    Q_INVOKABLE void play(const QString &message, qreal from = 0, MediaList *of = nullptr);
     Q_INVOKABLE void toggle();
     // Something else is to be heard. What is still on its way does not start
     // then, either.

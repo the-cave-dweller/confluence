@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 import QtQuick
 import QtQuick.Dialogs
+import Confluence
 
 Item {
     id: dialogs
@@ -14,8 +15,13 @@ Item {
         }
         file.fileMode = kind === "save" ? FileDialog.SaveFile : kind === "several" ? FileDialog.OpenFiles : FileDialog.OpenFile;
         file.nameFilters = options.filters ?? [];
-        if (kind === "save")
-            file.selectedFile = file.currentFolder + "/" + options.name;
+        file.title = options.title ?? "";
+        if (kind === "save") {
+            // Every time: the dialog stays in the folder it was in last.
+            const place = App.keepingFolder();
+            file.currentFolder = App.fileUrl(place);
+            file.selectedFile = App.fileUrl(place + "/" + options.name);
+        }
         file.open();
     }
 
@@ -23,6 +29,9 @@ Item {
         file.close();
         folder.close();
     }
+
+    // The one that is open, if any: what is chosen in it so far.
+    readonly property url chosen: file.visible ? file.selectedFile : ""
 
     FileDialog {
         id: file

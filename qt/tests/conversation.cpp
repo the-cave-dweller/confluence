@@ -582,24 +582,26 @@ private Q_SLOTS:
         QCOMPARE(entry_, "one\ntwo\nand more");
     }
 
-    // The file dialog can be open for long.
-    void aFileGoesToTheChatItWasChosenIn()
+    void whatGoesToAnotherChatLeavesTheListAlone()
     {
-        open();
         open("other");
         QSignalSpy sent(chat_.get(), &Conversation::sent);
-        chat_->sendFile(QUrl::fromLocalFile("/tmp/photo.jpg"), "a", "ana");
-        QTRY_COMPARE(peer_->asked("send_media").size(), 1);
-        const QJsonObject request = peer_->asked("send_media").first();
-        QCOMPARE(request["chat"], "ana");
-        QCOMPARE(request["media"]["kind"], "image");
-        // What is on screen stays where it is.
+        QStringList done;
+        const auto deliver = [&](const char *chat) {
+            chat_->deliver({{"method", "send_media"}, {"account", "a"}, {"chat", chat}, {"media", QJsonObject{}}}, [&done](const QString &error) { done.append(error); });
+        };
+        deliver("ana");
         QCOMPARE(sent.size(), 0);
-        chat_->sendFile(QUrl::fromLocalFile("/tmp/notes.txt"), "a", "other");
+        deliver("other");
         QCOMPARE(sent.size(), 1);
-        QTRY_COMPARE(peer_->asked("send_media").size(), 2);
-        const QJsonObject other = peer_->asked("send_media").last();
-        QCOMPARE(other["media"]["kind"], "file");
+        QTRY_COMPARE(done, (QStringList{{}, {}}));
+        // The answer that never comes is one that says no.
+        instead_["send_media"] = {};
+        deliver("ana");
+        QTRY_COMPARE(peer_->asked("send_media").size(), 3);
+        peer_->leave();
+        QTRY_COMPARE(done.size(), 3);
+        QVERIFY(!done.last().isEmpty());
     }
 
     void aRecordingThatIsNotTakenComesBack()
@@ -704,7 +706,7 @@ private Q_SLOTS:
         const QTemporaryDir cache;
         store_ = {message("words", 1000), media("photo", "image"), media("paper", "file"), media("clip", "video"), media("sticker", "sticker")};
         open();
-        Gallery gallery(chat_.get());
+        Gallery gallery(link_.get(), chat_.get());
         QCOMPARE(gallery.rowCount(), 0);
         QCOMPARE(gallery.open("paper"), -1);
         QCOMPARE(gallery.rowCount(), 0);
@@ -741,7 +743,7 @@ private Q_SLOTS:
         const auto clip = [&path](const char *id) { return media(id, "video", {{"path", path}, {"caption", id}}); };
         store_ = {clip("a"), clip("b"), clip("c"), clip("d"), media("e", "video")};
         open();
-        Gallery gallery(chat_.get());
+        Gallery gallery(link_.get(), chat_.get());
         const auto said = [&gallery](int row) { return gallery.index(row).data(gallery.roleNames().key("about")).toMap()["text"].toString(); };
         const QJsonObject removed{{"event", "message_removed"}, {"account", "a"}, {"chat", "ana"}, {"message", "c"}};
         QJsonObject revoked = message("b", 1000);
@@ -778,7 +780,7 @@ private Q_SLOTS:
         const auto clip = [&path](const char *id) { return media(id, "video", {{"path", path}}); };
         store_ = {clip("a"), clip("b"), clip("c")};
         open();
-        Gallery gallery(chat_.get());
+        Gallery gallery(link_.get(), chat_.get());
         QCOMPARE(gallery.open("b"), 1);
         QSignalSpy resets(&gallery, &Gallery::modelReset), gone(&gallery, &Gallery::rowsRemoved), reloaded(chat_.get(), &Conversation::reloaded);
         // Of the others one went, one came and one changed.
@@ -975,25 +977,30 @@ private Q_SLOTS:
     // and one that is nowhere near.
     void aMessageThatIsAskedForIsLookedFor()
     {
-        fill(400, [](int i) { return 1000 * i; });
+        fill(1200, [](int i) { return 1000 * i; });
         QSignalSpy reached(chat_.get(), &Conversation::reached);
         chat_->show(chat("ana"));
         // It waits for the first page.
-        chat_->reach("m390");
+        chat_->reach("m1190");
         QCOMPARE(reached.size(), 0);
         QTRY_COMPARE(reached.size(), 1);
-        QCOMPARE(reached.last(), QVariantList({9, "m390"}));
+        QCOMPARE(reached.last(), QVariantList({9, "m1190"}));
         QTRY_VERIFY(!chat_->loading());
-        chat_->reach("m399");
-        QCOMPARE(reached.last(), QVariantList({0, "m399"}));
+        chat_->reach("m1199");
+        QCOMPARE(reached.last(), QVariantList({0, "m1199"}));
         const int loaded = chat_->rowCount();
-        chat_->reach(QStringLiteral("m%1").arg(400 - loaded - 5));
+        chat_->reach(QStringLiteral("m%1").arg(1200 - loaded - 5));
         QTRY_COMPARE_WITH_TIMEOUT(reached.size(), 3, 10'000);
         QCOMPARE(reached.last().first().toInt(), loaded + 4);
         QCOMPARE(toasts_, QStringList());
         QTRY_VERIFY(!chat_->loading());
+        QVERIFY(!chat_->hunting());
+        const int before = chat_->rowCount();
         chat_->reach("nobody");
+        QVERIFY(chat_->hunting());
         QTRY_COMPARE_WITH_TIMEOUT(toasts_, QStringList({text("That message is too far back to show here")}), 20'000);
+        QCOMPARE(chat_->rowCount(), before + 20 * Paging::PAGE);
+        QVERIFY(!chat_->hunting());
         // Leaving the chat gives it up.
         QTRY_VERIFY(!chat_->loading());
         chat_->reach("m0");
@@ -1001,6 +1008,328 @@ private Q_SLOTS:
         open();
         QTest::qWait(400);
         QCOMPARE(reached.size(), 3);
+    }
+
+    // What was sent has one row, whatever comes first: the answer, the message
+    // or its echo.
+    void whatWasSentHasOneRow()
+    {
+        fill(3, [](int i) -> qint64 { return i * 1000; });
+        open();
+        QJsonObject own = message("local-1", 5000);
+        own["outgoing"] = true;
+        own["status"] = "pending";
+        QJsonObject sent = own;
+        sent["id"] = "$sent";
+        sent["status"] = "sent";
+        sent["replaces"] = "local-1";
+        const QJsonObject removed{{"event", "message_removed"}, {"account", "a"}, {"chat", "ana"}, {"message", "local-1"}};
+        QSignalSpy added(chat_.get(), &Conversation::rowsInserted), gone(chat_.get(), &Conversation::rowsRemoved);
+        peer_->say(reported({own}));
+        QTRY_COMPARE(shown(), QStringList({"m0", "m1", "m2", "local-1"}));
+        chat_->replyTo("local-1");
+        peer_->say(reported({sent}));
+        QTRY_COMPARE(shown(), QStringList({"m0", "m1", "m2", "$sent"}));
+        peer_->say(removed);
+        peer_->say(reported({message("later", 9000)}));
+        QTRY_COMPARE(shown().size(), 5);
+        QCOMPARE(added.size(), 2);
+        QCOMPARE(gone.size(), 0);
+        // What is done with it meanwhile is done with the one it is now.
+        QCOMPARE(chat_->reply()["id"], "$sent");
+        chat_->react("local-1", "👍");
+        QTRY_COMPARE(peer_->asked("react").size(), 1);
+        QCOMPARE(peer_->asked("react").first()["message"], "$sent");
+        QCOMPARE(chat_->menuOf("local-1")["message"], "$sent");
+        // Later ones answer nothing by themselves.
+        chat_->replyTo({});
+        QJsonObject other = own;
+        other["id"] = "local-0";
+        peer_->say(reported({other}));
+        other["id"] = "$other";
+        other["replaces"] = "local-0";
+        peer_->say(reported({other}));
+        peer_->say(QJsonObject{{"event", "message_removed"}, {"account", "a"}, {"chat", "ana"}, {"message", "local-0"}});
+        QTRY_VERIFY(shown().contains("$other"));
+        chat_->sendText("on its own");
+        QTRY_COMPARE(peer_->asked("send_text").size(), 1);
+        QCOMPARE(peer_->asked("send_text").first()["reply_to"], QJsonValue());
+        // The echo of the network came before anybody knew whose it is.
+        QJsonObject second = own;
+        second["id"] = "local-2";
+        QJsonObject echo = sent;
+        echo["id"] = "$second";
+        echo.remove("replaces");
+        QJsonObject told = echo;
+        told["replaces"] = "local-2";
+        QJsonObject removedToo = removed;
+        removedToo["message"] = "local-2";
+        peer_->say(reported({second}));
+        peer_->say(reported({echo}));
+        peer_->say(reported({told}));
+        peer_->say(removedToo);
+        QTRY_VERIFY(shown().contains("$second") && !shown().contains("local-2"));
+        QCOMPARE(shown().count("$second"), 1);
+    }
+
+    // The network has it at another time than this device.
+    void aRowWhoseTimeChangedMoves()
+    {
+        fill(4, [](int i) -> qint64 { return i * 1000; });
+        open();
+        QSignalSpy moved(chat_.get(), &Conversation::rowsMoved), gone(chat_.get(), &Conversation::rowsRemoved);
+        QJsonObject own = message("local-1", 9000);
+        own["outgoing"] = true;
+        peer_->say(reported({own}));
+        QTRY_COMPARE(shown().size(), 5);
+        own["id"] = "$sent";
+        own["replaces"] = "local-1";
+        own["ts"] = 1500;
+        peer_->say(reported({own}));
+        QTRY_COMPARE(shown(), QStringList({"m0", "m1", "$sent", "m2", "m3"}));
+        QCOMPARE(moved.size(), 1);
+        QCOMPARE(gone.size(), 0);
+        // The day is said by the message that starts it.
+        const qint64 tomorrow = 86'400'000 * 3;
+        store_[0]["ts"] = tomorrow;
+        peer_->say(reported({store_[0]}));
+        QTRY_COMPARE(shown(), QStringList({"m1", "$sent", "m2", "m3", "m0"}));
+        QVERIFY(!shows("m0", Conversation::DayRole).toString().isEmpty());
+        QVERIFY(!shows("m1", Conversation::DayRole).toString().isEmpty());
+        QCOMPARE(shows("$sent", Conversation::DayRole).toString(), "");
+    }
+
+    void aWaitIsCountedDown()
+    {
+        open();
+        QJsonObject own = message("local-1", 1000);
+        own["outgoing"] = true;
+        own["status"] = "pending";
+        own["send"] = QJsonObject{{"phase", "waiting"}, {"code", "rate"}, {"at", QDateTime::currentMSecsSinceEpoch() + 1500}};
+        peer_->say(reported({own}));
+        QTRY_COMPARE(shows("local-1", Conversation::WaitRole).toString(), textWith("Sends in {}", "0:02"));
+        QSignalSpy changed(chat_.get(), &Conversation::dataChanged);
+        QTRY_VERIFY_WITH_TIMEOUT(!changed.isEmpty(), 3000);
+        QCOMPARE(changed.first()[2].value<QList<int>>(), QList<int>({Conversation::WaitRole}));
+        QTRY_COMPARE_WITH_TIMEOUT(shows("local-1", Conversation::WaitRole).toString(), textWith("Sends in {}", "0:00"), 3000);
+        // Nothing is left to count.
+        QTest::qWait(1100);
+        changed.clear();
+        QTest::qWait(1100);
+        QCOMPARE(changed.size(), 0);
+        own["send"] = QJsonObject{{"phase", "failed"}, {"code", "rejected"}, {"retry", true}};
+        own["status"] = "failed";
+        own["error"] = "the demo was asked to fail";
+        peer_->say(reported({own}));
+        QTRY_COMPARE(shows("local-1", Conversation::WaitRole).toString(), "");
+        QCOMPARE(shows("local-1", Conversation::ProblemRole).toString(), daemonText("the demo was asked to fail"));
+        QVERIFY(!shows("local-1", Conversation::RetryRole).toBool());
+    }
+
+    void aTextIsChangedInTheEntry()
+    {
+        const auto written = [this](const QString &text) { write(text); };
+        connect(chat_.get(), &Conversation::rewritten, this, written);
+        fill(3, [](int i) -> qint64 { return i * 1000; });
+        open();
+        write("half a thought");
+        chat_->edit("m1");
+        QVERIFY(chat_->editing());
+        QCOMPARE(entry_, "m1");
+        QCOMPARE(chat_->bar()["who"], text("Editing"));
+        QCOMPARE(chat_->bar()["what"], "m1");
+        // Nothing is sent for a text that is the same.
+        chat_->sendText(" m1 ");
+        QVERIFY(!chat_->editing());
+        QCOMPARE(entry_, "half a thought");
+        QCOMPARE(peer_->asked("edit_message").size() + peer_->asked("send_text").size(), 0);
+        chat_->edit("m1");
+        chat_->sendText("better");
+        QCOMPARE(entry_, "half a thought");
+        QTRY_COMPARE(peer_->asked("edit_message").size(), 1);
+        const QJsonObject request = peer_->asked("edit_message").first();
+        QCOMPARE(request["message"], "m1");
+        QCOMPARE(request["body"], "better");
+        // The user thinks better of it.
+        chat_->edit("m1");
+        write("what");
+        chat_->leaveBar();
+        QCOMPARE(entry_, "half a thought");
+        // It is not taken: the new text is there again.
+        instead_["edit_message"] = error("not now");
+        chat_->edit("m1");
+        chat_->sendText("better");
+        QTRY_COMPARE(entry_, "better");
+        QVERIFY(chat_->editing());
+        QCOMPARE(toasts_, QStringList({"not now"}));
+        // It stays with its conversation, and what was being written too.
+        open("other");
+        QCOMPARE(entry_, "");
+        QVERIFY(!chat_->editing());
+        open();
+        QVERIFY(chat_->editing());
+        QCOMPARE(entry_, "better");
+        chat_->leaveBar();
+        QCOMPARE(entry_, "half a thought");
+        // To reply is to leave it.
+        chat_->edit("m1");
+        chat_->replyTo("m2");
+        QVERIFY(!chat_->editing());
+        QCOMPARE(entry_, "half a thought");
+        QCOMPARE(chat_->bar()["who"], textWith("Replying to {}", "Ana"));
+    }
+
+    // Nothing the user wrote is lost when the message is gone.
+    void aMessageIsDeletedWhileItIsChanged()
+    {
+        const auto written = [this](const QString &text) { write(text); };
+        connect(chat_.get(), &Conversation::rewritten, this, written);
+        const auto removed = [](const char *id) { return QJsonObject{{"event", "message_removed"}, {"account", "a"}, {"chat", "ana"}, {"message", id}}; };
+        fill(3, [](int i) -> qint64 { return i * 1000; });
+        open();
+        write("half a thought");
+        chat_->edit("m1");
+        write("much better");
+        peer_->say(removed("m1"));
+        QTRY_VERIFY(!chat_->editing());
+        QCOMPARE(entry_, "much better\nhalf a thought");
+        write("");
+        // While another conversation is on screen.
+        chat_->edit("m2");
+        write("changed there");
+        open("other");
+        peer_->say(removed("m2"));
+        QTest::qWait(30);
+        store_.clear();
+        open();
+        QTRY_COMPARE(entry_, "changed there");
+        QVERIFY(!chat_->editing());
+    }
+
+    void anythingCanAnswerAMessage()
+    {
+        greetAs({"transfers", "resend"});
+        fill(3, [](int i) -> qint64 { return i * 1000; });
+        const auto account = [](bool takes) { return QJsonObject{{"id", "a"}, {"features", QJsonObject{{"reply_media", takes}}}}; };
+        const QJsonObject voice{{"kind", "voice"}, {"path", "/v.ogg"}};
+        open();
+        for (const bool takes : {true, false}) {
+            accounts_->replace({account(takes)});
+            peer_->forget();
+            const QJsonValue answered = takes ? QJsonValue("m1") : QJsonValue();
+            chat_->replyTo("m1");
+            chat_->sendSticker("s");
+            QVERIFY(chat_->reply().isEmpty());
+            QTRY_COMPARE(peer_->asked("send_sticker").size(), 1);
+            const QJsonObject sticker = peer_->asked("send_sticker").first();
+            QCOMPARE(sticker.contains("reply_to"), takes);
+            QVERIFY(!takes || sticker["reply_to"] == answered);
+            chat_->replyTo("m1");
+            chat_->sendRecording("a", "ana", voice);
+            QVERIFY(chat_->reply().isEmpty());
+            QTRY_COMPARE(peer_->asked("send_media").size(), 1);
+            QCOMPARE(peer_->asked("send_media").first().value("media").toObject().value("reply_to"), answered);
+        }
+        // It is still answered when that was not taken.
+        instead_["send_sticker"] = error("no");
+        chat_->replyTo("m2");
+        chat_->sendSticker("s");
+        QTRY_COMPARE(chat_->reply()["id"], "m2");
+    }
+
+    // Deleted for everyone it stays as a line, which nothing answers.
+    void aMessageIsDeletedWhileItIsAnswered()
+    {
+        const auto deleted = [](const char *id) {
+            QJsonObject out = message(id, 1000);
+            out["content"] = QJsonObject{{"type", "deleted"}};
+            return out;
+        };
+        fill(3, [](int i) -> qint64 { return i * 1000; });
+        open();
+        chat_->replyTo("m1");
+        peer_->say(reported({deleted("m0")}));
+        QTRY_COMPARE(shows("m0", Conversation::KindRole).toString(), "deleted");
+        QCOMPARE(chat_->reply()["id"], "m1");
+        QSignalSpy changed(chat_.get(), &Conversation::replyChanged);
+        peer_->say(reported({deleted("m1")}));
+        QTRY_VERIFY(chat_->reply().isEmpty());
+        QCOMPARE(changed.size(), 1);
+        QVERIFY(chat_->bar().isEmpty());
+        // What was written stays, also while another conversation is on screen.
+        write("half a thought");
+        chat_->replyTo("m2");
+        open("other");
+        peer_->say(reported({deleted("m2")}));
+        QTest::qWait(30);
+        open();
+        QVERIFY(chat_->reply().isEmpty());
+        QCOMPARE(chat_->draft(), "half a thought");
+    }
+
+    void theOtherSideSeesARecording()
+    {
+        const auto told = [this] {
+            QStringList out;
+            for (const QJsonObject &one : peer_->asked("typing"))
+                out.append(one["chat"].toString() + (one["active"].toBool() ? " on" : " off") + (one["voice"].toBool() ? " voice" : ""));
+            return out;
+        };
+        accounts_->replace({QJsonObject{{"id", "a"}, {"features", QJsonObject{{"recording", true}}}}});
+        open();
+        // An older daemon would say that the user writes.
+        chat_->recording(true);
+        chat_->recording(false);
+        greetAs({"recording"});
+        chat_->recording(true);
+        chat_->recording(true);
+        // The recorder stops after the chat was left.
+        open("other");
+        chat_->recording(false);
+        chat_->recording(false);
+        QTRY_COMPARE(told(), QStringList({"ana on voice", "ana off voice"}));
+        accounts_->replace({QJsonObject{{"id", "a"}, {"features", QJsonObject{{"recording", false}}}}});
+        chat_->recording(true);
+        chat_->recording(false);
+        QTest::qWait(30);
+        QCOMPARE(told().size(), 2);
+        // And the user sees the one of the other side.
+        peer_->say({{"event", "recording"}, {"account", "a"}, {"chat", "other"}, {"users", QJsonArray{"Ana"}}});
+        QTRY_COMPARE(chat_->detail(), textWith("{} is recording a voice message…", "Ana"));
+        peer_->say({{"event", "recording"}, {"account", "a"}, {"chat", "other"}, {"users", QJsonArray{}}});
+        QTRY_COMPARE(chat_->detail(), "");
+    }
+
+    void whatIsAskedOfTheDaemonAboutAMessage()
+    {
+        QJsonObject liked = message("m", 1000);
+        liked["reactions"] = QJsonArray{QJsonObject{{"emoji", "👍"}, {"count", 2}, {"mine", true}}, QJsonObject{{"emoji", "🎉"}, {"count", 1}, {"mine", false}}};
+        store_ = {liked};
+        open();
+        // Given already it is taken back; one of somebody else is given.
+        chat_->react("m", "👍");
+        chat_->react("m", "🎉");
+        QTRY_COMPARE(peer_->asked("react").size(), 2);
+        QCOMPARE(peer_->asked("react").first()["emoji"], "");
+        QCOMPARE(peer_->asked("react").last()["emoji"], "🎉");
+        chat_->resend("m", true);
+        chat_->remove("m", true);
+        chat_->forward("a", "ana", "m", "b", "luis");
+        chat_->setKeepMedia(true);
+        QTRY_COMPARE(peer_->asked("set_chat_keep_media").size(), 1);
+        QCOMPARE(peer_->asked("resend").first()["as_file"], true);
+        QCOMPARE(peer_->asked("delete_message").first()["for_everyone"], true);
+        const QJsonObject forward = peer_->asked("forward").first();
+        QCOMPARE(forward["to_account"], "b");
+        QCOMPARE(forward["to_chat"], "luis");
+        QTRY_COMPARE(toasts_, QStringList({text("Sent")}));
+        instead_["forward"] = error("not there");
+        chat_->forward("a", "ana", "m", "b", "luis");
+        QTRY_COMPARE(toasts_.last(), "not there");
+        QSignalSpy dropped(chat_.get(), &Conversation::fileDropped);
+        chat_->dropFile("m");
+        QTRY_COMPARE(dropped.size(), 1);
+        QCOMPARE(dropped.first().first(), "m");
     }
 
     void callsAreOfferedInDirectChatsOnly()

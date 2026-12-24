@@ -11,8 +11,16 @@
 #include "Texts.h"
 
 #include <QClipboard>
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusPendingCallWatcher>
+#include <QDBusUnixFileDescriptor>
 #include <QDesktopServices>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QGuiApplication>
+#include <QStandardPaths>
 
 Shell::Shell(Link *link, Accounts *accounts, ChatList *chats, Conversation *chat, Calls *calls, QObject *parent)
     : QObject(parent)
@@ -177,6 +185,39 @@ void Shell::openFile(const QString &path)
         qCWarning(LOG) << "[app] no program opened a file";
         Q_EMIT toast(text("Could not open the file"));
     }
+}
+
+// The desktop asks which program it is to be. Where it has nothing to ask with,
+// the program for such files opens it.
+void Shell::openWith(const QString &path)
+{
+    if (sealed_) {
+        qCInfo(LOG) << "[app] would let choose what opens" << path;
+        return;
+    }
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        Q_EMIT toast(text("Could not open the file"));
+        return;
+    }
+    QDBusMessage ask = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.portal.Desktop"), QStringLiteral("/org/freedesktop/portal/desktop"),
+        QStringLiteral("org.freedesktop.portal.OpenURI"), QStringLiteral("OpenFile"));
+    // The descriptor is of the message's own: the file may be closed.
+    ask << QString() << QVariant::fromValue(QDBusUnixFileDescriptor(file.handle())) << QVariantMap{{QStringLiteral("ask"), true}};
+    auto *answer = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(ask), this);
+    connect(answer, &QDBusPendingCallWatcher::finished, this, [this, answer, path] {
+        answer->deleteLater();
+        if (!answer->isError())
+            return;
+        qCInfo(LOG) << "[app] nothing to choose a program with:" << answer->error().name();
+        openFile(path);
+    });
+}
+
+QString Shell::keepingFolder() const
+{
+    const QString downloads = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+    return QFileInfo(downloads).isDir() ? downloads : QDir::homePath();
 }
 
 void Shell::openAddress(const QString &address)

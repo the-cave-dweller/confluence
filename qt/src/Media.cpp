@@ -76,6 +76,25 @@ media::State media::stateOf(const QJsonObject &transfer, const QJsonObject &cont
     return {View::NotHere};
 }
 
+bool media::goesUp(const QJsonObject &message)
+{
+    const QJsonObject content = message["content"].toObject();
+    // A sticker is small, and shown at once.
+    if (!message["outgoing"].toBool() || message["status"].toString() != QLatin1String("pending")
+        || content["type"].toString() != QLatin1String("media") || content["kind"].toString() == QLatin1String("sticker"))
+        return false;
+    const QString phase = message["send"]["phase"].toString();
+    return phase.isEmpty() || phase == QLatin1String("queued") || phase == QLatin1String("uploading") || phase == QLatin1String("sending");
+}
+
+media::State media::uploadOf(const QJsonObject &transfer, bool tells)
+{
+    const qint64 done = transfer["done"].toInteger(), total = transfer["total"].toInteger(-1);
+    // With all of it gone it is too late to stop it.
+    const bool runs = tells && transfer["upload"].toBool() && transfer["state"].toString() == QLatin1String("running") && total > 0 && done < total;
+    return runs ? State{View::Downloading, done, total, true, true} : State{View::Waiting, 0, -1, true, false};
+}
+
 QString media::clock(qint64 ms)
 {
     return QStringLiteral("%1:%2").arg(ms / 60000).arg(ms / 1000 % 60, 2, 10, QLatin1Char('0'));
@@ -173,7 +192,7 @@ QString media::fileLine(const State &state, const QJsonObject &content)
         return note(state, content);
     if (state.coming()) {
         const QString percent = percentText(state);
-        return percent.isEmpty() ? text("Downloading…") : textWith2("{} of {}", percent, sizeText(state.total > 0 ? state.total : size));
+        return percent.isEmpty() ? state.up ? text("Sending") : text("Downloading…") : textWith2("{} of {}", percent, sizeText(state.total > 0 ? state.total : size));
     }
     QStringList parts{typeName(content["file_name"].toString(), content["mime"].toString()), sizeText(size)};
     parts.removeAll(QString());
@@ -187,7 +206,7 @@ QString media::caption(const State &state, const QJsonObject &content)
     switch (state.view) {
     case View::Waiting:
     case View::Downloading:
-        return QStringList{text("Downloading…"), percentText(state)}.join(QLatin1Char(' ')).trimmed();
+        return QStringList{state.up ? text("Sending") : text("Downloading…"), percentText(state)}.join(QLatin1Char(' ')).trimmed();
     case View::Failed:
     case View::Gone:
         return note(state, content);

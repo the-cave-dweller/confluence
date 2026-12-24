@@ -26,6 +26,23 @@ private:
     QColor color_;
 };
 
+// A dashed frame with round corners.
+class DashesItem : public QQuickPaintedItem
+{
+    Q_OBJECT
+    Q_PROPERTY(qreal radius MEMBER radius_ NOTIFY repaint)
+    Q_PROPERTY(QColor color MEMBER color_ NOTIFY repaint)
+public:
+    explicit DashesItem(QQuickItem *parent = nullptr);
+    void paint(QPainter *painter) override;
+Q_SIGNALS:
+    void repaint();
+
+private:
+    qreal radius_ = 0;
+    QColor color_;
+};
+
 // A QR code, dark on white whatever the theme.
 class QrItem : public QQuickPaintedItem
 {

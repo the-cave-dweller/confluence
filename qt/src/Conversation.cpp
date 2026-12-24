@@ -4,113 +4,44 @@
 #include "Accounts.h"
 #include "Link.h"
 #include "Log.h"
+#include "Messages.h"
 #include "Networks.h"
+#include "OneFile.h"
 #include "Pictures.h"
 #include "Texts.h"
 #include "Transfers.h"
 
+#include <QCoreApplication>
 #include <QDateTime>
-#include <QFileInfo>
 #include <QImageReader>
-#include <QLocale>
-#include <QMimeDatabase>
-#include <QTimer>
+#include <QPointer>
+#include <QThreadPool>
 #include <QUrl>
 #include <algorithm>
 
+using messages::bodyOf;
+using messages::hasFile;
+using messages::kindOf;
+using messages::senderOf;
+using messages::summary;
+
 namespace {
 
-// Lets the list settle before another page may be asked for.
+// Lets the list settle before another page may be asked for. While a message is
+// looked for nobody is reading.
 constexpr int SETTLE_MS = 300;
-// How far back a message is looked for, in pages.
-constexpr int REACH_PAGES = 5;
+constexpr int HUNT_SETTLE_MS = 50;
+// How often the others are told that a voice message is being recorded.
+constexpr int NOTICE_MS = 4000;
 
 // The roles that change with the file of a message.
-const QList<int> FILE_ROLES{Conversation::ViewRole, Conversation::PercentRole, Conversation::NoteRole, Conversation::FileLineRole, Conversation::CaptionRole};
+const QList<int> FILE_ROLES{Conversation::ViewRole, Conversation::PercentRole, Conversation::NoteRole, Conversation::FileLineRole,
+    Conversation::CaptionRole, Conversation::StoppableRole};
+const QList<int> QUOTE_ROLES{Conversation::QuoteWhoRole, Conversation::QuoteWhatRole, Conversation::QuotePictureRole, Conversation::QuoteLeadsRole};
 
-QString kindName(const QString &kind)
+bool isSameText(const QJsonObject &message, const QString &written)
 {
-    if (kind == QLatin1String("image"))
-        return text("Photo");
-    if (kind == QLatin1String("video"))
-        return text("Video");
-    if (kind == QLatin1String("audio"))
-        return text("Audio");
-    if (kind == QLatin1String("voice"))
-        return text("Voice message");
-    if (kind == QLatin1String("sticker"))
-        return text("Sticker");
-    return text("File");
-}
-
-// What a message is to the interface: `text`, `deleted`, `unsupported`,
-// `service`, or the kind of its media.
-QString kindOf(const QJsonObject &message)
-{
-    const QJsonObject content = message["content"].toObject();
-    const QString type = content["type"].toString();
-    if (type == QLatin1String("media"))
-        return content["kind"].toString();
-    if (type == QLatin1String("notice") || type == QLatin1String("call"))
-        return QStringLiteral("service");
-    return type;
-}
-
-QString bodyOf(const QJsonObject &message)
-{
-    const QJsonObject content = message["content"].toObject();
-    const QString type = content["type"].toString();
-    if (type == QLatin1String("media"))
-        return content["caption"].toString();
-    if (type == QLatin1String("deleted"))
-        return text("Message deleted");
-    if (type == QLatin1String("unsupported"))
-        return daemonText(content["description"].toString());
-    if (type == QLatin1String("call")) {
-        const bool video = content["video"].toBool();
-        if (content["missed"].toBool())
-            return video ? text("Missed video call") : text("Missed call");
-        const QString name = video ? text("Video call") : text("Voice call");
-        return content["duration_ms"].isDouble() ? name + QStringLiteral(" · ") + media::clock(content["duration_ms"].toInteger()) : name;
-    }
-    return content["body"].toString();
-}
-
-QString senderOf(const QJsonObject &message)
-{
-    return message["outgoing"].toBool() ? text("You") : message["sender_name"].toString();
-}
-
-// Stands for a message when it is quoted.
-QString summary(const QJsonObject &message)
-{
-    const QJsonObject content = message["content"].toObject();
-    if (content["type"].toString() == QLatin1String("media") && content["caption"].toString().isEmpty())
-        return kindName(content["kind"].toString());
-    return bodyOf(message).section(QLatin1Char('\n'), 0, 0).left(160);
-}
-
-QDate dayOf(const QJsonObject &message)
-{
-    return QDateTime::fromMSecsSinceEpoch(message["ts"].toInteger()).date();
-}
-
-QString dayText(const QDate &day)
-{
-    const QDate today = QDate::currentDate();
-    if (day == today)
-        return text("Today");
-    if (day == today.addDays(-1))
-        return text("Yesterday");
-    return QLocale().toString(day, QStringLiteral("d MMMM yyyy"));
-}
-
-// Whether the file of a message is here. The path it was once kept at says
-// little: caches get emptied.
-bool hasFile(const QJsonObject &message)
-{
-    const QString path = message["content"]["path"].toString();
-    return !path.isEmpty() && QFileInfo(path).isFile();
+    return messages::isText(message) && bodyOf(message).trimmed() == written.trimmed();
 }
 
 } // namespace
@@ -123,12 +54,13 @@ Conversation::Conversation(Link *link, Accounts *accounts, ChatList *chats, Tran
 {
     connect(transfers, &Transfers::changed, this, [this](const QString &account, const QString &chat, const QString &message) {
         if (key() == ChatKey(account, chat))
-            changedAt(find(message), FILE_ROLES);
+            toldOf(message);
     });
     connect(transfers, &Transfers::replaced, this, [this] {
         Q_EMIT stoppableChanged();
         if (!items_.isEmpty())
             Q_EMIT dataChanged(index(0), index(int(items_.size()) - 1), FILE_ROLES);
+        Q_EMIT fileChanged({});
     });
     connect(chats, &ChatList::updated, this, [this](const QJsonObject &chat) {
         if (isOpen() && chat["account"] == chat_["account"] && chat["id"] == chat_["id"]) {
@@ -147,8 +79,10 @@ Conversation::Conversation(Link *link, Accounts *accounts, ChatList *chats, Tran
         // Files of any conversation were deleted.
         if (event["event"].toString() == QLatin1String("media_removed"))
             lookAgain();
-        if (!isOpen() || event["account"] != chat_["account"] || event["chat"] != chat_["id"])
+        if (!isOpen() || event["account"] != chat_["account"] || event["chat"] != chat_["id"]) {
+            keepDrafts(event);
             return;
+        }
         if (opening_)
             early_.append(event);
         else
@@ -164,6 +98,12 @@ Conversation::Conversation(Link *link, Accounts *accounts, ChatList *chats, Tran
         } else if (again_)
             loadOlder(asked_);
     });
+    countdown_.setInterval(1000);
+    connect(&countdown_, &QTimer::timeout, this, &Conversation::count);
+    notice_.setInterval(NOTICE_MS);
+    connect(&notice_, &QTimer::timeout, this, [this] {
+        link_->send({{"method", "typing"}, {"account", recordingIn_.first}, {"chat", recordingIn_.second}, {"active", true}, {"voice", true}});
+    });
 }
 
 // What the daemon reports about the conversation on screen.
@@ -174,18 +114,28 @@ void Conversation::apply(const QJsonObject &event)
         bool incoming = false;
         const QJsonArray messages = event["messages"].toArray();
         for (const QJsonValue &message : messages) {
-            const qint64 time = message["ts"].toInteger();
             incoming |= !message["outgoing"].toBool();
+            const QString id = message["id"].toString(), replaced = message["replaces"].toString();
             // One that lies beyond comes, as it is by then, with its page.
-            if (!paging_.beyond(time) || find(message["id"].toString()) >= 0)
-                put(message.toObject(), [time](const QList<qint64> &times) { return Paging::reportedRow(times, time); });
+            if (!paging_.beyond(message["ts"].toInteger()) || find(id) >= 0 || (!replaced.isEmpty() && find(replaced) >= 0))
+                put(message.toObject(), {});
+            else
+                refused_.remove(id);
         }
         if (incoming)
             Q_EMIT received();
     } else if (kind == QLatin1String("message_removed")) {
-        take(event["message"].toString());
+        const QString id = event["message"].toString();
+        take(id);
+        leaveEditOf(id);
+        // There is nothing to answer any more.
+        if (isAnswered(id))
+            replyTo({});
     } else if (kind == QLatin1String("typing")) {
         typing_ = event["users"].toVariant().toStringList();
+        Q_EMIT headerChanged();
+    } else if (kind == QLatin1String("recording")) {
+        recording_ = event["users"].toVariant().toStringList();
         Q_EMIT headerChanged();
     }
 }
@@ -199,11 +149,12 @@ QHash<int, QByteArray> Conversation::roleNames() const
 {
     return {{IdRole, "message"}, {KindRole, "kind"}, {OutgoingRole, "outgoing"}, {BodyRole, "body"}, {SenderRole, "sender"}, {TimeRole, "time"},
         {DayRole, "day"}, {StatusRole, "status"}, {EditedRole, "edited"}, {ReactionsRole, "reactions"}, {QuotedRole, "quoted"},
-        {QuoteWhoRole, "quoteWho"}, {QuoteWhatRole, "quoteWhat"}, {PathRole, "path"}, {ThumbnailRole, "thumbnail"}, {ViewRole, "fileState"},
+        {QuoteWhoRole, "quoteWho"}, {QuoteWhatRole, "quoteWhat"}, {QuotePictureRole, "quotePicture"}, {QuoteLeadsRole, "quoteLeads"},
+        {PathRole, "path"}, {ThumbnailRole, "thumbnail"}, {ViewRole, "fileState"},
         {PercentRole, "percent"}, {NoteRole, "note"}, {FileLineRole, "fileLine"}, {FileIconRole, "fileIcon"}, {DrawableRole, "drawable"},
         {AnimatedRole, "animated"}, {WidthRole, "pictureWidth"}, {HeightRole, "pictureHeight"}, {FileRole, "file"}, {LengthRole, "length"},
         {WaveformRole, "waveform"}, {CaptionRole, "caption"}, {WhoRole, "who"}, {UnheardRole, "unheard"}, {PlayedRole, "played"},
-        {ProblemRole, "problem"}, {MenuRole, "hasMenu"}};
+        {ProblemRole, "problem"}, {RetryRole, "retry"}, {WaitRole, "waits"}, {UploadRole, "goesUp"}, {StoppableRole, "stoppable"}, {MenuRole, "hasMenu"}};
 }
 
 QVariant Conversation::data(const QModelIndex &index, int role) const
@@ -211,7 +162,16 @@ QVariant Conversation::data(const QModelIndex &index, int role) const
     if (!checkIndex(index, CheckIndexOption::IndexIsValid))
         return {};
     const int row = index.row();
-    const QJsonObject &m = items_[row].message;
+    if (role != DayRole)
+        return look(items_[row], role);
+    // The message that starts a day carries its name.
+    const QDate day = messages::dayOf(items_[row].place.time);
+    return row + 1 == items_.size() || messages::dayOf(items_[row + 1].place.time) != day ? messages::dayText(day) : QString();
+}
+
+QVariant Conversation::look(const Item &item, int role) const
+{
+    const QJsonObject &m = item.message;
     const QJsonObject content = m["content"].toObject();
     switch (role) {
     case IdRole:
@@ -226,10 +186,7 @@ QVariant Conversation::data(const QModelIndex &index, int role) const
         // Only groups need to say who speaks.
         return m["outgoing"].toBool() || chat_["kind"].toString() == QLatin1String("direct") ? QString() : m["sender_name"].toString();
     case TimeRole:
-        return QDateTime::fromMSecsSinceEpoch(m["ts"].toInteger()).toString(QStringLiteral("HH:mm"));
-    case DayRole:
-        // The message that starts a day carries its name.
-        return row + 1 == items_.size() || dayOf(items_[row + 1].message) != dayOf(m) ? dayText(dayOf(m)) : QString();
+        return messages::clock(m["ts"].toInteger());
     case StatusRole:
         return m["outgoing"].toBool() ? m["status"].toString() : QString();
     case EditedRole:
@@ -239,45 +196,49 @@ QVariant Conversation::data(const QModelIndex &index, int role) const
     case QuotedRole:
         return !m["reply_to"].toString().isEmpty();
     case QuoteWhoRole:
-    case QuoteWhatRole: {
+    case QuoteWhatRole:
+    case QuotePictureRole:
+    case QuoteLeadsRole: {
         const QString id = m["reply_to"].toString();
-        const int at = id.isEmpty() ? -1 : find(id);
-        if (at < 0)
-            return role == QuoteWhoRole ? QString() : QStringLiteral("…");
-        return role == QuoteWhoRole ? senderOf(items_[at].message) : summary(items_[at].message);
+        if (id.isEmpty())
+            return QString();
+        const int at = find(id);
+        const messages::Quote quote = messages::quoteOf(m, at < 0 ? nullptr : &items_[at].message);
+        return role == QuoteWhoRole ? quote.who : role == QuoteWhatRole ? quote.what
+            : role == QuotePictureRole ? quote.picture : quote.leads ? id : QString();
     }
     case PathRole:
         return content["path"].toString();
     case ThumbnailRole:
         return content["thumbnail"].toString();
     case ViewRole:
-        return stateOf(items_[row]).name();
+        return stateOf(item).name();
     case PercentRole:
-        return stateOf(items_[row]).percent();
+        return stateOf(item).percent();
     case NoteRole:
-        return media::note(stateOf(items_[row]), content);
+        return media::note(stateOf(item), content);
     case FileLineRole:
-        return media::fileLine(stateOf(items_[row]), content);
+        return media::fileLine(stateOf(item), content);
     case FileIconRole:
         return media::fileIcon(content["mime"].toString());
     case DrawableRole:
-        return items_[row].drawable;
+        return item.drawable;
     case AnimatedRole:
-        return items_[row].animated;
+        return item.animated;
     case WidthRole:
-        return items_[row].size.width();
+        return item.size.width();
     case HeightRole:
-        return items_[row].size.height();
+        return item.size.height();
     case FileRole: {
         const QString name = content["file_name"].toString();
-        return name.isEmpty() ? kindName(content["kind"].toString()) : name;
+        return name.isEmpty() ? messages::kindName(content["kind"].toString()) : name;
     }
     case LengthRole:
         return content["duration_ms"].toInteger();
     case WaveformRole:
         return content["waveform"].toVariant();
     case CaptionRole:
-        return media::caption(stateOf(items_[row]), content);
+        return media::caption(stateOf(item), content);
     case WhoRole:
         return senderOf(m);
     case UnheardRole:
@@ -286,20 +247,27 @@ QVariant Conversation::data(const QModelIndex &index, int role) const
     case PlayedRole:
         return m["played"].toBool();
     case ProblemRole:
-        return m["outgoing"].toBool() && m["status"].toString() == QLatin1String("failed") ? daemonText(m["error"].toString()) : QString();
+        return messages::isFailed(m) ? daemonText(m["error"].toString()) : QString();
+    case RetryRole:
+        return messages::canRetry(m, link_->has(QStringLiteral("resend")));
+    case WaitRole:
+        return messages::waitText(m, QDateTime::currentMSecsSinceEpoch());
+    case UploadRole:
+        return media::goesUp(m);
+    case StoppableRole: {
+        const media::State state = stateOf(item);
+        return state.coming() && state.stoppable && stoppable();
+    }
     case MenuRole:
-        return kindOf(m) != QLatin1String("deleted") && kindOf(m) != QLatin1String("service") && !m["id"].toString().startsWith(QLatin1String("local-"));
+        return kindOf(m) != QLatin1String("deleted") && kindOf(m) != QLatin1String("service");
     }
     return {};
 }
 
 QString Conversation::detail() const
 {
-    if (typing_.isEmpty())
-        return chat_["network"].toString();
-    if (typing_.size() == 1 && chat_["kind"].toString() != QLatin1String("direct"))
-        return textWith("{} is typing…", typing_.first());
-    return text("typing…");
+    const QString doing = messages::activityText(typing_, recording_, chat_["kind"].toString() != QLatin1String("direct"));
+    return doing.isEmpty() ? chat_["network"].toString() : doing;
 }
 
 bool Conversation::calls() const
@@ -313,6 +281,28 @@ bool Conversation::stoppable() const
     return transfers_->known();
 }
 
+bool Conversation::searchable() const
+{
+    return link_->has(QStringLiteral("search"));
+}
+
+bool Conversation::keepable() const
+{
+    return link_->has(QStringLiteral("storage"));
+}
+
+QVariantMap Conversation::bar() const
+{
+    if (editing_)
+        return {{"who", text("Editing")}, {"what", summary(editing_->message)}};
+    return reply_;
+}
+
+QJsonObject Conversation::features(const QString &account) const
+{
+    return accounts_->find(account)["features"].toObject();
+}
+
 int Conversation::find(const QString &id) const
 {
     for (int i = 0; i < items_.size(); ++i)
@@ -321,26 +311,57 @@ int Conversation::find(const QString &id) const
     return -1;
 }
 
+int Conversation::now(const QString &id) const
+{
+    if (const int at = find(id); at >= 0 || id.isEmpty())
+        return at;
+    for (int i = 0; i < items_.size(); ++i)
+        if (items_[i].message["replaces"].toString() == id)
+            return i;
+    return -1;
+}
+
+QString Conversation::nameNow(const QString &id) const
+{
+    const int at = now(id);
+    return at < 0 ? id : items_[at].message["id"].toString();
+}
+
 void Conversation::changedAt(int row, const QList<int> &roles)
 {
     if (row >= 0 && row < items_.size())
         Q_EMIT dataChanged(index(row), index(row), roles);
 }
 
-QList<qint64> Conversation::times() const
+// How it stands with the file of a message changed.
+void Conversation::toldOf(const QString &message)
 {
-    QList<qint64> out;
-    out.reserve(items_.size());
-    for (const Item &item : items_)
-        out.append(item.time);
-    return out;
+    changedAt(find(message), FILE_ROLES);
+    Q_EMIT fileChanged(message);
+}
+
+// A second of those that messages wait for has passed.
+void Conversation::count()
+{
+    bool more = false;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    for (int row = 0; row < items_.size(); ++row) {
+        const auto wait = messages::waitOf(items_[row].message, now);
+        if (!wait || wait->what != messages::Wait::Seconds)
+            continue;
+        changedAt(row, {WaitRole});
+        // The daemon says when it has left; until then the line stays.
+        more |= wait->seconds > 0;
+    }
+    if (!more)
+        countdown_.stop();
 }
 
 Conversation::Item Conversation::itemOf(const QJsonObject &message)
 {
     Item item;
     item.message = message;
-    item.time = message["ts"].toInteger();
+    item.place = {message["ts"].toInteger(), message["order"].toInteger()};
     item.here = hasFile(message);
     const QString kind = kindOf(message);
     if (kind != QLatin1String("image") && kind != QLatin1String("sticker") && kind != QLatin1String("video"))
@@ -366,6 +387,8 @@ Conversation::Item Conversation::itemOf(const QJsonObject &message)
 media::State Conversation::stateOf(const Item &item) const
 {
     const QString id = item.message["id"].toString();
+    if (media::goesUp(item.message))
+        return media::uploadOf(transfers_->find(account(), chat(), id), features(account())["upload_progress"].toBool());
     media::State state = media::stateOf(transfers_->find(account(), chat(), id), item.message["content"].toObject(), item.here);
     if (state.coming() || state.view == media::View::Here)
         return state;
@@ -382,46 +405,71 @@ void Conversation::lookAgain()
     for (int row = 0; row < items_.size(); ++row) {
         if (hasFile(items_[row].message) == items_[row].here)
             continue;
-        const qint64 time = items_[row].time;
         items_[row] = itemOf(items_[row].message);
-        items_[row].time = time;
         changedAt(row);
     }
 }
 
-// Shows a message and returns its row. One that is loaded already changes
-// where it is; a new one goes where `place` says, given the times of all.
-int Conversation::put(const QJsonObject &message, const std::function<int(const QList<qint64> &)> &place)
+// Shows a message. One that is loaded already changes where it is, unless its
+// time is another by now; one that was sent takes the row of the pending one.
+void Conversation::put(const QJsonObject &message, const rows::Way &way)
 {
     const QString id = message["id"].toString();
-    Item item = itemOf(message);
-    int row = find(id);
-    if (row >= 0) {
-        // A download can end with the very same message: only its file came.
-        if (items_[row].message == message && items_[row].here == item.here)
-            return row;
-        refused_.remove(id);
-        item.time = items_[row].time;
-        items_[row] = item;
-        changedAt(row);
-    } else {
-        row = place(times());
-        beginInsertRows({}, row, row);
-        items_.insert(row, item);
+    const Item item = itemOf(message);
+    QList<rows::Row> loaded;
+    loaded.reserve(items_.size());
+    for (const Item &one : std::as_const(items_))
+        loaded.append({one.message["id"].toString(), one.place});
+    const rows::Put put = rows::put(loaded, id, item.place, message["replaces"].toString(), way);
+    QString before = id;
+    if (put.what == rows::Put::New) {
+        beginInsertRows({}, put.to, put.to);
+        items_.insert(put.to, item);
         endInsertRows();
-        paging_.shown(item.time);
         // The one after it in time may no longer start the day.
-        changedAt(row - 1, {DayRole});
+        changedAt(put.to - 1, {DayRole});
+    } else {
+        const Item &old = items_.at(put.from);
+        // A download can end with the very same message: only its file came.
+        if (old.message == message && old.here == item.here)
+            return;
+        before = old.message["id"].toString();
+        const bool moved = old.place != item.place;
+        refused_.remove(id);
+        if (put.what == rows::Put::Moves) {
+            beginMoveRows({}, put.from, put.from, {}, put.to > put.from ? put.to + 1 : put.to);
+            items_.move(put.from, put.to);
+            endMoveRows();
+        }
+        items_[put.to] = item;
+        changedAt(put.to);
+        if (moved)
+            for (int row = std::min(put.from, put.to) - 1; row <= std::max(put.from, put.to); ++row)
+                changedAt(row, {DayRole});
     }
+    paging_.reaches(items_.last().place.time);
     if (item.here && expected_ == id) {
         expected_.clear();
         present(item, true);
     }
+    // The one that is replied to was sent meanwhile.
+    if (before != id && isAnswered(before))
+        reply_["id"] = id;
+    // Or deleted, of which only a line is left: there is nothing to answer.
+    if (isAnswered(id) && kindOf(message) == QLatin1String("deleted"))
+        replyTo({});
     // Replies already here can quote it now.
     for (int i = 0; i < items_.size(); ++i)
-        if (items_.at(i).message["reply_to"].toString() == id)
-            changedAt(i, {QuoteWhoRole, QuoteWhatRole});
-    return row;
+        if (const QString answered = items_.at(i).message["reply_to"].toString(); answered == id || (answered == before && !answered.isEmpty()))
+            changedAt(i, QUOTE_ROLES);
+    if (const auto wait = messages::waitOf(message, QDateTime::currentMSecsSinceEpoch()); wait && wait->seconds > 0 && !countdown_.isActive())
+        countdown_.start();
+    if (editing_ && editing_->message["id"].toString() == id) {
+        if (messages::isText(message))
+            editing_->message = message;
+        else
+            leaveEditOf(id);
+    }
 }
 
 void Conversation::take(const QString &id)
@@ -433,6 +481,10 @@ void Conversation::take(const QString &id)
     items_.removeAt(at);
     endRemoveRows();
     changedAt(at - 1, {DayRole});
+    paging_.reaches(items_.isEmpty() ? std::nullopt : std::optional(items_.last().place.time));
+    for (int i = 0; i < items_.size(); ++i)
+        if (items_.at(i).message["reply_to"].toString() == id)
+            changedAt(i, QUOTE_ROLES);
 }
 
 void Conversation::setLoading(bool loading)
@@ -444,10 +496,10 @@ void Conversation::setLoading(bool loading)
 // A page of the store, oldest first.
 void Conversation::page(const QJsonArray &messages)
 {
-    int previous = -1;
+    QString previous;
     for (const QJsonValue &message : messages) {
-        const qint64 time = message["ts"].toInteger();
-        previous = put(message.toObject(), [previous, time](const QList<qint64> &times) { return Paging::pageRow(times, previous, time); });
+        put(message.toObject(), {true, previous});
+        previous = message["id"].toString();
     }
 }
 
@@ -460,11 +512,14 @@ QJsonObject Conversation::requestOf(const char *method) const
 void Conversation::leave()
 {
     writing(false);
-    sought_.clear();
-    if (isOpen() && !draft_.trimmed().isEmpty())
-        drafts_[key()] = {draft_, reply_, returned_};
+    endHunt();
+    if (isOpen() && editing_)
+        drafts_[key()] = {editing_->before, {}, returned_, editing_->message, draft_};
+    else if (isOpen() && !draft_.trimmed().isEmpty())
+        drafts_[key()] = {draft_, reply_, returned_, {}, {}};
     draft_.clear();
     reply_.clear();
+    editing_.reset();
     returned_.clear();
     returning_.clear();
     clear();
@@ -475,8 +530,13 @@ void Conversation::show(const QJsonObject &chat)
     leave();
     chat_ = chat;
     typing_.clear();
+    recording_.clear();
     const Draft draft = drafts_.take(key());
     draft_ = draft.text;
+    if (!draft.edit.isEmpty()) {
+        editing_ = Editing{draft.edit, draft.text};
+        draft_ = draft.edited;
+    }
     reply_ = draft.reply;
     returned_ = draft.returned;
     Q_EMIT replyChanged();
@@ -510,6 +570,7 @@ void Conversation::reload()
         return;
     // Nobody says any more who is typing.
     typing_.clear();
+    recording_.clear();
     Q_EMIT headerChanged();
     loadNewest(true);
 }
@@ -525,6 +586,7 @@ void Conversation::clear()
     expected_.clear();
     paging_ = {};
     failure_.clear();
+    countdown_.stop();
 }
 
 // The newest messages of the store take the place of what is on the list. What
@@ -553,7 +615,7 @@ void Conversation::loadNewest(bool again)
             if (again)
                 Q_EMIT reloaded();
         } else {
-            sought_.clear();
+            endHunt();
             Q_EMIT toast(daemonText(error));
         }
         opening_ = false;
@@ -592,7 +654,7 @@ void Conversation::loadOlder(bool asked)
     const bool fromStore = paging_.fromStore();
     QJsonObject request = requestOf(fromStore ? "get_messages" : "load_older");
     if (fromStore) {
-        const auto loaded = std::count_if(items_.cbegin(), items_.cend(), [this](const Item &item) { return item.time == paging_.oldest(); });
+        const auto loaded = std::count_if(items_.cbegin(), items_.cend(), [this](const Item &item) { return item.place.time == paging_.oldest(); });
         const Paging::Page page = paging_.next(loaded);
         request["before"] = page.before ? QJsonValue(*page.before) : QJsonValue();
         request["limit"] = page.limit;
@@ -603,8 +665,12 @@ void Conversation::loadOlder(bool asked)
             return;
         if (!error.isEmpty()) {
             qCWarning(LOG) << "[chat] loading history:" << error;
-            sought_.clear();
             const Paging::Rest pause = paging_.failed(asked_);
+            if (hunting()) {
+                // The user is told every time, having asked for the message.
+                endHunt();
+                failure_.clear();
+            }
             if (asked_)
                 complain(error);
             else
@@ -619,32 +685,52 @@ void Conversation::loadOlder(bool asked)
             paging_.networkAnswered(answer["more"].toBool());
         }
         failure_.clear();
-        rest(SETTLE_MS, true, false);
+        rest(hunting() ? HUNT_SETTLE_MS : SETTLE_MS, true, false);
     });
 }
 
 void Conversation::reach(const QString &message)
 {
-    sought_ = message;
-    pages_ = REACH_PAGES;
+    hunt_ = Hunt(message);
+    Q_EMIT huntingChanged();
     lookFor();
 }
 
 void Conversation::lookFor()
 {
-    if (sought_.isEmpty())
+    if (!hunting())
         return;
-    if (const int row = find(sought_); row >= 0) {
-        Q_EMIT reached(row, std::exchange(sought_, {}));
-    } else if (loading_) {
-        // Whoever is loading looks again when that is done.
-    } else if (paging_.fromStore() && pages_ > 0) {
-        --pages_;
-        loadOlder(true);
-    } else {
-        sought_.clear();
-        Q_EMIT toast(text("That message is too far back to show here"));
+    const int row = find(hunt_.id());
+    if (row < 0 && loading_) {
+        // Whoever is loading looks again when that is done. From here on the
+        // user waits for it.
+        if (!opening_)
+            loadOlder(true);
+        return;
     }
+    switch (hunt_.step(row >= 0, paging_.source())) {
+    case Hunt::Show: {
+        const QString id = hunt_.id();
+        endHunt();
+        Q_EMIT reached(row, id);
+        break;
+    }
+    case Hunt::Ask:
+        loadOlder(true);
+        break;
+    case Hunt::GiveUp:
+        endHunt();
+        Q_EMIT toast(text("That message is too far back to show here"));
+        break;
+    }
+}
+
+void Conversation::endHunt()
+{
+    if (!hunting())
+        return;
+    hunt_ = Hunt();
+    Q_EMIT huntingChanged();
 }
 
 void Conversation::rest(int ms, bool good, bool again)
@@ -687,6 +773,8 @@ void Conversation::writing(bool active)
 void Conversation::replyTo(const QString &message)
 {
     const int at = message.isEmpty() ? -1 : find(message);
+    if (at >= 0 && editing_)
+        stopEdit();
     if (at < 0)
         reply_.clear();
     else
@@ -696,16 +784,149 @@ void Conversation::replyTo(const QString &message)
         Q_EMIT replying();
 }
 
-void Conversation::deliver(const QJsonObject &request, const std::function<void(const QString &)> &refused)
+bool Conversation::isAnswered(const QString &message) const
+{
+    return !message.isEmpty() && reply_.value(QStringLiteral("id")).toString() == message;
+}
+
+void Conversation::edit(const QString &message)
+{
+    const int at = now(message);
+    if (at < 0 || !messages::isText(items_[at].message))
+        return;
+    const QJsonObject edited = items_[at].message;
+    startEdit(edited, bodyOf(edited));
+}
+
+void Conversation::startEdit(const QJsonObject &message, const QString &text)
+{
+    reply_.clear();
+    // From one message to another, what comes back is still what was being
+    // written before the first.
+    const QString before = editing_ ? editing_->before : draft_;
+    editing_ = Editing{message, before};
+    draft_ = text;
+    Q_EMIT replyChanged();
+    Q_EMIT rewritten(text);
+    Q_EMIT replying();
+}
+
+// Leaves the message as it is, and brings back what was being written before.
+// Returns the message that was being changed.
+QJsonObject Conversation::stopEdit()
+{
+    if (!editing_)
+        return {};
+    const Editing was = *std::exchange(editing_, {});
+    draft_ = was.before;
+    Q_EMIT replyChanged();
+    Q_EMIT rewritten(was.before);
+    return was.message;
+}
+
+void Conversation::leaveBar()
+{
+    if (editing_)
+        stopEdit();
+    else
+        replyTo({});
+}
+
+// A message that is gone cannot be changed. What the user made of it stays in
+// the entry.
+void Conversation::leaveEditOf(const QString &message)
+{
+    if (!editing_ || editing_->message["id"].toString() != message)
+        return;
+    const QString written = draft_;
+    if (!isSameText(stopEdit(), written) && !written.trimmed().isEmpty())
+        giveBack(key(), {{++turn_, written, {}}});
+}
+
+void Conversation::sendEdit(const QString &body)
+{
+    const QJsonObject message = stopEdit();
+    if (isSameText(message, body))
+        return;
+    QJsonObject request = requestOf("edit_message");
+    request["message"] = message["id"];
+    request["body"] = body;
+    request["entities"] = QJsonValue();
+    link_->request(request, this, [this, key = key(), message, body](const QJsonObject &, const QString &error) {
+        if (error.isEmpty())
+            return;
+        qCWarning(LOG) << "[chat] changing a message:" << error;
+        Q_EMIT toast(daemonText(error));
+        // The new text exists nowhere else: the user can try once more, or has
+        // it with what is written by now. The message may have been deleted
+        // meanwhile.
+        const int at = key == this->key() && !editing_ && reply_.isEmpty() ? find(message["id"].toString()) : -1;
+        if (at >= 0 && messages::isText(items_[at].message))
+            startEdit(QJsonObject(items_[at].message), body);
+        else
+            giveBack(key, {{++turn_, body, {}}});
+    });
+}
+
+// In a conversation that was left, the message that was being answered can be
+// deleted, and one that was being changed: what the user made of that is a text
+// of its own then.
+void Conversation::keepDrafts(const QJsonObject &event)
+{
+    const ChatKey key{event["account"].toString(), event["chat"].toString()};
+    const auto draft = drafts_.find(key);
+    if (draft == drafts_.end())
+        return;
+    const auto is = [&event](const QString &id, const auto &gone) {
+        if (id.isEmpty())
+            return false;
+        if (event["event"].toString() == QLatin1String("message_removed"))
+            return event["message"].toString() == id;
+        const QJsonArray messages = event["messages"].toArray();
+        return std::any_of(messages.begin(), messages.end(), [&](const QJsonValue &one) { return one["id"].toString() == id && gone(one.toObject()); });
+    };
+    if (is(draft->reply.value("id").toString(), [](const QJsonObject &message) { return kindOf(message) == QLatin1String("deleted"); }))
+        draft->reply.clear();
+    if (!is(draft->edit.value("id").toString(), [](const QJsonObject &message) { return !messages::isText(message); }))
+        return;
+    if (!isSameText(draft->edit, draft->edited) && !draft->edited.trimmed().isEmpty())
+        giveBack(key, {{++turn_, draft->edited, {}}});
+    draft->edit = {};
+}
+
+void Conversation::deliver(const QJsonObject &request, const std::function<void(const QString &)> &done)
 {
     if (request["account"].toString() == account() && request["chat"].toString() == chat())
         Q_EMIT sent();
-    link_->request(request, this, [refused](const QJsonObject &, const QString &error) {
-        if (error.isEmpty())
-            return;
-        qCWarning(LOG) << "[chat] sending:" << error;
-        refused(error);
+    link_->request(request, this, [done](const QJsonObject &, const QString &error) {
+        if (!error.isEmpty())
+            qCWarning(LOG) << "[chat] sending:" << error;
+        done(error);
     });
+}
+
+QVariantMap Conversation::takeReply(const ChatKey &of)
+{
+    if (!isOpen() || of != key() || reply_.isEmpty())
+        return {};
+    const QVariantMap reply = reply_;
+    replyTo({});
+    return reply;
+}
+
+void Conversation::replyAgain(const ChatKey &of, const QVariantMap &reply)
+{
+    if (!isOpen() || of != key() || reply.isEmpty() || !reply_.isEmpty() || editing_)
+        return;
+    reply_ = reply;
+    Q_EMIT replyChanged();
+}
+
+QJsonValue Conversation::quotable(const QString &account, const QVariantMap &reply) const
+{
+    if (reply.isEmpty() || !link_->has(QStringLiteral("resend")) || !features(account)["reply_media"].toBool())
+        return {};
+    return reply["id"].toString();
 }
 
 // In the order they were sent; they can be refused in another.
@@ -744,6 +965,11 @@ void Conversation::sendText(const QString &body)
     const QString trimmed = body.trimmed();
     if (!isOpen() || trimmed.isEmpty())
         return;
+    if (editing_) {
+        sendEdit(trimmed);
+        writing(false);
+        return;
+    }
     QJsonObject request = requestOf("send_text");
     request["body"] = trimmed;
     request["reply_to"] = reply_.isEmpty() ? QJsonValue() : QJsonValue(reply_["id"].toString());
@@ -753,6 +979,8 @@ void Conversation::sendText(const QString &body)
     replyTo({});
     writing(false);
     deliver(request, [this, key = key(), unsent](const QString &error) {
+        if (error.isEmpty())
+            return;
         Q_EMIT toast(daemonText(error));
         giveBack(key, {unsent});
     });
@@ -771,47 +999,65 @@ void Conversation::giveBack(const ChatKey &key, const QList<Unsent> &unsent)
     }
     // Of several, the reply of the first.
     for (const Unsent &one : unsent) {
-        if (reply_.isEmpty() && !one.reply.isEmpty()) {
+        if (!editing_ && reply_.isEmpty() && !one.reply.isEmpty()) {
             reply_ = one.reply;
             Q_EMIT replyChanged();
         }
     }
     returning_.append(unsent);
-    Q_EMIT returned();
-}
-
-void Conversation::sendMedia(const ChatKey &to, const QJsonObject &media, const std::function<void()> &refused)
-{
-    deliver({{"method", "send_media"}, {"account", to.first}, {"chat", to.second}, {"media", media}}, [this, refused](const QString &) {
-        Q_EMIT toast(text("Could not send the file"));
-        if (refused)
-            refused();
-    });
+    if (editing_)
+        // The entry has the text of a message.
+        editing_->before = restored(editing_->before);
+    else
+        Q_EMIT returned();
 }
 
 void Conversation::sendRecording(const QString &account, const QString &chat, const QJsonObject &media)
 {
-    sendMedia({account, chat}, media, [=, this] { Q_EMIT recordingRefused(account, chat, media); });
-}
-
-void Conversation::sendFile(const QUrl &file, const QString &account, const QString &chat)
-{
-    const QString path = file.toLocalFile();
-    if (path.isEmpty() || chat.isEmpty())
-        return;
-    const QString mime = QMimeDatabase().mimeTypeForFile(path).name();
-    const QString family = mime.section(QLatin1Char('/'), 0, 0);
-    const bool known = family == QLatin1String("image") || family == QLatin1String("video") || family == QLatin1String("audio");
-    sendMedia({account, chat}, {{"kind", known ? family : QStringLiteral("file")}, {"path", path}, {"mime", mime}}, {});
+    const ChatKey to{account, chat};
+    const QVariantMap reply = takeReply(to);
+    QJsonObject sent = media;
+    sent["reply_to"] = quotable(account, reply);
+    deliver({{"method", "send_media"}, {"account", account}, {"chat", chat}, {"media", sent}}, [=, this](const QString &error) {
+        if (error.isEmpty())
+            return;
+        Q_EMIT toast(text("Could not send the file"));
+        replyAgain(to, reply);
+        Q_EMIT recordingRefused(account, chat, media);
+    });
 }
 
 void Conversation::sendSticker(const QString &sticker)
 {
     if (!isOpen())
         return;
+    const QVariantMap reply = takeReply(key());
     QJsonObject request = requestOf("send_sticker");
     request["sticker"] = sticker;
-    deliver(request, [this](const QString &) { Q_EMIT toast(text("Could not send the sticker")); });
+    if (const QJsonValue answered = quotable(account(), reply); !answered.isNull())
+        request["reply_to"] = answered;
+    deliver(request, [this, key = key(), reply](const QString &error) {
+        if (error.isEmpty())
+            return;
+        Q_EMIT toast(text("Could not send the sticker"));
+        replyAgain(key, reply);
+    });
+}
+
+void Conversation::recording(bool active)
+{
+    if (active == notice_.isActive())
+        return;
+    if (!active) {
+        notice_.stop();
+        link_->send({{"method", "typing"}, {"account", recordingIn_.first}, {"chat", recordingIn_.second}, {"active", false}, {"voice", true}});
+        return;
+    }
+    if (!isOpen() || !link_->has(QStringLiteral("recording")) || !features(account())["recording"].toBool())
+        return;
+    recordingIn_ = key();
+    link_->send({{"method", "typing"}, {"account", account()}, {"chat", chat()}, {"active", true}, {"voice", true}});
+    notice_.start();
 }
 
 void Conversation::call(bool video)
@@ -834,7 +1080,7 @@ void Conversation::touch(const QString &message)
     expected_.clear();
     const media::State state = stateOf(items_[at]);
     if (state.coming()) {
-        transfers_->cancel(account(), chat(), message);
+        stopFile(items_[at]);
     } else if (state.view == media::View::Here) {
         present(items_[at], false);
     } else {
@@ -843,6 +1089,20 @@ void Conversation::touch(const QString &message)
             expected_ = message;
         ask(message, true);
     }
+}
+
+void Conversation::touch(const Item &item)
+{
+    if (stateOf(item).coming())
+        stopFile(item);
+    else if (!item.here)
+        ask(item.message["id"].toString(), true);
+}
+
+void Conversation::stopFile(const Item &item)
+{
+    if (stateOf(item).stoppable)
+        transfers_->cancel(account(), chat(), item.message["id"].toString());
 }
 
 void Conversation::fetch(const QString &message)
@@ -866,7 +1126,7 @@ void Conversation::bring(const ChatKey &of, const QString &message, const std::f
     if (key() == of) {
         asking_.insert(message);
         refused_.remove(message);
-        changedAt(find(message), FILE_ROLES);
+        toldOf(message);
     }
     const QJsonObject request{{"method", "fetch_media"}, {"account", of.first}, {"chat", of.second}, {"message", message}};
     // On success the message comes back with its file.
@@ -879,7 +1139,7 @@ void Conversation::bring(const ChatKey &of, const QString &message, const std::f
                 refused_.insert(message);
             if (!error.isEmpty() && expected_ == message)
                 expected_.clear();
-            changedAt(find(message), FILE_ROLES);
+            toldOf(message);
         }
         done(error);
     });
@@ -917,24 +1177,92 @@ void Conversation::present(const Item &item, bool late)
     }
 }
 
-QVariantMap Conversation::about(const QString &message) const
+QVariantMap Conversation::about(const QJsonObject &message) const
 {
-    const int at = find(message);
-    if (at < 0)
-        return {};
-    const QJsonObject &m = items_[at].message;
-    const QString who = senderOf(m);
-    return {{"who", who.isEmpty() ? name() : who},
-        {"when", dayText(dayOf(m)) + QStringLiteral(", ") + QDateTime::fromMSecsSinceEpoch(m["ts"].toInteger()).toString(QStringLiteral("HH:mm"))},
-        {"text", bodyOf(m)}};
+    const QString who = senderOf(message);
+    return {{"who", who.isEmpty() ? name() : who}, {"when", messages::stamp(message["ts"].toInteger())}, {"text", bodyOf(message)}};
+}
+
+void Conversation::act(const QJsonObject &request)
+{
+    link_->request(request, this, [this](const QJsonObject &, const QString &error) {
+        if (!error.isEmpty())
+            Q_EMIT toast(daemonText(error));
+    });
 }
 
 void Conversation::react(const QString &message, const QString &emoji)
 {
+    const int at = now(message);
+    bool given = false;
+    const QJsonArray reactions = at < 0 ? QJsonArray() : items_[at].message["reactions"].toArray();
+    for (const QJsonValue &one : reactions)
+        given |= one["mine"].toBool() && one["emoji"].toString() == emoji;
     QJsonObject request = requestOf("react");
+    request["message"] = nameNow(message);
+    request["emoji"] = given ? QString() : emoji;
+    act(request);
+}
+
+void Conversation::resend(const QString &message, bool asFile)
+{
+    QJsonObject request = requestOf("resend");
+    request["message"] = nameNow(message);
+    request["as_file"] = asFile;
+    act(request);
+}
+
+void Conversation::remove(const QString &message, bool forEveryone)
+{
+    QJsonObject request = requestOf("delete_message");
+    request["message"] = nameNow(message);
+    request["for_everyone"] = forEveryone;
+    act(request);
+}
+
+void Conversation::dropFile(const QString &message)
+{
+    QJsonObject request = requestOf("drop_media");
     request["message"] = message;
-    request["emoji"] = emoji;
-    link_->send(request);
+    link_->request(request, this, [this, message](const QJsonObject &, const QString &error) {
+        if (!error.isEmpty()) {
+            Q_EMIT toast(daemonText(error));
+            return;
+        }
+        // It is reported without a name, and may not have been yet.
+        lookAgain();
+        Q_EMIT fileDropped(message);
+    });
+}
+
+void Conversation::saveCopy(const QString &from, const QUrl &to)
+{
+    const QString target = to.toLocalFile();
+    if (target.isEmpty())
+        return;
+    QThreadPool::globalInstance()->start([that = QPointer(this), from, target] {
+        if (onefile::copy(from, target))
+            return;
+        QMetaObject::invokeMethod(qApp, [that] {
+            if (that)
+                Q_EMIT that->toast(text("Could not save the file"));
+        });
+    });
+}
+
+void Conversation::forward(const QString &account, const QString &chat, const QString &message, const QString &toAccount, const QString &toChat)
+{
+    const QJsonObject request{{"method", "forward"}, {"account", account}, {"chat", chat}, {"message", message}, {"to_account", toAccount}, {"to_chat", toChat}};
+    link_->request(request, this, [this](const QJsonObject &, const QString &error) {
+        Q_EMIT toast(error.isEmpty() ? text("Sent") : daemonText(error));
+    });
+}
+
+void Conversation::setKeepMedia(bool keep)
+{
+    QJsonObject request = requestOf("set_chat_keep_media");
+    request["keep"] = keep;
+    act(request);
 }
 
 void Conversation::saveSticker(const QString &message, const QString &network)
@@ -951,28 +1279,37 @@ void Conversation::saveSticker(const QString &message, const QString &network)
 
 QVariantMap Conversation::menuOf(const QString &message) const
 {
-    const int at = find(message);
-    if (at < 0)
-        return {};
-    const QJsonObject &m = items_[at].message;
-    const QString kind = kindOf(m), mime = m["content"]["mime"].toString();
-    QString mine;
-    const QJsonArray reactions = m["reactions"].toArray();
-    for (const QJsonValue &r : reactions)
-        if (r["mine"].toBool())
-            mine = r["emoji"].toString();
-    // A sticker can be kept, and a picture turned into one. Stickers in a
-    // format that cannot be drawn here cannot be kept either.
-    QVariantList keep;
-    if (kind == QLatin1String("image") || (kind == QLatin1String("sticker") && (mime.isEmpty() || mime.startsWith(QLatin1String("image/"))))) {
-        const QStringList linked = networks::linked(accounts_->raw());
-        for (const QString &network : linked) {
-            // A single network needs no name.
-            const bool one = linked.size() == 1;
-            keep.append(QVariantMap{{"network", network},
-                {"title", one ? text("Save to stickers") : textWith("Save in {}", networks::nameFor(network, accounts_->raw()))},
-                {"icon", one ? QStringLiteral("star") : networks::icon(network)}});
-        }
+    const int at = now(message);
+    return at < 0 ? QVariantMap() : menuOf(items_[at].message);
+}
+
+QVariantMap Conversation::menuOf(const QJsonObject &message) const
+{
+    const QString path = message["content"]["path"].toString();
+    const QStringList linked = networks::linked(accounts_->raw());
+    const menu::Gates may{link_->has(QStringLiteral("resend")), link_->has(QStringLiteral("edit")), link_->has(QStringLiteral("forward")),
+        link_->has(QStringLiteral("storage")), features(account())["edit"].toBool(), messages::isMedia(message) && hasFile(message), onefile::isOurs(path),
+        !linked.isEmpty()};
+    QVariantList entries, details, keep;
+    const QList<menu::Entry> offered = menu::entries(message, may);
+    for (const menu::Entry entry : offered) {
+        entries.append(QVariantMap{{"name", menu::name(entry)}, {"text", menu::label(entry)}, {"icon", menu::icon(entry)}});
+        if (entry == menu::Entry::Keep)
+            for (const QString &network : linked)
+                keep.append(QVariantMap{{"network", network}, {"title", textWith("Save in {}", networks::nameFor(network, accounts_->raw()))},
+                    {"icon", networks::icon(network)}});
     }
-    return {{"text", kind == QLatin1String("unsupported") ? QString() : bodyOf(m)}, {"mine", mine}, {"keep", keep}};
+    const QList<menu::Line> lines = offered.isEmpty() ? QList<menu::Line>() : menu::details(message);
+    for (const menu::Line &line : lines)
+        details.append(QVariantMap{{"name", line.name}, {"value", line.value}});
+    QString mine;
+    const QJsonArray reactions = message["reactions"].toArray();
+    for (const QJsonValue &one : reactions)
+        if (one["mine"].toBool())
+            mine = one["emoji"].toString();
+    return {{"account", account()}, {"chat", chat()}, {"message", message["id"].toString()}, {"entries", entries},
+        {"reacts", menu::canReact(message)}, {"mine", mine}, {"text", messages::textOf(message)}, {"path", path}, {"copyName", onefile::copyName(message)},
+        {"line", messages::oneLine(summary(message))},
+        {"everyone", message["outgoing"].toBool() && message["status"].toString() != QLatin1String("failed") && features(account())["delete"].toBool()},
+        {"atOnce", menu::deletesAtOnce(message)}, {"details", details}, {"keep", keep}};
 }

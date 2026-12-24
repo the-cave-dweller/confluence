@@ -7,7 +7,7 @@ there is no display, the bus address leads nowhere and HOME is a new folder.
 Nor does it reach a real camera, microphone or sound card: it fails if a
 program of the run holds one open.
 
-    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene demo|full|leave|looks|media|older|replaced|trouble|voice]...
+    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene demo|full|leave|looks|media|messages|older|replaced|trouble|voice]...
                               [--scheme dark|light] [--motion on|off] [--lang es_MX.UTF-8]
                               [--bin DIR] [--app BINARY] [--daemon BINARY] [--older-service]
 
@@ -16,7 +16,8 @@ tests/qt_fake_daemon.py, which has more networks and contacts nothing. In
 `leave` things are left half done and found again; in `trouble` that daemon
 fails, goes away and comes back. `media` has files in every state, the viewer
 and messages that are too wide, and is as narrow as a phone gets, and so is
-`voice`, with voice messages in every state and the bar of the player; `older` has
+`voice`, with voice messages in every state and the bar of the player; `messages`
+is what can be done with one, what is sent and looked for; `older` has
 a daemon made before downloads were its business, and in `replaced` the
 interface puts the real one in its place.
 
@@ -49,8 +50,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 from daemon_smoke import Client, built, write_png  # noqa: E402
 
-SCENES = ["demo", "full", "leave", "looks", "media", "older", "replaced", "trouble", "voice"]
-SIZES = {"media": ["360x720", "1100x720"], "voice": ["360x720", "1100x720"]}
+SCENES = ["demo", "full", "leave", "looks", "media", "messages", "older", "replaced", "trouble", "voice"]
+SIZES = {"media": ["360x720", "1100x720"], "messages": ["360x720", "1100x720"], "voice": ["360x720", "1100x720"]}
 
 
 # Plugins of GStreamer that look for cameras and sound cards as soon as they
@@ -95,7 +96,8 @@ def environment(home, lang):
         # The daemon that is there is the one to talk to.
         "CONFLUENCE_KEEP_SERVICE": "1",
     }
-    for name in ("run", "tmp"):
+    # Files that are kept go to the last one.
+    for name in ("run", "tmp", "Downloads"):
         os.makedirs(os.path.join(home, name), mode=0o700)
     return env
 

@@ -3,13 +3,17 @@
 
 #include "Log.h"
 
+#include <QClipboard>
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDragEnterEvent>
 #include <QFile>
+#include <QGuiApplication>
 #include <QImage>
 #include <QKeyEvent>
 #include <QMetaObject>
 #include <QMouseEvent>
+#include <QUrl>
 #include <QWheelEvent>
 #include <algorithm>
 
@@ -191,11 +195,74 @@ void Tour::type(const QString &text)
     }
 }
 
-void Tour::key(int key)
+void Tour::key(int key, int modifiers)
 {
-    QKeyEvent down(QEvent::KeyPress, key, Qt::NoModifier), up(QEvent::KeyRelease, key, Qt::NoModifier);
+    const auto with = Qt::KeyboardModifiers(modifiers);
+    QKeyEvent down(QEvent::KeyPress, key, with), up(QEvent::KeyRelease, key, with);
     QCoreApplication::sendEvent(window_, &down);
     QCoreApplication::sendEvent(window_, &up);
+}
+
+static std::unique_ptr<QMimeData> filesAt(const QStringList &paths)
+{
+    QList<QUrl> urls;
+    for (const QString &path : paths)
+        urls.append(QUrl::fromLocalFile(path));
+    auto data = std::make_unique<QMimeData>();
+    data->setUrls(urls);
+    return data;
+}
+
+void Tour::copyFiles(const QStringList &paths)
+{
+    QGuiApplication::clipboard()->setMimeData(filesAt(paths).release());
+}
+
+void Tour::copyPicture(const QString &path)
+{
+    QGuiApplication::clipboard()->setImage(QImage(path));
+}
+
+bool Tour::carry(const QString &name, const QStringList &paths)
+{
+    return carry(name, filesAt(paths));
+}
+
+bool Tour::carryText(const QString &name, const QString &text)
+{
+    auto data = std::make_unique<QMimeData>();
+    data->setText(text);
+    return carry(name, std::move(data));
+}
+
+bool Tour::carry(const QString &name, std::unique_ptr<QMimeData> data)
+{
+    const QQuickItem *item = find(name);
+    if (!item) {
+        qCWarning(LOG) << "[tour] there is no" << name;
+        shot(QStringLiteral("failed"));
+        finish(1);
+        return false;
+    }
+    at_ = item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
+    carried_ = std::move(data);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+    const QPointF at = at_;
+#else
+    const QPoint at = at_.toPoint();
+#endif
+    QDragEnterEvent enter(at, Qt::CopyAction, carried_.get(), Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(window_, &enter);
+    QDragMoveEvent move(at, Qt::CopyAction, carried_.get(), Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(window_, &move);
+    return true;
+}
+
+void Tour::letDrop()
+{
+    QDropEvent drop(at_, Qt::CopyAction, carried_.get(), Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(window_, &drop);
+    carried_.reset();
 }
 
 void Tour::write(const QString &path, const QString &text)

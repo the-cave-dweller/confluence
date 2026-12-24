@@ -8,6 +8,10 @@ Item {
     id: mark
     property string view
     property int percent: -1
+    // Whether what is on its way can be stopped, and whether it is on its way
+    // out.
+    property bool stoppable: Chat.stoppable
+    property bool up: false
     // The icon of a file that is here.
     property string still: "play"
     // And of one that nobody has any more.
@@ -17,7 +21,7 @@ Item {
     property color fill: "#99000000"
     readonly property bool coming: view === "waiting" || view === "downloading"
     // For screen readers: what a tap does.
-    readonly property string action: view === "here" ? "" : coming ? (Chat.stoppable ? T.of("Stop") : T.of("Downloading…"))
+    readonly property string action: view === "here" ? "" : coming ? (stoppable ? T.of("Stop") : up ? T.of("Sending") : T.of("Downloading…"))
         : view === "remote" ? T.of("Download") : T.of("Try again")
 
     implicitWidth: size
@@ -31,8 +35,9 @@ Item {
     Icon {
         anchors.centerIn: parent
         readonly property var names: ({ here: mark.still, waiting: "stop", downloading: "stop", remote: "download", failed: "retry", gone: mark.lost })
-        // An older daemon stops nothing: it is only waited for.
-        visible: !mark.coming || Chat.stoppable
+        // An older daemon stops nothing, and not every network a file that
+        // leaves: it is only waited for.
+        visible: !mark.coming || mark.stoppable
         name: names[mark.view] ?? ""
         size: Math.round(mark.size * 0.46)
         color: mark.ink

@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
+#include "MediaList.h"
+
+#include "Link.h"
+#include "Log.h"
+#include "Messages.h"
+#include "Texts.h"
+#include "Transfers.h"
+
+#include <algorithm>
+
+MediaList::MediaList(Link *link, Conversation *chat, const QStringList &kinds, QObject *parent)
+    : QAbstractListModel(parent)
+    , link_(link)
+    , chat_(chat)
+    , kinds_(kinds)
+{
+    connect(link, &Link::event, this, &MediaList::hear);
+    connect(chat, &Conversation::fileChanged, this, [this](const QString &message) {
+        if (message.isEmpty() && !items_.isEmpty())
+            Q_EMIT dataChanged(index(0), index(int(items_.size()) - 1));
+        else if (const int at = find(message); at >= 0)
+            Q_EMIT dataChanged(index(at), index(at));
+    });
+}
+
+void MediaList::start(const std::optional<Conversation::Item> &before)
+{
+    stop();
+    running_ = chat_->isOpen() && link_->has(QStringLiteral("search"));
+    if (before)
+        back_ = Back(before->place.time, before->message["id"].toString());
+    Q_EMIT stateChanged();
+}
+
+void MediaList::stop()
+{
+    ++turn_;
+    running_ = false;
+    beginResetModel();
+    items_.clear();
+    endResetModel();
+    back_ = {};
+    expected_.clear();
+    Q_EMIT stateChanged();
+}
+
+void MediaList::more()
+{
+    if (!running_)
+        return;
+    const std::optional<Back::From> from = back_.ask();
+    if (!from)
+        return;
+    Q_EMIT stateChanged();
+    const QJsonObject request{{"method", "list_media"}, {"account", chat_->account()}, {"chat", chat_->chat()}, {"kinds", QJsonArray::fromStringList(kinds_)},
+        {"before", from->before ? QJsonValue(*from->before) : QJsonValue()}, {"before_id", from->before ? QJsonValue(from->id) : QJsonValue()},
+        {"limit", Back::MEDIA}};
+    link_->request(request, this, [this, turn = turn_](const QJsonObject &answer, const QString &error) {
+        if (turn != turn_)
+            return;
+        if (!error.isEmpty()) {
+            qCWarning(LOG) << "[media] asking for the media of a conversation:" << error;
+            back_.failed();
+            Q_EMIT toast(daemonText(error));
+            Q_EMIT stateChanged();
+            return;
+        }
+        const QJsonArray page = answer["messages"].toArray();
+        QList<Conversation::Item> fresh;
+        for (const QJsonValue &message : page)
+            // What was reported while the page was on its way is newer.
+            if (find(message["id"].toString()) < 0)
+                fresh.append(Conversation::itemOf(message.toObject()));
+        if (!fresh.isEmpty()) {
+            beginInsertRows({}, int(items_.size()), int(items_.size() + fresh.size()) - 1);
+            items_.append(fresh);
+            endInsertRows();
+        }
+        const QJsonValue last = page.isEmpty() ? QJsonValue() : page.last();
+        back_.took(page.isEmpty() ? std::nullopt : std::optional(Back::From{last["ts"].toInteger(), last["id"].toString()}), answer["more"].toBool());
+        Q_EMIT stateChanged();
+        Q_EMIT paged();
+    });
+}
+
+int MediaList::find(const QString &id) const
+{
+    for (int i = 0; i < items_.size(); ++i)
+        if (items_[i].message["id"].toString() == id)
+            return i;
+    return -1;
+}
+
+MediaList::Change MediaList::change(const QList<Conversation::Item> &list, const QJsonObject &message, bool belongs, bool ended)
+{
+    const QString id = message["id"].toString(), replaced = message["replaces"].toString();
+    for (int at = 0; at < list.size(); ++at)
+        if (const QString known = list[at].message["id"].toString(); known == id || (!replaced.isEmpty() && known == replaced))
+            return {belongs ? Change::Replace : Change::Remove, at};
+    if (!belongs)
+        return {};
+    const qint64 time = message["ts"].toInteger();
+    const int at = int(std::partition_point(list.begin(), list.end(), [time](const Conversation::Item &item) { return item.place.time > time; }) - list.begin());
+    // One from before the list comes with its page.
+    return at == list.size() && !ended ? Change{} : Change{Change::Insert, at};
+}
+
+void MediaList::hear(const QJsonObject &event)
+{
+    const QString kind = event["event"].toString();
+    if (kind == QLatin1String("media_removed")) {
+        lookAgain();
+        return;
+    }
+    if (!running_ || event["account"].toString() != chat_->account() || event["chat"].toString() != chat_->chat())
+        return;
+    if (kind == QLatin1String("messages")) {
+        const QJsonArray messages = event["messages"].toArray();
+        for (const QJsonValue &message : messages)
+            take(message.toObject());
+    } else if (kind == QLatin1String("message_removed")) {
+        if (const int at = find(event["message"].toString()); at >= 0)
+            drop(at);
+    }
+}
+
+void MediaList::take(const QJsonObject &message)
+{
+    const Change change = this->change(items_, message, messages::isMedia(message) && kinds_.contains(messages::kindOf(message)), back_.ended());
+    switch (change.what) {
+    case Change::Replace: {
+        const Conversation::Item item = Conversation::itemOf(message);
+        items_[change.at] = item;
+        Q_EMIT dataChanged(index(change.at), index(change.at));
+        if (item.here && expected_ == message["id"].toString()) {
+            expected_.clear();
+            chat_->present(item, true);
+        }
+        break;
+    }
+    case Change::Insert:
+        beginInsertRows({}, change.at, change.at);
+        items_.insert(change.at, Conversation::itemOf(message));
+        endInsertRows();
+        Q_EMIT stateChanged();
+        break;
+    case Change::Remove:
+        drop(change.at);
+        break;
+    case Change::Nothing:
+        break;
+    }
+}
+
+void MediaList::drop(int at)
+{
+    beginRemoveRows({}, at, at);
+    items_.removeAt(at);
+    endRemoveRows();
+    Q_EMIT stateChanged();
+}
+
+// Files of any conversation were deleted.
+void MediaList::lookAgain()
+{
+    for (int row = 0; row < items_.size(); ++row) {
+        if (messages::hasFile(items_[row].message) == items_[row].here)
+            continue;
+        items_[row] = Conversation::itemOf(items_[row].message);
+        Q_EMIT dataChanged(index(row), index(row));
+    }
+}
+
+void MediaList::touch(const QString &message)
+{
+    const int at = find(message);
+    if (at < 0)
+        return;
+    expected_.clear();
+    const Conversation::Item item = items_[at];
+    const QString view = chat_->look(item, Conversation::ViewRole).toString();
+    if (view == QLatin1String("here")) {
+        chat_->present(item, false);
+    } else if (view == QLatin1String("waiting") || view == QLatin1String("downloading")) {
+        chat_->stopFile(item);
+    } else {
+        expected_ = message;
+        chat_->bring(chat_->key(), message, [this, message](const QString &error) {
+            if (error.isEmpty())
+                return;
+            if (expected_ == message)
+                expected_.clear();
+            if (!media::isSilent(error))
+                Q_EMIT toast(daemonText(error));
+        });
+    }
+}
+
+QList<QJsonObject> MediaList::since(const QString &message) const
+{
+    QList<QJsonObject> out;
+    for (int row = find(message); row >= 0; --row)
+        out.append(items_[row].message);
+    return out;
+}
+
+QVariant MediaList::data(const QModelIndex &index, int role) const
+{
+    if (!checkIndex(index, CheckIndexOption::IndexIsValid))
+        return {};
+    const Conversation::Item &item = items_[index.row()];
+    return role == AboutRole ? QVariant(chat_->about(item.message)) : chat_->look(item, role);
+}
+
+QHash<int, QByteArray> MediaList::roleNames() const
+{
+    QHash<int, QByteArray> names = chat_->roleNames();
+    names[AboutRole] = "about";
+    return names;
+}
+
+Shared::Shared(Link *link, Conversation *chat, QObject *parent)
+    : QObject(parent)
+    , looks_(link, chat, {QStringLiteral("image"), QStringLiteral("video")}, this)
+    , files_(link, chat, {QStringLiteral("file")}, this)
+    , sounds_(link, chat, {QStringLiteral("voice"), QStringLiteral("audio")}, this)
+{
+    for (MediaList *list : {&looks_, &files_, &sounds_})
+        connect(list, &MediaList::toast, this, &Shared::toast);
+}
+
+void Shared::open()
+{
+    for (MediaList *list : {&looks_, &files_, &sounds_})
+        list->start();
+}
+
+void Shared::close()
+{
+    for (MediaList *list : {&looks_, &files_, &sounds_})
+        list->stop();
+}
