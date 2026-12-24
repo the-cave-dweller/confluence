@@ -148,6 +148,8 @@ enum Stop {
 enum End {
     /// With the path of the file.
     Done(String),
+    /// The same of a lesser copy, for want of the better one.
+    Lesser(String),
     Gone,
     Failed(String),
     Refused,
@@ -163,13 +165,25 @@ impl From<Stop> for End {
     }
 }
 
+/// What an attempt brought, by what the message tells of afterwards.
+enum Brought {
+    Wanted(String),
+    /// A lesser copy, for want of the better one.
+    Lesser(String),
+    /// What the message told of before. By now that is this.
+    Outdated(Box<Media>),
+}
+
 struct Item {
     /// When it was asked for, by the count of requests.
     number: u64,
     /// The user asked for it.
     manual: bool,
+    /// The file as its message told of it when it was last looked at: before
+    /// each attempt, at the latest.
     kind: MediaKind,
     size: Option<u64>,
+    quality: MediaQuality,
     chat_kind: ChatKind,
     phase: Phase,
     /// The interfaces know that it waits.
@@ -245,7 +259,8 @@ impl Transfers {
         Transfers { queue: Mutex::new(Queue::default()), timing, free, runtime: Handle::current() }
     }
 
-    fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) -> AbortHandle {
+    /// Does something in the background, whoever asks for it.
+    pub(crate) fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) -> AbortHandle {
         self.runtime.spawn(work).abort_handle()
     }
 }
@@ -289,11 +304,33 @@ fn may_come(m: &Message, shown: bool) -> bool {
     // What did not leave this device is nowhere else.
     let unsent = m.outgoing && matches!(m.status, Delivery::Pending | Delivery::Failed);
     // What is seen once is not even fetched before it is.
-    state && !unsent && !media.view_once && !is_here(media)
+    state && !unsent && !media.view_once && !is_here(&m.account, media)
 }
 
-fn is_here(media: &Media) -> bool {
-    media.path.as_ref().is_some_and(|path| Path::new(path).is_file())
+/// Which of two copies of a file is the better one.
+pub(crate) fn rank(quality: MediaQuality) -> u8 {
+    match quality {
+        MediaQuality::Standard => 0,
+        MediaQuality::Hd => 1,
+        MediaQuality::Original => 2,
+    }
+}
+
+/// Whether the file a message tells of is here. A lesser copy of it is not that
+/// file, though it is shown until the better one has come. Its size tells them
+/// apart: a network may leave the path as it was when it hears of a better
+/// copy, and may bring the lesser one when it cannot have the other.
+pub(crate) fn is_here(account: &str, media: &Media) -> bool {
+    let (Some(size), Some(path)) = (size_here(media), &media.path) else { return false };
+    let as_told = media.quality == MediaQuality::Standard || media.size.is_none_or(|told| told == size);
+    // What the user sent is what it is, whatever the network made of it.
+    as_told || !storage::is_download(account, path)
+}
+
+/// The size of what there is here to be shown of a file.
+fn size_here(media: &Media) -> Option<u64> {
+    let about = Path::new(media.path.as_ref()?).metadata().ok()?;
+    about.is_file().then_some(about.len())
 }
 
 /// Whether the disk filled up while the file was being written.
@@ -322,6 +359,7 @@ impl Item {
             manual,
             kind: media.kind,
             size: media.size,
+            quality: media.quality,
             chat_kind,
             phase: Phase::Waiting,
             told: false,
@@ -338,6 +376,26 @@ impl Item {
             signal: Arc::new(Notify::new()),
             waiters: Vec::new(),
         }
+    }
+
+    /// Takes over what the message says of its file now.
+    fn describe(&mut self, media: &Media) {
+        (self.kind, self.size, self.quality) = (media.kind, media.size, media.quality);
+    }
+
+    /// Whether a message that says this by now tells of another file than the
+    /// one that was to come, or of a better copy of it. Of a lesser one it
+    /// tells when the better one could not be had, and that one came.
+    fn is_outdated(&self, now: &Media) -> bool {
+        let another = self.size.is_some() && now.size.is_some() && self.size != now.size;
+        now.kind != self.kind || rank(now.quality) > rank(self.quality) || (now.quality == self.quality && another)
+    }
+
+    /// Waits again, for what the message tells of now.
+    fn start_over(&mut self, now: &Media) {
+        self.describe(now);
+        (self.phase, self.rest, self.failures) = (Phase::Waiting, None, 0);
+        (self.done, self.total, self.told) = (0, self.size, false);
     }
 
     fn light(&self) -> bool {
@@ -422,7 +480,7 @@ impl Uploading {
 
     /// Whether its message is going away.
     pub(crate) fn is_dropped(&self) -> bool {
-        lock(&self.hub.transfers.queue).uploads.get(&self.key).is_some_and(|upload| upload.stop == Some(Stop::Dropped))
+        lock(&self.hub.transfers.queue).upload(&self.key).is_some_and(|(_, upload)| upload.stop == Some(Stop::Dropped))
     }
 
     pub(crate) fn end(self, end: UploadEnd) {
@@ -453,6 +511,17 @@ impl Queue {
         let mut line: Vec<_> = self.items.iter().filter(|(_, item)| item.phase == Phase::Waiting).collect();
         line.sort_by_key(|(_, item)| (!item.manual, if item.manual { item.number } else { u64::MAX - item.number }));
         line.into_iter().map(|(key, _)| key.clone()).collect()
+    }
+
+    /// The upload of a message, and what it goes by now: its chat may have got
+    /// another id since it was accepted, and it has its own from this device.
+    fn upload(&mut self, key: &Key) -> Option<(Key, &mut Upload)> {
+        let now = match self.uploads.contains_key(key) {
+            true => key.clone(),
+            false => self.uploads.keys().find(|k| k.account == key.account && k.message == key.message)?.clone(),
+        };
+        let upload = self.uploads.get_mut(&now)?;
+        Some((now, upload))
     }
 
     fn remember_failure(&mut self, key: &Key, forgiven: Duration) {
@@ -494,18 +563,24 @@ impl Hub {
     /// Fetches the file of a message because the user asked for it, and waits
     /// until it is here. One that is here already counts as used now.
     pub async fn fetch(&self, account: &str, chat: &str, message: &str) -> Result<()> {
-        let key = Key::new(account, chat, message);
         loop {
             let stored = self.get_message(account, chat, message).ok_or_else(|| anyhow!(NO_MESSAGE))?;
+            // Whatever it was called by whoever asks.
+            let key = Key::of(&stored);
             let Content::Media(media) = &stored.content else { bail!(NO_FILE) };
+            let is_online = self.online_backends().contains_key(account);
             if let Some(path) = &media.path {
-                if is_here(media) {
+                let is_shown = size_here(media).is_some();
+                // Without a network a lesser copy has to do.
+                if is_here(account, media) || (is_shown && !is_online) {
                     storage::touch(&storage::Roots::of_this_user(), Path::new(path));
                     return Ok(());
                 }
-                self.forget_file(&key, path);
+                if !is_shown {
+                    self.forget_file(&key, path);
+                }
             }
-            if !self.online_backends().contains_key(account) {
+            if !is_online {
                 return Err(self.refuse_offline(&key));
             }
             let chat_kind = self.get_chat(account, chat).map(|c| c.kind).unwrap_or_default();
@@ -602,6 +677,7 @@ impl Hub {
     fn queue_what_is_allowed(&self, wanted: Vec<Key>, shown: bool) {
         let rule = self.download_rule();
         let mut kinds: HashMap<(String, String), ChatKind> = HashMap::new();
+        let mut late = Vec::new();
         for key in wanted {
             // As it is now: it was some moments ago that it was looked at.
             let Some(stored) = self.get_message(&key.account, &key.chat, &key.message) else { continue };
@@ -609,8 +685,13 @@ impl Hub {
             if !may_come(&stored, shown) {
                 continue;
             }
-            if let Some(path) = &media.path {
+            let is_shown = size_here(media).is_some();
+            if let Some(path) = media.path.as_ref().filter(|_| !is_shown) {
                 self.forget_file(&key, path);
+            }
+            if let Some(item) = lock(&self.transfers.queue).items.get_mut(&key).filter(|item| item.phase == Phase::Waiting) {
+                // Whether it may come is looked at again when it is its turn.
+                item.describe(media);
             }
             let chat_kind = *kinds
                 .entry((key.account.clone(), key.chat.clone()))
@@ -622,6 +703,13 @@ impl Hub {
                 let mut queue = lock(&self.transfers.queue);
                 let number = queue.number();
                 if let Some(item) = queue.items.get_mut(&key) {
+                    if item.phase == Phase::Ending {
+                        // It may be ending with what is not the file any more.
+                        let (waiter, ended) = oneshot::channel();
+                        item.waiters.push(waiter);
+                        late.push((key, ended));
+                        continue;
+                    }
                     // Asked for again: what is on screen now goes first.
                     if !item.manual {
                         item.number = number;
@@ -629,7 +717,8 @@ impl Hub {
                     continue;
                 }
                 let forgiven = self.transfers.timing.forgiven;
-                if media.state == MediaState::Failed && queue.failed.get(&key).is_some_and(|at| at.elapsed() < forgiven) {
+                let missed = media.state == MediaState::Failed || is_shown;
+                if missed && queue.failed.get(&key).is_some_and(|at| at.elapsed() < forgiven) {
                     continue;
                 }
                 queue.add(key.clone(), Item::new(false, media, chat_kind));
@@ -639,6 +728,15 @@ impl Hub {
             }
         }
         self.start_transfers();
+        for (key, ended) in late {
+            let hub = self.arc();
+            self.transfers.spawn(async move {
+                let _ = ended.await;
+                if let Some(message) = hub.get_message(&key.account, &key.chat, &key.message) {
+                    hub.fetch_by_itself(std::slice::from_ref(&message), shown);
+                }
+            });
+        }
     }
 
     /// Starts what may start now, and ends what is not to wait any longer.
@@ -829,14 +927,21 @@ impl Hub {
     /// One attempt, and what follows from how it ended.
     async fn carry_out(&self, start: Start) {
         let key = start.key.clone();
-        let result = self.attempt(start).await;
+        let result = self.attempt(start).await.map(|path| self.look_at(&key, path));
+        let rule = self.download_rule();
         let end = {
             let mut queue = lock(&self.transfers.queue);
             let Some(item) = queue.items.get_mut(&key) else { return };
             let end = match (result, item.stop) {
                 // It was here before it could be stopped.
-                (Ok(path), _) => Some(End::Done(path)),
-                (Err(_), Some(stop)) => Some(stop.into()),
+                (Ok(Brought::Wanted(path)), _) => Some(End::Done(path)),
+                (_, Some(stop)) => Some(stop.into()),
+                (Ok(Brought::Lesser(path)), None) => Some(End::Lesser(path)),
+                (Ok(Brought::Outdated(now)), None) => {
+                    item.start_over(&now);
+                    // What came can be shown, but nobody asked for more.
+                    (!item.allowed(&rule)).then_some(End::Dropped)
+                }
                 (Err(e), None) => self.after_failure(&key, item, &e),
             };
             if end.is_some() {
@@ -849,6 +954,27 @@ impl Hub {
         }
     }
 
+    /// Looks at what an attempt brought, next to what its message tells of
+    /// now: while it ran, that may have become another file.
+    fn look_at(&self, key: &Key, path: String) -> Brought {
+        let stored = self.get_message(&key.account, &key.chat, &key.message);
+        let Some(Message { content: Content::Media(now), .. }) = stored else { return Brought::Wanted(path) };
+        if now.size.is_some() && now.size == size_here(&now) {
+            // It was in time for the file of now, whatever was asked for.
+            return Brought::Wanted(path);
+        }
+        let is_outdated = lock(&self.transfers.queue).items.get(key).is_some_and(|item| item.is_outdated(&now));
+        let is_here = is_here(&key.account, &now);
+        if is_outdated {
+            if is_here {
+                // It looks like the file, and is that of before.
+                self.forget_file(key, &path);
+            }
+            return Brought::Outdated(Box::new(now));
+        }
+        if is_here || size_here(&now).is_none() { Brought::Wanted(path) } else { Brought::Lesser(path) }
+    }
+
     /// Asks the backend for the file. An error, too, when it was stopped.
     async fn attempt(&self, start: Start) -> Result<String> {
         let Start { key, backend, signal } = start;
@@ -858,10 +984,16 @@ impl Hub {
             self.stop_unasked(&key);
             bail!(NO_MESSAGE);
         };
-        if let Some(path) = media.path.as_ref().filter(|_| is_here(&media)) {
+        let rule = self.download_rule();
+        let is_allowed = lock(&self.transfers.queue).items.get_mut(&key).is_none_or(|item| {
+            item.describe(&media);
+            item.allowed(&rule)
+        });
+        if let Some(path) = media.path.as_ref().filter(|_| is_here(&key.account, &media)) {
             return Ok(path.clone());
         }
-        if matches!(media.state, MediaState::Gone | MediaState::Declined) && self.stop_unasked(&key) {
+        let is_unwanted = !is_allowed || matches!(media.state, MediaState::Gone | MediaState::Declined);
+        if is_unwanted && self.stop_unasked(&key) {
             bail!(CANCELLED);
         }
         let (chat, message) = (key.chat.clone(), key.message.clone());
@@ -956,13 +1088,13 @@ impl Hub {
     /// who waits for it. The transfer has to be `Ending`.
     fn end_transfer(&self, key: &Key, end: End) {
         let (state, answer) = match &end {
-            End::Done(_) => (TransferState::Done, Ok(())),
+            End::Done(_) | End::Lesser(_) => (TransferState::Done, Ok(())),
             End::Gone => (TransferState::Gone, Err(MediaGone.to_string())),
             End::Failed(why) => (TransferState::Failed, Err(why.clone())),
             End::Refused | End::Dropped => (TransferState::Cancelled, Err(CANCELLED.to_string())),
         };
         self.amend_media(key, |media| match &end {
-            End::Done(path) => {
+            End::Done(path) | End::Lesser(path) => {
                 media.path.get_or_insert_with(|| path.clone());
                 media.state = MediaState::Remote;
             }
@@ -974,8 +1106,9 @@ impl Hub {
         let waiters = {
             let mut queue = lock(&self.transfers.queue);
             let Some(mut item) = queue.items.remove(key) else { return };
-            // Not being connected says nothing about the file.
-            if matches!(&end, End::Failed(why) if why != OFFLINE) {
+            // Not being connected says nothing about the file. The better copy
+            // is not tried for each time that the message is shown.
+            if matches!(&end, End::Failed(why) if why != OFFLINE) || matches!(&end, End::Lesser(_)) {
                 queue.remember_failure(key, self.transfers.timing.forgiven);
             } else {
                 queue.failed.remove(key);
@@ -1051,9 +1184,9 @@ impl Hub {
     /// Returns whether it is still to be sent.
     fn start_upload(&self, key: &Key, size: Option<u64>) -> bool {
         let mut queue = lock(&self.transfers.queue);
-        let Some(upload) = queue.uploads.get_mut(key).filter(|upload| upload.stop.is_none()) else { return false };
+        let Some((key, upload)) = queue.upload(key).filter(|(_, upload)| upload.stop.is_none()) else { return false };
         (upload.phase, upload.total, upload.sent) = (Phase::Running, size, Instant::now());
-        self.emit(Event::Transfer { transfer: upload.transfer(key, TransferState::Running) });
+        self.emit(Event::Transfer { transfer: upload.transfer(&key, TransferState::Running) });
         true
     }
 
@@ -1067,15 +1200,13 @@ impl Hub {
         };
         let waiters = {
             let mut queue = lock(&self.transfers.queue);
-            if queue.uploads.get(key).is_none_or(|upload| upload.number != number) {
-                return;
-            }
-            let Some(mut upload) = queue.uploads.remove(key) else { return };
+            let Some(key) = queue.upload(key).filter(|(_, upload)| upload.number == number).map(|(key, _)| key) else { return };
+            let Some(mut upload) = queue.uploads.remove(&key) else { return };
             if state == TransferState::Done {
                 upload.done = upload.total.unwrap_or(upload.done);
             }
             let error = answer.clone().err().filter(|_| state == TransferState::Failed);
-            self.emit(Event::Transfer { transfer: Transfer { error, ..upload.transfer(key, state) } });
+            self.emit(Event::Transfer { transfer: Transfer { error, ..upload.transfer(&key, state) } });
             upload.waiters
         };
         for waiter in waiters {
@@ -1087,7 +1218,7 @@ impl Hub {
     /// waits for.
     pub(crate) fn upload_is_through(&self, account: &str, chat: &str, message: &str) {
         let key = Key::new(account, chat, message);
-        let number = lock(&self.transfers.queue).uploads.get(&key).map(|upload| upload.number);
+        let number = lock(&self.transfers.queue).upload(&key).map(|(_, upload)| upload.number);
         if let Some(number) = number {
             self.end_upload(&key, number, UploadEnd::Done);
         }
@@ -1104,7 +1235,7 @@ impl Hub {
         let (waiter, ended) = oneshot::channel();
         {
             let mut queue = lock(&self.transfers.queue);
-            let Some(upload) = queue.uploads.get_mut(&Key::new(account, chat, message)) else { return Ok(false) };
+            let Some((_, upload)) = queue.upload(&Key::new(account, chat, message)) else { return Ok(false) };
             if upload.stop.is_none() {
                 let on_the_way = upload.told && upload.total.is_some_and(|total| upload.done < total);
                 if !tells || !(upload.phase == Phase::Waiting || on_the_way) {
@@ -1174,6 +1305,22 @@ impl Hub {
     /// way out ends with its connection, and its messages say so.
     pub(crate) fn drop_downloads_of(&self, account: &str) {
         self.drop_downloads(|key| key.account == account);
+    }
+
+    /// What is on its way out of a chat goes on under the id the chat gets.
+    pub(crate) fn move_uploads(&self, account: &str, old: &str, new: &str) {
+        let mut queue = lock(&self.transfers.queue);
+        let moved: Vec<Key> = queue.uploads.keys().filter(|key| key.account == account && key.chat == old).cloned().collect();
+        for key in moved {
+            if let Some(upload) = queue.uploads.remove(&key) {
+                queue.uploads.insert(Key { chat: new.into(), ..key }, upload);
+            }
+        }
+    }
+
+    /// Nothing comes in any more for a chat that goes on under another id.
+    pub(crate) fn drop_downloads_of_chat(&self, account: &str, chat: &str) {
+        self.drop_downloads(|key| key.account == account && key.chat == chat);
     }
 
     pub(crate) fn drop_transfers_of_chat(&self, account: &str, chat: &str) {
@@ -1275,6 +1422,14 @@ impl Hub {
 
     pub(crate) fn asked_by_user(&self, account: &str, chat: &str, message: &str) -> bool {
         lock(&self.transfers.queue).items.get(&Key::new(account, chat, message)).is_none_or(|item| item.manual)
+    }
+
+    /// Whether the user is waiting for the better copy of a file, which its
+    /// network is being asked for.
+    pub(crate) fn better_is_asked_for(&self, account: &str, chat: &str, message: &str) -> bool {
+        let queue = lock(&self.transfers.queue);
+        let item = queue.items.get(&Key::new(account, chat, message));
+        item.is_some_and(|item| item.manual && item.phase == Phase::Running && item.quality != MediaQuality::Standard)
     }
 
     /// From now until some time after what it returns is dropped, history of
@@ -1425,8 +1580,13 @@ mod tests {
 
         /// The download ends well, as a backend would end it.
         fn delivers(&self, id: &str) -> PathBuf {
-            let path = self.hub.media_dir("demo-1").join(id);
-            std::fs::write(&path, "file").unwrap();
+            self.brings(id, id, "file")
+        }
+
+        /// The same with a file of that name that holds that.
+        fn brings(&self, id: &str, name: &str, bytes: &str) -> PathBuf {
+            let path = self.hub.media_dir("demo-1").join(name);
+            std::fs::write(&path, bytes).unwrap();
             let name = path.to_string_lossy().into_owned();
             let mut stored = self.stored(id);
             if let Content::Media(media) = &mut stored.content {
@@ -1435,6 +1595,21 @@ mod tests {
             self.hub.upsert_message(stored, false);
             answer(&self.net, id, Ok(name));
             path
+        }
+
+        /// The network hears of a better copy of a photo, and tells of it as
+        /// it finds the message: with the file that is here.
+        fn hears_of_better(&self, id: &str, size: u64) {
+            let mut stored = self.stored(id);
+            if let Content::Media(media) = &mut stored.content {
+                (media.quality, media.size) = (MediaQuality::Hd, Some(size));
+            }
+            self.hub.upsert_message(stored, false);
+        }
+
+        /// How often the network was asked for the file of a message.
+        fn times(&self, id: &str) -> usize {
+            self.net.asked().iter().filter(|asked| **asked == format!("fetch {id}")).count()
         }
 
         fn fails(&self, id: &str) {
@@ -2070,6 +2245,175 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         rig.shows().await;
         rig.busy_with(&["a", "f"]).await;
+    }
+
+    #[tokio::test]
+    async fn a_better_copy_is_fetched_though_the_plain_one_is_here() {
+        let _guard = lock(&ENV);
+        let mut rig = Rig::new("transfers-better", quick());
+        rig.arrives(media("m", MediaKind::Image, 5));
+        rig.busy_with(&["m"]).await;
+        let plain = rig.brings("m", "plain.jpg", "plain");
+        rig.is_over("m").await;
+        rig.told_all();
+        rig.hears_of_better("m", 6);
+        // Until it comes there is something to look at.
+        assert_eq!(rig.media("m").path.as_deref(), plain.to_str());
+        rig.busy_with(&["m"]).await;
+        assert!(plain.exists());
+        let better = rig.brings("m", "better.jpg", "better");
+        rig.is_over("m").await;
+        assert_eq!((rig.media("m").path.as_deref(), rig.told("m")), (better.to_str(), vec![Running, Done]));
+        until("the plain one to go", || !plain.exists()).await;
+        // Then it is here.
+        assert_eq!(rig.ask("m").await.unwrap(), Ok(()));
+        rig.shows().await;
+        settled().await;
+        assert_eq!(rig.times("m"), 2);
+
+        // Where it may not come by itself the first tap brings it.
+        rig.arrives(media("n", MediaKind::Image, 5));
+        rig.busy_with(&["n"]).await;
+        let plain = rig.brings("n", "plain-n.jpg", "plain");
+        rig.is_over("n").await;
+        set(&rig.hub, json!({"auto_download": {"unmetered": {"images": false}}})).await.unwrap();
+        rig.hears_of_better("n", 6);
+        rig.shows().await;
+        settled().await;
+        assert_eq!((rig.times("n"), rig.media("n").path.as_deref()), (1, plain.to_str()));
+        let asked = rig.ask("n");
+        rig.busy_with(&["n"]).await;
+        let better = rig.brings("n", "better-n.jpg", "better");
+        assert_eq!(asked.await.unwrap(), Ok(()));
+        assert_eq!(rig.media("n").path.as_deref(), better.to_str());
+    }
+
+    #[tokio::test]
+    async fn a_better_copy_that_is_heard_of_while_the_plain_one_comes_follows_it() {
+        let _guard = lock(&ENV);
+        for manual in [false, true] {
+            let mut rig = Rig::new(&format!("transfers-overtaken-{manual}"), quick());
+            if manual {
+                set(&rig.hub, json!({"auto_download": {"unmetered": {"images": false}}})).await.unwrap();
+            }
+            rig.arrives(media("m", MediaKind::Image, 5));
+            let asked = manual.then(|| rig.ask("m"));
+            rig.busy_with(&["m"]).await;
+            rig.hears_of_better("m", 6);
+            settled().await;
+            assert_eq!(rig.times("m"), 1);
+            let plain = rig.brings("m", "plain.jpg", "plain");
+            until("the better one to be asked for", || rig.times("m") == 2).await;
+            assert_eq!(rig.media("m").path.as_deref(), plain.to_str());
+            let better = rig.brings("m", "better.jpg", "better");
+            rig.is_over("m").await;
+            if let Some(asked) = asked {
+                assert_eq!(asked.await.unwrap(), Ok(()));
+            }
+            assert_eq!(rig.media("m").path.as_deref(), better.to_str());
+            assert_eq!(rig.told("m").iter().filter(|state| **state == Done).count(), 1);
+        }
+
+        // It may be the better one already that came.
+        let rig = Rig::new("transfers-in-time", quick());
+        rig.arrives(media("m", MediaKind::Image, 5));
+        rig.busy_with(&["m"]).await;
+        rig.hears_of_better("m", 6);
+        let better = rig.brings("m", "better.jpg", "better");
+        rig.is_over("m").await;
+        settled().await;
+        assert_eq!((rig.times("m"), rig.media("m").path.as_deref()), (1, better.to_str()));
+
+        // One that may not come by itself does not, and the plain one is shown.
+        let rig = Rig::new("transfers-overtaken-large", quick());
+        set(&rig.hub, json!({"auto_download": {"unmetered": {"max_mb": 1}}})).await.unwrap();
+        rig.arrives(media("m", MediaKind::Image, 5));
+        rig.busy_with(&["m"]).await;
+        rig.hears_of_better("m", BIG);
+        let plain = rig.brings("m", "plain.jpg", "plain");
+        rig.is_over("m").await;
+        rig.shows().await;
+        settled().await;
+        assert_eq!((rig.times("m"), rig.media("m").path.as_deref()), (1, plain.to_str()));
+        // Nor does one that waited as the plain one, and is the other now.
+        let rig = Rig::new("transfers-grown", quick());
+        set(&rig.hub, json!({"auto_download": {"unmetered": {"max_mb": 10}}})).await.unwrap();
+        for id in ["a", "b", "m"] {
+            rig.has(Message { ts: now_ms() - if id == "m" { 9 } else { 5 }, ..media(id, MediaKind::Image, 2 * MIB) });
+        }
+        rig.shows().await;
+        rig.busy_with(&["a", "b"]).await;
+        until("the third one to wait", || rig.is_queued("m")).await;
+        rig.hears_of_better("m", 2 * BIG);
+        settled().await;
+        rig.fails("a");
+        rig.fails("b");
+        rig.is_over("m").await;
+        assert_eq!((rig.times("m"), rig.state("m")), (0, MediaState::Remote));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_became_another_one_on_the_way_is_fetched_again() {
+        let _guard = lock(&ENV);
+        let rig = Rig::new("transfers-another", quick());
+        rig.arrives(media("m", MediaKind::Image, 5));
+        rig.busy_with(&["m"]).await;
+        // Its author put another one in its place.
+        rig.arrives(Message { edited: true, ts: rig.stored("m").ts, ..media("m", MediaKind::Image, 7) });
+        rig.brings("m", "m.jpg", "first");
+        until("the other one to be asked for", || rig.times("m") == 2).await;
+        assert_eq!(rig.media("m").path, None);
+        let path = rig.brings("m", "m.jpg", "another");
+        rig.is_over("m").await;
+        assert_eq!(rig.media("m").path.as_deref(), path.to_str());
+    }
+
+    #[tokio::test]
+    async fn the_plain_copy_has_to_do_when_there_is_no_better_one_to_be_had() {
+        let _guard = lock(&ENV);
+        let mut rig = Rig::new("transfers-lesser", quick());
+        rig.arrives(media("m", MediaKind::Image, 5));
+        rig.busy_with(&["m"]).await;
+        let plain = rig.brings("m", "plain.jpg", "plain");
+        rig.is_over("m").await;
+        rig.hears_of_better("m", 6);
+        rig.busy_with(&["m"]).await;
+        rig.told_all();
+        // The network has it no more just now, and says which one there is.
+        let there = || Ok(plain.to_string_lossy().into_owned());
+        answer(&rig.net, "m", there());
+        rig.is_over("m").await;
+        assert_eq!((rig.told("m"), rig.state("m")), (vec![Done], MediaState::Remote));
+        assert_eq!(rig.media("m").path.as_deref(), plain.to_str());
+        // It is not asked for with every look at the chat, but with a tap.
+        rig.shows().await;
+        settled().await;
+        assert_eq!(rig.times("m"), 2);
+        let asked = rig.ask("m");
+        rig.busy_with(&["m"]).await;
+        answer(&rig.net, "m", there());
+        assert_eq!(asked.await.unwrap(), Ok(()));
+        // Without a connection it is what there is to look at.
+        rig.hub.account_state("demo-1", AccountState::Offline);
+        assert_eq!(rig.ask("m").await.unwrap(), Ok(()));
+        assert_eq!((rig.times("m"), rig.state("m")), (3, MediaState::Remote));
+        rig.hub.account_state("demo-1", AccountState::Online);
+
+        // Asked by the user, it finds out that there is none any more, and says
+        // so while it still looks for the plain one.
+        rig.arrives(media("n", MediaKind::File, 5));
+        let plain_of = |id: &str| Message { ts: rig.stored(id).ts, ..media(id, MediaKind::File, 5) };
+        rig.hears_of_better("n", 6);
+        // One that is only late does not take its place.
+        rig.arrives(plain_of("n"));
+        assert_eq!(rig.media("n").quality, MediaQuality::Hd);
+        let asked = rig.ask("n");
+        rig.busy_with(&["n"]).await;
+        rig.arrives(plain_of("n"));
+        assert_eq!((rig.media("n").quality, rig.media("n").size), (MediaQuality::Standard, Some(5)));
+        let path = rig.brings("n", "plain-n.pdf", "plain");
+        assert_eq!(asked.await.unwrap(), Ok(()));
+        assert_eq!((rig.times("n"), rig.media("n").path.as_deref()), (1, path.to_str()));
     }
 
     #[tokio::test]

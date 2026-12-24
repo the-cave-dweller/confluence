@@ -49,6 +49,19 @@ const OLD: &str = "demo-old";
 const LOST: &str = "demo-lost";
 /// The conversation whose older messages never come.
 const BROKEN: &str = "broken";
+/// The conversation with the albums.
+const PHOTOS: &str = "wa-photos";
+/// The one of which only the number is known, and what it is once the network
+/// has found out whose it is.
+const NUMBER: &str = "wa-15550126";
+const OTTO: &str = "wa-otto";
+/// What the ids of the photos begin with that have a better copy, and those of
+/// the pictures of the albums, after which comes their number.
+const PLAIN: &str = "demo-plain-";
+const VIEWED: &str = "demo-view-";
+/// The two files of an album.
+const FIRST_FILE: &str = "demo-files-1";
+const SECOND_FILE: &str = "demo-files-2";
 
 struct Demo {
     host: HostRef,
@@ -257,6 +270,40 @@ fn of_what_fails() -> Vec<Talk> {
     vec![talk(BROKEN, "Rosa (nothing older loads)", None, ChatKind::Direct, &lines)]
 }
 
+/// The one that gets another address.
+fn of_a_number() -> Talk {
+    let lines = [
+        ("+1 555 0126", "Good morning, is the bicycle still there?"),
+        ("", "It is! Come and try it"),
+        ("+1 555 0126", "On Friday, then. My name is Otto"),
+    ];
+    talk(NUMBER, "+1 555 0126", Some("whatsapp"), ChatKind::Direct, &lines)
+}
+
+/// Photos that come alone and together, given their small pictures: one that
+/// has a better copy, an album of four and one of two with a word of somebody
+/// else between them, and an album of files.
+fn of_the_photos(plain: &Path, views: &[PathBuf]) -> Talk {
+    let small = |path: &Path| Some(path.to_string_lossy().into_owned());
+    let part = |id: String, album: Option<&str>, caption: Option<&str>, media| {
+        let content = Content::Media(Media { caption: caption.map(str::to_string), ..media });
+        Message { id, content, album: album.map(str::to_string), ..Default::default() }
+    };
+    let view = |n: usize, album, caption| {
+        let media = Media { thumbnail: small(&views[n - 1]), ..Sample::View(n).described() };
+        ("Olga", part(format!("{VIEWED}{n}"), Some(album), caption, media))
+    };
+    let first = Media { thumbnail: small(plain), ..Sample::SmallPhoto.described() };
+    let file = |id: &str, sample: Sample| ("Olga", part(id.into(), Some("demo-files"), None, sample.described()));
+    let mut lines = vec![("Olga", part(format!("{PLAIN}1"), None, Some("From the tower"), first))];
+    lines.push(view(1, "demo-four", Some("The walk to the lake")));
+    lines.extend((2..5).map(|n| view(n, "demo-four", None)));
+    lines.push(("x", Message { id: "demo-between".into(), content: text("wow"), ..Default::default() }));
+    lines.extend((5..7).map(|n| view(n, "demo-two", None)));
+    lines.extend([file(FIRST_FILE, Sample::Packing), file(SECOND_FILE, Sample::Notes)]);
+    Talk { lines, ..talk(PHOTOS, "Weekend photos", Some("whatsapp"), ChatKind::Group, &[]) }
+}
+
 /// The networks behind the account, as an account that has some tells of them.
 fn bridges() -> Vec<BridgeState> {
     let bridge = |network: &str, name: &str| BridgeState {
@@ -392,10 +439,14 @@ impl Demo {
             let start = end - lines.len() as i64 * MINUTE;
             let id = chat.id.clone();
             self.people.tell(chat);
-            let lines = lines.into_iter().zip(1..).map(|((who, line), n)| {
-                let made = self.message(&id, who, who.is_empty(), start + n * MINUTE, line.content);
+            let (mut ts, mut album) = (start, None);
+            let lines = lines.into_iter().map(|(who, line)| {
+                // The parts of an album come one right after the other.
+                ts += if line.album.is_some() && line.album == album { 1000 } else { MINUTE };
+                album.clone_from(&line.album);
+                let made = self.message(&id, who, who.is_empty(), ts, line.content);
                 let id = if line.id.is_empty() { made.id } else { line.id };
-                Message { id, reply_to: line.reply_to, reply: line.reply, ..made }
+                Message { id, reply_to: line.reply_to, reply: line.reply, album: line.album, ..made }
             });
             self.host.upsert_messages(lines.collect());
             end = start - 20 * MINUTE;
@@ -438,6 +489,17 @@ impl Demo {
         Ok(())
     }
 
+    /// Makes the conversation with the albums, below all the others.
+    async fn add_photos(&self) -> Result<()> {
+        let (plain, _) = self.small_pictures().await?;
+        let dir = self.host.media_dir(&self.account);
+        let views = tokio::task::spawn_blocking(move || samples::view_thumbnails(&dir)).await??;
+        let others = self.chats();
+        let others: Vec<&str> = others.iter().map(String::as_str).filter(|chat| *chat != PHOTOS).collect();
+        self.add(vec![of_the_photos(&plain, &views)], &others);
+        Ok(())
+    }
+
     /// The file behind a message, if the demo has it: it keeps no copy of what
     /// it was sent.
     fn sample_of(chat: &str, message: &Message, media: &Media) -> Option<Sample> {
@@ -455,6 +517,15 @@ impl Demo {
             (MEDIA, "m-big") => Some(Sample::Film),
             (MEDIA, id) => id.starts_with(RECORDED).then_some(Sample::VoiceB),
             (_, OLD) => Some(Sample::Photo),
+            (_, FIRST_FILE) => Some(Sample::Packing),
+            (_, SECOND_FILE) => Some(Sample::Notes),
+            (_, id) if id.starts_with(PLAIN) => {
+                Some(if media.quality == MediaQuality::Standard { Sample::SmallPhoto } else { Sample::Photo })
+            }
+            (_, id) if id.starts_with(VIEWED) => {
+                let n = id[VIEWED.len()..].chars().next()?.to_digit(10)? as usize;
+                (1..=6).contains(&n).then_some(Sample::View(n))
+            }
             _ => match media.kind {
                 MediaKind::Voice => Some(Sample::VoiceA),
                 MediaKind::Sticker => Some(Sample::Sticker),
@@ -511,6 +582,79 @@ impl Demo {
         });
     }
 
+    /// Who writes in a conversation when it is asked for something.
+    fn writer(&self, chat: &str) -> String {
+        if chat == PHOTOS { "Olga".into() } else { self.name_of(chat) }
+    }
+
+    /// The better copy of a photo comes two seconds after it: under an id of
+    /// its own, of which the network says that it is the same photo, and twice,
+    /// as such things do. The photo is the last one of the conversation of which
+    /// there is only the plain copy, or a new one.
+    async fn send_better_copy(&self, chat: &str) -> Result<()> {
+        let is_plain = |id: &str| {
+            let there = self.host.get_message(&self.account, chat, id);
+            there.is_some_and(|m| matches!(m.content, Content::Media(media) if media.quality == MediaQuality::Standard))
+        };
+        let photo = format!("{PLAIN}1");
+        let photo = if is_plain(&photo) {
+            photo
+        } else {
+            let (small, _) = self.small_pictures().await?;
+            let thumbnail = Some(small.to_string_lossy().into_owned());
+            let media = Media { thumbnail, caption: Some("Look".into()), ..Sample::SmallPhoto.described() };
+            let made = self.message(chat, &self.writer(chat), false, now_ms(), Content::Media(media));
+            let id = format!("{PLAIN}{}", made.id);
+            self.host.upsert_message(Message { id: id.clone(), ..made }, true);
+            id
+        };
+        let (account, chat) = (self.account.clone(), chat.to_string());
+        self.later(2000, move |host| {
+            let Some(plain) = host.get_message(&account, &chat, &photo) else { return };
+            // The file that is here stays with it until the better one is.
+            let Content::Media(Media { caption, thumbnail, path, .. }) = plain.content.clone() else { return };
+            let better = Media { caption, thumbnail, path, quality: MediaQuality::Hd, ..Sample::Photo.described() };
+            let copy = Message { id: format!("{photo}-hd"), content: Content::Media(better), ..plain };
+            host.alias_message(&account, &chat, &copy.id, &photo);
+            host.upsert_message(copy.clone(), true);
+            host.upsert_message(copy, true);
+        });
+        Ok(())
+    }
+
+    /// An album whose parts come one after the other.
+    async fn send_album(&self, chat: &str) -> Result<()> {
+        let dir = self.host.media_dir(&self.account);
+        let views = tokio::task::spawn_blocking(move || samples::view_thumbnails(&dir)).await??;
+        let (album, writer) = (self.id(), self.writer(chat));
+        for (n, wait) in [(3, 300), (1, 700), (5, 1100)] {
+            let caption = (n == 1).then(|| "One, two, three".to_string());
+            let thumbnail = Some(views[n - 1].to_string_lossy().into_owned());
+            let media = Media { thumbnail, caption, ..Sample::View(n).described() };
+            let made = self.message(chat, &writer, false, 0, Content::Media(media));
+            let part = Message { id: format!("{VIEWED}{n}-{}", made.id), album: Some(album.clone()), ..made };
+            self.later(wait, move |host| host.upsert_message(Message { ts: now_ms(), ..part }, true));
+        }
+        Ok(())
+    }
+
+    fn send_poll(&self, chat: &str) {
+        let option = |id: &str, text: &str, votes| PollOption { id: id.into(), text: text.into(), votes: Some(votes), ..Default::default() };
+        let options = vec![option("1", "On Saturday", 2), option("2", "On Sunday", 1)];
+        let poll = Poll { question: "When do we go to the lake?".into(), options, voters: Some(3), ..Default::default() };
+        let made = self.message(chat, &self.writer(chat), false, 0, Content::Poll(poll));
+        self.later(300, move |host| host.upsert_message(Message { ts: now_ms(), ..made }, true));
+    }
+
+    /// The network finds out whose number it is, which gives the conversation
+    /// another id. Its messages keep theirs.
+    fn find_out_who(&self) {
+        let Some(chat) = self.host.get_chat(&self.account, NUMBER) else { return };
+        self.people.move_chat(NUMBER, OTTO);
+        self.people.tell(Chat { id: OTTO.into(), name: "Otto".into(), replaces: Some(NUMBER.into()), ..chat });
+        self.host.rename_chat(&self.account, NUMBER, OTTO, None);
+    }
+
     fn name_of(&self, chat: &str) -> String {
         self.host.get_chat(&self.account, chat).map(|c| c.name).unwrap_or_else(|| chat.to_string())
     }
@@ -550,7 +694,9 @@ impl Demo {
     /// The conversations an account has besides those that are made one by one.
     fn talks(&self) -> Vec<Talk> {
         match &self.account {
-            account if is_first(account) => of_the_networks().into_iter().chain(of_what_fails()).collect(),
+            account if is_first(account) => {
+                of_the_networks().into_iter().chain(of_what_fails()).chain([of_a_number()]).collect()
+            }
             account if is_of_a_network(account) => {
                 of_another_account().into_iter().filter(|talk| talk.chat.network.is_none()).collect()
             }
@@ -560,7 +706,7 @@ impl Demo {
 
     /// The chats an account may have.
     fn chats(&self) -> Vec<String> {
-        let first = ["ana", "family", "luis", MEDIA].into_iter().map(str::to_string);
+        let first = ["ana", "family", "luis", MEDIA, PHOTOS].into_iter().map(str::to_string);
         first.chain(self.talks().into_iter().map(|talk| talk.chat.id)).chain(self.people.made()).collect()
     }
 
@@ -592,6 +738,8 @@ impl Demo {
                 self.host.save_secret(&self.account, HAS_STICKERS, "1");
                 return self.bring_stickers();
             }
+            "/poll" => return self.send_poll(chat),
+            "/rename" if chat == NUMBER => return self.find_out_who(),
             "/voice" if chat == MEDIA => return self.answer_with_voice(),
             "/played" if chat == MEDIA => {
                 if let Some(note) = self.host.load_secret(&self.account, LAST_NOTE) {
@@ -709,6 +857,9 @@ impl Backend for Demo {
                 self.seed_media().await?;
             }
             self.add(talks, &["ana", "family", "luis", MEDIA]);
+            if missing(PHOTOS) {
+                self.add_photos().await?;
+            }
         } else {
             if self.host.load_secret(&self.account, START).is_none() {
                 self.host.save_secret(&self.account, START, &now_ms().to_string());
@@ -795,6 +946,8 @@ impl Backend for Demo {
             _ => {}
         }
         match item {
+            Outgoing::Text { .. } if words == "/hd" => self.send_better_copy(chat).await?,
+            Outgoing::Text { .. } if words == "/album" => self.send_album(chat).await?,
             Outgoing::Text { body, .. } => self.answer(chat, body),
             Outgoing::Media(media) if chat == MEDIA => self.look_at(media, &id).await,
             _ => {}
@@ -1068,10 +1221,12 @@ pub(crate) mod tests {
         media
     }
 
-    /// The names in the account's folder.
+    /// The names in the account's folder, but for the small pictures of the
+    /// albums.
     fn files(hub: &Hub) -> Vec<String> {
         let dir = std::fs::read_dir(hub.media_dir(ACCOUNT)).unwrap();
         let mut names: Vec<_> = dir.map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.retain(|name| !name.starts_with("thumb-view-"));
         names.sort();
         names
     }
@@ -1101,7 +1256,7 @@ pub(crate) mod tests {
         };
         // The ones of the networks come after the ones there always were.
         let networks = ["wa-marta", "wa-neighbours", "tg-stargazers", "sg-noor", "tg-old-flat"];
-        let expected = [&["family", "ana", "luis", MEDIA], &networks[..], &[BROKEN]].concat();
+        let expected = [&["family", "ana", "luis", MEDIA], &networks[..], &[BROKEN, NUMBER, PHOTOS]].concat();
         assert_eq!(list().await, expected);
         let chat = hub.get_chat(ACCOUNT, MEDIA).unwrap();
         assert_eq!((chat.name.as_str(), chat.kind, chat.network.as_deref()), ("Media samples", ChatKind::Direct, Some("whatsapp")));
@@ -1265,7 +1420,7 @@ pub(crate) mod tests {
         let (hub, _backend, _dir) = demo("demo-networks").await;
         let chats = lock(&hub.store).chats(Some(ACCOUNT)).unwrap();
         let of = |network: Option<&str>| chats.iter().filter(|c| c.network.as_deref() == network).count();
-        assert_eq!([None, Some("whatsapp"), Some("telegram"), Some("signal")].map(of), [4, 3, 2, 1]);
+        assert_eq!([None, Some("whatsapp"), Some("telegram"), Some("signal")].map(of), [4, 5, 2, 1]);
         let chat = |id: &str| chats.iter().find(|c| c.id == id).unwrap();
         assert!(chat("wa-marta").pinned && chat("tg-stargazers").muted && chat("tg-old-flat").archived);
         assert_eq!(chats.iter().map(|c| [c.pinned, c.muted, c.archived].iter().filter(|is| **is).count()).sum::<usize>(), 3);
@@ -1282,6 +1437,93 @@ pub(crate) mod tests {
         assert!(longest_word(&body) > 100);
         let quote = wide("demo-wide-quote");
         assert!(quote.outgoing && quote.reply_to.as_deref() == Some("demo-wide-name") && quote.reply.unwrap().text.len() > 90);
+    }
+
+    fn ids(hub: &Hub, chat: &str) -> Vec<String> {
+        lock(&hub.store).messages(ACCOUNT, chat, None, 500).unwrap().0.into_iter().map(|m| m.id).collect()
+    }
+
+    #[tokio::test]
+    async fn the_albums_of_the_demo_stand_apart() {
+        let _guard = lock(&ENV);
+        let (hub, backend, _dir) = demo("demo-albums").await;
+        let messages = lock(&hub.store).messages(ACCOUNT, PHOTOS, None, 500).unwrap().0;
+        let albums: Vec<_> = messages.iter().map(|m| (m.sender_name.as_str(), m.album.as_deref().unwrap_or("-"))).collect();
+        let (four, two, files) = (("Olga", "demo-four"), ("Olga", "demo-two"), ("Olga", "demo-files"));
+        assert_eq!(albums, [("Olga", "-"), four, four, four, four, ("x", "-"), two, two, files, files]);
+        assert!(messages.windows(2).all(|pair| pair[0].ts < pair[1].ts));
+        // Every file is there, and is what its message says.
+        for m in &messages {
+            let Content::Media(media) = &m.content else { continue };
+            let path = backend.fetch_media(PHOTOS, &m.id).await.unwrap();
+            assert_eq!(Some(std::fs::metadata(&path).unwrap().len()), media.size, "{}", m.id);
+            assert_eq!(media.thumbnail.is_some(), media.kind == MediaKind::Image);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_better_copy_takes_the_place_of_a_photo() {
+        let _guard = lock(&ENV);
+        let (hub, backend, _dir) = demo("demo-hd").await;
+        let plain = format!("{PLAIN}1");
+        let photo = |id: &str| match hub.get_message(ACCOUNT, PHOTOS, id).unwrap().content {
+            Content::Media(media) => media,
+            other => panic!("{other:?}"),
+        };
+        let small = backend.fetch_media(PHOTOS, &plain).await.unwrap();
+        let before = ids(&hub, PHOTOS);
+        backend.send_text(PHOTOS, "/hd", None).await.unwrap();
+        until("the better copy", || photo(&plain).quality == MediaQuality::Hd).await;
+        assert_eq!(ids(&hub, PHOTOS), before);
+        assert_eq!((photo(&plain).caption.as_deref(), photo(&plain).width), (Some("From the tower"), Some(1280)));
+        // The plain one is shown until the other is here.
+        assert!(photo(&plain).path.as_ref() == Some(&small) && Path::new(&small).exists());
+        assert!(backend.fetch_media(PHOTOS, &plain).await.unwrap().ends_with("photo.jpg"));
+        until("the plain one to go", || !Path::new(&small).exists()).await;
+        // The next time there is no plain one, so one comes first.
+        backend.send_text("ana", "/hd", None).await.unwrap();
+        let newest = || lock(&hub.store).newest_message(ACCOUNT, "ana").unwrap().unwrap();
+        let first = newest();
+        assert!(first.id.starts_with(PLAIN) && first.sender_name == "Ana");
+        until("its better copy", || newest().content != first.content).await;
+        assert_eq!(newest().id, first.id);
+    }
+
+    #[tokio::test]
+    async fn an_album_and_a_poll_come_when_they_are_asked_for() {
+        let _guard = lock(&ENV);
+        let (hub, backend, _dir) = demo("demo-album").await;
+        let before = ids(&hub, PHOTOS).len();
+        backend.send_text(PHOTOS, "/album", None).await.unwrap();
+        until("the parts", || ids(&hub, PHOTOS).len() == before + 3).await;
+        let newest = lock(&hub.store).newest_message(ACCOUNT, PHOTOS).unwrap().unwrap();
+        assert_eq!(lock(&hub.store).album(ACCOUNT, PHOTOS, newest.album.as_deref().unwrap()).unwrap().len(), 3);
+        assert_eq!(hub.get_chat(ACCOUNT, PHOTOS).unwrap().preview, "Olga: 📷 One, two, three");
+        assert!(backend.fetch_media(PHOTOS, &newest.id).await.unwrap().ends_with("view-5.jpg"));
+        backend.send_text(PHOTOS, "/poll", None).await.unwrap();
+        let line = || hub.get_chat(ACCOUNT, PHOTOS).unwrap().preview;
+        until("the poll", || line() == "Olga: Poll: When do we go to the lake?").await;
+    }
+
+    #[tokio::test]
+    async fn a_number_turns_out_to_be_somebody() {
+        let _guard = lock(&ENV);
+        let (hub, backend, _dir) = demo("demo-rename").await;
+        let before = ids(&hub, NUMBER);
+        let count = || lock(&hub.store).chats(Some(ACCOUNT)).unwrap().len();
+        let chats = count();
+        backend.send_text(NUMBER, "/rename", None).await.unwrap();
+        for _ in 0..2 {
+            assert!(hub.get_chat(ACCOUNT, NUMBER).is_none());
+            let otto = hub.get_chat(ACCOUNT, OTTO).unwrap();
+            assert_eq!((otto.name.as_str(), otto.last_ts > 0, count()), ("Otto", true, chats));
+            assert_eq!(ids(&hub, OTTO), before);
+            // Nor does it come back with the next connection.
+            backend.connect().await.unwrap();
+        }
+        // There it is a word like any other.
+        backend.send_text(OTTO, "/rename", None).await.unwrap();
+        until("the echo", || hub.get_chat(ACCOUNT, OTTO).unwrap().preview == "You said: /rename").await;
     }
 
     #[tokio::test]

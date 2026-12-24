@@ -16,7 +16,6 @@ use confluence_core::model::*;
 use tokio::sync::Notify;
 
 use crate::hub::{Hub, NO_ACCOUNT, NO_CHAT, lock};
-use crate::notify::Note;
 use crate::rules::{self, NOT_IN_CHAT, NOT_ON_ACCOUNT, NOT_SERVED};
 use crate::storage;
 
@@ -184,10 +183,14 @@ impl Hub {
 
     /// Takes the messages of a chat until that time off this device, and tells
     /// everybody.
-    fn empty(&self, account: &str, chat: &str, until: Timestamp, keep_starred: bool) -> Result<()> {
+    pub(crate) fn empty(&self, account: &str, chat: &str, until: Timestamp, keep_starred: bool) -> Result<()> {
         {
             let store = lock(&self.store);
-            let gone = store.clear_chat(account, chat, until, keep_starred)?;
+            // A history that comes back unasked does not show them again.
+            let gone = store.together(|store| {
+                store.set_cleared_before(account, chat, until.max(store.cleared_before(account, chat)?))?;
+                store.clear_chat(account, chat, until, keep_starred)
+            })?;
             Self::follow_newest(&store, account, chat);
             let Some(mut stored) = store.chat(account, chat)? else { return Ok(()) };
             let (left, _) = store.messages(account, chat, None, NAMED as u32)?;
@@ -207,8 +210,15 @@ impl Hub {
             }
             self.emit(Event::Chat { chat: stored });
         }
-        self.note(Note::Clear { account: account.to_string(), chat: chat.to_string() });
+        self.withdraw(account, chat);
         Ok(())
+    }
+
+    /// The user is back in a chat, which shows its history again.
+    fn come_back(&self, account: &str, chat: &str) {
+        if let Err(e) = lock(&self.store).reopen(account, chat) {
+            log::error!("[chats] showing the history of a chat again: {e:#}");
+        }
     }
 
     /// The files that the messages of a chat have.
@@ -378,6 +388,7 @@ impl Hub {
             bail!(NOT_ON_ACCOUNT);
         }
         let chat = backend.start_chat(contact).await?;
+        self.come_back(account, &chat);
         self.get_chat(account, &chat).ok_or_else(|| anyhow!(NO_CHAT))
     }
 
@@ -392,6 +403,7 @@ impl Hub {
         }
         let _pending = self.is_pending();
         let chat = backend.create_group(name, members).await?;
+        self.come_back(account, &chat);
         self.get_chat(account, &chat).ok_or_else(|| anyhow!(NO_CHAT))
     }
 
@@ -478,8 +490,14 @@ impl Hub {
         untold.change += 1;
         untold.hurry.notify_one();
         if !std::mem::replace(&mut untold.telling, true) {
-            tokio::spawn(self.arc().see_to_draft(of, untold.hurry.clone()));
+            self.transfers.spawn(self.arc().see_to_draft(of, untold.hurry.clone()));
         }
+    }
+
+    /// What was written in a chat is in another one now, whose network is told
+    /// of it.
+    pub(crate) fn draft_moved(&self, account: &str, chat: &str) {
+        self.tell_draft((account.to_string(), chat.to_string()), DRAFT_PAUSE);
     }
 
     /// Does not wait any longer to tell of a draft, if there is one to tell of.
@@ -555,7 +573,7 @@ mod tests {
 
     use super::*;
     use crate::hub::CAPS;
-    use crate::hub::tests::{Fake, hub, link, message, set, told, told_chats, until};
+    use crate::hub::tests::{Fake, hub, link, message, seed, set, told, told_chats, until};
     use crate::stickers::tests::{ENV, Folder};
 
     fn chat() -> Chat {
@@ -877,7 +895,7 @@ mod tests {
         hub.upsert_message(message("m3", 3000, text("gone")), true);
         hub.upsert_chat(Chat { unread: 2, mentions: 1, caps: Some(list(&[cap::CHAT_CLEAR])), ..chat() });
         let unsent = Message { outgoing: true, status: Delivery::Failed, ..message("local-1", 2500, text("unsent")) };
-        hub.upsert_message(unsent, false);
+        seed(&hub, unsent);
         assert_eq!(now(&hub).unread, 2);
         let mut events = hub.subscribe();
         assert_eq!(refused(&hub, "clear_chat", json!({"for_everyone": true})).await, NOT_IN_CHAT);

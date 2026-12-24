@@ -38,6 +38,19 @@ const BARS_B: [u8; 48] = [
 ];
 
 const PHOTO: (u32, u32) = (1280, 960);
+/// The same photo as it comes first, to those who did not ask for more.
+const SMALL_PHOTO: (u32, u32) = (480, 360);
+/// The sides of a picture of an album, the colours of its sky from above and
+/// from below, and that of the ground.
+type View = ((u32, u32), [[f32; 3]; 3]);
+const VIEWS: [View; 6] = [
+    ((640, 480), [[60.0, 120.0, 200.0], [190.0, 225.0, 245.0], [40.0, 110.0, 70.0]]),
+    ((480, 640), [[20.0, 24.0, 60.0], [90.0, 70.0, 140.0], [16.0, 18.0, 36.0]]),
+    ((640, 480), [[230.0, 120.0, 90.0], [250.0, 210.0, 150.0], [90.0, 50.0, 60.0]]),
+    ((640, 360), [[150.0, 170.0, 180.0], [225.0, 230.0, 230.0], [95.0, 110.0, 120.0]]),
+    ((640, 480), [[40.0, 150.0, 160.0], [200.0, 240.0, 220.0], [210.0, 185.0, 130.0]]),
+    ((480, 640), [[90.0, 160.0, 90.0], [230.0, 240.0, 180.0], [50.0, 80.0, 40.0]]),
+];
 const CLIP_SIDES: (u32, u32) = (320, 240);
 
 const NOTES: &str = "\
@@ -66,15 +79,33 @@ And these in every conversation:
     /fail               the message is not sent (also as the caption of a file)
     /fail-delivered     it seems not to be sent, but it was
     /echo-first         it arrives before the program hears that it was sent
+    /hd                 a photo comes, and two seconds later the better copy
+                        of it, in its place
+    /album              three photos come one after the other, as one album
+    /poll               a poll comes, which not every program can show
     /call               the other side calls back (/videocall: with video)
     /call busy          a call that ends in some way: busy, declined, missed,
                         lost, failed, elsewhere or noaudio
     /call reconnecting  a call whose sound stops arriving for a while
     /call connecting    a call that is never established
 
+And one in the conversation that is only a number:
+
+    /rename    the network finds out who it is, and gives the conversation
+               another address; it goes on as the same one
+
 What you send here comes back as a line that says what arrived: whether a
 voice message is one, and in which format a sound left. In a video call the
 other side shows what your own camera sees.
+";
+
+const PACKING: &str = "\
+Packing list
+
+- two red lamps
+- the tripod
+- warm socks
+- tea, and something to eat
 ";
 
 /// Size of the report, most of which is blank space.
@@ -88,11 +119,16 @@ pub const FILM_PARTS: usize = 20;
 pub enum Sample {
     Sticker,
     Photo,
+    /// The photo again, smaller.
+    SmallPhoto,
+    /// One of the pictures of the albums, counted from 1.
+    View(usize),
     VoiceA,
     VoiceB,
     Clip,
     Tone,
     Notes,
+    Packing,
     Report,
     /// The clip again, in a file of 60 MiB.
     Film,
@@ -105,11 +141,14 @@ impl Sample {
         match self {
             Sample::Sticker => "sticker.webp",
             Sample::Photo => "photo.jpg",
+            Sample::SmallPhoto => "photo-small.jpg",
+            Sample::View(n) => VIEW_NAMES[n - 1],
             Sample::VoiceA => "voice-a.ogg",
             Sample::VoiceB => "voice-b.ogg",
             Sample::Clip => "clip.webm",
             Sample::Tone => "Tone.wav",
             Sample::Notes => "Notes.txt",
+            Sample::Packing => "Packing list.txt",
             Sample::Report => "Report.pdf",
             Sample::Film => "Holiday.webm",
         }
@@ -120,11 +159,14 @@ impl Sample {
         Ok(match self {
             Sample::Sticker => crate::stickers::sample()?.into(),
             Sample::Photo => Cow::Borrowed(&DRAWN.photo),
+            Sample::SmallPhoto => Cow::Borrowed(&DRAWN.small_photo),
+            Sample::View(n) => Cow::Borrowed(&PAINTED[n - 1].0),
             Sample::VoiceA => VOICE_A.into(),
             Sample::VoiceB => VOICE_B.into(),
             Sample::Clip => CLIP.into(),
             Sample::Tone => tone().into(),
             Sample::Notes => NOTES.as_bytes().into(),
+            Sample::Packing => PACKING.as_bytes().into(),
             Sample::Report => report().into(),
             Sample::Film => film_part(CLIP).into(),
         })
@@ -156,6 +198,10 @@ impl Sample {
             height: Some(CLIP_SIDES.1),
             ..Default::default()
         };
+        let picture = |(width, height): (u32, u32)| {
+            let (kind, mime) = (MediaKind::Image, "image/jpeg".into());
+            Media { kind, mime, width: Some(width), height: Some(height), ..Default::default() }
+        };
         let named = |kind, mime: &str| Media {
             kind,
             mime: mime.into(),
@@ -168,16 +214,15 @@ impl Sample {
                 let mime = "image/webp".into();
                 (None, Media { kind: MediaKind::Sticker, mime, width: sides, height: sides, ..Default::default() })
             }
-            Sample::Photo => {
-                let (kind, mime) = (MediaKind::Image, "image/jpeg".into());
-                let (width, height) = (Some(PHOTO.0), Some(PHOTO.1));
-                (Some(DRAWN.photo.len()), Media { kind, mime, width, height, ..Default::default() })
-            }
+            Sample::Photo => (Some(DRAWN.photo.len()), picture(PHOTO)),
+            Sample::SmallPhoto => (Some(DRAWN.small_photo.len()), picture(SMALL_PHOTO)),
+            Sample::View(n) => (Some(PAINTED[n - 1].0.len()), picture(VIEWS[n - 1].0)),
             Sample::VoiceA => (Some(VOICE_A.len()), sound(&BARS_A, 7_000)),
             Sample::VoiceB => (Some(VOICE_B.len()), sound(&BARS_B, 4_000)),
             Sample::Clip => (Some(CLIP.len()), film(3_000)),
             Sample::Tone => (Some(tone().len()), Media { duration_ms: Some(3_000), ..named(MediaKind::Audio, "audio/x-wav") }),
             Sample::Notes => (Some(NOTES.len()), named(MediaKind::File, "text/plain")),
+            Sample::Packing => (Some(PACKING.len()), named(MediaKind::File, "text/plain")),
             Sample::Report => (Some(REPORT_SIZE), named(MediaKind::File, "application/pdf")),
             Sample::Film => {
                 (Some(FILM_PART * FILM_PARTS), Media { file_name: Some(self.file_name().into()), ..film(45_000) })
@@ -191,18 +236,50 @@ impl Sample {
 /// messages of a network: of the photo, and of the film. Written into `dir`
 /// unless they are there. Draws them the first time.
 pub fn thumbnails(dir: &Path) -> Result<(PathBuf, PathBuf)> {
-    let write = |name: &str, bytes: &[u8]| -> Result<PathBuf> {
-        let path = dir.join(name);
-        if !path.is_file() {
-            std::fs::write(&path, bytes)?;
-        }
-        Ok(path)
+    Ok((unless_there(dir, "thumb-photo.jpg", &DRAWN.photo_thumbnail)?, unless_there(dir, "thumb-clip.jpg", &DRAWN.clip_thumbnail)?))
+}
+
+/// The same for the pictures of the albums, in their order.
+pub fn view_thumbnails(dir: &Path) -> Result<Vec<PathBuf>> {
+    PAINTED.iter().zip(VIEW_NAMES).map(|((_, small), name)| unless_there(dir, &format!("thumb-{name}"), small)).collect()
+}
+
+fn unless_there(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let path = dir.join(name);
+    if !path.is_file() {
+        std::fs::write(&path, bytes)?;
+    }
+    Ok(path)
+}
+
+const VIEW_NAMES: [&str; VIEWS.len()] = ["view-1.jpg", "view-2.jpg", "view-3.jpg", "view-4.jpg", "view-5.jpg", "view-6.jpg"];
+
+/// The pictures of the albums, each with its small one.
+static PAINTED: LazyLock<Vec<(Vec<u8>, Vec<u8>)>> = LazyLock::new(|| {
+    let paint = |((width, height), colours): &View| {
+        let picture = hills(*width, *height, colours);
+        let small = image::imageops::thumbnail(&picture, width * 96 / width.max(height), height * 96 / width.max(height));
+        (jpeg(&picture), jpeg(&small))
     };
-    Ok((write("thumb-photo.jpg", &DRAWN.photo_thumbnail)?, write("thumb-clip.jpg", &DRAWN.clip_thumbnail)?))
+    VIEWS.iter().map(paint).collect()
+});
+
+/// Hills under a sky.
+fn hills(width: u32, height: u32, [above, below, ground]: &[[f32; 3]; 3]) -> RgbImage {
+    RgbImage::from_fn(width, height, |x, y| {
+        let (x, y) = (x as f32 / width as f32, y as f32 / height as f32);
+        // The nearer ones are lower and darker.
+        let near = [(0.55, 7.0, 0.75), (0.7, 4.0, 0.5), (0.85, 9.0, 0.25)];
+        let hill = near.iter().rfind(|(top, waves, _)| y > top + 0.05 * (x * waves + top * 20.0).sin());
+        let part = hill.map_or((y / 0.6).min(1.0), |(_, _, far)| *far);
+        let (from, to) = if hill.is_some() { (ground, below) } else { (above, below) };
+        Rgb([0, 1, 2].map(|i| (from[i] + (to[i] - from[i]) * part) as u8))
+    })
 }
 
 struct Drawn {
     photo: Vec<u8>,
+    small_photo: Vec<u8>,
     photo_thumbnail: Vec<u8>,
     clip_thumbnail: Vec<u8>,
 }
@@ -210,8 +287,8 @@ struct Drawn {
 /// The pictures are drawn once, by the first who asks for one.
 static DRAWN: LazyLock<Drawn> = LazyLock::new(|| {
     let photo = sunset();
-    let small = image::imageops::thumbnail(&photo, 96, 96 * PHOTO.1 / PHOTO.0);
-    Drawn { photo: jpeg(&photo), photo_thumbnail: jpeg(&small), clip_thumbnail: jpeg(&bars()) }
+    let small = |width: u32| jpeg(&image::imageops::thumbnail(&photo, width, width * PHOTO.1 / PHOTO.0));
+    Drawn { photo: jpeg(&photo), small_photo: small(SMALL_PHOTO.0), photo_thumbnail: small(96), clip_thumbnail: jpeg(&bars()) }
 });
 
 fn jpeg(picture: &RgbImage) -> Vec<u8> {
@@ -362,7 +439,7 @@ mod tests {
     #[test]
     fn samples_are_as_large_as_they_say() {
         use Sample::*;
-        for sample in [Photo, VoiceA, VoiceB, Clip, Tone, Notes, Report] {
+        for sample in [Photo, SmallPhoto, VoiceA, VoiceB, Clip, Tone, Notes, Packing, Report].into_iter().chain((1..=6).map(View)) {
             let bytes = sample.bytes().unwrap();
             assert_eq!(sample.described().size, Some(bytes.len() as u64), "{sample:?}");
             let parts: Vec<u8> = (0..4).flat_map(|step| sample.part(&bytes, step, 4).into_owned()).collect();
@@ -383,9 +460,12 @@ mod tests {
 
     #[test]
     fn pictures_and_documents_can_be_opened() {
-        let photo = image::load_from_memory(&Sample::Photo.bytes().unwrap()).unwrap();
-        assert_eq!((photo.width(), photo.height()), PHOTO);
+        for sample in [Sample::Photo, Sample::SmallPhoto].into_iter().chain((1..=6).map(Sample::View)) {
+            let (picture, media) = (image::load_from_memory(&sample.bytes().unwrap()).unwrap(), sample.described());
+            assert_eq!((Some(picture.width()), Some(picture.height())), (media.width, media.height), "{sample:?}");
+        }
         let dir = folder("samples-thumbnails");
+        assert_eq!(view_thumbnails(&dir).unwrap().len(), VIEWS.len());
         let (small, clip) = thumbnails(&dir).unwrap();
         for (path, sides) in [(&small, (96, 72)), (&clip, (160, 120))] {
             let picture = image::load_from_memory(&std::fs::read(path).unwrap()).unwrap();

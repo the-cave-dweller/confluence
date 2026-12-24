@@ -8,7 +8,8 @@ goes through the settings, and once more for the downloads and the storage and
 for the conversation that has a file of each kind: what arrives, what is sent,
 what is changed, deleted, forwarded and found again, and with and without a
 program that converts audio. Then come the conversations of several networks,
-a second account and the calls, and last what the switches of the user stop:
+a second account, what a network tells of twice or under another name, and the
+calls, and last what the switches of the user stop:
 muted conversations, paused accounts, and when the service runs at all. Among
 them is what is done with whole conversations and with the people in them.
 
@@ -631,7 +632,7 @@ def networks_and_accounts(c, account):
     networks = {name: chat.get("network") for name, chat in chats.items()}
     assert networks == {"ana": None, "family": None, "luis": None, "media": "whatsapp", "wa-marta": "whatsapp",
                         "wa-neighbours": "whatsapp", "tg-stargazers": "telegram", "tg-old-flat": "telegram",
-                        "sg-noor": "signal", "broken": None}, networks
+                        "sg-noor": "signal", "broken": None, "wa-15550126": "whatsapp", "wa-photos": "whatsapp"}, networks
     assert chats["wa-neighbours"]["unread"] == 4 and chats["wa-neighbours"]["kind"] == "group", chats["wa-neighbours"]
     for state, name in (("pinned", "wa-marta"), ("muted", "tg-stargazers"), ("archived", "tg-old-flat")):
         assert [chat["id"] for chat in chats.values() if chat.get(state)] == [name], (state, chats)
@@ -658,6 +659,110 @@ def networks_and_accounts(c, account):
     assert c.call("load_older", account=account, chat="ana")["more"] is True
     old = of_ana()["demo-old"]
     assert old["content"]["kind"] == "image" and old["ts"] < min(m["ts"] for m in of_ana().values() if m.get("reply_to")), old
+
+
+def one_message_is_one_bubble(c, account, sock):
+    """What a network tells late, twice, in parts, under another name, or in a
+    kind that not every interface knows."""
+    assert "identity" in c.call("hello")["features"]
+
+    def held(chat):
+        return c.call("get_messages", account=account, chat=chat, before=None, limit=200)["messages"]
+
+    def say(chat, body):
+        return settles(c, c.call("send_text", account=account, chat=chat, body=body, reply_to=None)["message"])
+
+    def quality_of(m):
+        return m["content"].get("quality", "standard")
+
+    def is_over(message):
+        return lambda e: e["event"] == "transfer" and e["transfer"]["message"] == message and e["transfer"]["state"] == "done"
+
+    # Two albums with a word of somebody else between them, and one of files.
+    albums = [m.get("album") for m in held("wa-photos")]
+    assert albums == [None] + ["demo-four"] * 4 + [None] + ["demo-two"] * 2 + ["demo-files"] * 2, albums
+    # A photo, and later its better copy, which stands where the photo stood.
+    c.wait_event(is_over("demo-plain-1"))
+    before = held("wa-photos")
+    plain = before[0]
+    assert plain["id"] == "demo-plain-1" and quality_of(plain) == "standard", plain
+    small = plain["content"]["path"]
+    assert os.path.isfile(small), plain
+    c.events.clear()
+    said = say("wa-photos", "/hd")
+    better = arrives(c, "wa-photos", lambda m: quality_of(m) == "hd")
+    assert better["id"] == plain["id"] and better["ts"] == plain["ts"] and better["content"]["width"] == 1280, better
+    # The plain file is shown until the better one is here, and then it goes.
+    assert better["content"]["path"] == small, better
+    c.wait_event(is_over(plain["id"]))
+    after = held("wa-photos")
+    assert [m["id"] for m in after] == [m["id"] for m in before] + [said["id"]], after
+    assert after[0]["content"]["path"].endswith("photo.jpg") and after[0]["content"]["path"] != small, after[0]
+    end = time.time() + 10
+    while os.path.exists(small) and time.time() < end:
+        time.sleep(0.1)
+    assert not os.path.exists(small), after[0]
+    # It was told of twice, and heard of once: the rest is about its download.
+    time.sleep(0.5)
+    c.call("hello")
+    again = [m for e in c.events if e["event"] == "messages" and e["chat"] == "wa-photos" for m in e["messages"]
+             if quality_of(m) == "hd" and m["content"].get("path") == small]
+    assert again == [] and not any(e["event"] == "message_removed" for e in c.events), again
+
+    # The parts of an album come one by one, and none disturbs the others.
+    c.events.clear()
+    say("wa-photos", "/album")
+    parts = []
+    while len(parts) < 3:
+        known = [part["id"] for part in parts]
+        parts.append(arrives(c, "wa-photos", lambda m: m.get("album") and m["ts"] > said["ts"] and m["id"] not in known))
+    assert len({part["album"] for part in parts}) == 1, parts
+    assert [m["id"] for m in held("wa-photos")][-3:] == [part["id"] for part in parts]
+    line = next(chat for chat in c.call("list_chats", account=account)["chats"] if chat["id"] == "wa-photos")["preview"]
+    assert line == "Olga: 📷 One, two, three", line
+
+    # What says the same as what is known is no news.
+    for part in parts:
+        c.wait_event(is_over(part["id"]))
+    chats = c.call("list_chats", account=account)["chats"]
+    c.events.clear()
+    c.call("reconnect_account", account=account)
+    state_of_account(c, account, "connecting", "online")
+    time.sleep(0.5)
+    assert c.call("list_chats", account=account)["chats"] == chats
+    told = [e for e in c.events if e["event"] in ("chat", "messages", "chat_removed", "message_removed")]
+    assert told == [], told
+
+    # A number turns out to be somebody: one conversation, which goes on.
+    before = held("wa-15550126")
+    c.call("set_draft", account=account, chat="wa-15550126", text="See you on")
+    c.events.clear()
+    sent = c.call("send_text", account=account, chat="wa-15550126", body="/rename", reply_to=None)["message"]
+    renamed = c.wait_event(lambda e: e["event"] == "chat_renamed")
+    assert renamed["old"] == "wa-15550126" and renamed["chat"]["id"] == "wa-otto" and renamed["chat"]["name"] == "Otto", renamed
+    c.wait_event(lambda e: e["event"] == "chat" and e["chat"]["id"] == "wa-otto" and e["chat"].get("replaces") == "wa-15550126")
+    c.wait_event(lambda e: e["event"] == "chat_removed" and e["chat"] == "wa-15550126")
+    settled = settles(c, {**sent, "chat": "wa-otto"})
+    names = [chat["id"] for chat in c.call("list_chats", account=account)["chats"]]
+    assert sorted(names) == sorted("wa-otto" if chat["id"] == "wa-15550126" else chat["id"] for chat in chats), names
+    assert [m["id"] for m in held("wa-otto")] == [m["id"] for m in before] + [settled["id"]]
+    assert held("wa-15550126") == []
+
+    # Whoever does not know a kind of message reads what it is.
+    old, new = Client(sock), Client(sock)
+    old.call("hello")
+    new.call("hello", understands=["kinds"])
+    say("wa-photos", "/poll")
+    question = "When do we go to the lake?"
+    readable = {"type": "unsupported", "description": f"Poll: {question}"}
+    line = arrives(old, "wa-photos", lambda m: m["content"]["type"] not in ("text", "media"))
+    assert line["content"] == readable, line
+    poll = arrives(new, "wa-photos", lambda m: m["content"]["type"] == "poll")
+    assert poll["id"] == line["id"] and poll["content"]["question"] == question and len(poll["content"]["options"]) == 2, poll
+    for client, kind in ((old, "unsupported"), (new, "poll")):
+        last = client.call("get_messages", account=account, chat="wa-photos", before=None, limit=1)["messages"][0]
+        assert last["id"] == poll["id"] and last["content"]["type"] == kind, last
+        client.close()
 
 
 # What ends a call of the demo account, by the word it is asked for with.
@@ -1342,6 +1447,7 @@ def main():
         samples_change(s, own)
         photos_have_their_time(s, env)
         networks_and_accounts(c, account)
+        one_message_is_one_bubble(c, account, sock)
         calls_go_as_told(c, account)
 
         # The service ends while it is sending.

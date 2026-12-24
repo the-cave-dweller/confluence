@@ -124,6 +124,13 @@ fn own_folder(path: &Path) -> Option<&Path> {
     (folder.parent()?.file_name()? == OUTGOING).then_some(folder)
 }
 
+/// Whether a file was downloaded for an account, or made to be shown, and is
+/// not one the user sent.
+pub fn is_download(account: &str, path: &str) -> bool {
+    let folder = paths::cache_dir().join("media").join(account);
+    Path::new(path).strip_prefix(&folder).is_ok_and(|inside| !inside.starts_with(OUTGOING))
+}
+
 /// Deletes one file, and the folder it had for itself.
 pub fn delete(path: &Path) -> std::io::Result<()> {
     std::fs::remove_file(path)?;

@@ -3,6 +3,7 @@
 What the service itself says to a user, in English as it is sent, a tab, and in Spanish. The interfaces translate it.
 
 Could not save the settings	No se pudieron guardar los ajustes
+Could not save the message	No se pudo guardar el mensaje
 This is not a valid setting	Este ajuste no es válido
 The request ended without an answer	La petición terminó sin respuesta
 The account is not connected	La cuenta no está conectada
@@ -55,3 +56,10 @@ Enter the code Beeper sent to your e-mail	Escribe el código que Beeper envió a
 Enter the address of your server	Escribe la dirección de tu servidor
 Enter your password	Escribe tu contraseña
 the demo does not link a number that ends in 0	La demostración no vincula un número que termina en 0
+Poll: {}	Encuesta: {}
+Quiz: {}	Cuestionario: {}
+Location	Ubicación
+Contact: {}	Contacto: {}
+{} contacts	{} contactos
+Event: {}	Evento: {}
+List: {}	Lista: {}

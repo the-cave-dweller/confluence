@@ -84,6 +84,8 @@ pub struct Facts<'a> {
     pub focused: bool,
     /// It answers a message of the user's.
     pub answers_me: bool,
+    /// Its conversation is here through another account too, which tells of it.
+    pub mirrored: bool,
 }
 
 /// How a message that notifies is shown.
@@ -97,8 +99,8 @@ pub struct Shown {
 
 /// Whether a message notifies, and how.
 pub fn notify_decision(facts: &Facts) -> Option<Shown> {
-    let Facts { message, chat, settings, now, focused, answers_me } = *facts;
-    if message.outgoing || focused || is_muted(chat, now) {
+    let Facts { message, chat, settings, now, focused, answers_me, mirrored } = *facts;
+    if message.outgoing || focused || mirrored || is_muted(chat, now) {
         return None;
     }
     let source = Source::Message {
@@ -142,7 +144,7 @@ mod tests {
     }
 
     fn decide(settings: &Settings, chat: &Chat, message: &Message, focused: bool, answers_me: bool) -> Option<Shown> {
-        notify_decision(&Facts { message, chat, settings, now: NOW, focused, answers_me })
+        notify_decision(&Facts { message, chat, settings, now: NOW, focused, answers_me, mirrored: false })
     }
 
     #[test]

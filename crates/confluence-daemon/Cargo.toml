@@ -36,3 +36,4 @@ libc = "0.2"
 sha2 = "0.11.3"
 image = { version = "0.25.10", default-features = false, features = ["webp", "png", "jpeg", "gif"] }
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+unicode-normalization = "0.1"

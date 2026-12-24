@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+use crate::fold::fold;
+
 /// What 0.1.0 made, which had no versions.
 const FIRST: &str = "
     CREATE TABLE IF NOT EXISTS accounts(
@@ -33,13 +35,13 @@ type Step = fn(&Transaction) -> Result<()>;
 /// is here stays as it is: databases that went through it do not do so again.
 /// Each may meet a database that already has what it adds, and none deletes
 /// anything a user would miss.
-const STEPS: &[Step] = &[order_within_one_time, listened_to_before, own_last_messages];
+const STEPS: &[Step] = &[order_within_one_time, listened_to_before, own_last_messages, one_row_for_one_message];
 
 /// Facts kept in `meta`. When the copy of the database was made, in
 /// milliseconds.
 const COPY_MADE: &str = "before_networks";
 /// That the rows written by earlier versions were put right.
-const REPAIRED: &str = "repair_v1";
+pub const REPAIRED: &str = "repair_v1";
 /// How long the copy is kept.
 const COPY_AGE: i64 = 7 * 86_400_000;
 
@@ -85,6 +87,82 @@ fn own_last_messages(tx: &Transaction) -> Result<()> {
                  ORDER BY m.ts DESC, m.ord DESC, m.rowid DESC LIMIT 1)
              AND CASE WHEN json_valid(chats.data) THEN json_extract(last.data, '$.outgoing') = 1 END",
     )?;
+    Ok(())
+}
+
+/// What it takes for a message to be one row whatever it is called, and the
+/// columns that lists and counts are asked by.
+fn one_row_for_one_message(tx: &Transaction) -> Result<()> {
+    // The other names a message goes by; those that were taken off this device
+    // one by one; until when a chat was cleared; and the rows that were second
+    // copies of another one, which nothing reads: they are the way back.
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS aliases(
+             account TEXT NOT NULL, chat TEXT NOT NULL, alias TEXT NOT NULL, id TEXT NOT NULL,
+             ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account, chat, alias));
+         CREATE INDEX IF NOT EXISTS aliases_by_id ON aliases(account, chat, id);
+         CREATE TABLE IF NOT EXISTS hidden(
+             account TEXT NOT NULL, chat TEXT NOT NULL, id TEXT NOT NULL, ts INTEGER NOT NULL,
+             PRIMARY KEY(account, chat, id));
+         CREATE TABLE IF NOT EXISTS chat_local(
+             account TEXT NOT NULL, chat TEXT NOT NULL, cleared_before INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY(account, chat));
+         CREATE TABLE IF NOT EXISTS repaired(
+             account TEXT NOT NULL, chat TEXT NOT NULL, id TEXT NOT NULL, kept TEXT NOT NULL,
+             why TEXT NOT NULL, ts INTEGER NOT NULL, data TEXT NOT NULL);
+         CREATE INDEX IF NOT EXISTS repaired_by_kept ON repaired(account, chat, kept);",
+    )?;
+    for (table, column, of) in [
+        ("accounts", "caps", "TEXT NOT NULL DEFAULT '[]'"),
+        ("accounts", "limits", "TEXT NOT NULL DEFAULT '{}'"),
+        ("accounts", "saved_chat", "TEXT"),
+        ("chats", "archived", "INTEGER NOT NULL DEFAULT 0"),
+        ("chats", "pinned", "INTEGER NOT NULL DEFAULT 0"),
+        ("chats", "marked_unread", "INTEGER NOT NULL DEFAULT 0"),
+        ("chats", "unread", "INTEGER NOT NULL DEFAULT 0"),
+        // Nothing: not muted. 0: without an end.
+        ("chats", "muted_until", "INTEGER"),
+        ("chats", "name", "TEXT NOT NULL DEFAULT ''"),
+        ("messages", "album", "TEXT"),
+        ("messages", "starred", "INTEGER NOT NULL DEFAULT 0"),
+        ("messages", "pinned", "INTEGER NOT NULL DEFAULT 0"),
+        ("messages", "expires", "INTEGER"),
+        ("messages", "reply_to", "TEXT"),
+    ] {
+        if !has_column(tx, table, column)? {
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {of}"))?;
+        }
+    }
+    tx.execute_batch(
+        "UPDATE chats SET
+             archived = COALESCE(json_extract(data, '$.archived'), 0),
+             pinned = COALESCE(json_extract(data, '$.pinned'), 0),
+             marked_unread = COALESCE(json_extract(data, '$.marked_unread'), 0),
+             unread = COALESCE(json_extract(data, '$.unread'), 0),
+             muted_until = CASE WHEN json_extract(data, '$.muted') THEN COALESCE(json_extract(data, '$.muted_until'), 0) END
+         WHERE json_valid(data);
+         UPDATE messages SET
+             album = json_extract(data, '$.album'),
+             starred = COALESCE(json_extract(data, '$.starred'), 0),
+             pinned = COALESCE(json_extract(data, '$.pinned'), 0),
+             expires = json_extract(data, '$.expires'),
+             reply_to = json_extract(data, '$.reply_to')
+         WHERE CASE WHEN json_valid(data) THEN
+             COALESCE(json_extract(data, '$.album'), json_extract(data, '$.expires'), json_extract(data, '$.reply_to')) IS NOT NULL
+             OR json_extract(data, '$.starred') OR json_extract(data, '$.pinned')
+         END;
+         CREATE INDEX IF NOT EXISTS messages_album ON messages(account, chat, album) WHERE album IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS messages_starred ON messages(account, ts) WHERE starred = 1;
+         CREATE INDEX IF NOT EXISTS messages_pinned ON messages(account, chat, ts) WHERE pinned = 1;
+         CREATE INDEX IF NOT EXISTS messages_expiring ON messages(expires) WHERE expires IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS messages_reply ON messages(account, chat, reply_to) WHERE reply_to IS NOT NULL;",
+    )?;
+    let mut names = tx.prepare("SELECT rowid, json_extract(data, '$.name') FROM chats WHERE json_valid(data)")?;
+    let names = names.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<(i64, Option<String>)>>>()?;
+    let mut folded = tx.prepare("UPDATE chats SET name = ?2 WHERE rowid = ?1")?;
+    for (row, name) in names {
+        folded.execute(params![row, fold(&name.unwrap_or_default())])?;
+    }
     Ok(())
 }
 
@@ -504,5 +582,54 @@ mod tests {
         drop(db);
         drop(Store::open(&path).unwrap());
         assert!(!copy_of(&path).exists());
+    }
+
+    #[test]
+    fn backfill_reads_the_old_json() {
+        let dir = folder("backfill");
+        let path = old_database(&dir);
+        let db = Connection::open(&path).unwrap();
+        let chat = |id: &str, more: &str| {
+            let data = format!(r#"{{"account":"demo-1","id":"{id}","name":"Ñandú {id}","kind":"group","last_ts":3{more}}}"#);
+            db.execute("INSERT INTO chats VALUES('demo-1', ?1, 3, ?2)", params![id, data]).unwrap();
+        };
+        chat("all", r#","archived":true,"pinned":true,"unread":4,"marked_unread":true,"muted":true,"muted_until":77"#);
+        chat("ever", r#","muted":true"#);
+        chat("none", r#","muted":false,"muted_until":77"#);
+        db.execute("INSERT INTO chats VALUES('demo-1', 'broken', 3, '{')", []).unwrap();
+        let message = |id: &str, more: &str| {
+            let data = format!(
+                r#"{{"account":"demo-1","chat":"all","id":"{id}","sender":"x","sender_name":"X","outgoing":false,"ts":3,
+                    "content":{{"type":"text","body":"x"}}{more}}}"#
+            );
+            db.execute("INSERT INTO messages(account, chat, id, ts, data) VALUES('demo-1', 'all', ?1, 3, ?2)", params![id, data]).unwrap();
+        };
+        message("answer", r#","reply_to":"plain""#);
+        message("plain", r#","reply_to":null"#);
+        message("rest", r#","album":"al","starred":true,"pinned":true,"expires":99"#);
+        db.execute("INSERT INTO messages(account, chat, id, ts, data) VALUES('demo-1', 'all', 'broken', 3, '{')", []).unwrap();
+        drop(Store::open(&path).unwrap());
+
+        let text = |sql: &str| -> String { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+        let of_chat = |id: &str| {
+            text(&format!("SELECT concat_ws(' ', archived, pinned, unread, marked_unread, quote(muted_until), name) FROM chats WHERE id = '{id}'"))
+        };
+        assert_eq!(of_chat("all"), "1 1 4 1 77 nandu all");
+        assert_eq!(of_chat("ever"), "0 0 0 0 0 nandu ever");
+        assert_eq!(of_chat("none"), "0 0 0 0 NULL nandu none");
+        assert_eq!(of_chat("broken").trim(), "0 0 0 0 NULL");
+        let of_message = |id: &str| {
+            text(&format!("SELECT concat_ws(' ', quote(reply_to), quote(album), starred, pinned, quote(expires)) FROM messages WHERE id = '{id}'"))
+        };
+        assert_eq!(of_message("answer"), "'plain' NULL 0 0 NULL");
+        assert_eq!(of_message("plain"), "NULL NULL 0 0 NULL");
+        assert_eq!(of_message("rest"), "NULL 'al' 1 1 99");
+        assert_eq!(of_message("broken"), "NULL NULL 0 0 NULL");
+        // Another run of the step finds everything there and leaves it so.
+        let mut db = db;
+        let tx = db.transaction().unwrap();
+        one_row_for_one_message(&tx).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(db.query_row("SELECT reply_to FROM messages WHERE id = 'answer'", [], |r| r.get::<_, String>(0)).unwrap(), "plain");
     }
 }

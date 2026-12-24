@@ -139,6 +139,7 @@ fn first_groups(chat: &str) -> Group {
             stars
         }
         "tg-old-flat" => group("", &[("petra", Owner), (me, Member), ("nico", Member)], 0),
+        "wa-photos" => group("Everything we photographed last weekend", &[("olga", Owner), ("x", Member), (me, Member)], 0),
         "office" => group("What everybody has to know", &[(me, Owner), ("julia", Admin), ("tomas", Member)], 0),
         "wa-climbing" => group("Thursdays at seven", &[("nico", Owner), ("vera", Member), (me, Member)], 0),
         "tg-recipes" => group("One recipe a day, for people without time", &[], 5210),
@@ -514,6 +515,21 @@ impl People {
             self.say(chat, body);
         }
         Ok(result)
+    }
+
+    /// The server has a chat under another id from now on.
+    pub fn move_chat(&self, old: &str, new: &str) {
+        self.note(|book| {
+            book.gone.insert(old.into());
+            book.made.remove(old);
+            book.made.insert(new.into());
+            if book.bare.remove(old) {
+                book.bare.insert(new.into());
+            }
+            if let Some(group) = book.groups.remove(old) {
+                book.groups.insert(new.into(), group);
+            }
+        });
     }
 
     /// Takes a chat off the server, for good.

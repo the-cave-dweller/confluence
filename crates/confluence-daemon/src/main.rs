@@ -8,6 +8,7 @@ mod demo_calls;
 #[cfg(not(all(feature = "matrix", feature = "whatsapp", feature = "telegram")))]
 mod demo_linking;
 mod demo_people;
+mod fold;
 mod hub;
 mod idle;
 mod network;

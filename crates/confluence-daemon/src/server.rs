@@ -1,11 +1,13 @@
 //! The control socket: newline-delimited JSON frames, see `confluence_core::ipc`.
 
+use std::collections::HashSet;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use confluence_core::ipc::{Frame, Reply, Request};
+use confluence_core::ipc::{Event, Frame, Reply, Request, feature};
+use confluence_core::model::Content;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc};
@@ -144,6 +146,45 @@ fn up_to_date(hub: &Hub, frame: Frame) -> Frame {
     }
 }
 
+/// Puts a line that says what it is in the place of every message, or story,
+/// of a kind that an older interface cannot read. It would drop the whole frame
+/// and wait for its answer for ever. A new reply with messages goes in here.
+fn downgrade(frame: &mut Frame) {
+    let messages = match frame {
+        Frame::Ev { body: Event::Messages { messages, .. } } => messages,
+        Frame::Res { body, .. } => match body {
+            Reply::Messages { messages, .. } | Reply::Window { messages, .. } | Reply::Forwarded { messages, .. } => messages,
+            Reply::Found { found } => &mut found.messages,
+            Reply::Admin { result } => &mut result.log,
+            Reply::Sent { message } => return readable(&mut message.content),
+            Reply::StoryItems { stories, .. } => return stories.iter_mut().for_each(|story| readable(&mut story.content)),
+            _ => return,
+        },
+        _ => return,
+    };
+    messages.iter_mut().for_each(|message| readable(&mut message.content));
+}
+
+fn readable(content: &mut Content) {
+    // Written out, so that whoever adds a kind decides about it here.
+    match content {
+        Content::Text { .. }
+        | Content::Media(_)
+        | Content::Notice { .. }
+        | Content::Call { .. }
+        | Content::Deleted
+        | Content::Unsupported { .. } => {}
+        Content::Poll(_)
+        | Content::Location(_)
+        | Content::Contacts { .. }
+        | Content::Service(_)
+        | Content::Event(_)
+        | Content::Checklist(_)
+        | Content::Dice { .. }
+        | Content::Card(_) => *content = Content::Unsupported { description: content.preview() },
+    }
+}
+
 /// Does what a request asks and answers it, also when the work ends without
 /// an answer: the client waits for one, for as long as it takes.
 async fn answer(hub: Arc<Hub>, id: u64, body: Request) -> Frame {
@@ -160,15 +201,21 @@ pub(crate) async fn client(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
     let mut events = hub.subscribe();
     // Replies of requests running in parallel funnel through here.
     let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<Frame>();
+    // What the client said that it can read, beyond the first version.
+    let mut understands = HashSet::new();
 
     loop {
-        let frame = tokio::select! {
+        let mut frame = tokio::select! {
             line = lines.next_line() => {
                 let Some(line) = line? else { return Ok(()) };
                 if line.trim().is_empty() {
                     continue;
                 }
-                match serde_json::from_str::<Frame>(&line) {
+                let frame = serde_json::from_str::<Frame>(&line);
+                if let Ok(Frame::Req { body: Request::Hello { understands: named }, .. }) = &frame {
+                    understands = named.iter().cloned().collect();
+                }
+                match frame {
                     Ok(Frame::Req { id, body }) if in_order(&body) => {
                         // Answered before the next frame is read: these wait
                         // for nothing, and their order is the client's.
@@ -209,6 +256,9 @@ pub(crate) async fn client(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
             },
         };
+        if !understands.contains(feature::KINDS) {
+            downgrade(&mut frame);
+        }
         let mut line = serde_json::to_vec(&frame)?;
         line.push(b'\n');
         write.write_all(&line).await?;
@@ -222,11 +272,12 @@ pub(crate) async fn client(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
 mod tests {
     use std::time::Duration;
 
-    use confluence_core::model::{Protocol, Transfer, TransferState};
+    use confluence_core::backend::Host;
+    use confluence_core::model::*;
 
     use super::*;
     use crate::hub::lock;
-    use crate::hub::tests::{Fake, hub, link};
+    use crate::hub::tests::{Fake, hub, link, message};
     use crate::stickers::tests::{ENV, folder};
 
     #[test]
@@ -283,6 +334,101 @@ mod tests {
         assert!(matches!(left, Frame::Res { id: 7, body: Reply::Settings { settings, .. } } if settings.playback.speed == 150));
         // Any other frame is left alone.
         assert!(matches!(up_to_date(&hub, Frame::Res { id: 8, body: Reply::Ok }), Frame::Res { id: 8, body: Reply::Ok }));
+    }
+
+    fn poll() -> Content {
+        Content::Poll(Poll { question: "Shall we go?".into(), ..Default::default() })
+    }
+
+    /// What a client gets of a poll, as an event and as an answer, after it
+    /// said that.
+    async fn poll_as_told_to(hello: &str) -> (serde_json::Value, serde_json::Value) {
+        let (hub, _dir) = hub("poll");
+        link(&hub, "demo-1", Protocol::Demo, None);
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        tokio::spawn(client(hub.clone(), theirs));
+        let (read, mut write) = ours.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let mut next = async |wanted: &str| loop {
+            let frame: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let id = frame["id"].as_u64().map(|id| id.to_string());
+            if frame["body"]["event"] == wanted || id.as_deref() == Some(wanted) {
+                return frame["body"]["messages"][0]["content"].clone();
+            }
+        };
+        write.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+        next("1").await;
+        hub.upsert_message(message("m1", 1, poll()), false);
+        let event = next("messages").await;
+        let ask = r#"{"t":"req","id":2,"body":{"method":"get_messages","account":"demo-1","chat":"c","before":null,"limit":5}}"#;
+        write.write_all(format!("{ask}\n").as_bytes()).await.unwrap();
+        (event, next("2").await)
+    }
+
+    #[tokio::test]
+    async fn an_old_client_gets_a_readable_line_for_a_poll() {
+        let _guard = lock(&ENV);
+        for hello in [
+            r#"{"t":"req","id":1,"body":{"method":"hello"}}"#,
+            r#"{"t":"req","id":1,"body":{"method":"hello","understands":["search"]}}"#,
+            // One that did not even say that.
+            r#"{"t":"req","id":1,"body":{"method":"focus","chat":null}}"#,
+        ] {
+            let (event, reply) = poll_as_told_to(hello).await;
+            let line = serde_json::json!({"type": "unsupported", "description": "Poll: Shall we go?"});
+            assert_eq!((event, reply), (line.clone(), line));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_understands_kinds_gets_the_poll() {
+        let _guard = lock(&ENV);
+        let (event, reply) = poll_as_told_to(r#"{"t":"req","id":1,"body":{"method":"hello","understands":["kinds"]}}"#).await;
+        assert_eq!((&event["type"], &event["question"]), (&"poll".into(), &"Shall we go?".into()));
+        assert_eq!(event, reply);
+    }
+
+    #[test]
+    fn downgrade_reaches_every_reply_with_messages() {
+        let kinds = [
+            poll(),
+            Content::Location(Location::default()),
+            Content::Contacts { contacts: Vec::new() },
+            Content::Service(ServiceLine::default()),
+            Content::Event(EventInfo::default()),
+            Content::Checklist(Checklist::default()),
+            Content::Dice { emoji: "*".into(), value: 6 },
+            Content::Card(Card::default()),
+        ];
+        let messages = || -> Vec<Message> { kinds.iter().map(|kind| message("m", 1, kind.clone())).collect() };
+        let stories = || kinds.iter().map(|kind| Story { content: kind.clone(), ..Default::default() }).collect();
+        // A reply that is added later with messages in it goes here as well.
+        let frames = [
+            Reply::Messages { messages: messages(), more: false },
+            Reply::Window { messages: messages(), found: true, more_before: false, more_after: false },
+            Reply::Forwarded { messages: messages(), refused: Vec::new() },
+            Reply::Found { found: Found { messages: messages(), ..Default::default() } },
+            Reply::Admin { result: AdminResult { log: messages(), ..Default::default() } },
+            Reply::StoryItems { stories: stories(), next: None },
+        ];
+        let mut frames: Vec<Frame> = frames.into_iter().map(|body| Frame::Res { id: 1, body }).collect();
+        frames.extend(messages().into_iter().map(|message| Frame::Res { id: 1, body: Reply::Sent { message } }));
+        frames.push(Frame::Ev { body: Event::Messages { account: "demo-1".into(), chat: "c".into(), messages: messages() } });
+        for mut frame in frames {
+            let before = serde_json::to_string(&frame).unwrap();
+            downgrade(&mut frame);
+            let after = serde_json::to_string(&frame).unwrap();
+            for name in ["poll", "location", "contacts", "service", "event", "checklist", "dice", "card"] {
+                assert!(!after.contains(&format!("\"type\":\"{name}\"")), "{name} in {after}");
+            }
+            let changed = after.matches("\"type\":\"unsupported\"").count();
+            assert!(changed > 0 && changed == before.matches("\"type\":\"").count() - before.matches("\"type\":\"text\"").count(), "{after}");
+        }
+        // What every interface can read is left alone.
+        let mut text = Frame::Res { id: 1, body: Reply::Sent { message: message("m", 1, Content::Notice { body: "x".into() }) } };
+        let before = serde_json::to_string(&text).unwrap();
+        downgrade(&mut text);
+        assert_eq!(serde_json::to_string(&text).unwrap(), before);
     }
 
     #[tokio::test]

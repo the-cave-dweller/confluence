@@ -3,12 +3,15 @@
 //! Chats and messages are kept as JSON next to the few columns queries need,
 //! so the model can grow without migrations.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use anyhow::{Context, Result, anyhow};
+use rusqlite::{Connection, OptionalExtension, Rows, ToSql, params};
 use confluence_core::model::*;
 
+use crate::fold::fold;
 use crate::schema;
 
 /// Why a message that the last run was still sending was not sent.
@@ -17,6 +20,18 @@ pub const STOPPED: &str = "The service stopped before this was sent";
 /// What the id of a message that was made here begins with, until its network
 /// gives it one.
 pub const LOCAL: &str = "local-";
+
+/// The same of a column with ids, found by the index: `.` comes after `-`.
+macro_rules! is_local {
+    ($column:literal) => {
+        concat!("(", $column, " >= 'local-' AND ", $column, " < 'local.')")
+    };
+}
+
+/// Answers to a message keep pointing at it when it gets another id. It runs
+/// with every message that is sent: `messages_reply` finds them.
+const FOLLOW: &str = "UPDATE messages SET data = json_set(data, '$.reply_to', ?4), reply_to = ?4
+     WHERE account = ?1 AND chat = ?2 AND reply_to = ?3";
 
 pub struct Store {
     db: Connection,
@@ -30,6 +45,11 @@ pub struct StoredAccount {
     pub protocol: Protocol,
     pub label: String,
     pub display_name: Option<String>,
+    /// What it could do and how far, and its chat with itself, as its backend
+    /// said last.
+    pub caps: Vec<String>,
+    pub limits: AccountLimits,
+    pub saved_chat: Option<String>,
 }
 
 /// Where a page of a list that goes back in time begins: at the messages before
@@ -47,6 +67,26 @@ impl Default for Before {
     }
 }
 
+/// Reads a place in a list that goes back in time, `<ts>:<id>`, as the page
+/// before it gave it.
+#[allow(dead_code)]
+pub fn parse_cursor(cursor: &str) -> Result<(Timestamp, String)> {
+    let place = cursor.split_once(':').and_then(|(ts, id)| Some((ts.parse().ok()?, id.to_string())));
+    place.ok_or_else(|| anyhow!("Bad cursor"))
+}
+
+/// What became of a message that was to get another id.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Renamed {
+    /// It has it, and is where it was.
+    Moved,
+    /// Another row was there under that id: that one stays and this one is
+    /// gone.
+    Folded,
+    /// No such message. Its name leads to the other id from now on.
+    Missing,
+}
+
 /// A message that has a file on this device, or had it: it is not looked for
 /// here.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -61,24 +101,70 @@ pub struct MediaFile {
     pub path: String,
 }
 
-/// How a message is written down. Which one it took the place of is told once,
-/// and is not a part of it.
-fn written(m: &Message) -> Result<String> {
-    Ok(match &m.replaces {
-        Some(_) => serde_json::to_string(&Message { replaces: None, ..m.clone() })?,
-        None => serde_json::to_string(m)?,
-    })
+/// A message as it is kept: without what is worked out each time it is handed
+/// out, and without which one it took the place of, which is told once.
+pub fn for_store(m: &Message) -> Cow<'_, Message> {
+    if m.actions.is_empty() && m.edit_until.is_none() && m.delete_until.is_none() && m.replaces.is_none() {
+        return Cow::Borrowed(m);
+    }
+    Cow::Owned(Message { actions: Vec::new(), edit_until: None, delete_until: None, replaces: None, ..m.clone() })
 }
 
-fn save_all(db: &Connection, messages: &[Message]) -> Result<()> {
-    let mut st = db.prepare(
-        "INSERT INTO messages(account, chat, id, ts, ord, data) VALUES(?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(account, chat, id) DO UPDATE SET ts = ?4, ord = ?5, data = ?6",
-    )?;
-    for m in messages {
-        st.execute(params![m.account, m.chat, m.id, m.ts, m.order, written(m)?])?;
+/// The same for a chat.
+pub fn chat_for_store(c: &Chat) -> Cow<'_, Chat> {
+    match &c.replaces {
+        Some(_) => Cow::Owned(Chat { replaces: None, ..c.clone() }),
+        None => Cow::Borrowed(c),
     }
-    Ok(())
+}
+
+/// Goes through rows of `data, ts, album` and takes `limit` of them, and then
+/// those that belong with the last one: of its time or, right behind it, of its
+/// album. Says too whether there are more.
+fn page_of(mut rows: Rows, limit: usize) -> Result<(Vec<Message>, bool)> {
+    let (mut out, mut taken) = (Vec::new(), 0);
+    let mut last: (Timestamp, Option<String>) = Default::default();
+    while let Some(row) = rows.next()? {
+        let (ts, album): (Timestamp, Option<String>) = (row.get(1)?, row.get(2)?);
+        if taken >= limit && ts != last.0 && (album.is_none() || album != last.1) {
+            return Ok((out, true));
+        }
+        if let Ok(m) = serde_json::from_str(row.get_ref(0)?.as_str()?) {
+            out.push(m);
+        }
+        (last, taken) = ((ts, album), taken + 1);
+    }
+    Ok((out, false))
+}
+
+/// What the chat `new` is once everything of `old` was moved into it.
+fn joined(old: Chat, new: Option<Chat>, id: &str, prefix: &str) -> Chat {
+    let pinned_message = old.pinned_message.clone().map(|m| format!("{prefix}{m}"));
+    let Some(new) = new else { return Chat { id: id.into(), pinned_message, replaces: None, ..old } };
+    let newest = if old.last_ts > new.last_ts { &old } else { &new };
+    let ends = |c: &Chat| c.muted.then(|| c.muted_until.unwrap_or(Timestamp::MAX));
+    let muted = ends(&old).max(ends(&new));
+    Chat {
+        unread: old.unread.saturating_add(new.unread),
+        mentions: old.mentions.saturating_add(new.mentions),
+        last_ts: newest.last_ts,
+        preview: newest.preview.clone(),
+        last_outgoing: newest.last_outgoing,
+        last_status: newest.last_status,
+        muted: muted.is_some(),
+        muted_until: muted.filter(|end| *end != Timestamp::MAX),
+        muted_here: old.muted_here || new.muted_here,
+        pinned: old.pinned || new.pinned,
+        archived: old.archived || new.archived,
+        marked_unread: old.marked_unread || new.marked_unread,
+        keep_media: old.keep_media || new.keep_media,
+        locked: old.locked || new.locked,
+        transcribe: old.transcribe || new.transcribe,
+        draft: new.draft.filter(|d| !d.is_empty()).or(old.draft),
+        pinned_message: new.pinned_message.or(pinned_message),
+        replaces: None,
+        ..new
+    }
 }
 
 /// A pattern of `LIKE` that no text without `query` in it gets past. The
@@ -108,6 +194,30 @@ impl Store {
         Ok(Store { db, path: Some(path.to_path_buf()) })
     }
 
+    /// Does several things to the database: all of them or, when one fails,
+    /// none.
+    pub fn together<T>(&self, work: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
+        if !self.db.is_autocommit() {
+            // A part of something larger.
+            return work(self);
+        }
+        let tx = self.db.unchecked_transaction()?;
+        let out = work(self)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// The messages that a query for `data` finds.
+    fn found(&self, query: &str, params: &[&dyn ToSql]) -> Result<Vec<Message>> {
+        let mut st = self.db.prepare_cached(query)?;
+        let mut rows = st.query(params)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.extend(serde_json::from_str::<Message>(row.get_ref(0)?.as_str()?));
+        }
+        Ok(out)
+    }
+
     #[cfg(test)]
     pub fn in_memory() -> Self {
         let mut db = Connection::open_in_memory().unwrap();
@@ -115,14 +225,42 @@ impl Store {
         Store { db, path: None }
     }
 
+    /// The rows that were second copies: the id each had, the one that stayed,
+    /// and why.
+    #[cfg(test)]
+    pub fn kept_aside(&self, account: &str) -> Result<Vec<(String, String, String)>> {
+        let mut st = self.db.prepare("SELECT id, kept, why FROM repaired WHERE account=? ORDER BY rowid")?;
+        let rows = st.query_map([account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The tables that hold something of an account.
+    #[cfg(test)]
+    pub fn tables_with(&self, account: &str) -> Result<Vec<String>> {
+        let mut st = self.db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")?;
+        let names: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let mut out = Vec::new();
+        for name in names {
+            let column: Option<String> = self
+                .db
+                .query_row("SELECT name FROM pragma_table_info(?) WHERE name='account'", [&name], |r| r.get(0))
+                .optional()?;
+            let column = if name == "accounts" { Some("id".to_string()) } else { column };
+            let Some(column) = column else { continue };
+            let count = format!("SELECT count(*) FROM \"{name}\" WHERE \"{column}\"=?");
+            if self.db.query_row(&count, [account], |r| r.get::<_, i64>(0))? > 0 {
+                out.push(name);
+            }
+        }
+        Ok(out)
+    }
+
     /// A fact about the database that is kept in it: how far a job that goes
     /// through it has come, or that it is done.
-    #[allow(dead_code)]
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
         schema::meta(&self.db, key)
     }
 
-    #[allow(dead_code)]
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
         schema::set_meta(&self.db, key, value)
     }
@@ -136,17 +274,31 @@ impl Store {
         }
     }
 
+    /// The same once it has served its time.
+    pub fn drop_old_copy(&self, now: Timestamp) -> Result<()> {
+        match &self.path {
+            Some(path) => schema::drop_old_copy(&self.db, path, now),
+            None => Ok(()),
+        }
+    }
+
     pub fn accounts(&self) -> Result<Vec<StoredAccount>> {
-        let mut st = self.db.prepare("SELECT id, protocol, label, display_name FROM accounts ORDER BY rowid")?;
-        let rows = st.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?))
-        })?;
+        let mut st =
+            self.db.prepare("SELECT id, protocol, label, display_name, saved_chat, caps, limits FROM accounts ORDER BY rowid")?;
+        let mut rows = st.query([])?;
         let mut out = Vec::new();
-        for row in rows {
-            let (id, protocol, label, display_name) = row?;
+        while let Some(row) = rows.next()? {
             // An account of a protocol this build does not know is left alone.
-            if let Some(protocol) = Protocol::parse(&protocol) {
-                out.push(StoredAccount { id, protocol, label, display_name });
+            if let Some(protocol) = Protocol::parse(row.get_ref(1)?.as_str()?) {
+                out.push(StoredAccount {
+                    id: row.get(0)?,
+                    protocol,
+                    label: row.get(2)?,
+                    display_name: row.get(3)?,
+                    caps: serde_json::from_str(row.get_ref(5)?.as_str()?).unwrap_or_default(),
+                    limits: serde_json::from_str(row.get_ref(6)?.as_str()?).unwrap_or_default(),
+                    saved_chat: row.get(4)?,
+                });
             }
         }
         Ok(out)
@@ -161,12 +313,24 @@ impl Store {
         Ok(())
     }
 
-    pub fn delete_account(&self, account: &str) -> Result<()> {
-        for table in ["messages", "chats", "secrets"] {
-            self.db.execute(&format!("DELETE FROM {table} WHERE account = ?1"), params![account])?;
-        }
-        self.db.execute("DELETE FROM accounts WHERE id = ?1", params![account])?;
+    /// Keeps what an account can do, so that the interfaces know it before its
+    /// backend has connected.
+    pub fn save_account_caps(&self, account: &str, caps: &[String], limits: &AccountLimits, saved_chat: Option<&str>) -> Result<()> {
+        self.db.execute(
+            "UPDATE accounts SET caps = ?2, limits = ?3, saved_chat = ?4 WHERE id = ?1",
+            params![account, serde_json::to_string(caps)?, serde_json::to_string(limits)?, saved_chat],
+        )?;
         Ok(())
+    }
+
+    pub fn delete_account(&self, account: &str) -> Result<()> {
+        self.together(|s| {
+            for table in ["messages", "chats", "secrets", "aliases", "hidden", "chat_local", "repaired"] {
+                s.db.execute(&format!("DELETE FROM {table} WHERE account = ?1"), params![account])?;
+            }
+            s.db.execute("DELETE FROM accounts WHERE id = ?1", params![account])?;
+            Ok(())
+        })
     }
 
     pub fn chats(&self, account: Option<&str>) -> Result<Vec<Chat>> {
@@ -202,12 +366,60 @@ impl Store {
     }
 
     pub fn save_chat(&self, chat: &Chat) -> Result<()> {
-        self.db.execute(
-            "INSERT INTO chats(account, id, last_ts, data) VALUES(?1, ?2, ?3, ?4)
-             ON CONFLICT(account, id) DO UPDATE SET last_ts = ?3, data = ?4",
-            params![chat.account, chat.id, chat.last_ts, serde_json::to_string(chat)?],
-        )?;
+        // What lists and counts are asked by stands beside it once more.
+        let muted_until = chat.muted.then(|| chat.muted_until.unwrap_or(0));
+        self.db
+            .prepare_cached(
+                "INSERT INTO chats(account, id, last_ts, data, archived, pinned, marked_unread, unread, muted_until, name)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(account, id) DO UPDATE SET last_ts = ?3, data = ?4, archived = ?5, pinned = ?6, marked_unread = ?7,
+                     unread = ?8, muted_until = ?9, name = ?10",
+            )?
+            .execute(params![
+                chat.account,
+                chat.id,
+                chat.last_ts,
+                serde_json::to_string(&*chat_for_store(chat))?,
+                chat.archived,
+                chat.pinned,
+                chat.marked_unread,
+                chat.unread,
+                muted_until,
+                fold(&chat.name),
+            ])?;
         Ok(())
+    }
+
+    /// Up to `limit` chats of an account, or of all, with `folded` in their
+    /// name (see `fold`), the one with the newest message first.
+    #[allow(dead_code)]
+    pub fn find_chats(&self, account: Option<&str>, folded: &str, limit: u32) -> Result<Vec<Chat>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT data FROM chats WHERE (?1 IS NULL OR account = ?1) AND name LIKE ?2 ESCAPE '\\'
+             ORDER BY last_ts DESC, rowid LIMIT ?3",
+        )?;
+        let mut wanted = String::from("%");
+        for c in folded.chars() {
+            if matches!(c, '%' | '_' | '\\') {
+                wanted.push('\\');
+            }
+            wanted.push(c);
+        }
+        wanted.push('%');
+        let rows = st.query_map(params![account, wanted, limit], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.iter().filter_map(|data| serde_json::from_str(data).ok()).collect())
+    }
+
+    /// The chats with something unread, or marked so: the account, the chat,
+    /// whether it is archived and whether it is muted at `now`.
+    #[allow(dead_code)]
+    pub fn unread_chats(&self, account: Option<&str>, now: Timestamp) -> Result<Vec<(String, String, bool, bool)>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT account, id, archived, muted_until IS NOT NULL AND (muted_until = 0 OR muted_until > ?2) FROM chats
+             WHERE (?1 IS NULL OR account = ?1) AND (unread > 0 OR marked_unread) ORDER BY last_ts DESC, rowid",
+        )?;
+        let row = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
+        Ok(st.query_map(params![account, now], row)?.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The mutes with an end that are kept on this device alone: the account,
@@ -229,23 +441,158 @@ impl Store {
         Ok(st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Deletes a chat with its messages. What was taken off this device in it
+    /// stays so when the network brings the chat back.
     pub fn delete_chat(&self, account: &str, chat: &str) -> Result<()> {
-        self.db.execute("DELETE FROM messages WHERE account = ?1 AND chat = ?2", params![account, chat])?;
-        self.db.execute("DELETE FROM chats WHERE account = ?1 AND id = ?2", params![account, chat])?;
-        Ok(())
+        self.together(|s| {
+            for table in ["messages", "aliases", "repaired"] {
+                s.db.execute(&format!("DELETE FROM {table} WHERE account = ?1 AND chat = ?2"), params![account, chat])?;
+            }
+            s.db.execute("DELETE FROM chats WHERE account = ?1 AND id = ?2", params![account, chat])?;
+            Ok(())
+        })
     }
 
     /// Deletes the messages of a chat until that time and returns their ids.
     /// Those that were not sent yet stay and, when that is wanted, the starred
     /// ones too.
     pub fn clear_chat(&self, account: &str, chat: &str, until: Timestamp, keep_starred: bool) -> Result<Vec<String>> {
-        // What was not sent yet is told by its id as in `unsent`.
-        let mut st = self.db.prepare(
-            "DELETE FROM messages WHERE account = ?1 AND chat = ?2 AND ts <= ?3 AND NOT (id >= 'local-' AND id < 'local.')
-             AND NOT (?4 AND CASE WHEN json_valid(data) THEN coalesce(json_extract(data, '$.starred'), 0) ELSE 0 END)
-             RETURNING id",
+        self.together(|s| {
+            let mut st = s.db.prepare(concat!(
+                "DELETE FROM messages WHERE account = ?1 AND chat = ?2 AND ts <= ?3 AND NOT ",
+                is_local!("id"),
+                " AND NOT (?4 AND starred) RETURNING id",
+            ))?;
+            let gone =
+                st.query_map(params![account, chat, until, keep_starred], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            // Nor does anything of them stay readable elsewhere.
+            s.db.execute(
+                "DELETE FROM repaired WHERE account = ?1 AND chat = ?2 AND NOT EXISTS(
+                     SELECT 1 FROM messages AS m WHERE m.account = ?1 AND m.chat = ?2 AND m.id = kept)",
+                params![account, chat],
+            )?;
+            Ok(gone)
+        })
+    }
+
+    /// Until when a chat was cleared on this device; 0 when it was not.
+    pub fn cleared_before(&self, account: &str, chat: &str) -> Result<Timestamp> {
+        let mut st = self.db.prepare_cached("SELECT cleared_before FROM chat_local WHERE account = ?1 AND chat = ?2")?;
+        Ok(st.query_row(params![account, chat], |r| r.get(0)).optional()?.unwrap_or(0))
+    }
+
+    pub fn set_cleared_before(&self, account: &str, chat: &str, ts: Timestamp) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO chat_local(account, chat, cleared_before) VALUES(?1, ?2, ?3)
+             ON CONFLICT(account, chat) DO UPDATE SET cleared_before = ?3",
+            params![account, chat, ts],
         )?;
-        Ok(st.query_map(params![account, chat, until, keep_starred], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+        Ok(())
+    }
+
+    /// The user is back in a chat: its history may come again. The messages
+    /// that were taken off this device one by one may not.
+    pub fn reopen(&self, account: &str, chat: &str) -> Result<()> {
+        self.db.execute("UPDATE chat_local SET cleared_before = 0 WHERE account = ?1 AND chat = ?2", params![account, chat])?;
+        Ok(())
+    }
+
+    /// Everything of the chat `old` goes on in `new`, which may be there
+    /// already: of a message that both have, that of `new` stays. With a
+    /// prefix the ids of `old` say nothing in `new`: they get it, and nothing
+    /// can be done to those messages any more. Returns what `new` is then, or
+    /// nothing when there was no chat `old`.
+    pub fn rename_chat(&self, account: &str, old: &str, new: &str, prefix: Option<&str>) -> Result<Option<Chat>> {
+        if old == new {
+            return Ok(None);
+        }
+        self.together(|s| {
+            let (was, is) = (s.chat(account, old)?, s.chat(account, new)?);
+            if let Some(prefix) = prefix {
+                s.set_apart(account, old, prefix)?;
+            }
+            // Replies from other chats still find what they answer.
+            s.db.execute(
+                &format!(
+                    "UPDATE messages SET reply_to = ?4 || reply_to,
+                         data = json_set(data, '$.reply.chat', ?3, '$.reply_to', ?4 || reply_to)
+                     WHERE account = ?1 AND reply_to IS NOT NULL AND NOT {}
+                         AND CASE WHEN json_valid(data) THEN json_extract(data, '$.reply.chat') = ?2 END",
+                    is_local!("reply_to"),
+                ),
+                params![account, old, new, prefix.unwrap_or_default()],
+            )?;
+            let cleared = s.cleared_before(account, old)?.max(s.cleared_before(account, new)?);
+            s.db.execute(
+                "UPDATE OR IGNORE messages SET chat = ?3,
+                     data = CASE WHEN json_valid(data) THEN json_set(data, '$.chat', ?3) ELSE data END
+                 WHERE account = ?1 AND chat = ?2",
+                params![account, old, new],
+            )?;
+            for table in ["aliases", "hidden", "repaired"] {
+                let sql = format!("UPDATE OR IGNORE {table} SET chat = ?3 WHERE account = ?1 AND chat = ?2");
+                s.db.execute(&sql, params![account, old, new])?;
+            }
+            for table in ["messages", "aliases", "hidden", "chat_local", "repaired"] {
+                let left = s.db.execute(&format!("DELETE FROM {table} WHERE account = ?1 AND chat = ?2"), params![account, old])?;
+                if left > 0 && table == "messages" {
+                    log::info!("[store] {account}: {left} messages of {old} were in {new} already");
+                }
+            }
+            // What one of the two still has was not taken off this device.
+            s.db.execute(
+                "DELETE FROM hidden WHERE account = ?1 AND chat = ?2
+                     AND id IN (SELECT id FROM messages WHERE account = ?1 AND chat = ?2)",
+                params![account, new],
+            )?;
+            // A name that led to a name leads to its end.
+            s.db.execute(
+                "UPDATE aliases SET id = next.id FROM aliases AS next
+                 WHERE aliases.account = ?1 AND aliases.chat = ?2
+                     AND next.account = ?1 AND next.chat = ?2 AND next.alias = aliases.id AND next.id <> aliases.alias",
+                params![account, new],
+            )?;
+            if cleared > 0 {
+                s.set_cleared_before(account, new, cleared)?;
+            }
+            let Some(was) = was else { return Ok(None) };
+            let chat = joined(was, is, new, prefix.unwrap_or_default());
+            s.save_chat(&chat)?;
+            s.db.execute("DELETE FROM chats WHERE account = ?1 AND id = ?2", params![account, old])?;
+            Ok(Some(chat))
+        })
+    }
+
+    /// Gives the messages of a chat ids that none of another chat has, and says
+    /// that they stay as they are. What was not sent yet has one of its own.
+    fn set_apart(&self, account: &str, chat: &str, prefix: &str) -> Result<()> {
+        let here = params![account, chat, prefix];
+        for sql in [
+            concat!(
+                "UPDATE messages SET reply_to = ?3 || reply_to, data = json_set(data, '$.reply_to', ?3 || reply_to)
+                 WHERE account = ?1 AND chat = ?2 AND reply_to IS NOT NULL AND NOT ",
+                is_local!("reply_to"),
+                " AND CASE WHEN json_valid(data) THEN json_extract(data, '$.reply.chat') IS NULL END",
+            ),
+            concat!(
+                "UPDATE messages SET album = ?3 || album, data = json_set(data, '$.album', ?3 || album)
+                 WHERE account = ?1 AND chat = ?2 AND album IS NOT NULL AND json_valid(data) AND NOT ",
+                is_local!("id"),
+            ),
+            concat!(
+                "UPDATE OR REPLACE messages SET id = ?3 || id,
+                     data = CASE WHEN json_valid(data) THEN json_set(data, '$.id', ?3 || id, '$.frozen', json('true')) ELSE data END
+                 WHERE account = ?1 AND chat = ?2 AND NOT ",
+                is_local!("id"),
+            ),
+            concat!("UPDATE OR REPLACE hidden SET id = ?3 || id WHERE account = ?1 AND chat = ?2 AND NOT ", is_local!("id")),
+            "UPDATE repaired SET id = ?3 || id, kept = ?3 || kept WHERE account = ?1 AND chat = ?2",
+        ] {
+            self.db.execute(sql, here)?;
+        }
+        // Another message has those names in the other chat.
+        self.db.execute("DELETE FROM aliases WHERE account = ?1 AND chat = ?2", params![account, chat])?;
+        Ok(())
     }
 
     /// Where the files are that the messages of a chat have: what was sent, the
@@ -277,47 +624,300 @@ impl Store {
     }
 
     pub fn message(&self, account: &str, chat: &str, id: &str) -> Result<Option<Message>> {
-        let data: Option<String> = self
-            .db
-            .query_row(
-                "SELECT data FROM messages WHERE account = ?1 AND chat = ?2 AND id = ?3",
-                params![account, chat, id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(data.and_then(|d| serde_json::from_str(&d).ok()))
+        Ok(self.found("SELECT data FROM messages WHERE account = ?1 AND chat = ?2 AND id = ?3", &[&account, &chat, &id])?.pop())
+    }
+
+    /// The message with that id, or the one that id is another name of.
+    pub fn message_called(&self, account: &str, chat: &str, id: &str) -> Result<Option<Message>> {
+        let id = self.name_of(account, chat, id)?;
+        self.message(account, chat, &id)
     }
 
     pub fn save_message(&self, m: &Message) -> Result<()> {
-        save_all(&self.db, std::slice::from_ref(m))
-    }
-
-    pub fn save_messages(&mut self, messages: &[Message]) -> Result<()> {
-        self.settle(messages, &[])
-    }
-
-    /// Stores messages and deletes those whose place they take, all of it or
-    /// nothing.
-    pub fn settle(&mut self, messages: &[Message], replaced: &[Message]) -> Result<()> {
-        let tx = self.db.transaction()?;
-        for m in replaced {
-            tx.execute("DELETE FROM messages WHERE account = ?1 AND chat = ?2 AND id = ?3", params![m.account, m.chat, m.id])?;
+        self.db
+            .prepare_cached(
+                "INSERT INTO messages(account, chat, id, ts, ord, data, album, starred, pinned, expires, reply_to)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(account, chat, id) DO UPDATE SET ts = ?4, ord = ?5, data = ?6, album = ?7, starred = ?8, pinned = ?9,
+                     expires = ?10, reply_to = ?11",
+            )?
+            .execute(params![
+                m.account,
+                m.chat,
+                m.id,
+                m.ts,
+                m.order,
+                serde_json::to_string(&*for_store(m))?,
+                m.album,
+                m.starred,
+                m.pinned,
+                m.expires,
+                m.reply_to
+            ])?;
+        if m.content == Content::Deleted {
+            self.forget_repaired(&m.account, &m.chat, &m.id)?;
         }
-        save_all(&tx, messages)?;
-        tx.commit()?;
+        Ok(())
+    }
+
+    /// All of them or none.
+    pub fn save_messages(&self, messages: &[Message]) -> Result<()> {
+        self.together(|s| messages.iter().try_for_each(|m| s.save_message(m)))
+    }
+
+    /// The id that this one is another name of.
+    pub fn alias(&self, account: &str, chat: &str, alias: &str) -> Result<Option<String>> {
+        let mut st = self.db.prepare_cached("SELECT id FROM aliases WHERE account = ?1 AND chat = ?2 AND alias = ?3")?;
+        Ok(st.query_row(params![account, chat, alias], |r| r.get(0)).optional()?)
+    }
+
+    /// What a message is stored under that is called `id`: that id, unless it
+    /// is another name.
+    pub fn name_of(&self, account: &str, chat: &str, id: &str) -> Result<String> {
+        Ok(self.alias(account, chat, id)?.unwrap_or_else(|| id.to_string()))
+    }
+
+    /// From now on `alias` is another name of `id`, and so is every name
+    /// `alias` had: no name leads to a name.
+    pub fn set_alias(&self, account: &str, chat: &str, alias: &str, id: &str, now: Timestamp) -> Result<()> {
+        self.together(|s| {
+            let id = s.name_of(account, chat, id)?;
+            if alias == id {
+                return Ok(());
+            }
+            s.db.prepare_cached("UPDATE aliases SET id = ?4 WHERE account = ?1 AND chat = ?2 AND id = ?3")?
+                .execute(params![account, chat, alias, id])?;
+            s.db.prepare_cached("INSERT OR REPLACE INTO aliases(account, chat, alias, id, ts) VALUES(?1, ?2, ?3, ?4, ?5)")?
+                .execute(params![account, chat, alias, id, now])?;
+            Ok(())
+        })
+    }
+
+    /// Forgets the ids made here that messages had before `before`: nobody asks
+    /// for them any more.
+    pub fn drop_local_aliases(&self, before: Timestamp) -> Result<usize> {
+        Ok(self.db.execute("DELETE FROM aliases WHERE alias LIKE 'local-%' AND ts < ?1", params![before])?)
+    }
+
+    /// Gives a message another id: it stays where it is, answers to it follow,
+    /// and its old id is another name of it. When there is a message under
+    /// the new id already, that one stays, as it is, and this one goes.
+    pub fn rename_message(&self, account: &str, chat: &str, old: &str, new: &str, now: Timestamp) -> Result<Renamed> {
+        let is_there = |s: &Store, id: &str| -> Result<bool> {
+            let mut st = s.db.prepare_cached("SELECT 1 FROM messages WHERE account = ?1 AND chat = ?2 AND id = ?3")?;
+            Ok(st.exists(params![account, chat, id])?)
+        };
+        if old == new {
+            return Ok(if is_there(self, old)? { Renamed::Moved } else { Renamed::Missing });
+        }
+        self.together(|s| {
+            let names = params![account, chat, old, new];
+            let outcome = match (is_there(s, old)?, is_there(s, new)?) {
+                (false, _) => Renamed::Missing,
+                (true, false) => {
+                    s.db.prepare_cached(
+                        "UPDATE messages SET id = ?4, data = CASE WHEN json_valid(data) THEN json_set(data, '$.id', ?4) ELSE data END
+                         WHERE account = ?1 AND chat = ?2 AND id = ?3",
+                    )?
+                    .execute(names)?;
+                    Renamed::Moved
+                }
+                (true, true) => {
+                    s.db.execute("DELETE FROM messages WHERE account = ?1 AND chat = ?2 AND id = ?3", params![account, chat, old])?;
+                    Renamed::Folded
+                }
+            };
+            if outcome != Renamed::Missing {
+                // There is a message of that name: it is not another one's.
+                s.db.execute("DELETE FROM aliases WHERE account = ?1 AND chat = ?2 AND alias = ?3", params![account, chat, new])?;
+            }
+            s.set_alias(account, chat, old, new, now)?;
+            // What is still here under one of its names was not taken off this
+            // device, and is told of again.
+            s.db.prepare_cached(if is_there(s, new)? {
+                "DELETE FROM hidden WHERE account = ?1 AND chat = ?2 AND id IN (?3, ?4)"
+            } else {
+                "UPDATE OR REPLACE hidden SET id = ?4 WHERE account = ?1 AND chat = ?2 AND id = ?3"
+            })?
+            .execute(names)?;
+            s.db.prepare_cached("UPDATE repaired SET kept = ?4 WHERE account = ?1 AND chat = ?2 AND kept = ?3")?.execute(names)?;
+            s.db.prepare_cached(FOLLOW)?.execute(names)?;
+            Ok(outcome)
+        })
+    }
+
+    /// Remembers that a message was taken off this device: its network does
+    /// not bring it back.
+    pub fn hide(&self, account: &str, chat: &str, id: &str, now: Timestamp) -> Result<()> {
+        self.together(|s| {
+            s.db.execute("INSERT OR REPLACE INTO hidden(account, chat, id, ts) VALUES(?1, ?2, ?3, ?4)", params![account, chat, id, now])?;
+            s.forget_repaired(account, chat, id)
+        })
+    }
+
+    pub fn is_hidden(&self, account: &str, chat: &str, id: &str) -> Result<bool> {
+        let mut st = self.db.prepare_cached("SELECT 1 FROM hidden WHERE account = ?1 AND chat = ?2 AND id = ?3")?;
+        Ok(st.exists(params![account, chat, id])?)
+    }
+
+    /// Every message of a chat that was taken off this device.
+    #[allow(dead_code)]
+    pub fn hidden_in(&self, account: &str, chat: &str) -> Result<HashSet<String>> {
+        let mut st = self.db.prepare("SELECT id FROM hidden WHERE account = ?1 AND chat = ?2")?;
+        Ok(st.query_map(params![account, chat], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Keeps aside a row that was a second copy of the message `kept`, and says
+    /// how that was known.
+    pub fn keep_aside(&self, m: &Message, kept: &str, why: &str, now: Timestamp) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO repaired(account, chat, id, kept, why, ts, data) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![m.account, m.chat, m.id, kept, why, now, serde_json::to_string(&*for_store(m))?],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes the rows that were kept aside before `before`.
+    pub fn drop_repaired(&self, before: Timestamp) -> Result<usize> {
+        Ok(self.db.execute("DELETE FROM repaired WHERE ts < ?1", params![before])?)
+    }
+
+    /// Deletes what was kept aside of a message that is gone.
+    fn forget_repaired(&self, account: &str, chat: &str, kept: &str) -> Result<()> {
+        self.db
+            .prepare_cached("DELETE FROM repaired WHERE account = ?1 AND chat = ?2 AND kept = ?3")?
+            .execute(params![account, chat, kept])?;
         Ok(())
     }
 
     /// The messages of a chat that were made here and have no id of their
     /// network yet, whether they are on their way or failed, oldest first.
     pub fn unsent(&self, account: &str, chat: &str) -> Result<Vec<Message>> {
-        // As `LIKE 'local-%'`, but found by the index: `.` comes after `-`.
+        self.found(
+            concat!("SELECT data FROM messages WHERE account = ?1 AND chat = ?2 AND ", is_local!("id"), " ORDER BY ts, rowid"),
+            &[&account, &chat],
+        )
+    }
+
+    /// The same of every chat, each chat's oldest first.
+    pub fn all_unsent(&self) -> Result<Vec<Message>> {
+        self.found("SELECT data FROM messages WHERE id LIKE 'local-%' ORDER BY account, chat, ts, rowid", &[])
+    }
+
+    /// The messages of a chat between two times, both included, oldest first.
+    pub fn between(&self, account: &str, chat: &str, from: Timestamp, to: Timestamp) -> Result<Vec<Message>> {
+        self.found(
+            "SELECT data FROM messages WHERE account = ?1 AND chat = ?2 AND ts >= ?3 AND ts <= ?4 ORDER BY ts, ord, rowid",
+            &[&account, &chat, &from, &to],
+        )
+    }
+
+    /// The messages that are stored under another name of a message that is
+    /// stored too, with the id of that one.
+    pub fn stored_twice(&self) -> Result<Vec<(Message, String)>> {
         let mut st = self.db.prepare(
-            "SELECT data FROM messages WHERE account = ?1 AND chat = ?2 AND id >= 'local-' AND id < 'local.'
-             ORDER BY ts, rowid",
+            "SELECT second.data, aliases.id FROM aliases
+             JOIN messages AS second ON second.account = aliases.account AND second.chat = aliases.chat AND second.id = aliases.alias
+             JOIN messages AS first ON first.account = aliases.account AND first.chat = aliases.chat AND first.id = aliases.id
+             ORDER BY second.account, second.chat, second.ts, second.rowid",
         )?;
-        let rows = st.query_map(params![account, chat], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows.iter().filter_map(|data| serde_json::from_str(data).ok()).collect())
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().filter_map(|(data, id)| Some((serde_json::from_str(&data).ok()?, id))).collect())
+    }
+
+    /// The parts of an album, oldest first.
+    pub fn album(&self, account: &str, chat: &str, album: &str) -> Result<Vec<Message>> {
+        self.found(
+            "SELECT data FROM messages WHERE account = ?1 AND chat = ?2 AND album = ?3 ORDER BY ts, ord, rowid",
+            &[&account, &chat, &album],
+        )
+    }
+
+    /// Up to `limit` starred messages of an account and a chat, or of all,
+    /// newest first, from those before `cursor` on, and whether there are more.
+    #[allow(dead_code)]
+    pub fn starred(
+        &self,
+        account: Option<&str>,
+        chat: Option<&str>,
+        cursor: Option<(Timestamp, String)>,
+        limit: u32,
+    ) -> Result<(Vec<Message>, bool)> {
+        // Said this way, those of one account are found by the index.
+        let whose = if account.is_some() { "account = ?1" } else { "?1 IS NULL" };
+        let (ts, id) = cursor.map_or((Timestamp::MAX, None), |(ts, id)| (ts, Some(id)));
+        let mut found = self.found(
+            &format!(
+                "SELECT data FROM messages WHERE starred = 1 AND {whose} AND (?2 IS NULL OR chat = ?2)
+                 AND ts <= ?3 AND (ts < ?3 OR id < ?4) ORDER BY ts DESC, id DESC LIMIT ?5",
+            ),
+            &[&account, &chat, &ts, &id, &(i64::from(limit) + 1)],
+        )?;
+        let more = found.len() > limit as usize;
+        found.truncate(limit as usize);
+        Ok((found, more))
+    }
+
+    /// The pinned messages of a chat, newest first.
+    #[allow(dead_code)]
+    pub fn pinned(&self, account: &str, chat: &str) -> Result<Vec<Message>> {
+        self.found(
+            "SELECT data FROM messages WHERE account = ?1 AND chat = ?2 AND pinned = 1 ORDER BY ts DESC, ord DESC, rowid DESC",
+            &[&account, &chat],
+        )
+    }
+
+    /// Up to `limit` messages whose time was over at `now`.
+    #[allow(dead_code)]
+    pub fn expired(&self, now: Timestamp, limit: u32) -> Result<Vec<Message>> {
+        self.found(
+            "SELECT data FROM messages WHERE expires IS NOT NULL AND expires <= ?1 ORDER BY expires, rowid LIMIT ?2",
+            &[&now, &limit],
+        )
+    }
+
+    /// When the time of the next message is over.
+    #[allow(dead_code)]
+    pub fn next_expiry(&self) -> Result<Option<Timestamp>> {
+        Ok(self.db.query_row("SELECT MIN(expires) FROM messages WHERE expires IS NOT NULL", [], |r| r.get(0))?)
+    }
+
+    /// The message with that id, or the place at that time when it is not
+    /// here, with up to `before` older ones and `after` newer ones around it,
+    /// oldest first, and whether there are more on each side. Neither end cuts
+    /// an album or the messages of one time.
+    #[allow(dead_code)]
+    pub fn window(
+        &self,
+        account: &str,
+        chat: &str,
+        ts: Timestamp,
+        id: &str,
+        before: u32,
+        after: u32,
+    ) -> Result<(Vec<Message>, bool, bool)> {
+        let place = self
+            .db
+            .query_row("SELECT ts, ord, rowid FROM messages WHERE account = ?1 AND chat = ?2 AND id = ?3", params![account, chat, id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+            })
+            .optional()?;
+        let after = after as usize + usize::from(place.is_some());
+        let (ts, ord, row) = place.unwrap_or((ts, i64::MIN, i64::MIN));
+        let from = params![account, chat, ts, ord, row];
+        let mut st = self.db.prepare(
+            "SELECT data, ts, album FROM messages WHERE account = ?1 AND chat = ?2 AND (ts, ord, rowid) < (?3, ?4, ?5)
+             ORDER BY ts DESC, ord DESC, rowid DESC",
+        )?;
+        let (mut out, more_before) = page_of(st.query(from)?, before as usize)?;
+        out.reverse();
+        let mut st = self.db.prepare(
+            "SELECT data, ts, album FROM messages WHERE account = ?1 AND chat = ?2 AND (ts, ord, rowid) >= (?3, ?4, ?5)
+             ORDER BY ts, ord, rowid",
+        )?;
+        let (newer, more_after) = page_of(st.query(from)?, after)?;
+        out.extend(newer);
+        Ok((out, more_before, more_after))
     }
 
     /// Up to `limit` messages whose text or caption contains `query`, newest
@@ -388,11 +988,10 @@ impl Store {
     }
 
     pub fn delete_message(&self, account: &str, chat: &str, id: &str) -> Result<()> {
-        self.db.execute(
-            "DELETE FROM messages WHERE account = ?1 AND chat = ?2 AND id = ?3",
-            params![account, chat, id],
-        )?;
-        Ok(())
+        self.together(|s| {
+            s.db.execute("DELETE FROM messages WHERE account = ?1 AND chat = ?2 AND id = ?3", params![account, chat, id])?;
+            s.forget_repaired(account, chat, id)
+        })
     }
 
     /// Up to `limit` messages older than `before`, oldest first, and whether
@@ -401,41 +1000,16 @@ impl Store {
     ///
     /// A time is all a client has to ask for the next page with, and several
     /// messages may share one (some networks count in whole seconds). Those
-    /// are never split between two pages, so a page can hold more than
-    /// `limit`.
+    /// are never split between two pages, and neither are the pictures of an
+    /// album, so a page can hold more than `limit`.
     pub fn messages(&self, account: &str, chat: &str, before: Option<Timestamp>, limit: u32) -> Result<(Vec<Message>, bool)> {
-        let before = before.unwrap_or(Timestamp::MAX);
-        let limit = limit.max(1) as usize;
-        let row = |r: &rusqlite::Row| Ok((r.get::<_, String>(0)?, r.get::<_, Timestamp>(1)?));
-        let mut st = self.db.prepare(
-            "SELECT data, ts FROM messages WHERE account = ?1 AND chat = ?2 AND ts < ?3
-             ORDER BY ts DESC, ord DESC, rowid DESC LIMIT ?4",
+        // No limit: the rows are read one by one, and no more than are needed.
+        let mut st = self.db.prepare_cached(
+            "SELECT data, ts, album FROM messages WHERE account = ?1 AND chat = ?2 AND ts < ?3
+             ORDER BY ts DESC, ord DESC, rowid DESC",
         )?;
-        // One extra row tells whether there is more.
-        let mut rows =
-            st.query_map(params![account, chat, before, limit as i64 + 1], row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut more = rows.len() > limit;
-        if more {
-            let oldest = rows[limit - 1].1;
-            if rows[limit].1 == oldest {
-                // The page would end among messages of one time: all of them go in.
-                rows.retain(|(_, ts)| *ts > oldest);
-                let mut st = self.db.prepare(
-                    "SELECT data, ts FROM messages WHERE account = ?1 AND chat = ?2 AND ts = ?3 ORDER BY ord DESC, rowid DESC",
-                )?;
-                for same in st.query_map(params![account, chat, oldest], row)? {
-                    rows.push(same?);
-                }
-                more = self.db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM messages WHERE account = ?1 AND chat = ?2 AND ts < ?3)",
-                    params![account, chat, oldest],
-                    |r| r.get(0),
-                )?;
-            } else {
-                rows.truncate(limit);
-            }
-        }
-        let mut out: Vec<Message> = rows.iter().filter_map(|(data, _)| serde_json::from_str(data).ok()).collect();
+        let rows = st.query(params![account, chat, before.unwrap_or(Timestamp::MAX)])?;
+        let (mut out, more) = page_of(rows, limit.max(1) as usize)?;
         out.reverse();
         Ok((out, more))
     }
@@ -472,7 +1046,7 @@ impl Store {
 
     /// Takes the paths of deleted files off their messages, which can then
     /// have them again. One that got another file meanwhile keeps it.
-    pub fn clear_paths(&mut self, files: &[MediaFile]) -> Result<()> {
+    pub fn clear_paths(&self, files: &[MediaFile]) -> Result<()> {
         let mut changed = Vec::new();
         for file in files {
             if let Some(mut m) = self.message(&file.account, &file.chat, &file.id)?
@@ -489,19 +1063,13 @@ impl Store {
     /// Marks as failed the outgoing messages a previous run of the daemon
     /// was still sending when it ended, and says why: nothing is sending them
     /// any more. Returns them.
-    pub fn fail_pending(&mut self) -> Result<Vec<Message>> {
-        let mut unsent = Vec::new();
-        {
-            // Messages on their way carry an id made here until the network gives them one.
-            let mut st = self.db.prepare("SELECT data FROM messages WHERE id LIKE 'local-%'")?;
-            for row in st.query_map([], |r| r.get::<_, String>(0))? {
-                if let Ok(m) = serde_json::from_str::<Message>(&row?)
-                    && m.status == Delivery::Pending
-                {
-                    let send = SendState { phase: SendPhase::Failed, code: fail::UNCONFIRMED.into(), retry: true, ..Default::default() };
-                    unsent.push(Message { status: Delivery::Failed, error: Some(STOPPED.into()), send: Some(send), ..m });
-                }
-            }
+    pub fn fail_pending(&self) -> Result<Vec<Message>> {
+        // Messages on their way carry an id made here until the network gives them one.
+        let mut unsent = self.all_unsent()?;
+        unsent.retain(|m| m.status == Delivery::Pending);
+        for m in &mut unsent {
+            let send = SendState { phase: SendPhase::Failed, code: fail::UNCONFIRMED.into(), retry: true, ..Default::default() };
+            (m.status, m.error, m.send) = (Delivery::Failed, Some(STOPPED.into()), Some(send));
         }
         self.save_messages(&unsent)?;
         Ok(unsent)
@@ -509,7 +1077,16 @@ impl Store {
 
     /// The newest message of a chat, for its list preview.
     pub fn newest_message(&self, account: &str, chat: &str) -> Result<Option<Message>> {
-        Ok(self.messages(account, chat, None, 1)?.0.pop())
+        let mut st = self.db.prepare_cached(
+            "SELECT data FROM messages WHERE account = ?1 AND chat = ?2 ORDER BY ts DESC, ord DESC, rowid DESC",
+        )?;
+        let mut rows = st.query(params![account, chat])?;
+        while let Some(row) = rows.next()? {
+            if let Ok(m) = serde_json::from_str(row.get_ref(0)?.as_str()?) {
+                return Ok(Some(m));
+            }
+        }
+        Ok(None)
     }
 
     pub fn secret(&self, account: &str, key: &str) -> Result<Option<String>> {
@@ -610,7 +1187,7 @@ mod tests {
 
     #[test]
     fn pages_messages_oldest_first() {
-        let mut s = Store::in_memory();
+        let s = Store::in_memory();
         let all: Vec<Message> = (1..=5).map(|i| msg(&format!("m{i}"), i * 10)).collect();
         s.save_messages(&all).unwrap();
 
@@ -625,7 +1202,7 @@ mod tests {
 
     #[test]
     fn messages_of_one_time_stay_on_one_page() {
-        let mut s = Store::in_memory();
+        let s = Store::in_memory();
         // Two pairs sent within the same second, as albums are.
         let times = [10, 20, 20, 30, 40, 40, 50];
         let all: Vec<Message> = times.iter().enumerate().map(|(i, ts)| msg(&format!("m{}", i + 1), *ts)).collect();
@@ -663,7 +1240,7 @@ mod tests {
 
     #[test]
     fn batches_of_one_second_keep_the_order_of_their_network() {
-        let mut s = Store::in_memory();
+        let s = Store::in_memory();
         let batch = |orders: &[i64]| orders.iter().map(|n| Message { order: *n, ..msg(&format!("m{n}"), 10) }).collect::<Vec<_>>();
         // A page of history cut within one second: its newer half comes first.
         s.save_messages(&batch(&[13, 14, 15])).unwrap();
@@ -686,7 +1263,7 @@ mod tests {
 
     #[test]
     fn fail_pending_sets_the_reason() {
-        let mut s = Store::in_memory();
+        let s = Store::in_memory();
         let pending = |id: &str| Message { outgoing: true, status: Delivery::Pending, ..msg(id, 10) };
         s.save_message(&pending("local-1700000000000-4")).unwrap();
         let refused = Message { status: Delivery::Failed, error: Some("no".into()), ..pending("local-1700000000000-5") };
@@ -772,7 +1349,7 @@ mod tests {
 
     #[test]
     fn search_matches_text_and_captions_not_keys() {
-        let mut s = Store::in_memory();
+        let s = Store::in_memory();
         let says = |id: &str, ts, body: &str| Message { content: Content::Text { body: body.into() }, ..msg(id, ts) };
         s.save_messages(&[
             says("m1", 10, "The Sunset was red"),
@@ -810,7 +1387,7 @@ mod tests {
     #[test]
     fn list_media_filters_by_kind_and_pages() {
         use MediaKind::*;
-        let mut s = Store::in_memory();
+        let s = Store::in_memory();
         let kinds = [Image, Voice, Video, Image, File, Audio, Image, Sticker];
         let all: Vec<_> = kinds.iter().zip(1i64..).map(|(kind, n)| attached(&format!("m{n}"), n * 10, *kind, None)).collect();
         s.save_messages(&all).unwrap();
@@ -829,7 +1406,7 @@ mod tests {
 
     #[test]
     fn paging_does_not_skip_messages_of_one_second() {
-        let mut s = Store::in_memory();
+        let s = Store::in_memory();
         let all: Vec<_> = (1..=5).map(|n| attached(&format!("m{n}"), 1000, MediaKind::Image, Some("album"))).collect();
         s.save_messages(&all).unwrap();
         type Page<'a> = &'a dyn Fn(&Before) -> (Vec<Message>, bool);
@@ -855,13 +1432,14 @@ mod tests {
 
     #[test]
     fn what_a_message_replaces_is_not_kept_and_goes_with_it() {
-        let mut s = Store::in_memory();
+        let s = Store::in_memory();
         let mine = |id: &str, ts| Message { outgoing: true, ..msg(id, ts) };
         s.save_messages(&[mine("local-2", 20), mine("local-1", 10), mine("locals", 5), msg("m1", 1)]).unwrap();
         assert_eq!(ids(&s.unsent("a", "c").unwrap()), ["local-1", "local-2"]);
         assert!(s.unsent("a", "d").unwrap().is_empty());
         let settled = Message { replaces: Some("local-1".into()), ..mine("m2", 11) };
-        s.settle(std::slice::from_ref(&settled), &[mine("local-1", 10)]).unwrap();
+        assert_eq!(s.rename_message("a", "c", "local-1", "m2", 1).unwrap(), Renamed::Moved);
+        s.save_message(&settled).unwrap();
         assert_eq!(ids(&s.unsent("a", "c").unwrap()), ["local-2"]);
         assert_eq!(s.message("a", "c", "m2").unwrap().unwrap(), mine("m2", 11));
         s.save_message(&settled).unwrap();
@@ -889,5 +1467,524 @@ mod tests {
         assert!(s.secret("a", "k").unwrap().is_none());
         assert_eq!((s.meta("job").unwrap().as_deref(), s.meta("none").unwrap()), (Some("6"), None));
         assert!(s.messages("a", "c", None, 10).unwrap().0.is_empty());
+    }
+
+    fn chat(id: &str) -> Chat {
+        Chat { account: "a".into(), id: id.into(), ..Default::default() }
+    }
+
+    /// What the columns of a row say.
+    fn columns<T: rusqlite::types::FromSql>(s: &Store, table: &str, columns: &[&str], id: &str) -> Vec<T> {
+        let sql = format!("SELECT {} FROM {table} WHERE id = ?1", columns.join(", "));
+        s.db.query_row(&sql, params![id], |r| (0..columns.len()).map(|n| r.get(n)).collect()).unwrap()
+    }
+
+    fn count(s: &Store, table: &str) -> i64 {
+        s.db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap()
+    }
+
+    const OF_CHATS: [&str; 5] = ["archived", "pinned", "marked_unread", "unread", "muted_until"];
+
+    #[test]
+    fn chat_columns_follow_the_chat() {
+        let s = Store::in_memory();
+        let ana = Chat { name: "Peña Ñandú".into(), pinned: true, unread: 3, muted: true, muted_until: Some(70), ..chat("ana") };
+        s.save_chat(&ana).unwrap();
+        let of = |id: &str| (columns::<Option<i64>>(&s, "chats", &OF_CHATS, id), columns::<String>(&s, "chats", &["name"], id).remove(0));
+        assert_eq!(of("ana"), (vec![Some(0), Some(1), Some(0), Some(3), Some(70)], "pena nandu".into()));
+        // For good, archived, and with a mark; and which one it took over from
+        // is told once.
+        let changed = Chat { archived: true, marked_unread: true, unread: 0, muted_until: None, replaces: Some("x".into()), ..ana };
+        s.save_chat(&changed).unwrap();
+        assert_eq!(of("ana").0, [Some(1), Some(1), Some(1), Some(0), Some(0)]);
+        assert_eq!(s.chat("a", "ana").unwrap().unwrap(), Chat { replaces: None, ..changed.clone() });
+        // The end of a mute that is off says nothing.
+        s.save_chat(&Chat { muted: false, muted_until: Some(9), name: "Ana".into(), ..changed }).unwrap();
+        assert_eq!((of("ana").0[4], of("ana").1), (None, "ana".into()));
+
+        // Who has something unread, and whether a mute still holds.
+        s.save_chat(&chat("read")).unwrap();
+        s.save_chat(&Chat { unread: 1, muted: true, muted_until: Some(50), last_ts: 5, ..chat("over") }).unwrap();
+        s.save_chat(&Chat { unread: 1, muted: true, last_ts: 6, account: "b".into(), ..chat("always") }).unwrap();
+        let unread = |account| s.unread_chats(account, 60).unwrap();
+        let row = |account: &str, id: &str, archived, muted| (account.to_string(), id.to_string(), archived, muted);
+        assert_eq!(unread(None), [row("b", "always", false, true), row("a", "over", false, false), row("a", "ana", true, false)]);
+        assert_eq!(unread(Some("b")).len(), 1);
+    }
+
+    #[test]
+    fn find_chats_escapes_wildcards() {
+        let s = Store::in_memory();
+        for (id, name, last_ts) in [("1", "100%", 1), ("2", "Canción de cuna", 2), ("3", "a_b", 3), ("4", "Cancionero", 4), ("5", "c:\\x", 5)] {
+            s.save_chat(&Chat { name: name.into(), last_ts, ..chat(id) }).unwrap();
+        }
+        s.save_chat(&Chat { name: "Canción ajena".into(), account: "b".into(), last_ts: 9, ..chat("6") }).unwrap();
+        let find = |account, query: &str, limit| {
+            s.find_chats(account, &fold(query), limit).unwrap().iter().map(|c| c.id.clone()).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(find(None, "100%", 10), "1");
+        assert_eq!(find(None, "%", 10), "1");
+        assert_eq!(find(None, "_", 10), "3");
+        assert_eq!(find(None, "\\", 10), "5");
+        assert_eq!(find(None, "CANCION", 10), "6 4 2");
+        assert_eq!((find(Some("a"), "canción", 10).as_str(), find(None, "canción", 1).as_str()), ("4 2", "6"));
+        assert_eq!(find(Some("a"), "", 2), "5 4");
+    }
+
+    #[test]
+    fn what_an_account_can_do_is_kept() {
+        let s = Store::in_memory();
+        let about = r#"{"id":"a","protocol":"demo","label":"A","display_name":null,"state":{"state":"online"}}"#;
+        let account: Account = serde_json::from_str(about).unwrap();
+        s.save_account(&account).unwrap();
+        let of = |s: &Store| s.accounts().unwrap().remove(0);
+        assert!(of(&s).caps.is_empty() && of(&s).limits == AccountLimits::default() && of(&s).saved_chat.is_none());
+        let limits = AccountLimits { pinned_chats: Some(3), ..Default::default() };
+        s.save_account_caps("a", &["chat.pin".into(), "msg.star".into()], &limits, Some("me")).unwrap();
+        // Another name of the account does not take it away.
+        s.save_account(&Account { label: "B".into(), ..account }).unwrap();
+        let now = of(&s);
+        assert_eq!((now.label.as_str(), now.caps.join(" ").as_str()), ("B", "chat.pin msg.star"));
+        assert_eq!((now.limits, now.saved_chat.as_deref()), (limits, Some("me")));
+    }
+
+    #[test]
+    fn transient_fields_are_not_stored() {
+        let s = Store::in_memory();
+        let kept = Message { album: Some("al".into()), starred: true, expires: Some(99), reply_to: Some("m0".into()), ..msg("m1", 10) };
+        let handed_out = Message {
+            actions: vec!["edit".into()],
+            edit_until: Some(1),
+            delete_until: Some(2),
+            replaces: Some("local-1".into()),
+            ..kept.clone()
+        };
+        s.save_messages(std::slice::from_ref(&handed_out)).unwrap();
+        assert_eq!(s.message("a", "c", "m1").unwrap().unwrap(), kept);
+        assert_eq!(*for_store(&handed_out), kept);
+        assert_eq!(columns::<Option<String>>(&s, "messages", &["album", "reply_to"], "m1"), [Some("al".into()), Some("m0".into())]);
+        assert_eq!(columns::<Option<i64>>(&s, "messages", &["starred", "pinned", "expires"], "m1"), [Some(1), Some(0), Some(99)]);
+        // The columns follow a change.
+        s.save_message(&Message { pinned: true, ..msg("m1", 10) }).unwrap();
+        assert_eq!(columns::<Option<String>>(&s, "messages", &["album", "reply_to"], "m1"), [None, None]);
+        assert_eq!(columns::<Option<i64>>(&s, "messages", &["starred", "pinned", "expires"], "m1"), [Some(0), Some(1), None]);
+    }
+
+    fn part(id: &str, ts: i64, album: &str) -> Message {
+        Message { album: Some(album.into()), ..attached(id, ts, MediaKind::Image, None) }
+    }
+
+    #[test]
+    fn a_page_never_cuts_an_album() {
+        let s = Store::in_memory();
+        s.save_messages(&[
+            msg("m1", 1),
+            part("p1", 10, "al"),
+            part("p2", 11, "al"),
+            part("p3", 12, "al"),
+            part("p4", 13, "al"),
+            msg("m2", 20),
+        ])
+        .unwrap();
+        let page = |before, limit| {
+            let (messages, more) = s.messages("a", "c", before, limit).unwrap();
+            (ids(&messages).join(" "), more)
+        };
+        assert_eq!(page(None, 2), ("p1 p2 p3 p4 m2".into(), true));
+        assert_eq!(page(None, 1), ("m2".into(), true));
+        assert_eq!(page(Some(10), 2), ("m1".into(), false));
+        // One that ends with an album is not said to have more than it has.
+        s.delete_message("a", "c", "m1").unwrap();
+        assert_eq!(page(None, 3), ("p1 p2 p3 p4 m2".into(), false));
+        // Two albums one after the other are two.
+        s.save_messages(&[part("q1", 5, "other"), part("q2", 6, "other")]).unwrap();
+        assert_eq!(page(None, 2), ("p1 p2 p3 p4 m2".into(), true));
+        assert_eq!(ids(&s.album("a", "c", "al").unwrap()), ["p1", "p2", "p3", "p4"]);
+        assert!(s.album("a", "c", "none").unwrap().is_empty() && s.album("b", "c", "al").unwrap().is_empty());
+        // Reading a page takes the index, not a sort of the whole chat.
+        let plan = |sql: &str| -> String {
+            let mut st = s.db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let steps = st.query_map([], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap);
+            steps.collect::<Vec<_>>().join("; ")
+        };
+        let page = plan("SELECT data, ts, album FROM messages WHERE account = 'a' AND chat = 'c' AND ts < 9 ORDER BY ts DESC, ord DESC, rowid DESC");
+        assert!(page.contains("messages_by_time") && !page.contains("TEMP"), "{page}");
+        for order in ["<", ">="] {
+            let page = plan(&format!(
+                "SELECT data, ts, album FROM messages WHERE account = 'a' AND chat = 'c' AND (ts, ord, rowid) {order} (9, 0, 0) ORDER BY ts, ord, rowid"
+            ));
+            assert!(page.contains("messages_by_time") && !page.contains("TEMP"), "{page}");
+        }
+    }
+
+    #[test]
+    fn starred_pages_by_time_and_id() {
+        let s = Store::in_memory();
+        let starred = |id: &str, ts| Message { starred: true, ..msg(id, ts) };
+        let mut all: Vec<_> = (1..=5).map(|n| starred(&format!("m{n}"), 1000)).collect();
+        all.extend([msg("plain", 1000), Message { chat: "d".into(), ..starred("d1", 1000) }]);
+        all.push(Message { account: "b".into(), ..starred("b1", 2000) });
+        s.save_messages(&all).unwrap();
+        let pages = |account, chat| {
+            let (mut seen, mut cursor) = (Vec::new(), None);
+            loop {
+                let (page, more) = s.starred(account, chat, cursor, 2).unwrap();
+                assert!(page.len() <= 2);
+                let last = page.last().unwrap();
+                // As it travels to an interface and back.
+                cursor = Some(parse_cursor(&format!("{}:{}", last.ts, last.id)).unwrap());
+                seen.extend(page.iter().map(|m| m.id.clone()));
+                if !more {
+                    return seen.join(" ");
+                }
+            }
+        };
+        assert_eq!(pages(Some("a"), Some("c")), "m5 m4 m3 m2 m1");
+        assert_eq!(pages(Some("a"), None), "m5 m4 m3 m2 m1 d1");
+        assert_eq!(pages(None, None), "b1 m5 m4 m3 m2 m1 d1");
+        // An id may hold what stands between the two.
+        assert_eq!(parse_cursor("12:$a:server").unwrap(), (12, "$a:server".into()));
+        for bad in ["", "12", "x:m1", ":m1"] {
+            assert_eq!(parse_cursor(bad).unwrap_err().to_string(), "Bad cursor", "{bad}");
+        }
+    }
+
+    #[test]
+    fn pins_and_what_disappears_are_found() {
+        let s = Store::in_memory();
+        assert_eq!(s.next_expiry().unwrap(), None);
+        let all = [("m1", 1, true, Some(50)), ("m2", 2, false, Some(40)), ("m3", 3, true, None), ("m4", 4, false, Some(60))];
+        s.save_messages(&all.map(|(id, ts, pinned, expires)| Message { pinned, expires, ..msg(id, ts) })).unwrap();
+        assert_eq!(ids(&s.pinned("a", "c").unwrap()), ["m3", "m1"]);
+        assert!(s.pinned("a", "d").unwrap().is_empty());
+        assert_eq!(s.next_expiry().unwrap(), Some(40));
+        assert_eq!(ids(&s.expired(50, 10).unwrap()), ["m2", "m1"]);
+        assert_eq!(ids(&s.expired(50, 1).unwrap()), ["m2"]);
+        assert!(s.expired(39, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn window_returns_both_sides_and_flags() {
+        let s = Store::in_memory();
+        s.save_messages(&(1..=9).map(|n| msg(&format!("m{n}"), n * 10)).collect::<Vec<_>>()).unwrap();
+        let window = |ts, id: &str, before, after| {
+            let (found, older, newer) = s.window("a", "c", ts, id, before, after).unwrap();
+            (ids(&found).join(" "), older, newer)
+        };
+        assert_eq!(window(50, "m5", 2, 1), ("m3 m4 m5 m6".into(), true, true));
+        assert_eq!(window(50, "m5", 4, 4), ("m1 m2 m3 m4 m5 m6 m7 m8 m9".into(), false, false));
+        assert_eq!(window(50, "m5", 0, 0), ("m5".into(), true, true));
+        assert_eq!(window(10, "m1", 3, 1), ("m1 m2".into(), false, true));
+        // A message that is not here stands for its time.
+        assert_eq!(window(55, "gone", 1, 1), ("m5 m6".into(), true, true));
+        assert_eq!(window(5, "gone", 1, 1), ("m1".into(), false, true));
+        // One time holds together, and so does an album, on both sides.
+        let s = Store::in_memory();
+        s.save_messages(&[msg("a1", 1), part("p1", 2, "al"), part("p2", 3, "al"), msg("x", 4), msg("y", 4), msg("z", 4), msg("b1", 5)]).unwrap();
+        let (found, older, newer) = s.window("a", "c", 4, "y", 1, 1).unwrap();
+        assert_eq!((ids(&found).join(" "), older, newer), ("x y z".into(), true, true));
+        let (found, older, _) = s.window("a", "c", 4, "x", 1, 0).unwrap();
+        assert_eq!((ids(&found)[..2].join(" "), older), ("p1 p2".into(), true));
+    }
+
+    #[test]
+    fn rename_keeps_the_rowid_and_the_order() {
+        let s = Store::in_memory();
+        s.save_messages(&[msg("m1", 10), msg("local-1", 10), msg("m3", 10)]).unwrap();
+        let row = |id: &str| columns::<i64>(&s, "messages", &["rowid"], id)[0];
+        let place = row("local-1");
+        assert_eq!(s.rename_message("a", "c", "local-1", "$new:'\"server", 5).unwrap(), Renamed::Moved);
+        assert_eq!(ids(&s.messages("a", "c", None, 10).unwrap().0), ["m1", "$new:'\"server", "m3"]);
+        assert_eq!(row("$new:'\"server"), place);
+        assert_eq!(s.alias("a", "c", "local-1").unwrap().as_deref(), Some("$new:'\"server"));
+        assert_eq!(s.message_called("a", "c", "local-1").unwrap().unwrap().id, "$new:'\"server");
+        // Once more there is nothing under the old id, and nothing changes.
+        assert_eq!(s.rename_message("a", "c", "local-1", "$new:'\"server", 6).unwrap(), Renamed::Missing);
+        assert_eq!(s.rename_message("a", "c", "m1", "m1", 6).unwrap(), Renamed::Moved);
+        assert_eq!((count(&s, "messages"), count(&s, "aliases")), (3, 1));
+    }
+
+    #[test]
+    fn rename_onto_an_existing_row_folds() {
+        let s = Store::in_memory();
+        s.save_messages(&[msg("local-1", 10), msg("m2", 11)]).unwrap();
+        assert_eq!(s.rename_message("a", "c", "local-1", "m2", 5).unwrap(), Renamed::Folded);
+        assert_eq!(s.messages("a", "c", None, 10).unwrap().0, [msg("m2", 11)]);
+        assert_eq!(s.name_of("a", "c", "local-1").unwrap(), "m2");
+        // What is not here gets its other name all the same.
+        assert_eq!(s.rename_message("a", "c", "x", "y", 5).unwrap(), Renamed::Missing);
+        assert_eq!(s.name_of("a", "c", "x").unwrap(), "y");
+        // The names of one chat are not those of another.
+        assert_eq!(s.name_of("a", "d", "x").unwrap(), "x");
+    }
+
+    #[test]
+    fn alias_chains_are_flattened() {
+        let s = Store::in_memory();
+        s.set_alias("a", "c", "a", "b", 1).unwrap();
+        s.set_alias("a", "c", "b", "c", 2).unwrap();
+        assert_eq!(["a", "b", "c"].map(|id| s.name_of("a", "c", id).unwrap()), ["c", "c", "c"]);
+        // Also when the name that is given leads on already.
+        s.set_alias("a", "c", "z", "a", 3).unwrap();
+        assert_eq!(s.name_of("a", "c", "z").unwrap(), "c");
+        // No message is another name of itself, not even in a circle.
+        s.set_alias("a", "c", "c", "c", 4).unwrap();
+        s.set_alias("a", "c", "c", "a", 4).unwrap();
+        assert!(s.alias("a", "c", "c").unwrap().is_none());
+        // Unless the names change places: the one that is stored counts.
+        s.save_message(&msg("c", 1)).unwrap();
+        s.rename_message("a", "c", "c", "a", 5).unwrap();
+        assert_eq!(["a", "b", "c", "z"].map(|id| s.name_of("a", "c", id).unwrap()), ["a", "a", "a", "a"]);
+    }
+
+    #[test]
+    fn local_aliases_expire_and_others_stay() {
+        let s = Store::in_memory();
+        s.set_alias("a", "c", "local-1", "m1", 10).unwrap();
+        s.set_alias("a", "c", "local-2", "m2", 20).unwrap();
+        s.set_alias("a", "c", "child", "m1", 10).unwrap();
+        assert_eq!(s.drop_local_aliases(20).unwrap(), 1);
+        assert_eq!(["local-1", "local-2", "child"].map(|id| s.name_of("a", "c", id).unwrap()), ["local-1", "m2", "m1"]);
+        s.delete_chat("a", "c").unwrap();
+        assert_eq!(count(&s, "aliases"), 0);
+    }
+
+    #[test]
+    fn replies_follow_a_rename() {
+        let s = Store::in_memory();
+        let answer = |id: &str, to: &str| Message { reply_to: Some(to.into()), ..msg(id, 20) };
+        s.save_messages(&[msg("local-1", 10), answer("m2", "local-1"), answer("local-3", "local-1"), answer("m4", "m2")]).unwrap();
+        s.save_message(&Message { chat: "d".into(), ..answer("m5", "local-1") }).unwrap();
+        s.rename_message("a", "c", "local-1", "m1", 5).unwrap();
+        let to = |chat: &str, id: &str| s.message("a", chat, id).unwrap().unwrap().reply_to.unwrap();
+        assert_eq!([to("c", "m2"), to("c", "local-3"), to("c", "m4"), to("d", "m5")], ["m1", "m1", "m2", "local-1"]);
+        assert_eq!(columns::<Option<String>>(&s, "messages", &["reply_to"], "m2"), [Some("m1".to_string())]);
+    }
+
+    #[test]
+    fn a_rename_uses_the_index() {
+        let s = Store::in_memory();
+        let mut st = s.db.prepare(&format!("EXPLAIN QUERY PLAN {FOLLOW}")).unwrap();
+        let plan: Vec<String> = st.query_map(["a", "c", "x", "y"], |r| r.get(3)).unwrap().map(Result::unwrap).collect();
+        assert!(plan.iter().any(|step| step.contains("messages_reply")), "{plan:?}");
+        assert!(!plan.iter().any(|step| step.starts_with("SCAN")), "{plan:?}");
+    }
+
+    #[test]
+    fn hidden_rows_survive_a_chat_delete() {
+        let s = Store::in_memory();
+        s.save_chat(&chat("c")).unwrap();
+        s.save_message(&msg("m1", 1)).unwrap();
+        s.hide("a", "c", "m0", 5).unwrap();
+        s.hide("a", "c", "m0", 6).unwrap();
+        s.set_cleared_before("a", "c", 70).unwrap();
+        s.delete_chat("a", "c").unwrap();
+        assert!(s.is_hidden("a", "c", "m0").unwrap() && !s.is_hidden("a", "c", "m1").unwrap() && !s.is_hidden("a", "d", "m0").unwrap());
+        assert_eq!(s.hidden_in("a", "c").unwrap(), HashSet::from(["m0".to_string()]));
+        assert_eq!((s.cleared_before("a", "c").unwrap(), s.cleared_before("a", "d").unwrap()), (70, 0));
+        // Coming back shows the history, but not what was taken out of it.
+        s.reopen("a", "c").unwrap();
+        assert!(s.cleared_before("a", "c").unwrap() == 0 && s.is_hidden("a", "c", "m0").unwrap());
+        // A tombstone follows its message to another id.
+        s.rename_message("a", "c", "m0", "m9", 7).unwrap();
+        assert!(s.is_hidden("a", "c", "m9").unwrap() && !s.is_hidden("a", "c", "m0").unwrap());
+        // One that is here under its other name is here.
+        s.save_message(&msg("m1", 1)).unwrap();
+        s.rename_message("a", "c", "m9", "m1", 8).unwrap();
+        assert_eq!(count(&s, "hidden"), 0);
+        s.hide("a", "c", "m2", 9).unwrap();
+        s.save_message(&Message { chat: "d".into(), ..msg("m2", 2) }).unwrap();
+        s.hide("a", "c", "m3", 9).unwrap();
+        s.save_chat(&chat("c")).unwrap();
+        s.rename_chat("a", "c", "d", None).unwrap();
+        assert_eq!(s.hidden_in("a", "d").unwrap(), HashSet::from(["m3".to_string()]));
+        s.delete_account("a").unwrap();
+        assert_eq!((count(&s, "hidden"), count(&s, "chat_local")), (0, 0));
+    }
+
+    #[test]
+    fn clear_keeps_starred_when_asked() {
+        let s = Store::in_memory();
+        let all = [Message { starred: true, ..msg("star", 1) }, msg("m1", 2), msg("local-1", 3), msg("later", 90)];
+        s.save_messages(&all).unwrap();
+        assert_eq!(s.clear_chat("a", "c", 50, true).unwrap(), ["m1"]);
+        assert_eq!(ids(&s.messages("a", "c", None, 9).unwrap().0), ["star", "local-1", "later"]);
+        assert_eq!(s.clear_chat("a", "c", 50, false).unwrap(), ["star"]);
+    }
+
+    #[test]
+    fn clear_returns_what_it_removed() {
+        let s = Store::in_memory();
+        s.save_messages(&[msg("m1", 1), msg("m2", 2)]).unwrap();
+        s.save_message(&Message { chat: "d".into(), ..msg("d1", 1) }).unwrap();
+        s.db.execute("INSERT INTO messages(account, chat, id, ts, data) VALUES('a', 'c', 'broken', 1, '{')", []).unwrap();
+        let mut gone = s.clear_chat("a", "c", 50, false).unwrap();
+        gone.sort();
+        assert_eq!(gone, ["broken", "m1", "m2"]);
+        assert!(s.clear_chat("a", "c", 50, false).unwrap().is_empty());
+        assert_eq!(count(&s, "messages"), 1);
+    }
+
+    #[test]
+    fn repaired_rows_go_after_a_month() {
+        let s = Store::in_memory();
+        s.save_messages(&[msg("m1", 1), msg("m2", 2)]).unwrap();
+        s.keep_aside(&msg("copy", 1), "m1", "alias", 100).unwrap();
+        s.keep_aside(&msg("other", 1), "m2", "alias", 200).unwrap();
+        assert_eq!(s.drop_repaired(200).unwrap(), 1);
+        assert_eq!(columns::<String>(&s, "repaired", &["kept", "why"], "other"), ["m2", "alias"]);
+    }
+
+    #[test]
+    fn a_deleted_message_takes_its_repaired_copy_along() {
+        let s = Store::in_memory();
+        let aside = || {
+            s.save_messages(&[msg("m1", 1), msg("m2", 2)]).unwrap();
+            for kept in ["m1", "m2"] {
+                s.keep_aside(&msg(&format!("copy-{kept}"), 1), kept, "alias", 100).unwrap();
+            }
+        };
+        let left = || {
+            let left = count(&s, "repaired");
+            s.db.execute("DELETE FROM repaired", []).unwrap();
+            left
+        };
+        // Deleted for everybody, taken off this device, and hidden there.
+        aside();
+        s.save_message(&Message { content: Content::Deleted, ..msg("m1", 1) }).unwrap();
+        assert_eq!(left(), 1);
+        aside();
+        s.delete_message("a", "c", "m1").unwrap();
+        assert_eq!(left(), 1);
+        aside();
+        s.hide("a", "c", "m1", 5).unwrap();
+        assert_eq!(left(), 1);
+        // With the chat, cleared or gone, and with the account.
+        aside();
+        s.clear_chat("a", "c", 1, false).unwrap();
+        assert_eq!(left(), 1);
+        aside();
+        s.delete_chat("a", "c").unwrap();
+        assert_eq!(left(), 0);
+        aside();
+        s.delete_account("a").unwrap();
+        assert_eq!(left(), 0);
+        // One that got another id is still the one that is kept.
+        aside();
+        s.rename_message("a", "c", "m1", "m3", 5).unwrap();
+        s.delete_message("a", "c", "m3").unwrap();
+        assert_eq!(left(), 1);
+    }
+
+    #[test]
+    fn together_is_all_or_nothing() {
+        let s = Store::in_memory();
+        let failed: Result<()> = s.together(|s| {
+            s.save_messages(&[msg("m1", 1)])?;
+            s.together(|s| s.save_message(&msg("m2", 2)))?;
+            Err(anyhow!("no"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(count(&s, "messages"), 0);
+        s.together(|s| s.save_message(&msg("m2", 2))).unwrap();
+        assert_eq!(count(&s, "messages"), 1);
+    }
+
+    #[test]
+    fn a_chat_goes_on_under_another_id() {
+        let s = Store::in_memory();
+        let old = Chat { muted: true, muted_until: Some(9), draft: Some("hi".into()), unread: 2, last_ts: 30, preview: "old".into(), ..chat("c") };
+        let new = Chat { muted: true, muted_until: Some(5), unread: 1, last_ts: 10, preview: "new".into(), name: "New".into(), ..chat("d") };
+        s.save_chat(&old).unwrap();
+        s.save_chat(&new).unwrap();
+        s.save_messages(&[msg("m1", 10), msg("m2", 20)]).unwrap();
+        s.save_message(&Message { chat: "d".into(), edited: true, ..msg("m2", 20) }).unwrap();
+        s.set_alias("a", "c", "child", "m1", 1).unwrap();
+        s.set_alias("a", "d", "m1", "m2", 1).unwrap();
+        s.hide("a", "c", "m0", 1).unwrap();
+        s.set_cleared_before("a", "c", 7).unwrap();
+        let from_there = Message { chat: "e".into(), reply_to: Some("m1".into()), ..msg("e1", 40) };
+        let reply = Some(ReplyPreview { chat: Some("c".into()), ..Default::default() });
+        s.save_message(&Message { reply, ..from_there }).unwrap();
+
+        let chat = s.rename_chat("a", "c", "d", None).unwrap().unwrap();
+        assert_eq!((chat.id.as_str(), chat.name.as_str(), chat.unread, chat.preview.as_str()), ("d", "New", 3, "old"));
+        assert_eq!((chat.last_ts, chat.muted_until, chat.draft.as_deref()), (30, Some(9), Some("hi")));
+        assert_eq!(s.chat("a", "d").unwrap().unwrap(), chat);
+        assert!(s.chat("a", "c").unwrap().is_none());
+        // Of a message in both, that of the new chat stays.
+        let there = s.messages("a", "d", None, 10).unwrap().0;
+        assert_eq!(there.iter().map(|m| (m.id.as_str(), m.chat.as_str(), m.edited)).collect::<Vec<_>>(), [("m1", "d", false), ("m2", "d", true)]);
+        assert_eq!(s.name_of("a", "d", "child").unwrap(), "m2");
+        assert!(s.is_hidden("a", "d", "m0").unwrap());
+        assert_eq!((s.cleared_before("a", "d").unwrap(), s.cleared_before("a", "c").unwrap()), (7, 0));
+        assert_eq!(s.message("a", "e", "e1").unwrap().unwrap().reply.unwrap().chat.as_deref(), Some("d"));
+        for table in ["messages", "aliases", "hidden", "chat_local", "repaired"] {
+            let sql = format!("SELECT COUNT(*) FROM {table} WHERE chat = 'c'");
+            assert_eq!(s.db.query_row(&sql, [], |r| r.get::<_, i64>(0)).unwrap(), 0, "{table}");
+        }
+        // There is no such chat any more, and none goes on in itself.
+        assert!(s.rename_chat("a", "c", "d", None).unwrap().is_none() && s.rename_chat("a", "d", "d", None).unwrap().is_none());
+        // Without an end is later than any end.
+        s.save_chat(&Chat { muted: true, muted_until: None, ..old }).unwrap();
+        assert_eq!(s.rename_chat("a", "c", "d", None).unwrap().map(|c| (c.muted, c.muted_until)), Some((true, None)));
+    }
+
+    #[test]
+    fn a_prefix_moves_the_references() {
+        let s = Store::in_memory();
+        s.save_chat(&Chat { pinned_message: Some("1".into()), ..chat("c") }).unwrap();
+        let answer = |id: &str, to: &str| Message { reply_to: Some(to.into()), ..msg(id, 20) };
+        s.save_messages(&[part("1", 1, "al"), part("2", 2, "al"), answer("3", "1"), answer("local-4", "2"), answer("5", "local-4")]).unwrap();
+        // An answer to a message of a third chat.
+        let elsewhere = Some(ReplyPreview { chat: Some("e".into()), ..Default::default() });
+        s.save_message(&Message { reply: elsewhere, ..answer("6", "1") }).unwrap();
+        s.save_message(&Message { chat: "d".into(), ..answer("1", "9") }).unwrap();
+        let of_old = Some(ReplyPreview { chat: Some("c".into()), ..Default::default() });
+        s.save_message(&Message { chat: "e".into(), reply: of_old, ..answer("e1", "2") }).unwrap();
+        s.set_alias("a", "c", "7", "1", 1).unwrap();
+        s.hide("a", "c", "8", 1).unwrap();
+        s.keep_aside(&msg("0", 1), "1", "alias", 1).unwrap();
+
+        let chat = s.rename_chat("a", "c", "d", Some("g")).unwrap().unwrap();
+        assert_eq!(chat.pinned_message.as_deref(), Some("g1"));
+        let all = s.messages("a", "d", None, 20).unwrap().0;
+        let told: Vec<_> = all.iter().map(|m| (m.id.as_str(), m.reply_to.as_deref(), m.album.as_deref(), m.frozen)).collect();
+        assert_eq!(told, [
+            ("g1", None, Some("gal"), true),
+            ("g2", None, Some("gal"), true),
+            ("g3", Some("g1"), None, true),
+            // What was not sent keeps its id and can still be sent.
+            ("local-4", Some("g2"), None, false),
+            ("g5", Some("local-4"), None, true),
+            ("g6", Some("1"), None, true),
+            ("1", Some("9"), None, false),
+        ]);
+        assert_eq!(columns::<Option<String>>(&s, "messages", &["reply_to", "album"], "g3"), [Some("g1".into()), None]);
+        assert_eq!(s.message("a", "e", "e1").unwrap().unwrap().reply_to.as_deref(), Some("g2"));
+        // A name of the old chat is another message's in the new one.
+        assert_eq!(s.name_of("a", "d", "7").unwrap(), "7");
+        assert!(s.is_hidden("a", "d", "g8").unwrap() && !s.is_hidden("a", "d", "8").unwrap());
+        assert_eq!(columns::<String>(&s, "repaired", &["chat", "kept"], "g0"), ["d", "g1"]);
+    }
+
+    #[test]
+    fn a_prefix_keeps_two_messages_with_one_number_apart() {
+        let s = Store::in_memory();
+        s.save_chat(&chat("c")).unwrap();
+        s.save_message(&msg("57", 1)).unwrap();
+        s.save_message(&Message { chat: "d".into(), edited: true, ..msg("57", 2) }).unwrap();
+        s.rename_chat("a", "c", "d", Some("g")).unwrap();
+        let all = s.messages("a", "d", None, 9).unwrap().0;
+        assert_eq!(all.iter().map(|m| (m.id.as_str(), m.edited, m.frozen)).collect::<Vec<_>>(), [("g57", false, true), ("57", true, false)]);
+    }
+
+    #[test]
+    fn without_a_prefix_nothing_is_frozen() {
+        let s = Store::in_memory();
+        s.save_chat(&chat("c")).unwrap();
+        s.save_message(&msg("57", 1)).unwrap();
+        s.rename_chat("a", "c", "d", None).unwrap();
+        assert_eq!(s.messages("a", "d", None, 9).unwrap().0, [Message { chat: "d".into(), ..msg("57", 1) }]);
     }
 }
