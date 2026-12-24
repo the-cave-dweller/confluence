@@ -158,14 +158,156 @@ pub mod seen {
     pub const MARK: u32 = 1 << 2;
 }
 
-/// An installed sticker set.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What a sticker set holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PackKind {
+    #[default]
+    Stickers,
+    Emoji,
+    Masks,
+}
+
+impl PackKind {
+    /// The daemon's word for it, and the one kept here.
+    pub fn name(self) -> &'static str {
+        match self {
+            PackKind::Stickers => "stickers",
+            PackKind::Emoji => "emoji",
+            PackKind::Masks => "masks",
+        }
+    }
+
+    fn from_name(name: &str) -> Self {
+        match name {
+            "emoji" => PackKind::Emoji,
+            "masks" => PackKind::Masks,
+            _ => PackKind::Stickers,
+        }
+    }
+}
+
+/// What the server says about a sticker set, as the bits of `Pack::flags`.
+pub mod pack_bit {
+    /// Put away, but kept.
+    pub const ARCHIVED: u32 = 1;
+    /// Made by this account.
+    pub const CREATOR: u32 = 1 << 1;
+    pub const OFFICIAL: u32 = 1 << 2;
+    /// Takes the colour of the text around it.
+    pub const TEXT_COLOR: u32 = 1 << 3;
+    /// Holds stickers that only an account with a subscription can send. Known
+    /// once its contents were read.
+    pub const PREMIUM: u32 = 1 << 4;
+}
+
+/// A sticker set the account has, or one that somebody looked at.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pack {
     pub id: i64,
     pub access_hash: i64,
     pub title: String,
     /// Changes whenever the set does.
     pub version: i32,
+    /// Its public address.
+    pub short_name: Option<String>,
+    pub kind: PackKind,
+    /// Place among those of its kind, in the order of the account.
+    pub position: u32,
+    /// Stickers in it, as its header says.
+    pub count: u32,
+    /// See `pack_bit`.
+    pub flags: u32,
+    /// When it was installed, in seconds; `None` when it is not.
+    pub installed: Option<i64>,
+    /// The document that is its icon, if one is.
+    pub thumb: Option<i64>,
+    /// Which one of its icons it is, for a set that has an icon apart, and the
+    /// data centre that has it.
+    pub thumb_version: Option<i32>,
+    pub thumb_dc: Option<i32>,
+    /// The icon as a file, once it is here.
+    pub icon: Option<String>,
+    /// When somebody looked at it last, in milliseconds.
+    pub opened: Option<Timestamp>,
+    /// Whether what it holds was read since it last changed.
+    pub synced: bool,
+}
+
+impl Pack {
+    pub fn is(&self, bit: u32) -> bool {
+        self.flags & bit != 0
+    }
+
+    /// Whether the account has it: installed, put away or made by it.
+    pub fn is_had(&self) -> bool {
+        self.installed.is_some() || self.is(pack_bit::ARCHIVED | pack_bit::CREATOR)
+    }
+
+    /// What is known of it once `new` was said about it. The place, the icon
+    /// and what was read before stay, as far as they still hold.
+    fn after(self, new: &Pack) -> Pack {
+        let mut next = Pack {
+            position: self.position,
+            flags: new.flags | (self.flags & pack_bit::PREMIUM),
+            installed: new.installed.max(self.installed),
+            opened: self.opened,
+            synced: self.synced && self.version == new.version && self.count == new.count,
+            icon: None,
+            ..new.clone()
+        };
+        if new.thumb.is_none() && new.thumb_version.is_none() {
+            // Some lists tell a sticker to show for it, and others do not.
+            (next.thumb, next.thumb_version, next.thumb_dc) = (self.thumb, self.thumb_version, self.thumb_dc);
+        }
+        if (next.thumb, next.thumb_version) == (self.thumb, self.thumb_version) {
+            next.icon = self.icon;
+        }
+        next
+    }
+}
+
+/// A sticker in a pack, at its place in the list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member {
+    pub doc: i64,
+    /// The emojis it stands for in this pack, with blanks between.
+    pub emoji: String,
+}
+
+/// How much of a pack is here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    /// Stickers known to be in it.
+    pub members: u32,
+    /// Those whose file is here.
+    pub have: u32,
+    /// Those that will not come: tried too often, or in no format to show.
+    pub lost: u32,
+    /// Those that move.
+    pub moving: u32,
+}
+
+impl Tally {
+    /// Whether there is something left to download.
+    pub fn is_whole(&self) -> bool {
+        self.have + self.lost >= self.members
+    }
+}
+
+/// One set of the copy of a pack from another network. It takes several when
+/// the pack does not fit in one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnPack {
+    /// Tells the pack it was made from, see `mirror::source_of`.
+    pub source: String,
+    pub part: i32,
+    /// Its number and permit, once the server has confirmed it.
+    pub set: Option<(i64, i64)>,
+    /// Its address, chosen before it was asked for.
+    pub short_name: String,
+    /// The title it was given last.
+    pub title: String,
+    pub count: i32,
 }
 
 /// A sticker set the account made for the library.
@@ -314,6 +456,41 @@ const STEPS: &[&str] = &[
      CREATE TABLE IF NOT EXISTS pages(
          id INTEGER NOT NULL, chat INTEGER NOT NULL, old INTEGER NOT NULL DEFAULT 0, msg INTEGER NOT NULL,
          at INTEGER NOT NULL, PRIMARY KEY(id, chat, old, msg))",
+    // 6: packs with their place, icon and contents, the copies made of those of
+    // other networks and which of them are gone, and custom emoji. The list of the account and the packs
+    // in it are read again for what was not kept of them. Until then, what was
+    // downloaded of a pack counts as being in it.
+    "ALTER TABLE packs ADD COLUMN short_name TEXT;
+     ALTER TABLE packs ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE packs ADD COLUMN count INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE packs ADD COLUMN flags INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE packs ADD COLUMN installed INTEGER;
+     ALTER TABLE packs ADD COLUMN thumb INTEGER;
+     ALTER TABLE packs ADD COLUMN thumb_version INTEGER;
+     ALTER TABLE packs ADD COLUMN thumb_dc INTEGER;
+     ALTER TABLE packs ADD COLUMN icon TEXT;
+     ALTER TABLE packs ADD COLUMN icon_tries INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE packs ADD COLUMN kind TEXT NOT NULL DEFAULT 'stickers';
+     ALTER TABLE packs ADD COLUMN opened INTEGER;
+     ALTER TABLE stickers ADD COLUMN unused_ts INTEGER NOT NULL DEFAULT 0;
+     CREATE TABLE IF NOT EXISTS members(
+         pack INTEGER NOT NULL, doc INTEGER NOT NULL, position INTEGER NOT NULL, emoji TEXT NOT NULL DEFAULT '',
+         PRIMARY KEY(pack, doc));
+     CREATE INDEX IF NOT EXISTS members_doc ON members(doc);
+     CREATE TABLE IF NOT EXISTS own_packs(
+         source TEXT NOT NULL, part INTEGER NOT NULL, set_id INTEGER, access_hash INTEGER,
+         short_name TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', count INTEGER NOT NULL DEFAULT 0,
+         PRIMARY KEY(source, part));
+     CREATE TABLE IF NOT EXISTS gone_copies(set_id INTEGER PRIMARY KEY);
+     CREATE TABLE IF NOT EXISTS emoji(
+         doc INTEGER PRIMARY KEY, path TEXT, alt TEXT NOT NULL DEFAULT '', color INTEGER NOT NULL DEFAULT 0,
+         tries INTEGER NOT NULL DEFAULT 0);
+     CREATE TABLE IF NOT EXISTS emoji_waits(
+         doc INTEGER NOT NULL, chat INTEGER NOT NULL, msg TEXT NOT NULL, PRIMARY KEY(doc, chat, msg));
+     UPDATE packs SET synced = 0, installed = 0 WHERE installed IS NULL AND opened IS NULL;
+     INSERT OR IGNORE INTO members(pack, doc, position)
+         SELECT s.set_id, s.doc, 0 FROM stickers s JOIN packs p ON p.id = s.set_id WHERE s.pack IS NOT NULL;
+     DELETE FROM state WHERE key = 'packs_hash'",
 ];
 
 /// Takes the steps a store has not seen, all of them or none, and returns how
@@ -359,6 +536,10 @@ fn read_token(r: &Row) -> rusqlite::Result<Token> {
 
 /// Downloads of a sticker before giving up on it.
 const STICKER_TRIES: i64 = 5;
+/// Same for the picture of a custom emoji, and for asking which one it is.
+pub const EMOJI_TRIES: i64 = 3;
+/// A sticker of the recent ones is one of the user's for this long.
+const RECENT: Timestamp = 90 * 24 * 3600 * 1000;
 /// Hexadecimal digits of a file's hash that tell it from all others. A copy in
 /// one of the account's own sets carries them as a keyword, and Telegram takes
 /// 64 characters of keywords for a sticker.
@@ -372,6 +553,12 @@ const PEER: &str = "id, kind, hash, name, username, phone, photo, bot, me, gone,
                     default_banned, members, status_kind, status_ts, emoji_status, emoji_until, first_name, \
                     last_name, names, created";
 const STICKER: &str = "doc, access_hash, reference, dc, size, set_id, set_hash, favorite, used_ts, pack, keywords, hash, path, mime";
+/// Same, with whether somebody looked at a pack that it is in.
+const FULL_STICKER: &str = "doc, access_hash, reference, dc, size, set_id, set_hash, favorite, used_ts, pack, keywords, \
+                            hash, path, mime, EXISTS(SELECT 1 FROM members m JOIN packs p ON p.id = m.pack \
+                            WHERE m.doc = stickers.doc AND p.opened IS NOT NULL)";
+const PACK: &str = "id, access_hash, title, version, short_name, kind, position, count, flags, installed, thumb, \
+                    thumb_version, thumb_dc, icon, opened, synced";
 
 fn read_peer(r: &Row) -> rusqlite::Result<Peer> {
     Ok(Peer {
@@ -423,6 +610,80 @@ fn read_sticker(r: &Row) -> rusqlite::Result<Record> {
         hash: r.get(11)?,
         path: r.get(12)?,
         mime: r.get(13)?,
+        opened: r.get(14)?,
+    })
+}
+
+fn read_pack(r: &Row) -> rusqlite::Result<Pack> {
+    Ok(Pack {
+        id: r.get(0)?,
+        access_hash: r.get(1)?,
+        title: r.get(2)?,
+        version: r.get(3)?,
+        short_name: r.get(4)?,
+        kind: PackKind::from_name(&r.get::<_, String>(5)?),
+        position: r.get(6)?,
+        count: r.get(7)?,
+        flags: r.get(8)?,
+        installed: r.get(9)?,
+        thumb: r.get(10)?,
+        thumb_version: r.get(11)?,
+        thumb_dc: r.get(12)?,
+        icon: r.get(13)?,
+        opened: r.get(14)?,
+        synced: r.get(15)?,
+    })
+}
+
+fn pack_in(db: &Connection, id: i64) -> Result<Option<Pack>> {
+    Ok(db.prepare_cached(&format!("SELECT {PACK} FROM packs WHERE id = ?1"))?.query_row([id], read_pack).optional()?)
+}
+
+fn save_pack(db: &Connection, p: &Pack) -> Result<()> {
+    db.prepare_cached(&format!(
+        "INSERT INTO packs({PACK})
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+         ON CONFLICT(id) DO UPDATE SET
+             icon_tries = CASE WHEN thumb IS excluded.thumb AND thumb_version IS excluded.thumb_version
+                               THEN icon_tries ELSE 0 END,
+             access_hash = excluded.access_hash, title = excluded.title, version = excluded.version,
+             short_name = excluded.short_name, kind = excluded.kind, position = excluded.position,
+             count = excluded.count, flags = excluded.flags, installed = excluded.installed,
+             thumb = excluded.thumb, thumb_version = excluded.thumb_version, thumb_dc = excluded.thumb_dc,
+             icon = excluded.icon, opened = excluded.opened, synced = excluded.synced"
+    ))?
+    .execute(params![
+        p.id,
+        p.access_hash,
+        p.title,
+        p.version,
+        p.short_name,
+        p.kind.name(),
+        p.position,
+        p.count,
+        p.flags,
+        p.installed,
+        p.thumb,
+        p.thumb_version,
+        p.thumb_dc,
+        p.icon,
+        p.opened,
+        p.synced
+    ])?;
+    Ok(())
+}
+
+fn read_own_pack(r: &Row) -> rusqlite::Result<OwnPack> {
+    Ok(OwnPack {
+        source: r.get(0)?,
+        part: r.get(1)?,
+        set: match (r.get(2)?, r.get(3)?) {
+            (Some(id), Some(hash)) => Some((id, hash)),
+            _ => None,
+        },
+        short_name: r.get(4)?,
+        title: r.get(5)?,
+        count: r.get(6)?,
     })
 }
 
@@ -452,7 +713,11 @@ impl SideStore {
             [version],
         )? > 0
         {
-            db.execute("UPDATE stickers SET tries = 0 WHERE path IS NULL", [])?;
+            db.execute_batch(
+                "UPDATE stickers SET tries = 0 WHERE path IS NULL;
+                 UPDATE emoji SET tries = 0 WHERE path IS NULL;
+                 UPDATE packs SET icon_tries = 0 WHERE icon IS NULL;",
+            )?;
         }
         // Written with the whole hash by earlier versions.
         db.execute("UPDATE OR REPLACE mirrored SET hash = substr(hash, 1, ?1) WHERE length(hash) > ?1", [MARK as i64])?;
@@ -584,7 +849,8 @@ impl SideStore {
             "DELETE FROM dcs; UPDATE peers SET me = 0;
              DELETE FROM state WHERE key IN ('pts', 'qts', 'date', 'seq', 'walked', 'sync_offset_0',
                  'sync_offset_1', 'drafts', 'folders_suggested_at', 'left_on_screen', 'contacts_hash',
-                 'contacts_seen');",
+                 'contacts_seen', 'packs_at', 'emoji_packs_at', 'mask_packs_at', 'packs_asked',
+                 'own_packs_asked', 'archived_packs_asked', 'emoji_packs_asked', 'mask_packs_asked');",
         )?;
         Ok(())
     }
@@ -830,6 +1096,11 @@ impl SideStore {
         )?;
         tx.execute("UPDATE OR REPLACE msgs SET chat = ?2, old = 1 WHERE chat = ?1 AND old = 0", params![group, chat])?;
         tx.execute("UPDATE OR REPLACE pages SET chat = ?2, old = 1 WHERE chat = ?1 AND old = 0", params![group, chat])?;
+        tx.execute(
+            "UPDATE OR REPLACE emoji_waits SET chat = ?2, msg = CASE WHEN msg GLOB '[0-9]*' THEN 'g' || msg ELSE msg END
+             WHERE chat = ?1",
+            params![group, chat],
+        )?;
         // What waits for its hour keeps the name it has.
         tx.execute(
             "UPDATE tokens SET chat = ?2, sent_id = CASE WHEN sent_id GLOB '[0-9]*' THEN 'g' || sent_id ELSE sent_id END
@@ -1039,6 +1310,12 @@ impl SideStore {
         let tx = db.transaction()?;
         tx.execute("DELETE FROM msgs WHERE chat = ?1 AND (old OR id <= ?2)", [id, last.into()])?;
         tx.execute("DELETE FROM pages WHERE chat = ?1 AND (old OR msg <= ?2)", [id, last.into()])?;
+        // The chat itself may wait for one too, and still does.
+        tx.execute(
+            "DELETE FROM emoji_waits
+             WHERE chat = ?1 AND (msg GLOB 'g*' OR (msg GLOB '[0-9]*' AND CAST(msg AS INTEGER) <= ?2))",
+            [id, last.into()],
+        )?;
         // What is missing after the last one is still missing.
         tx.execute(
             "UPDATE chats SET gap_from = CASE WHEN gap_from >= ?2 THEN gap_from END, mentions = 0, reactions = 0,
@@ -1198,6 +1475,7 @@ impl SideStore {
         let db = lock(&self.db);
         db.execute("DELETE FROM msgs WHERE chat = ?1", [id])?;
         db.execute("DELETE FROM pages WHERE chat = ?1", [id])?;
+        db.execute("DELETE FROM emoji_waits WHERE chat = ?1", [id])?;
         db.execute("DELETE FROM chats WHERE id = ?1", [id])?;
         db.execute("DELETE FROM full WHERE peer = ?1", [id])?;
         // With those of its parts.
@@ -1583,7 +1861,7 @@ impl SideStore {
 
     pub fn sticker(&self, doc: i64) -> Result<Option<Record>> {
         Ok(lock(&self.db)
-            .prepare_cached(&format!("SELECT {STICKER} FROM stickers WHERE doc = ?1"))?
+            .prepare_cached(&format!("SELECT {FULL_STICKER} FROM stickers WHERE doc = ?1"))?
             .query_row([doc], read_sticker)
             .optional()?)
     }
@@ -1591,14 +1869,16 @@ impl SideStore {
     /// Stickers whose file has this SHA-256, in hexadecimal.
     pub fn stickers_with(&self, hash: &str) -> Result<Vec<Record>> {
         Ok(lock(&self.db)
-            .prepare(&format!("SELECT {STICKER} FROM stickers WHERE hash = ?1 ORDER BY favorite DESC, used_ts DESC"))?
+            .prepare(&format!(
+                "SELECT {FULL_STICKER} FROM stickers WHERE hash = ?1 ORDER BY favorite DESC, used_ts DESC"
+            ))?
             .query_map([hash], read_sticker)?
             .collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn favorite_stickers(&self) -> Result<Vec<Record>> {
         Ok(lock(&self.db)
-            .prepare(&format!("SELECT {STICKER} FROM stickers WHERE favorite"))?
+            .prepare(&format!("SELECT {FULL_STICKER} FROM stickers WHERE favorite"))?
             .query_map([], read_sticker)?
             .collect::<rusqlite::Result<_>>()?)
     }
@@ -1606,6 +1886,12 @@ impl SideStore {
     pub fn set_sticker_file(&self, doc: i64, hash: &str, path: &str) -> Result<()> {
         lock(&self.db)
             .execute("UPDATE stickers SET hash = ?2, path = ?3, tries = 0 WHERE doc = ?1", params![doc, hash, path])?;
+        Ok(())
+    }
+
+    /// The file of a sticker is not where it was: it is to come again.
+    pub fn lose_sticker_file(&self, doc: i64) -> Result<()> {
+        lock(&self.db).execute("UPDATE stickers SET path = NULL, tries = 0 WHERE doc = ?1", [doc])?;
         Ok(())
     }
 
@@ -1631,17 +1917,59 @@ impl SideStore {
         Ok(())
     }
 
-    /// The library's next sticker to download: favourites, then recents, then
-    /// the packs.
-    pub fn next_sticker(&self) -> Result<Option<i64>> {
+    /// The library's next sticker to download, at the time `now`: what is in
+    /// the packs somebody looks at, the last one first and each in its order,
+    /// then favourites, then recents. Nothing else is to come. Tells whether it
+    /// is from a pack.
+    pub fn next_sticker(&self, now: Timestamp) -> Result<Option<(i64, bool)>> {
+        // A clock that was not set yet makes nothing recent.
+        let since = (now - RECENT).max(0);
         Ok(lock(&self.db)
-            .query_row(
-                "SELECT doc FROM stickers
-                 WHERE path IS NULL AND (favorite OR used_ts > 0 OR pack IS NOT NULL) AND tries < ?1
-                 ORDER BY tries, favorite DESC, used_ts DESC, pack LIMIT 1",
-                [STICKER_TRIES],
-                |r| r.get(0),
-            )
+            .prepare_cached(
+                "SELECT s.doc, max(p.opened) AS seen, min(CASE WHEN p.opened IS NOT NULL THEN m.position END) AS place
+                 FROM stickers s
+                 LEFT JOIN members m ON m.doc = s.doc
+                 LEFT JOIN packs p ON p.id = m.pack
+                 WHERE s.path IS NULL AND s.tries < ?1
+                   AND (s.favorite OR s.used_ts > ?2 OR p.opened IS NOT NULL)
+                 GROUP BY s.doc
+                 ORDER BY seen IS NULL, s.tries, seen DESC, place, s.favorite DESC, s.used_ts DESC LIMIT 1",
+            )?
+            .query_row(params![STICKER_TRIES, since], |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.is_some())))
+            .optional()?)
+    }
+
+    /// Whether something last used then is still one of the recent ones.
+    pub fn is_recent(used_ts: Timestamp, now: Timestamp) -> bool {
+        used_ts > (now - RECENT).max(0)
+    }
+
+    /// Takes stickers out of the recent ones: this one, or all of them. What
+    /// the server says about them from before `now` counts no more.
+    pub fn forget_uses(&self, doc: Option<i64>, now: Timestamp) -> Result<()> {
+        lock(&self.db).execute(
+            "UPDATE stickers SET unused_ts = max(used_ts, ?2), used_ts = 0
+             WHERE used_ts > 0 AND doc = coalesce(?1, doc)",
+            params![doc, now],
+        )?;
+        Ok(())
+    }
+
+    /// Until when the uses of a sticker count no more.
+    pub fn unused_until(&self, doc: i64) -> Result<Timestamp> {
+        Ok(lock(&self.db)
+            .prepare_cached("SELECT unused_ts FROM stickers WHERE doc = ?1")?
+            .query_row([doc], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    /// The permit of a set that some sticker was seen to be from.
+    pub fn set_hash(&self, set: i64) -> Result<Option<i64>> {
+        Ok(lock(&self.db)
+            .query_row("SELECT set_hash FROM stickers WHERE set_id = ?1 AND set_hash IS NOT NULL LIMIT 1", [set], |r| {
+                r.get(0)
+            })
             .optional()?)
     }
 
@@ -1722,12 +2050,44 @@ impl SideStore {
         Ok(())
     }
 
-    /// Forgets a set that is gone, with everything that was in it.
+    /// Forgets a set of the account that is gone, with everything that was in
+    /// it: a numbered one or a copy of a pack. That there was such a copy is
+    /// kept, see `is_gone_copy`.
     pub fn drop_own_set(&self, id: i64) -> Result<()> {
-        let db = lock(&self.db);
-        db.execute("DELETE FROM mirrored WHERE set_id = ?1", [id])?;
-        db.execute("DELETE FROM set_names WHERE number IN (SELECT number FROM own_sets WHERE id = ?1)", [id])?;
-        db.execute("DELETE FROM own_sets WHERE id = ?1", [id])?;
+        let mut db = lock(&self.db);
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO gone_copies(set_id) SELECT set_id FROM own_packs WHERE set_id = ?1",
+            [id],
+        )?;
+        tx.execute("DELETE FROM mirrored WHERE set_id = ?1", [id])?;
+        tx.execute("DELETE FROM own_packs WHERE set_id = ?1", [id])?;
+        tx.execute("DELETE FROM members WHERE pack = ?1", [id])?;
+        tx.execute("DELETE FROM packs WHERE id = ?1", [id])?;
+        tx.execute("DELETE FROM set_names WHERE number IN (SELECT number FROM own_sets WHERE id = ?1)", [id])?;
+        tx.execute("DELETE FROM own_sets WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether a set was the copy of a pack and is no more: whoever wants it
+    /// deleted has what they want.
+    pub fn is_gone_copy(&self, set: i64) -> Result<bool> {
+        Ok(lock(&self.db).query_row(
+            "SELECT EXISTS(SELECT 1 FROM gone_copies WHERE set_id = ?1)
+                 AND NOT EXISTS(SELECT 1 FROM own_packs WHERE set_id = ?1)",
+            [set],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Same as `set_mirrored`, for a file that may be known in another set
+    /// already.
+    pub fn add_mirrored(&self, hash: &str, doc: i64, set: i64) -> Result<()> {
+        lock(&self.db).execute(
+            "INSERT OR IGNORE INTO mirrored(hash, doc, set_id) VALUES(?1, ?2, ?3)",
+            params![mark(hash), doc, set],
+        )?;
         Ok(())
     }
 
@@ -1779,7 +2139,7 @@ impl SideStore {
     pub fn untraced_copies(&self, size: i64) -> Result<Vec<Record>> {
         Ok(lock(&self.db)
             .prepare(&format!(
-                "SELECT {STICKER} FROM stickers
+                "SELECT {FULL_STICKER} FROM stickers
                  WHERE size = ?1 AND mime = 'image/webp' AND set_id IN (SELECT id FROM own_sets)
                    AND doc NOT IN (SELECT doc FROM mirrored)"
             ))?
@@ -1806,33 +2166,345 @@ impl SideStore {
         Ok(())
     }
 
-    /// Records an installed set; one that is new or has changed is to be read.
+    /// Adds what the server says about a set to what is known. One that changed
+    /// is to be read again; a new one goes behind the others of its kind.
     pub fn note_pack(&self, p: &Pack) -> Result<()> {
+        let db = lock(&self.db);
+        let next = match pack_in(&db, p.id)? {
+            Some(known) => known.after(p),
+            None => {
+                let sql = "SELECT coalesce(max(position) + 1, 0) FROM packs WHERE kind = ?1";
+                Pack { position: db.query_row(sql, [p.kind.name()], |r| r.get(0))?, ..p.clone() }
+            }
+        };
+        save_pack(&db, &next)
+    }
+
+    /// Changes what is known of a set. Nothing else can come in between.
+    pub fn change_pack(&self, id: i64, change: impl FnOnce(&mut Pack)) -> Result<()> {
+        let db = lock(&self.db);
+        let Some(mut pack) = pack_in(&db, id)? else { return Ok(()) };
+        change(&mut pack);
+        save_pack(&db, &pack)
+    }
+
+    pub fn pack(&self, id: i64) -> Result<Option<Pack>> {
+        pack_in(&lock(&self.db), id)
+    }
+
+    pub fn pack_named(&self, short_name: &str) -> Result<Option<Pack>> {
+        Ok(lock(&self.db)
+            .prepare_cached(&format!("SELECT {PACK} FROM packs WHERE short_name = ?1 COLLATE NOCASE"))?
+            .query_row([short_name], read_pack)
+            .optional()?)
+    }
+
+    /// Every set there is, those of a kind in their order.
+    pub fn packs(&self) -> Result<Vec<Pack>> {
+        Ok(lock(&self.db)
+            .prepare_cached(&format!("SELECT {PACK} FROM packs ORDER BY kind DESC, position, rowid"))?
+            .query_map([], read_pack)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Puts these packs in this order.
+    pub fn place_packs(&self, order: &[i64]) -> Result<()> {
+        let mut db = lock(&self.db);
+        let tx = db.transaction()?;
+        for (position, id) in order.iter().enumerate() {
+            tx.prepare_cached("UPDATE packs SET position = ?2 WHERE id = ?1")?.execute(params![id, position as i64])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Forgets a pack and what is in it. The stickers stay, without the name
+    /// of a pack they are in no longer.
+    pub fn drop_pack(&self, id: i64) -> Result<()> {
+        let mut db = lock(&self.db);
+        let tx = db.transaction()?;
+        tx.execute(
+            "UPDATE stickers SET pack = NULL WHERE doc IN (SELECT doc FROM members WHERE pack = ?1)
+                 AND doc NOT IN (SELECT doc FROM members WHERE pack != ?1)",
+            [id],
+        )?;
+        tx.execute("DELETE FROM members WHERE pack = ?1", [id])?;
+        tx.execute("DELETE FROM packs WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Records what a pack holds, in its order. Returns the documents that are
+    /// new in it or have another place.
+    pub fn set_members(&self, pack: i64, members: &[Member]) -> Result<Vec<i64>> {
+        let mut db = lock(&self.db);
+        let tx = db.transaction()?;
+        let known: HashMap<i64, u32> = tx
+            .prepare("SELECT doc, position FROM members WHERE pack = ?1")?
+            .query_map([pack], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut news = Vec::new();
+        for (position, m) in members.iter().enumerate() {
+            let position = position as u32;
+            if known.get(&m.doc) != Some(&position) {
+                news.push(m.doc);
+            }
+            tx.prepare_cached(
+                "INSERT INTO members(pack, doc, position, emoji) VALUES(?1, ?2, ?3, ?4)
+                 ON CONFLICT(pack, doc) DO UPDATE SET position = excluded.position, emoji = excluded.emoji",
+            )?
+            .execute(params![pack, m.doc, position, m.emoji])?;
+        }
+        for doc in known.keys().filter(|doc| !members.iter().any(|m| m.doc == **doc)) {
+            tx.execute("DELETE FROM members WHERE pack = ?1 AND doc = ?2", params![pack, doc])?;
+        }
+        tx.commit()?;
+        Ok(news)
+    }
+
+    /// The documents of a pack, in its order.
+    pub fn members(&self, pack: i64) -> Result<Vec<Member>> {
+        Ok(lock(&self.db)
+            .prepare("SELECT doc, emoji FROM members WHERE pack = ?1 ORDER BY position, rowid")?
+            .query_map([pack], |r| Ok(Member { doc: r.get(0)?, emoji: r.get(1)? }))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn tally(&self, pack: i64) -> Result<Tally> {
+        Ok(lock(&self.db)
+            .prepare_cached(
+                "SELECT count(*), coalesce(sum(s.path IS NOT NULL), 0),
+                        coalesce(sum(s.doc IS NULL OR (s.path IS NULL AND s.tries >= ?2)), 0),
+                        coalesce(sum(s.mime != 'image/webp'), 0)
+                 FROM members m LEFT JOIN stickers s ON s.doc = m.doc WHERE m.pack = ?1",
+            )?
+            .query_row(params![pack, STICKER_TRIES], |r| {
+                Ok(Tally { members: r.get(0)?, have: r.get(1)?, lost: r.get(2)?, moving: r.get(3)? })
+            })?)
+    }
+
+    /// The first sticker of a pack that is here.
+    pub fn first_file(&self, pack: i64) -> Result<Option<String>> {
+        Ok(lock(&self.db)
+            .prepare_cached(
+                "SELECT s.path FROM members m JOIN stickers s ON s.doc = m.doc
+                 WHERE m.pack = ?1 AND s.path IS NOT NULL ORDER BY m.position, m.rowid LIMIT 1",
+            )?
+            .query_row([pack], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// The packs a sticker is in, the first one it was seen in first.
+    pub fn packs_with(&self, doc: i64) -> Result<Vec<i64>> {
+        Ok(lock(&self.db)
+            .prepare_cached("SELECT pack FROM members WHERE doc = ?1 ORDER BY rowid")?
+            .query_map([doc], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The pack a sticker is told to be in, by its number and title, and the
+    /// place there: one that somebody looked at if there is one, else the first.
+    pub fn membership(&self, doc: i64) -> Result<Option<(i64, String, u32)>> {
+        Ok(lock(&self.db)
+            .prepare_cached(
+                "SELECT p.id, p.title, m.position FROM members m JOIN packs p ON p.id = m.pack
+                 WHERE m.doc = ?1 ORDER BY p.opened IS NULL, m.rowid LIMIT 1",
+            )?
+            .query_row([doc], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?)
+    }
+
+    /// Whether a file is in a pack that the account has.
+    pub fn is_in_a_pack(&self, hash: &str) -> Result<bool> {
+        Ok(lock(&self.db).query_row(
+            "SELECT EXISTS(SELECT 1 FROM stickers s JOIN members m ON m.doc = s.doc JOIN packs p ON p.id = m.pack
+                           WHERE s.hash = ?1 AND (p.installed IS NOT NULL OR p.flags & ?2 != 0))",
+            params![hash, pack_bit::ARCHIVED | pack_bit::CREATOR],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The next pack whose icon is to come.
+    pub fn next_icon(&self) -> Result<Option<i64>> {
+        Ok(lock(&self.db)
+            .prepare_cached(
+                "SELECT id FROM packs
+                 WHERE icon IS NULL AND icon_tries < ?1 AND (thumb IS NOT NULL OR thumb_version IS NOT NULL)
+                   AND id NOT IN (SELECT id FROM own_sets)
+                   AND id NOT IN (SELECT set_id FROM own_packs WHERE set_id IS NOT NULL)
+                 ORDER BY icon_tries, opened IS NULL, kind DESC, position LIMIT 1",
+            )?
+            .query_row([EMOJI_TRIES], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Counts an attempt to get the icon of a pack, or takes it back when the
+    /// network was to blame.
+    pub fn icon_tried(&self, pack: i64, failed: bool) -> Result<()> {
+        let change = if failed { 1 } else { -1 };
+        lock(&self.db)
+            .execute("UPDATE packs SET icon_tries = max(0, icon_tries + ?2) WHERE id = ?1", params![pack, change])?;
+        Ok(())
+    }
+
+    /// Records the icon of a pack, unless it has another one by now.
+    pub fn set_icon(&self, pack: &Pack, path: &str) -> Result<()> {
         lock(&self.db).execute(
-            "INSERT INTO packs(id, access_hash, title, version) VALUES(?1, ?2, ?3, ?4)
-             ON CONFLICT(id) DO UPDATE SET
-                 synced = synced AND version = excluded.version, access_hash = excluded.access_hash,
-                 title = excluded.title, version = excluded.version",
-            params![p.id, p.access_hash, p.title, p.version],
+            "UPDATE packs SET icon = ?2 WHERE id = ?1 AND thumb IS ?3 AND thumb_version IS ?4",
+            params![pack.id, path, pack.thumb, pack.thumb_version],
         )?;
         Ok(())
     }
 
-    pub fn pack(&self, id: i64) -> Result<Option<Pack>> {
+    // Copies of the packs of other networks
+
+    pub fn own_packs(&self) -> Result<Vec<OwnPack>> {
         Ok(lock(&self.db)
-            .query_row("SELECT id, access_hash, title, version FROM packs WHERE id = ?1", [id], |r| {
-                Ok(Pack { id: r.get(0)?, access_hash: r.get(1)?, title: r.get(2)?, version: r.get(3)? })
-            })
-            .optional()?)
+            .prepare(
+                "SELECT source, part, set_id, access_hash, short_name, title, count FROM own_packs
+                 ORDER BY source, part",
+            )?
+            .query_map([], read_own_pack)?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn pack_synced(&self, id: i64) -> Result<()> {
-        lock(&self.db).execute("UPDATE packs SET synced = 1 WHERE id = ?1", [id])?;
+    pub fn save_own_pack(&self, p: &OwnPack) -> Result<()> {
+        let (id, hash) = p.set.unzip();
+        lock(&self.db).execute(
+            "INSERT OR REPLACE INTO own_packs(source, part, set_id, access_hash, short_name, title, count)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![p.source, p.part, id, hash, p.short_name, p.title, p.count],
+        )?;
         Ok(())
     }
 
-    pub fn unread_packs(&self) -> Result<Vec<i64>> {
-        self.ids("SELECT id FROM packs WHERE NOT synced ORDER BY rowid")
+    /// Forgets one part of a copy that has no set.
+    pub fn drop_own_part(&self, source: &str, part: i32) -> Result<()> {
+        lock(&self.db).execute("DELETE FROM own_packs WHERE source = ?1 AND part = ?2", params![source, part])?;
+        Ok(())
+    }
+
+    /// Whether a set was made here, or by another device of the account in the
+    /// same way: what is in it came from the library.
+    pub fn is_own_copy(&self, set: i64) -> Result<bool> {
+        Ok(lock(&self.db)
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM own_sets WHERE id = ?1)
+                     OR EXISTS(SELECT 1 FROM own_packs WHERE set_id = ?1)",
+            )?
+            .query_row([set], |r| r.get(0))?)
+    }
+
+    /// How many sets of the account were made here.
+    pub fn own_copies(&self) -> Result<i64> {
+        Ok(lock(&self.db).query_row(
+            "SELECT (SELECT count(*) FROM own_sets) + (SELECT count(*) FROM own_packs WHERE set_id IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Those that were not read since they last changed.
+    pub fn unread_copies(&self) -> Result<Vec<i64>> {
+        self.ids(
+            "SELECT id FROM packs WHERE NOT synced AND (id IN (SELECT id FROM own_sets)
+                 OR id IN (SELECT set_id FROM own_packs)) ORDER BY rowid",
+        )
+    }
+
+    // Custom emoji
+
+    /// Notes that a custom emoji is wanted. Returns whether it has to be asked
+    /// for: its picture is not here, and it was not asked for too often.
+    pub fn want_emoji(&self, doc: i64) -> Result<bool> {
+        let db = lock(&self.db);
+        db.prepare_cached("INSERT OR IGNORE INTO emoji(doc) VALUES(?1)")?.execute([doc])?;
+        Ok(db
+            .prepare_cached("SELECT path IS NULL AND tries < ?2 FROM emoji WHERE doc = ?1")?
+            .query_row(params![doc, EMOJI_TRIES], |r| r.get(0))?)
+    }
+
+    /// Records what a custom emoji stands for, and whether it takes the colour
+    /// of the text around it.
+    pub fn note_emoji(&self, doc: i64, alt: &str, color: bool) -> Result<()> {
+        lock(&self.db).execute("UPDATE emoji SET alt = ?2, color = ?3 WHERE doc = ?1", params![doc, alt, color])?;
+        Ok(())
+    }
+
+    /// Those that are wanted and nothing is known of.
+    pub fn unknown_emoji(&self) -> Result<Vec<i64>> {
+        Ok(lock(&self.db)
+            .prepare(
+                "SELECT doc FROM emoji WHERE path IS NULL AND tries < ?1 AND doc NOT IN (SELECT doc FROM stickers)
+                 ORDER BY tries, rowid",
+            )?
+            .query_map([EMOJI_TRIES], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The next custom emoji to download.
+    pub fn next_emoji(&self) -> Result<Option<i64>> {
+        Ok(lock(&self.db)
+            .prepare_cached(
+                "SELECT doc FROM emoji WHERE path IS NULL AND tries < ?1 AND doc IN (SELECT doc FROM stickers)
+                 ORDER BY tries, rowid LIMIT 1",
+            )?
+            .query_row([EMOJI_TRIES], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn emoji_tried(&self, doc: i64, failed: bool) -> Result<()> {
+        let change = if failed { 1 } else { -1 };
+        lock(&self.db).execute("UPDATE emoji SET tries = max(0, tries + ?2) WHERE doc = ?1", params![doc, change])?;
+        Ok(())
+    }
+
+    pub fn set_emoji_file(&self, doc: i64, path: &str) -> Result<()> {
+        lock(&self.db).execute("UPDATE emoji SET path = ?2, tries = 0 WHERE doc = ?1", params![doc, path])?;
+        Ok(())
+    }
+
+    /// The picture of a custom emoji, once it is here.
+    pub fn emoji_file(&self, doc: i64) -> Result<Option<String>> {
+        Ok(lock(&self.db)
+            .prepare_cached("SELECT path FROM emoji WHERE doc = ?1 AND path IS NOT NULL")?
+            .query_row([doc], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Notes that something in a chat waits for the picture of a custom emoji:
+    /// this message, or the chat itself.
+    pub fn await_emoji(&self, doc: i64, chat: i64, msg: Option<MessageRef>) -> Result<()> {
+        lock(&self.db)
+            .prepare_cached("INSERT OR IGNORE INTO emoji_waits(doc, chat, msg) VALUES(?1, ?2, ?3)")?
+            .execute(params![doc, chat, msg.map(|m| m.to_string()).unwrap_or_default()])?;
+        Ok(())
+    }
+
+    /// What waited for a custom emoji, which is over.
+    pub fn take_emoji_waits(&self, doc: i64) -> Result<Vec<(i64, Option<MessageRef>)>> {
+        let db = lock(&self.db);
+        let waits: Vec<(i64, String)> = db
+            .prepare_cached("SELECT chat, msg FROM emoji_waits WHERE doc = ?1")?
+            .query_map([doc], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        db.execute("DELETE FROM emoji_waits WHERE doc = ?1", [doc])?;
+        Ok(waits.into_iter().map(|(chat, msg)| (chat, MessageRef::parse(&msg).ok())).collect())
+    }
+
+    /// The document of a custom emoji whose picture has this SHA-256, one from
+    /// a pack of the account first.
+    pub fn emoji_with(&self, hash: &str) -> Result<Option<i64>> {
+        Ok(lock(&self.db)
+            .prepare_cached(
+                "SELECT doc FROM (
+                     SELECT s.doc AS doc, EXISTS(SELECT 1 FROM members m JOIN packs p ON p.id = m.pack
+                                                 WHERE m.doc = s.doc AND p.kind = 'emoji') AS packed
+                     FROM stickers s WHERE s.hash = ?1)
+                 WHERE packed OR doc IN (SELECT doc FROM emoji) ORDER BY packed DESC LIMIT 1",
+            )?
+            .query_row([hash], |r| r.get(0))
+            .optional()?)
     }
 
     /// Records a use from here, so that hearing of it from the server later is
@@ -2325,25 +2997,45 @@ mod tests {
     }
 
     #[test]
-    fn downloads_go_favourites_first_and_give_up() {
+    fn downloads_go_opened_packs_first_and_give_up() {
+        const NOW: Timestamp = 1_800_000_000_000;
         let s = SideStore::in_memory();
-        s.note_sticker(&Record { doc: 1, pack: Some("Cats".into()), ..Record::default() }).unwrap();
-        s.note_sticker(&Record { doc: 2, used_ts: 9, ..Record::default() }).unwrap();
+        s.note_sticker(&Record { doc: 1, used_ts: NOW - 2, ..Record::default() }).unwrap();
+        s.note_sticker(&Record { doc: 2, used_ts: NOW - 1, ..Record::default() }).unwrap();
         s.note_sticker(&Record { doc: 3, favorite: true, ..Record::default() }).unwrap();
+        // Seen in a chat, last used long ago, and in a pack nobody looks at.
         s.note_sticker(&Record { doc: 4, ..Record::default() }).unwrap();
-        assert_eq!(s.next_sticker().unwrap(), Some(3));
+        s.note_sticker(&Record { doc: 5, used_ts: NOW - RECENT - 1, ..Record::default() }).unwrap();
+        s.note_pack(&Pack { id: 7, title: "Cats".into(), ..Pack::default() }).unwrap();
+        for doc in [6, 7] {
+            s.note_sticker(&Record { doc, pack: Some("Cats".into()), ..Record::default() }).unwrap();
+        }
+        s.set_members(7, &[7, 6].map(|doc| Member { doc, emoji: String::new() })).unwrap();
+        let next = || s.next_sticker(NOW).unwrap();
+        assert_eq!(next(), Some((3, false)));
+        s.change_pack(7, |p| p.opened = Some(1)).unwrap();
+        assert_eq!(next(), Some((7, true)));
+        // Another one of the pack has its turn before one that failed is tried
+        // again, and that goes before the rest.
+        s.sticker_tried(7, true).unwrap();
+        assert_eq!(next(), Some((6, true)));
+        s.set_sticker_file(6, "aa", "/x").unwrap();
+        assert_eq!(next(), Some((7, true)));
+        s.give_up_sticker(7).unwrap();
+        assert_eq!(s.tally(7).unwrap(), Tally { members: 2, have: 1, lost: 1, moving: 2 });
+        assert!(s.tally(7).unwrap().is_whole());
+
+        assert_eq!(next(), Some((3, false)));
         s.set_sticker_file(3, "aa", "/x").unwrap();
-        assert_eq!(s.next_sticker().unwrap(), Some(2));
+        assert_eq!(next(), Some((2, false)));
         s.sticker_tried(2, true).unwrap();
-        assert_eq!(s.next_sticker().unwrap(), Some(1));
+        assert_eq!(next(), Some((1, false)));
         s.sticker_tried(2, false).unwrap();
-        assert_eq!(s.next_sticker().unwrap(), Some(2));
+        assert_eq!(next(), Some((2, false)));
         for doc in [1, 2] {
             (0..STICKER_TRIES).for_each(|_| s.sticker_tried(doc, true).unwrap());
         }
-        s.note_sticker(&Record { doc: 5, favorite: true, ..Record::default() }).unwrap();
-        s.give_up_sticker(5).unwrap();
-        assert_eq!(s.next_sticker().unwrap(), None);
+        assert_eq!(next(), None);
     }
 
     #[test]
@@ -2397,15 +3089,111 @@ mod tests {
     #[test]
     fn packs_are_read_once_per_version() {
         let s = SideStore::in_memory();
-        let mut p = Pack { id: 1, access_hash: 2, title: "Cats".into(), version: 3 };
+        let mut p = Pack { id: 1, access_hash: 2, title: "Cats".into(), version: 3, count: 5, ..Pack::default() };
+        let synced = |s: &SideStore| s.pack(1).unwrap().unwrap().synced;
         s.note_pack(&p).unwrap();
-        assert_eq!(s.unread_packs().unwrap(), [1]);
-        s.pack_synced(1).unwrap();
+        assert!(!synced(&s));
+        s.change_pack(1, |p| (p.synced, p.opened) = (true, Some(9))).unwrap();
         s.note_pack(&p).unwrap();
-        assert!(s.unread_packs().unwrap().is_empty());
+        assert!(synced(&s));
         p.version = 4;
         s.note_pack(&p).unwrap();
-        assert_eq!(s.unread_packs().unwrap(), [1]);
-        assert_eq!(s.pack(1).unwrap(), Some(p));
+        assert!(!synced(&s));
+        s.change_pack(1, |p| p.synced = true).unwrap();
+        p.count = 6;
+        s.note_pack(&p).unwrap();
+        // What a header does not say stays.
+        assert_eq!(s.pack(1).unwrap(), Some(Pack { opened: Some(9), ..p }));
+    }
+
+    #[test]
+    fn packs_survive_the_sixth_step() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        climb(&mut db, &STEPS[..5]).unwrap();
+        db.execute_batch(
+            "INSERT INTO packs(id, access_hash, title, version, synced) VALUES(77, 78, 'Cats', 1, 1);
+             INSERT INTO stickers(doc, access_hash, reference, dc, size, mime, set_id, set_hash, pack, path)
+                 VALUES(4, 40, x'01', 2, 9, 'image/webp', 77, 78, 'Cats', '/4.webp'),
+                       (5, 50, x'01', 2, 9, 'image/webp', 77, 78, 'Cats', NULL),
+                       (6, 60, x'01', 2, 9, 'image/webp', 77, 78, NULL, NULL);
+             INSERT INTO state(key, value) VALUES('packs_hash', '9'), ('faved_hash', '8');",
+        )
+        .unwrap();
+        let s = SideStore::with(db, "tg-1").unwrap();
+        // What was downloaded of a pack stays in it, and nothing else comes
+        // until somebody looks at it. The list is read again.
+        let pack = s.pack(77).unwrap().unwrap();
+        assert_eq!((pack.title.as_str(), pack.installed, pack.synced, pack.opened), ("Cats", Some(0), false, None));
+        assert_eq!(s.members(77).unwrap().iter().map(|m| m.doc).collect::<Vec<_>>(), [4, 5]);
+        assert_eq!(s.tally(77).unwrap(), Tally { members: 2, have: 1, lost: 0, moving: 0 });
+        assert_eq!(s.next_sticker(1).unwrap(), None);
+        assert_eq!((s.number("packs_hash").unwrap(), s.number("faved_hash").unwrap()), (None, Some(8)));
+        assert_eq!(s.own_packs().unwrap(), []);
+    }
+
+    #[test]
+    fn what_waits_for_an_emoji_is_told_once() {
+        let s = SideStore::in_memory();
+        assert!(s.want_emoji(71).unwrap());
+        for _ in 0..2 {
+            s.await_emoji(71, 5, Some(10.into())).unwrap();
+            s.await_emoji(71, 5, None).unwrap();
+        }
+        assert_eq!(s.unknown_emoji().unwrap(), [71]);
+        assert_eq!(s.next_emoji().unwrap(), None);
+        s.note_sticker(&Record { doc: 71, ..Record::default() }).unwrap();
+        assert_eq!((s.unknown_emoji().unwrap(), s.next_emoji().unwrap()), (Vec::new(), Some(71)));
+        s.set_emoji_file(71, "/71.webp").unwrap();
+        assert_eq!(s.emoji_file(71).unwrap().as_deref(), Some("/71.webp"));
+        assert!(!s.want_emoji(71).unwrap());
+        let mut waits = s.take_emoji_waits(71).unwrap();
+        waits.sort_by_key(|(_, message)| message.is_some());
+        assert_eq!(waits, [(5, None), (5, Some(10.into()))]);
+        assert!(s.take_emoji_waits(71).unwrap().is_empty());
+    }
+
+    #[test]
+    fn what_waits_for_an_emoji_goes_with_its_chat() {
+        let s = SideStore::in_memory();
+        let wait = |chat, messages: &[Option<MessageRef>]| {
+            messages.iter().for_each(|m| s.await_emoji(71, chat, *m).unwrap());
+        };
+        let waits = || {
+            let mut waits = s.take_emoji_waits(71).unwrap();
+            waits.sort_by_key(|(chat, m)| (*chat, m.map(|m| m.to_string())));
+            waits
+        };
+        // The chat stays when it is cleared, and so does what came later.
+        wait(5, &[None, Some(9.into()), Some(10.into()), Some(11.into()), Some(MessageRef::Old(12))]);
+        wait(6, &[Some(9.into())]);
+        s.clear_chat(5, 10).unwrap();
+        assert_eq!(waits(), [(5, None), (5, Some(11.into())), (6, Some(9.into()))]);
+
+        wait(5, &[None, Some(9.into())]);
+        wait(6, &[Some(9.into())]);
+        s.delete_chat(5).unwrap();
+        assert_eq!(waits(), [(6, Some(9.into()))]);
+
+        // A group that became a supergroup has its messages there.
+        wait(-7, &[None, Some(9.into())]);
+        wait(8, &[None, Some(9.into())]);
+        s.take_over(-7, 8).unwrap();
+        assert_eq!(waits(), [(8, None), (8, Some(9.into())), (8, Some(MessageRef::Old(9)))]);
+    }
+
+    #[test]
+    fn a_copy_that_is_gone_is_remembered() {
+        let s = SideStore::in_memory();
+        let part = OwnPack { source: "a".into(), part: 1, set: Some((2, 3)), ..OwnPack::default() };
+        s.save_own_pack(&part).unwrap();
+        s.save_own_set(&OwnSet { id: 4, access_hash: 1, number: 1, count: 1 }).unwrap();
+        assert!(!s.is_gone_copy(2).unwrap());
+        // Not so the sets of single stickers, nor those nobody made here.
+        [2, 4, 5].iter().for_each(|id| s.drop_own_set(*id).unwrap());
+        assert_eq!([2, 4, 5].map(|id| s.is_gone_copy(id).unwrap()), [true, false, false]);
+        // One that turns up after all is there.
+        s.save_own_pack(&part).unwrap();
+        assert!(!s.is_gone_copy(2).unwrap());
     }
 }

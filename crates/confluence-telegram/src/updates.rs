@@ -18,8 +18,8 @@ use crate::peers::{self, Kind, Peer, Status};
 use crate::shared::{Doing, Shared, check, lock, now_ms};
 use crate::store::{Entry, Token, bit};
 use crate::{
-    caps, config, contacts, convert, dialogs, drafts, entities, focus, folders, info, kinds, manage, marks, mute,
-    replies, screen, stickers,
+    caps, config, contacts, convert, dialogs, drafts, emoji, entities, focus, folders, info, kinds, manage, marks,
+    mute, replies, screen, stickers,
 };
 
 /// The formatting of what a message shows, when that is the text it came with.
@@ -30,7 +30,7 @@ fn formatting(
     content: &Content,
 ) -> Vec<TextEntity> {
     let whose = |name: &str| check("reading a name", shared.store.username(name));
-    let all = || entities::received(text, all, &whose, &|_| None);
+    let all = || entities::received(text, all, &whose, &|id| emoji::file(shared, id));
     match content {
         Content::Text { body } if body == text => all(),
         // Captions are shown without the blanks around them.
@@ -172,6 +172,7 @@ fn compose(shared: &Shared, message: &tl::enums::Message) -> Option<(Entry, Opti
                 ..base(at)
             };
             marks::put(shared, at, m, &mut message);
+            emoji::dress(shared, &mut message);
             Some((entry, Some(message)))
         }
         tl::enums::Message::Service(m) => {
@@ -319,6 +320,7 @@ pub fn receive(shared: &Arc<Shared>, message: &tl::enums::Message, notify: bool)
         shared.errand(Errand::Delivered { chat, id });
     }
     screen::handed(shared, chat, std::slice::from_ref(&message));
+    emoji::shown(shared, chat, std::slice::from_ref(&message));
     shared.host.upsert_message(message, notify && unread && worthy);
     if let Some(token) = ours {
         report(shared, &token, &number);
@@ -475,6 +477,7 @@ fn keep(
     let shown: Vec<Message> = shown.into_iter().flatten().collect();
     if let Some(chat) = entries.first() {
         shared.update_chat(chat.chat, |_| {});
+        emoji::shown(shared, chat.chat, &shown);
         shared.host.upsert_messages(shown.clone());
     }
     for (token, number) in ours {
@@ -509,8 +512,9 @@ fn edited(shared: &Shared, message: &tl::enums::Message) {
         return;
     }
     // Which says nothing of what lies between the message and the others.
-    check("saving a message", shared.store.add(&[Entry { apart: true, ..entry }]));
+    check("saving a message", shared.store.add(&[Entry { apart: true, ..entry.clone() }]));
     if let Some(message) = message {
+        emoji::shown(shared, entry.chat, std::slice::from_ref(&message));
         shared.host.upsert_message(message, false);
     }
 }
@@ -790,7 +794,11 @@ fn react(shared: &Shared, u: &tl::types::UpdateMessageReactions) {
         check("saving a reaction", shared.store.set_chosen(at.chat, at.id, &chosen));
     }
     check("saving a reaction", shared.store.set_flag(at.chat, at.id, bit::LISTED, news.can_see_list));
-    change(shared, at.chat, at.id, |m| m.reactions = convert::reactions(Some(&u.reactions), &m.reactions));
+    change(shared, at.chat, at.id, |m| {
+        m.reactions = convert::reactions(Some(&u.reactions), &m.reactions);
+        emoji::dress(shared, m);
+        emoji::shown(shared, at.chat, std::slice::from_ref(m));
+    });
 }
 
 /// Messages that were listened to or opened: here by this account on another
@@ -993,7 +1001,13 @@ pub fn handle(shared: &Arc<Shared>, update: &tl::enums::Update) {
         U::ChannelAvailableMessages(u) => hidden(shared, peers::channel(u.channel_id), u.available_min_id),
         U::FavedStickers => shared.sticker_errand(stickers::Errand::Favorites),
         U::RecentStickers => shared.sticker_errand(stickers::Errand::Recents),
-        U::StickerSets(_) | U::NewStickerSet(_) => shared.sticker_errand(stickers::Errand::Packs),
+        U::StickerSets(u) => shared.ask_for_packs(u.masks, u.emojis),
+        U::NewStickerSet(u) => match &u.stickerset {
+            tl::enums::messages::StickerSet::Set(set) => shared.on_new_pack(set),
+            tl::enums::messages::StickerSet::NotModified => shared.ask_for_packs(false, false),
+        },
+        U::StickerSetsOrder(u) => shared.on_pack_order(u.masks, u.emojis, &u.order),
+        U::MoveStickerSetToTop(u) => shared.on_pack_moved_up(u.masks, u.emojis, u.stickerset),
         _ => {}
     }
 }

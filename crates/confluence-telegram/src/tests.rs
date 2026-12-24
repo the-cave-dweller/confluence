@@ -22,11 +22,12 @@ use crate::link::tests::silent_link;
 use crate::peers::{Peer, channel};
 use crate::shared::{Shared, lock, now_ms};
 use crate::stickers::{self, Missing};
-use crate::store::{Origin, OwnSet, SideStore, seen};
+use crate::store::{Origin, OwnSet, PackKind, SideStore, seen};
 use crate::{focus, info, origin, peers, updates};
 
 mod acting;
 pub mod messages;
+mod packs;
 mod watching;
 
 /// A directory that goes away with the test. Not in /tmp, which is memory.
@@ -239,6 +240,9 @@ pub struct Daemon {
     transfers: Mutex<Vec<Transfer>>,
     stickers: Mutex<Vec<(PathBuf, StickerInfo)>>,
     unstarred: Mutex<Vec<String>>,
+    packs: Mutex<Vec<StickerPack>>,
+    /// What the library was told about packs and stickers, in words.
+    library: Mutex<Vec<String>>,
     settings: Mutex<Settings>,
     waits: Mutex<Vec<Option<Timestamp>>>,
     outcomes: Mutex<Vec<Outcome>>,
@@ -348,7 +352,16 @@ impl Host for Daemon {
         panic!("stickers are reported with their origin");
     }
     fn sync_sticker(&self, _: &str, file: &Path, info: StickerInfo) {
+        let name = file.file_stem().unwrap().to_string_lossy();
+        lock(&self.library).push(format!("{name} in {}", info.pack_id.as_deref().unwrap_or("none")));
         lock(&self.stickers).push((file.into(), info));
+    }
+    fn sync_pack(&self, _: &str, pack: StickerPack) {
+        lock(&self.library).push(format!("pack {}", pack.id));
+        lock(&self.packs).push(pack);
+    }
+    fn drop_pack(&self, _: &str, pack: &str) {
+        lock(&self.library).push(format!("no pack {pack}"));
     }
     fn unstar_sticker(&self, id: &str) {
         lock(&self.unstarred).push(id.into());
@@ -1197,7 +1210,7 @@ async fn favourites_reach_the_library_once_and_leave_it_when_removed() {
     let b = bench("favourites");
     favorites(&b, &[4, 5], Missing::Removed);
     assert!(lock(&b.host.stickers).is_empty());
-    assert!(b.shared.store.next_sticker().unwrap().is_some());
+    assert!(b.shared.store.next_sticker(now_ms()).unwrap().is_some());
     let hash = arrive(&b, 4).await;
     let (path, info) = lock(&b.host.stickers).pop().unwrap();
     assert_eq!(path, stickers::file(&b.shared, 4));
@@ -1240,7 +1253,7 @@ async fn stickers_of_the_account_stay_out_when_nobody_wants_them() {
     // A list that was on its way brings nothing, and is news afterwards.
     favorites(&b, &[4], Missing::Removed);
     arrive(&b, 4).await;
-    assert!(lock(&b.host.stickers).is_empty() && !b.shared.store.sticker(4).unwrap().unwrap().wanted());
+    assert!(lock(&b.host.stickers).is_empty() && !b.shared.store.sticker(4).unwrap().unwrap().wanted(now_ms()));
     b.shared.set_imports_stickers(true);
     favorites(&b, &[4], Missing::Removed);
     assert_eq!(lock(&b.host.stickers).pop().unwrap().0, stickers::file(&b.shared, 4));
@@ -1274,19 +1287,20 @@ async fn stickers_of_the_account_stay_out_when_nobody_wants_them() {
 #[tokio::test]
 async fn recents_and_packs_carry_what_telegram_knows() {
     let b = bench("packs");
-    b.shared.on_recents(&[sticker_doc(4, "image/webp").into()], &[1_700_000_000]);
+    let lately = (now_ms() / 1000) as i32 - 60;
+    b.shared.on_recents(&[sticker_doc(4, "image/webp").into()], &[lately]);
     arrive(&b, 4).await;
-    assert_eq!(lock(&b.host.stickers).pop().unwrap().1.used_ts, 1_700_000_000_000);
+    assert_eq!(lock(&b.host.stickers).pop().unwrap().1.used_ts, i64::from(lately) * 1000);
 
     let set = |mask: bool| {
         let mut s = tl::types::StickerSet::from_bytes(&[0; 36]).unwrap();
         (s.id, s.access_hash, s.title, s.hash, s.masks) = (77, 78, "Cats".into(), 1, mask);
         tl::enums::StickerSet::from(s)
     };
-    b.shared.on_packs(&[set(true)]);
-    assert!(b.shared.store.unread_packs().unwrap().is_empty());
-    b.shared.on_packs(&[set(false)]);
-    assert_eq!(b.shared.store.unread_packs().unwrap(), [77]);
+    b.shared.on_packs(PackKind::Stickers, &[set(true)]);
+    assert!(b.shared.store.packs().unwrap().is_empty());
+    b.shared.on_packs(PackKind::Stickers, &[set(false)]);
+    assert!(!b.shared.store.pack(77).unwrap().unwrap().synced);
 
     let pack = |emoji: &str, documents| tl::types::StickerPack { emoticon: emoji.into(), documents }.into();
     let mut full = tl::types::messages::StickerSet {
@@ -1307,7 +1321,7 @@ async fn recents_and_packs_carry_what_telegram_knows() {
     full.documents = vec![sticker_doc(8, "image/webp").into()];
     b.shared.on_pack(&full);
     assert!(lock(&b.host.stickers).is_empty());
-    assert!(!b.shared.store.sticker(8).unwrap().unwrap().wanted());
+    assert!(!b.shared.store.sticker(8).unwrap().unwrap().wanted(now_ms()));
 }
 
 #[tokio::test]
@@ -1327,7 +1341,7 @@ async fn mirrored_files_are_known_by_the_number_their_set_gave_them() {
     assert!(store.is_mirror(9).unwrap() && !store.is_mirror(8).unwrap());
     assert_eq!(store.own_sets().unwrap()[0].count, 2);
     let known = &store.stickers_with("abc").unwrap()[0];
-    assert_eq!((known.doc, known.wanted()), (9, false));
+    assert_eq!((known.doc, known.wanted(now_ms())), (9, false));
     store.drop_own_set(77).unwrap();
     assert_eq!((store.mirrored("abc").unwrap(), store.own_sets().unwrap()), (None, Vec::new()));
 }
@@ -1362,9 +1376,12 @@ async fn own_sets_are_no_packs_to_bring_in() {
     // A set as another device of the account left it, or this one before it
     // was linked anew: nothing here says what is in it.
     let hash = "0123456789abcdef".repeat(4);
-    b.shared.on_packs(&[sticker_set(77, "Confluence", true), sticker_set(90, "Confluence", false)]);
+    let sets = [sticker_set(77, "Confluence", true), sticker_set(90, "Confluence", false)];
+    b.shared.on_packs(PackKind::Stickers, &sets);
     assert_eq!(b.shared.store.own_sets().unwrap().iter().map(|s| s.id).collect::<Vec<_>>(), [77]);
-    assert_eq!(b.shared.store.unread_packs().unwrap(), [77, 90]);
+    // Of these two, only that one is read without anybody looking at it.
+    assert_eq!(b.shared.store.unread_copies().unwrap(), [77]);
+    assert_eq!(std::mem::take(&mut *lock(&b.host.library)), ["pack telegram:90"]);
     let said = tl::types::StickerKeyword { document_id: 6, keyword: vec![hash[..32].to_string()] };
     let full = tl::types::messages::StickerSet {
         set: sticker_set(77, "Confluence", true),
@@ -1374,7 +1391,8 @@ async fn own_sets_are_no_packs_to_bring_in() {
     };
     b.shared.on_pack(&full);
     // None of it is for the library,
-    assert_eq!(b.shared.store.next_sticker().unwrap(), None);
+    assert_eq!(b.shared.store.next_sticker(now_ms()).unwrap(), None);
+    assert!(b.shared.store.unread_copies().unwrap().is_empty());
     assert!(lock(&b.host.stickers).is_empty() && b.stickers.try_recv().is_err());
     assert!(b.shared.store.sticker(4).unwrap().is_some_and(|s| s.pack.is_none()));
     // and the copy that says so is known for the file it was made from.
@@ -1395,12 +1413,13 @@ async fn own_sets_are_no_packs_to_bring_in() {
     let path = stickers::file(&b.shared, 6);
     std::fs::write(&path, webp(6, 6)).unwrap();
     stickers::finish(&b.shared, 6, Some(Animated::Webm), &path.with_extension("webm"), &path).await.unwrap();
-    b.shared.on_recents(&[sticker_doc(6, "video/webm").into()], &[1_700_000_000]);
+    let lately = (now_ms() / 1000) as i32 - 60;
+    b.shared.on_recents(&[sticker_doc(6, "video/webm").into()], &[lately]);
     b.shared.on_favorites(&[sticker_doc(6, "video/webm").into()], Missing::Removed);
     stickers::deliver(&b.shared, 6, &path).unwrap();
     assert!(lock(&b.host.stickers).is_empty() && b.stickers.try_recv().is_err());
     // The still one is the same file, and the library hears of its use.
-    b.shared.on_recents(&[sticker_doc(4, "image/webp").into()], &[1_700_000_000]);
+    b.shared.on_recents(&[sticker_doc(4, "image/webp").into()], &[lately]);
     assert_eq!(lock(&b.host.stickers).pop().unwrap().0, stickers::file(&b.shared, 4));
 
     // Where the file the copy was made from is at hand, as on the device
@@ -1408,7 +1427,7 @@ async fn own_sets_are_no_packs_to_bring_in() {
     let set = b.shared.store.own_sets().unwrap().remove(0);
     let record = stickers::from_document(&sticker_doc(6, "video/webm")).unwrap();
     crate::mirror::record_added(&b.shared, &hash, &stickers::file(&b.shared, 4), &record, set, &full).unwrap();
-    b.shared.on_recents(&[sticker_doc(6, "video/webm").into()], &[1_700_000_001]);
+    b.shared.on_recents(&[sticker_doc(6, "video/webm").into()], &[lately + 1]);
     assert_eq!(lock(&b.host.stickers).pop().unwrap().0, stickers::file(&b.shared, 4));
 }
 

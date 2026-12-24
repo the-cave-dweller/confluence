@@ -23,9 +23,10 @@ use crate::ids::{ChatRef, MessageRef, Thread};
 use crate::link::{Link, offline};
 use crate::media::Uploaded;
 use crate::mute::Ends;
+use crate::packs::Packs;
 use crate::peers::{self, Kind, Peer, ban, flag, forbids};
 use crate::store::SideStore;
-use crate::{actions, caps, info, origin, pages, replies, screen, stickers, typing, words};
+use crate::{actions, caps, emoji, info, origin, pages, replies, screen, stickers, typing, words};
 
 /// How long a word of what somebody does lasts without a new one. Telegram
 /// repeats it every five seconds.
@@ -124,6 +125,10 @@ pub struct Shared {
     /// Held while the account's own sticker sets change, so that nobody reads
     /// them before what went into them is recorded.
     pub own_sets: tokio::sync::Mutex<()>,
+    /// What goes on with the sticker packs.
+    pub packs: Packs,
+    /// Whether the custom emoji that are wanted will be asked for in a moment.
+    pub gathering_emoji: emoji::Gathering,
     /// Conversions keep a phone's processor busy: one at a time.
     pub converting: tokio::sync::Mutex<()>,
     /// By chat, what its people are doing.
@@ -227,6 +232,8 @@ impl Shared {
             chats: Mutex::new(()),
             messages: Mutex::new(()),
             own_sets: tokio::sync::Mutex::new(()),
+            packs: Packs::default(),
+            gathering_emoji: emoji::Gathering::new(false),
             converting: tokio::sync::Mutex::new(()),
             active: Mutex::new(HashMap::new()),
             muted: Mutex::new(muted),
@@ -300,6 +307,15 @@ impl Shared {
         }
     }
 
+    /// Same, some time from now.
+    pub fn sticker_errand_after(&self, wait: Duration, errand: stickers::Errand) {
+        let errands = self.stickers.clone();
+        self.runtime.spawn(async move {
+            tokio::time::sleep(wait).await;
+            let _ = errands.send(errand);
+        });
+    }
+
     /// Whether the stickers of the account go into the library. Off, its lists
     /// are not even read.
     pub fn imports_stickers(&self) -> bool {
@@ -338,8 +354,12 @@ impl Shared {
     /// What holds for the whole account is not what it was.
     fn allows_other_things(&self) {
         caps::describe_all(self);
+        self.account_changed();
+    }
+
+    /// Has the daemon ask again what the account can do and how much it may.
+    pub fn account_changed(&self) {
         if self.online().is_ok() {
-            // The daemon asks for the limits of the account after this.
             self.state(AccountState::Online);
         }
     }

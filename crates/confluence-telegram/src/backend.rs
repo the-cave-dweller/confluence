@@ -22,7 +22,7 @@ use crate::shared::{Sending, Shared, chat_id, check, lock, message_id, now_ms};
 use crate::store::{SideStore, Token};
 use crate::{
     admin, albums, background, caps, contacts, create, dialogs, drafts, errors, focus, folders, forwards, invites,
-    manage, media, members, messages, mirror, mute, pages, replies, stickers, typing, updates, words,
+    manage, media, members, messages, mirror, mute, packs, pages, replies, stickers, typing, updates, words,
 };
 
 /// Own messages asked for to find one whose answer got lost.
@@ -370,7 +370,7 @@ impl Backend for Telegram {
     }
 
     fn caps(&self) -> Vec<String> {
-        caps::of_account()
+        caps::of_account(mirror::has_room(&self.shared))
     }
 
     fn limits(&self) -> AccountLimits {
@@ -391,9 +391,16 @@ impl Backend for Telegram {
         let shared = self.shared.clone();
         self.shared.runtime.spawn(async move { focus::tell(&shared).await });
         let import = settings.stickers.import;
-        // Without a connection the next one brings them.
-        if !self.shared.set_imports_stickers(import) && import && self.shared.online().is_ok() {
-            stickers::resume(&self.shared);
+        if !self.shared.set_imports_stickers(import) && import {
+            // What changed meanwhile was not taken over.
+            packs::forget_lists(&self.shared);
+            // Without a connection the next one brings them.
+            if self.shared.online().is_ok() {
+                stickers::resume(&self.shared);
+            }
+        }
+        if !import {
+            self.shared.no_more_packs();
         }
     }
 
@@ -691,6 +698,35 @@ impl Backend for Telegram {
     async fn unmirror_sticker(&self, file: &Path) -> Result<()> {
         mirror::remove(&self.shared, &*self.shared.online()?, file).await.map_err(errors::or_wait)
     }
+
+    async fn remove_recent_sticker(&self, sticker: Option<&Sticker>) -> Result<()> {
+        stickers::forget_recent(&self.shared, sticker).await
+    }
+
+    async fn fetch_pack(&self, pack: &str) -> Result<()> {
+        packs::fetch(&self.shared, pack).await
+    }
+
+    async fn install_pack(&self, pack: &str, installed: bool) -> Result<()> {
+        packs::packs_wanted(&self.shared);
+        packs::install(&self.shared, pack, installed).await
+    }
+
+    async fn archive_pack(&self, pack: &str, archived: bool) -> Result<()> {
+        packs::archive(&self.shared, pack, archived).await
+    }
+
+    async fn order_packs(&self, packs: &[String]) -> Result<()> {
+        packs::order(&self.shared, packs).await
+    }
+
+    async fn mirror_pack(&self, pack: &StickerPack, stickers: &[Sticker]) -> Result<String> {
+        mirror::copy_pack(&self.shared, pack, stickers).await
+    }
+
+    async fn unmirror_pack(&self, remote: &str) -> Result<()> {
+        mirror::remove_pack(&self.shared, remote).await
+    }
 }
 
 #[cfg(test)]
@@ -735,7 +771,17 @@ mod tests {
             details: true,
         };
         assert_eq!(telegram.features(), expected);
-        let caps = ["folders", "folders.edit", "new.channel", "new.group", "new.join", "send.token"];
+        let caps = [
+            "folders",
+            "folders.edit",
+            "new.channel",
+            "new.group",
+            "new.join",
+            "packs",
+            "packs.order",
+            "packs.own",
+            "send.token",
+        ];
         assert_eq!(telegram.caps(), caps);
         assert_eq!(telegram.limits(), AccountLimits::default());
     }

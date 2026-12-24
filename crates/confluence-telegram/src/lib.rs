@@ -3,7 +3,9 @@
 //! `session` keeps the connection up, `updates` turns what arrives into chats
 //! and messages, `dialogs` fills in what was missed or is older, `backend`
 //! carries out what the UI asks for, `outgoing` prepares what is sent and
-//! `stickers` keeps the user's library in step with Telegram's. `config` and
+//! `stickers` keeps the user's library in step with Telegram's, `packs` the
+//! list of its packs, `mirror` puts copies of others on the account and `emoji`
+//! brings the pictures of custom ones. `config` and
 //! `info` hold what the server says of its limits and of a peer, `caps` tells
 //! from both what a chat allows, `origin` makes one chat of a supergroup and
 //! the group it was, `focus` looks after the chat on screen and `typing` tells
@@ -34,6 +36,7 @@ mod convert;
 mod create;
 mod dialogs;
 mod drafts;
+mod emoji;
 mod entities;
 mod errors;
 mod focus;
@@ -54,6 +57,7 @@ mod mirror;
 mod mute;
 mod origin;
 mod outgoing;
+mod packs;
 mod pages;
 mod peers;
 mod replies;

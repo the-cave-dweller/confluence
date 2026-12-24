@@ -155,7 +155,8 @@ pub fn media_request(
         background: false,
         clear_draft: true,
         noforwards: false,
-        update_stickersets_order: false,
+        // The pack of a sticker that is used moves up, as it does in other apps.
+        update_stickersets_order: true,
         invert_media: false,
         allow_paid_floodskip: false,
         peer: shared.input(to.peer)?,

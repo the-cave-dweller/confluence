@@ -716,7 +716,7 @@ async fn a_pin_for_me_stays_mine() {
 // What is told is served
 
 /// An account that is signed in, whose server says these are its answers.
-fn served(
+pub fn served(
     name: &str,
     answer: impl Fn(&[u8]) -> Result<Vec<u8>, Asked> + Send + Sync + 'static,
 ) -> (Scratch, Telegram, Arc<Link>) {
@@ -826,6 +826,10 @@ fn sample(dir: &Scratch, name: &str) -> (Outgoing, SendOptions) {
             let ana = TextEntity { start: 3, kind: "mention".into(), value: Some("5".into()), ..part(0, 3) };
             (words(vec![ana]), plain())
         }
+        cap::SEND_CUSTOM_EMOJI => {
+            let cat = TextEntity { kind: "emoji".into(), emoji: Some("emoji:900".into()), ..part(0, 2) };
+            (words(vec![cat]), plain())
+        }
         cap::SEND_REPLY => (words(Vec::new()), answer()),
         cap::SEND_QUOTE => (words(Vec::new()), SendOptions { quote: Some("hi".into()), ..answer() }),
         cap::SEND_REPLY_CHAT => (words(Vec::new()), SendOptions { reply_chat: Some(TRIP.to_string()), ..answer() }),
@@ -867,6 +871,7 @@ fn carries(name: &str, request: &[u8]) -> bool {
             cap::SEND_TEXT => sent.message == "hi Ana" && reply.is_none() && !sent.silent,
             cap::SEND_FORMAT => matches!(entities[0], E::Bold(_)),
             cap::SEND_MENTION => matches!(entities[0], E::InputMessageEntityMentionName(_)),
+            cap::SEND_CUSTOM_EMOJI => matches!(&entities[0], E::CustomEmoji(e) if e.document_id == 900),
             cap::SEND_SILENT => sent.silent,
             cap::SEND_REPLY => reply.is_some_and(|r| r.reply_to_msg_id == 10),
             cap::SEND_QUOTE => reply.is_some_and(|r| r.quote_text.as_deref() == Some("hi")),
@@ -906,8 +911,12 @@ async fn every_listed_send_kind_builds_a_request() {
             Err(rpc(400, "PEER_ID_INVALID"))
         }
     });
+    // Custom emoji take a subscription.
+    let mut me = user(ME, "Me");
+    (me.is_self, me.premium) = (true, true);
+    telegram.shared().signed_in_as(&me.into()).unwrap();
     let listed: Vec<&str> = crate::caps::BUILT.iter().copied().filter(|name| name.starts_with("send.")).collect();
-    assert_eq!(listed.len(), 20);
+    assert_eq!(listed.len(), 21);
     for name in listed {
         let (item, options) = sample(&dir, name);
         let _ = telegram.send("5", &item, &options).await;

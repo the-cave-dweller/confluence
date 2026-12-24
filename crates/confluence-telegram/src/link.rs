@@ -573,6 +573,7 @@ pub fn reason(e: &InvocationError) -> Option<String> {
         "INVITE_HASH_EXPIRED" | "INVITE_HASH_INVALID" | "INVITE_HASH_EMPTY" => words::BAD_INVITATION,
         "PHONE_NOT_OCCUPIED" => words::NUMBER_UNKNOWN,
         "PREMIUM_ACCOUNT_REQUIRED" => words::ONLY_WITH_PREMIUM,
+        "STICKERSET_INVALID" => words::PACK_GONE,
         name if name.starts_with("CHAT_SEND_") => words::NOT_THIS_KIND,
         _ => return None,
     };

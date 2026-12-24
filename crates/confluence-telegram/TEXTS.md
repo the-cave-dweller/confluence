@@ -129,6 +129,12 @@ Telegram did not return the sticker pack	Telegram no devolvió el paquete de sti
 the sticker pack is empty	el paquete de stickers está vacío
 there is no room for more sticker packs	no caben más paquetes de stickers
 Telegram did not take a name for the sticker pack	Telegram no aceptó ningún nombre para el paquete de stickers
+This pack no longer exists	Este paquete ya no existe
+Telegram did not accept this pack	Telegram no aceptó este paquete
+Only sticker packs can be copied	Solo se pueden copiar paquetes de stickers
+This pack is already on the account	Este paquete ya está en la cuenta
+Only packs copied from here can be deleted	Solo se pueden borrar los paquetes copiados desde aquí
+Stickers	Stickers
 the account's own sticker packs hold copies that cannot be told apart; this one may be among them	los paquetes de stickers de la cuenta tienen copias que no se pueden distinguir; este puede estar entre ellas
 the system's random source	la fuente de azar del sistema
 Location	Ubicación

@@ -164,6 +164,12 @@ words! {
     PACK_EMPTY = "the sticker pack is empty";
     NO_ROOM_FOR_PACKS = "there is no room for more sticker packs";
     PACK_NAME_REFUSED = "Telegram did not take a name for the sticker pack";
+    PACK_GONE = "This pack no longer exists";
+    PACK_NOT_TAKEN = "Telegram did not accept this pack";
+    PACK_NOT_COPIED = "Only sticker packs can be copied";
+    PACK_IS_HERE = "This pack is already on the account";
+    PACK_NOT_OURS = "Only packs copied from here can be deleted";
+    PACK_TITLE = "Stickers";
     COPIES_UNKNOWN = "the account's own sticker packs hold copies that cannot be told apart; this one may be among \
                       them";
     NO_RANDOM_SOURCE = "the system's random source";

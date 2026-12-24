@@ -19,7 +19,7 @@ use crate::ids::MessageRef;
 use crate::link::{Link, explain, flood, is_network, is_revoked};
 use crate::peers::Kind;
 use crate::shared::{Shared, check, lock, now_ms};
-use crate::{background, focus, kinds, updates};
+use crate::{background, emoji, focus, kinds, updates};
 
 /// As many of the newest messages are on screen when a chat is opened.
 const NEWEST: u32 = 30;
@@ -256,6 +256,7 @@ fn opened(shared: &Shared, chat: i64) {
     kinds::complete(shared, chat, &newest);
     let shown = |id: &MessageRef| shared.host.get_message(&shared.account, &chat.to_string(), &id.to_string());
     handed(shared, chat, &newest.iter().filter_map(shown).collect::<Vec<_>>());
+    emoji::opened(shared, chat);
 }
 
 #[cfg(test)]

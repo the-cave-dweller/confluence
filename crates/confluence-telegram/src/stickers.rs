@@ -1,16 +1,17 @@
-//! Stickers: keeping the user's library in step with the favourites, recents
-//! and packs of the account.
+//! Stickers: keeping the user's library in step with the favourites, the
+//! recents and the opened packs of the account.
 //!
 //! Telegram numbers its stickers and the library knows them by the SHA-256 of
 //! their file, so the side store keeps both. The library holds WebP files;
 //! stickers in Telegram's own moving formats are converted.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use grammers_client::InvocationError;
 use grammers_tl_types as tl;
 use image::{AnimationDecoder, ImageFormat, RgbaImage, imageops};
 use sha2::{Digest, Sha256};
@@ -19,15 +20,17 @@ use confluence_core::model::*;
 use tokio::sync::mpsc;
 
 use crate::background::{PAUSE, persist, retry_after};
+use crate::errors::{or_wait, refused};
 use crate::link::{Link, cause, flood_wait, is};
 use crate::shared::{Shared, check, now_ms};
-use crate::{media, mirror, words};
-use crate::store::Pack;
+use crate::packs::{self, List, Which};
+use crate::store::{PackKind, SideStore};
+use crate::{emoji, media, words};
 
 /// Side of the square every sticker has to fit.
 const SIDE: u32 = 512;
 /// A download that takes longer is given up so that others get their turn.
-const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+pub const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// No still sticker of Telegram comes close.
 const MAX_SIZE: i64 = 5 * 1024 * 1024;
 
@@ -35,7 +38,14 @@ const MAX_SIZE: i64 = 5 * 1024 * 1024;
 pub enum Errand {
     Favorites,
     Recents,
+    /// Read which packs are installed.
     Packs,
+    /// Read one of the other lists of packs.
+    List(List),
+    /// Read a pack that somebody wants to see.
+    Pack(Which),
+    /// Ask which custom emoji those are that somebody sees.
+    Emoji,
     /// Tell the server about a star set here.
     Star(i64),
     /// Send the server the favourites it has never seen.
@@ -49,7 +59,15 @@ pub enum Errand {
 impl Errand {
     /// Whether it brings the stickers of the account into the library.
     pub fn imports(&self) -> bool {
-        matches!(self, Errand::Favorites | Errand::Recents | Errand::Packs | Errand::Downloads)
+        matches!(
+            self,
+            Errand::Favorites
+                | Errand::Recents
+                | Errand::Packs
+                | Errand::List(_)
+                | Errand::Pack(_)
+                | Errand::Downloads
+        )
     }
 }
 
@@ -67,18 +85,21 @@ pub struct Record {
     pub favorite: bool,
     /// When it was last sent; zero when never.
     pub used_ts: Timestamp,
+    /// Title of a pack it is in.
     pub pack: Option<String>,
     /// The emojis it stands for.
     pub keywords: Vec<String>,
     /// SHA-256 of the file in hexadecimal, and the file, once it is here.
     pub hash: Option<String>,
     pub path: Option<String>,
+    /// Whether it is in a pack that somebody looked at.
+    pub opened: bool,
 }
 
 impl Record {
-    /// Whether it belongs in the user's library.
-    pub fn wanted(&self) -> bool {
-        self.favorite || self.used_ts > 0 || self.pack.is_some()
+    /// Whether it belongs in the user's library at the time `now`.
+    pub fn wanted(&self, now: Timestamp) -> bool {
+        self.favorite || self.opened || SideStore::is_recent(self.used_ts, now)
     }
 
     pub fn input(&self) -> tl::enums::InputDocument {
@@ -88,17 +109,6 @@ impl Record {
             file_reference: self.reference.clone(),
         }
         .into()
-    }
-
-    fn info(&self) -> StickerInfo {
-        StickerInfo {
-            favorite: self.favorite,
-            used_ts: self.used_ts,
-            pack: self.pack.clone(),
-            keywords: self.keywords.clone(),
-            pack_id: None,
-            position: 0,
-        }
     }
 }
 
@@ -182,10 +192,12 @@ fn prepare(bytes: Vec<u8>) -> Result<(Vec<u8>, WebpInfo)> {
 
 // What Telegram says about them
 
-/// A sticker the library can hold, as it is or converted.
+/// A sticker or a custom emoji that the library can hold, as it is or
+/// converted.
 pub fn from_document(d: &tl::types::Document) -> Option<Record> {
-    let sticker = d.attributes.iter().find_map(|a| match a {
-        tl::enums::DocumentAttribute::Sticker(s) => Some(s),
+    let (alt, stickerset) = d.attributes.iter().find_map(|a| match a {
+        tl::enums::DocumentAttribute::Sticker(s) => Some((&s.alt, &s.stickerset)),
+        tl::enums::DocumentAttribute::CustomEmoji(e) => Some((&e.alt, &e.stickerset)),
         _ => None,
     })?;
     if (d.mime_type != "image/webp" && moving(&d.mime_type).is_none()) || d.size > MAX_SIZE {
@@ -198,16 +210,16 @@ pub fn from_document(d: &tl::types::Document) -> Option<Record> {
         dc: d.dc_id,
         size: d.size,
         mime: d.mime_type.clone(),
-        set: match &sticker.stickerset {
+        set: match stickerset {
             tl::enums::InputStickerSet::Id(s) => Some((s.id, s.access_hash)),
             _ => None,
         },
-        keywords: Some(sticker.alt.trim()).filter(|a| !a.is_empty()).map(str::to_string).into_iter().collect(),
+        keywords: Some(alt.trim()).filter(|a| !a.is_empty()).map(str::to_string).into_iter().collect(),
         ..Record::default()
     })
 }
 
-fn records(documents: &[tl::enums::Document]) -> impl Iterator<Item = Record> {
+pub fn records(documents: &[tl::enums::Document]) -> impl Iterator<Item = Record> {
     documents.iter().filter_map(|d| match d {
         tl::enums::Document::Document(d) => from_document(d),
         tl::enums::Document::Empty(_) => None,
@@ -225,9 +237,28 @@ pub enum Missing {
 }
 
 impl Shared {
+    /// What the library hears about a sticker.
+    fn info(&self, r: &Record) -> StickerInfo {
+        let pack = check("reading a sticker pack", self.store.membership(r.doc));
+        let pack = pack.filter(|(id, ..)| !self.is_own_set(*id));
+        StickerInfo {
+            favorite: r.favorite,
+            used_ts: r.used_ts,
+            pack: r.pack.clone(),
+            keywords: r.keywords.clone(),
+            position: pack.as_ref().map_or(0, |(_, _, position)| *position),
+            pack_id: pack.map(|(id, ..)| packs::name(id)),
+        }
+    }
+
     /// Records what was learned about a sticker and puts it in the library,
     /// right away when its file is here and after a download otherwise.
     pub fn note_sticker(&self, record: &Record) {
+        self.note_news(record, false);
+    }
+
+    /// Same, where something else about it may be the `news`.
+    pub fn note_news(&self, record: &Record, news: bool) {
         if !self.imports_stickers() {
             // Only what it takes to show and to send it. That it is for the
             // library is news again when the user wants them there.
@@ -237,14 +268,14 @@ impl Shared {
         }
         // Old news, repeated by every sync, would bring back stickers the user
         // removed from the library.
-        if !check("saving a sticker", self.store.note_sticker(record)) {
+        if !check("saving a sticker", self.store.note_sticker(record)) && !news {
             return;
         }
         let known = check("reading a sticker", self.store.sticker(record.doc));
-        let Some(known) = known.filter(|k| k.wanted() && !self.is_stray_copy(k)) else { return };
+        let Some(known) = known.filter(|k| k.wanted(now_ms()) && !self.is_stray_copy(k)) else { return };
         match &known.path {
             Some(path) if Path::new(path).exists() => {
-                self.host.sync_sticker(&self.account, Path::new(path), known.info());
+                self.host.sync_sticker(&self.account, Path::new(path), self.info(&known));
             }
             _ => self.sticker_errand(Errand::Downloads),
         }
@@ -264,8 +295,9 @@ impl Shared {
         made_from.is_none_or(|(doc, _)| doc != record.doc)
     }
 
-    fn is_own_set(&self, id: i64) -> bool {
-        check("reading the own sticker packs", self.store.own_sets()).iter().any(|s| s.id == id)
+    /// Whether a set was made from the library, by any device of the account.
+    pub fn is_own_set(&self, id: i64) -> bool {
+        check("reading the own sticker packs", self.store.is_own_copy(id))
     }
 
     /// Takes over the server's list of favourites.
@@ -293,47 +325,11 @@ impl Shared {
     pub fn on_recents(&self, documents: &[tl::enums::Document], dates: &[i32]) {
         for (document, date) in documents.iter().zip(dates) {
             for record in records(std::slice::from_ref(document)) {
-                self.note_sticker(&Record { used_ts: i64::from(*date) * 1000, ..record });
+                let used_ts = i64::from(*date) * 1000;
+                // Taken out of the list here, unless it was used since.
+                let is_use = used_ts > check("reading a sticker", self.store.unused_until(record.doc));
+                self.note_sticker(&Record { used_ts: if is_use { used_ts } else { 0 }, ..record });
             }
-        }
-    }
-
-    pub fn on_packs(&self, sets: &[tl::enums::StickerSet]) {
-        // The sets this account made from the library are told apart first:
-        // what is in them came from here and is no pack to bring in.
-        check("saving the own sticker packs", mirror::adopt(self, sets));
-        for tl::enums::StickerSet::Set(s) in sets {
-            if !s.archived && !s.masks && !s.emojis {
-                let pack = Pack { id: s.id, access_hash: s.access_hash, title: s.title.clone(), version: s.hash };
-                check("saving a sticker pack", self.store.note_pack(&pack));
-            }
-        }
-    }
-
-    pub fn on_pack(&self, set: &tl::types::messages::StickerSet) {
-        let tl::enums::StickerSet::Set(info) = &set.set;
-        check("saving the own sticker packs", mirror::adopt(self, std::slice::from_ref(&set.set)));
-        if self.is_own_set(info.id) {
-            // Copies of library files, put there by this device or by another
-            // one: which file each one is, and its permit, are the news.
-            check("saving the own sticker pack", mirror::learn(self, set));
-            return;
-        }
-        let mut emojis: HashMap<i64, Vec<String>> = HashMap::new();
-        for tl::enums::StickerPack::Pack(p) in &set.packs {
-            for doc in &p.documents {
-                emojis.entry(*doc).or_default().push(p.emoticon.clone());
-            }
-        }
-        for mut record in records(&set.documents) {
-            if check("reading a sticker", self.store.is_mirror(record.doc)) {
-                // Put there from the library; only its permit is news.
-                check("saving a sticker", self.store.note_sticker(&Record { keywords: Vec::new(), ..record }));
-                continue;
-            }
-            record.keywords.extend(emojis.remove(&record.doc).unwrap_or_default());
-            record.pack = Some(info.title.clone());
-            self.note_sticker(&record);
         }
     }
 
@@ -365,66 +361,142 @@ impl Shared {
 /// Runs apart from everything else: a new account may bring hundreds of
 /// downloads.
 pub async fn run(shared: Arc<Shared>, mut todo: mpsc::UnboundedReceiver<Errand>) {
+    let mut queue = VecDeque::new();
     loop {
-        // Lists and stars go before the next download.
-        let errand = match todo.try_recv() {
-            Ok(errand) => errand,
-            Err(_) => match next_download(&shared) {
-                Some(doc) => {
-                    if let Err(e) = persist(&shared, |link| fetch(&shared, link, doc)).await {
-                        log::warn!("[telegram] fetching a sticker: {e:#}");
-                    }
-                    tokio::time::sleep(PAUSE).await;
-                    continue;
+        while let Ok(errand) = todo.try_recv() {
+            if !queue.contains(&errand) {
+                queue.push_back(errand);
+            }
+        }
+        // Lists and stars go before the next download, unless somebody waits
+        // for it.
+        let mut errand = next_errand(&mut queue, shared.awaits_pack());
+        if errand.is_none() {
+            let download = if queue.is_empty() { next_download(&shared) } else { next_opened(&shared) };
+            if let Some(download) = download {
+                let get = async |link| {
+                    let result = match download {
+                        Download::Sticker(doc) => fetch(&shared, link, doc).await,
+                        Download::Emoji(doc) => emoji::fetch(&shared, link, doc).await,
+                        Download::Icon(pack) => packs::fetch_icon(&shared, link, pack).await,
+                    };
+                    result.inspect_err(|e| shared.held_up(e))
+                };
+                if let Err(e) = persist(&shared, get).await {
+                    log::warn!("[telegram] fetching a sticker, {download:?}: {e:#}");
                 }
-                None => match todo.recv().await {
-                    Some(errand) => errand,
-                    None => return,
-                },
-            },
-        };
+                shared.goes_on();
+                tokio::time::sleep(PAUSE).await;
+                continue;
+            }
+            errand = match queue.pop_front() {
+                None => todo.recv().await,
+                left => left,
+            };
+        }
+        let Some(errand) = errand else { return };
         // The user may have turned the import off since it was queued.
         if errand == Errand::Downloads || (errand.imports() && !shared.imports_stickers()) {
+            if let Errand::Pack(_) = errand {
+                shared.no_more_packs();
+            }
             continue;
         }
         let shared = &shared;
         let result = persist(shared, |link| {
             let errand = errand.clone();
             async move {
-                match errand {
+                let result = match errand {
                     Errand::Favorites => read_favorites(shared, &link, Missing::Removed).await,
                     Errand::Recents => read_recents(shared, &link, false).await,
-                    Errand::Packs => read_packs(shared, &link).await,
+                    Errand::Packs => packs::read_list(shared, &link, PackKind::Stickers).await,
+                    Errand::List(list) => packs::read_other_list(shared, &link, list).await,
+                    Errand::Pack(which) => packs::open(shared, &link, &which).await,
+                    Errand::Emoji => emoji::ask(shared, &link).await,
                     Errand::Star(doc) => send_star(shared, &link, doc).await,
                     Errand::Uploads => send_uploads(shared, &link).await,
                     Errand::Animate { chat, id } => media::animate(shared, &link, chat, id).await,
                     Errand::Downloads => Ok(()),
-                }
+                };
+                result.inspect_err(|e| shared.held_up(e))
             }
         })
         .await;
+        shared.goes_on();
+        packs::list_over(shared, &errand, &result);
         if let Err(e) = result {
             log::warn!("[telegram] stickers, {errand:?}: {e:#}");
+            if let Errand::Pack(which) = &errand {
+                shared.pack_failed(which, &e);
+            }
         }
         tokio::time::sleep(PAUSE).await;
     }
 }
 
-/// The next sticker of the account that is to come here.
-fn next_download(shared: &Shared) -> Option<i64> {
-    shared.imports_stickers().then(|| check("reading the stickers", shared.store.next_sticker())).flatten()
+/// What to do next of what is queued: the first of it, unless somebody waits
+/// for a pack. Then that goes first, and the lists of packs are left for when
+/// all of it is here.
+fn next_errand(queue: &mut VecDeque<Errand>, is_awaited: bool) -> Option<Errand> {
+    if !is_awaited {
+        return queue.pop_front();
+    }
+    let pack = queue.iter().position(|e| matches!(e, Errand::Pack(_)));
+    let at = pack.or_else(|| queue.iter().position(|e| !packs::is_list(e)))?;
+    queue.remove(at)
+}
+
+/// Something that is to come here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Download {
+    Sticker(i64),
+    /// The picture of a custom emoji.
+    Emoji(i64),
+    /// The icon of a pack.
+    Icon(i64),
+}
+
+/// The next sticker for the library, and whether it is of a pack that was
+/// opened.
+fn next_sticker(shared: &Shared) -> Option<(i64, bool)> {
+    shared.imports_stickers().then(|| check("reading the stickers", shared.store.next_sticker(now_ms()))).flatten()
+}
+
+/// The next one of a pack that was opened.
+fn next_opened(shared: &Shared) -> Option<Download> {
+    next_sticker(shared).filter(|(_, is_opened)| *is_opened).map(|(doc, _)| Download::Sticker(doc))
+}
+
+/// The next one: what somebody looks at goes first, a pack and then the custom
+/// emoji of a chat, and what is only kept for later goes last.
+pub fn next_download(shared: &Shared) -> Option<Download> {
+    let sticker = next_sticker(shared);
+    if let Some((doc, true)) = sticker {
+        return Some(Download::Sticker(doc));
+    }
+    if let Some(doc) = check("reading the custom emoji", shared.store.next_emoji()) {
+        return Some(Download::Emoji(doc));
+    }
+    let icon = || check("reading the sticker packs", shared.store.next_icon());
+    let icon = shared.imports_stickers().then(icon).flatten();
+    icon.map(Download::Icon).or(sticker.map(|(doc, _)| Download::Sticker(doc)))
 }
 
 /// Queues all there is to do after connecting. With the import off that is
 /// only what the user did here.
 pub fn resume(shared: &Shared) {
+    if shared.imports_stickers() {
+        shared.tell_known_packs();
+    }
     // Choices made here go first, or the lists would undo them.
     for doc in check("reading the stickers", shared.store.unsent_stars()) {
         shared.sticker_errand(Errand::Star(doc));
     }
-    for errand in [Errand::Uploads, Errand::Favorites, Errand::Recents, Errand::Packs, Errand::Downloads] {
+    for errand in [Errand::Uploads, Errand::Favorites, Errand::Recents] {
         shared.sticker_errand(errand);
     }
+    packs::ask_for_installed(shared);
+    shared.sticker_errand(Errand::Downloads);
 }
 
 async fn read_favorites(shared: &Shared, link: &Link, missing: Missing) -> Result<()> {
@@ -457,40 +529,9 @@ async fn read_recents(shared: &Shared, link: &Link, again: bool) -> Result<()> {
     Ok(())
 }
 
-async fn read_packs(shared: &Shared, link: &Link) -> Result<()> {
-    let hash = shared.store.number("packs_hash")?.unwrap_or(0);
-    match link.call(&tl::functions::messages::GetAllStickers { hash }).await? {
-        tl::enums::messages::AllStickers::NotModified => {}
-        tl::enums::messages::AllStickers::Stickers(s) => {
-            {
-                let _guard = shared.own_sets.lock().await;
-                shared.on_packs(&s.sets);
-            }
-            shared.store.set_number("packs_hash", s.hash)?;
-        }
-    }
-    for id in shared.store.unread_packs()? {
-        let Some(pack) = shared.store.pack(id)? else { continue };
-        match read_pack(shared, link, (pack.id, pack.access_hash)).await {
-            // Deleted by its author since.
-            Err(e) if is(&e, "STICKERSET_INVALID") => {}
-            other => other?,
-        }
-        if !shared.imports_stickers() {
-            return Ok(());
-        }
-        shared.store.pack_synced(id)?;
-        tokio::time::sleep(PAUSE).await;
-    }
-    Ok(())
-}
-
-async fn read_pack(shared: &Shared, link: &Link, set: (i64, i64)) -> Result<()> {
+/// Reads what is in a set, for its permits and for what changed in it.
+pub async fn read_pack(shared: &Shared, link: &Link, set: (i64, i64)) -> Result<()> {
     let _guard = shared.own_sets.lock().await;
-    read_pack_unguarded(shared, link, set).await
-}
-
-async fn read_pack_unguarded(shared: &Shared, link: &Link, set: (i64, i64)) -> Result<()> {
     let stickerset = tl::types::InputStickerSetId { id: set.0, access_hash: set.1 }.into();
     match link.call_now(&tl::functions::messages::GetStickerSet { stickerset, hash: 0 }).await? {
         tl::enums::messages::StickerSet::NotModified => {}
@@ -498,7 +539,8 @@ async fn read_pack_unguarded(shared: &Shared, link: &Link, set: (i64, i64)) -> R
         // of the user's. Nor does any while they stay out of the library, but
         // for those made from it.
         tl::enums::messages::StickerSet::Set(s) => match shared.store.pack(set.0)? {
-            Some(_) if shared.imports_stickers() || shared.is_own_set(set.0) => shared.on_pack(&s),
+            _ if shared.is_own_set(set.0) => shared.on_pack(&s),
+            Some(_) if shared.imports_stickers() => shared.on_pack(&s),
             _ => records(&s.documents).for_each(|r| {
                 if check("reading a sticker", shared.store.sticker(r.doc)).is_some() {
                     shared.note_sticker(&r);
@@ -533,10 +575,12 @@ pub async fn renew(shared: &Shared, link: &Link, old: &Record) -> Result<Record>
 
 /// Downloads a sticker the account told about and adds it to the library.
 async fn fetch(shared: &Shared, link: Arc<Link>, doc: i64) -> Result<()> {
-    let Some(record) = shared.store.sticker(doc)?.filter(Record::wanted) else { return Ok(()) };
+    let Some(record) = shared.store.sticker(doc)?.filter(|r| r.wanted(now_ms())) else { return Ok(()) };
     if shared.is_stray_copy(&record) {
         // Not one for the library, however often the lists name it.
-        return shared.store.give_up_sticker(doc);
+        shared.store.give_up_sticker(doc)?;
+        shared.pack_progress(doc);
+        return Ok(());
     }
     // Counted first, so that a file that breaks us is not tried forever.
     shared.store.sticker_tried(doc, true)?;
@@ -548,6 +592,8 @@ async fn fetch(shared: &Shared, link: Arc<Link>, doc: i64) -> Result<()> {
             } else if is_unconvertible(&e) {
                 shared.store.give_up_sticker(doc)?;
             }
+            // One that will not come does not hold up its pack.
+            shared.pack_progress(doc);
             return Err(e);
         }
     };
@@ -558,16 +604,20 @@ async fn fetch(shared: &Shared, link: Arc<Link>, doc: i64) -> Result<()> {
 pub fn deliver(shared: &Shared, doc: i64, path: &Path) -> Result<()> {
     // Read again: more may be known by now.
     let known = shared.store.sticker(doc)?;
-    let Some(record) = known.filter(|r| r.wanted() && !shared.is_stray_copy(r)) else { return Ok(()) };
-    if !shared.imports_stickers() {
-        // Turned off while it was on its way.
-        return shared.store.hold_sticker(doc);
+    if let Some(record) = known.filter(|r| r.wanted(now_ms()) && !shared.is_stray_copy(r)) {
+        if !shared.imports_stickers() {
+            // Turned off while it was on its way.
+            return shared.store.hold_sticker(doc);
+        }
+        shared.host.sync_sticker(&shared.account, path, shared.info(&record));
     }
-    shared.host.sync_sticker(&shared.account, path, record.info());
+    shared.pack_progress(doc);
     Ok(())
 }
 
-async fn get(shared: &Shared, link: &Link, record: Record) -> Result<PathBuf> {
+/// Gets the WebP file of a sticker, with a new permit when the one here is too
+/// old.
+pub async fn get(shared: &Shared, link: &Link, record: Record) -> Result<PathBuf> {
     match obtain(shared, link, &record, &media::unheard).await {
         Err(e) if is(&e, "FILE_REFERENCE_*") => {
             let record = renew(shared, link, &record).await?;
@@ -636,6 +686,29 @@ pub async fn finish(shared: &Shared, doc: i64, kind: Option<Animated>, original:
         bail!(words::STICKER_NOT_WEBP);
     }
     shared.store.set_sticker_file(doc, &file_hash(&bytes), &path.to_string_lossy())
+}
+
+/// Turns a picture of any of the formats that stickers have, whatever it is
+/// called, into the WebP at `path`.
+pub async fn as_webp(shared: &Shared, from: &Path, path: &Path) -> Result<()> {
+    let bytes = tokio::fs::read(from).await?;
+    let kind = match bytes.as_slice() {
+        // Packed with gzip, as those of Telegram are.
+        [0x1f, 0x8b, ..] => Some(Animated::Lottie),
+        [0x1a, 0x45, 0xdf, 0xa3, ..] => Some(Animated::Webm),
+        _ => None,
+    };
+    let _one = shared.converting.lock().await;
+    let original = from.to_path_buf();
+    let webp = tokio::task::spawn_blocking(move || match kind {
+        Some(kind) => confluence_convert::to_webp(&original, kind),
+        None => prepare(bytes).map(|(bytes, _)| bytes),
+    })
+    .await?
+    .map_err(|e| e.context(Unconvertible))?;
+    let part = media::Aside::of(path);
+    tokio::fs::write(part.path(), webp).await?;
+    Ok(part.finish(path).await?)
 }
 
 /// Tells the server about a star set here.
@@ -849,14 +922,60 @@ pub fn sent(shared: &Shared, sticker: &Outgoing, media: Option<&tl::enums::Messa
         shared.store.note_sticker(&Record { path: new.is_some().then(|| path.to_string()), hash: new, ..record })?;
         // The daemon counts this use itself.
         shared.store.sticker_used(doc, now_ms())?;
+        shared.pack_used(doc);
     }
     Ok(())
+}
+
+/// Takes a sticker out of the recent ones of the account, or all of them.
+pub async fn forget_recent(shared: &Shared, sticker: Option<&Sticker>) -> Result<()> {
+    let link = shared.online()?;
+    let Some(sticker) = sticker else {
+        link.call(&tl::functions::messages::ClearRecentStickers { attached: false }).await.map_err(refused)?;
+        return shared.store.forget_uses(None, now_ms());
+    };
+    for record in shared.store.stickers_with(&sticker.id)?.into_iter().filter(|r| r.used_ts > 0) {
+        let doc = record.doc;
+        let mut result = unsave(&link, &record).await;
+        if result.as_ref().is_err_and(|e| e.is("FILE_REFERENCE_*")) {
+            let record = renew(shared, &link, &record).await.map_err(or_wait)?;
+            result = unsave(&link, &record).await;
+        }
+        match result {
+            // It is not among them, which is what was asked for.
+            Err(e) if e.is("STICKER_ID_INVALID") => {}
+            other => other.map_err(refused)?,
+        }
+        shared.store.forget_uses(Some(doc), now_ms())?;
+    }
+    Ok(())
+}
+
+async fn unsave(link: &Link, record: &Record) -> Result<(), InvocationError> {
+    let request =
+        tl::functions::messages::SaveRecentSticker { attached: false, id: record.input(), unsave: true };
+    link.call(&request).await.map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tests::sticker_doc;
+
+    #[test]
+    fn a_pack_somebody_waits_for_goes_before_the_lists() {
+        let pack = Errand::Pack(Which::Number(1));
+        let queued = [Errand::Packs, Errand::Star(4), Errand::List(List::Mine), pack.clone()];
+        let mut queue = VecDeque::from(queued.clone());
+        assert_eq!(next_errand(&mut queue, true), Some(pack));
+        assert_eq!(next_errand(&mut queue, true), Some(Errand::Star(4)));
+        // Its stickers come before these.
+        assert_eq!(next_errand(&mut queue, true), None);
+        assert_eq!(queue, [Errand::Packs, Errand::List(List::Mine)]);
+        // Otherwise everything has its turn.
+        let mut queue = VecDeque::from(queued.clone());
+        assert_eq!(std::iter::from_fn(|| next_errand(&mut queue, false)).collect::<Vec<_>>(), queued);
+    }
 
     #[test]
     fn headers_tell_still_pictures_from_moving_ones() {

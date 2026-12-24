@@ -6,6 +6,7 @@ use grammers_tl_types as tl;
 use confluence_core::model::TextEntity;
 use tl::enums::MessageEntity as E;
 
+use crate::emoji;
 use crate::shared::Shared;
 
 /// An address the way a browser wants it.
@@ -169,7 +170,7 @@ fn one(
             tl::types::InputMessageEntityMentionName { offset, length, user_id }.into()
         }
         "emoji" if custom => {
-            let document_id = entity.emoji.as_deref()?.strip_prefix("emoji:")?.parse().ok()?;
+            let document_id = emoji::document(shared, entity.emoji.as_deref()?)?;
             tl::types::MessageEntityCustomEmoji { offset, length, document_id }.into()
         }
         _ => return None,

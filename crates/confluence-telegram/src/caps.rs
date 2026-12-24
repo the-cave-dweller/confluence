@@ -11,7 +11,7 @@ use crate::config::Allowed;
 use crate::info::{self, Full};
 use crate::peers::{self, Kind, Peer, ban, flag, forbids, right};
 use crate::shared::{Shared, check, now_ms};
-use crate::{folders, mute, updates};
+use crate::{emoji, folders, mute, updates};
 
 /// Where Telegram itself writes: login codes and notices.
 pub const SERVICE_CHAT: i64 = 777_000;
@@ -77,6 +77,7 @@ pub const BUILT: &[&str] = &[
     cap::MSG_REPORT,
     cap::SEND_ALBUM,
     cap::SEND_AUDIO,
+    cap::SEND_CUSTOM_EMOJI,
     cap::SEND_FILE,
     cap::SEND_FORMAT,
     cap::SEND_GIF,
@@ -98,9 +99,20 @@ pub const BUILT: &[&str] = &[
 ];
 
 /// What the account can do, whatever the chat, in the order of the alphabet.
-pub fn of_account() -> Vec<String> {
-    let all = [cap::FOLDERS, cap::FOLDERS_EDIT, cap::NEW_CHANNEL, cap::NEW_GROUP, cap::NEW_JOIN, cap::SEND_TOKEN];
-    all.map(String::from).into()
+/// Copies of packs are made while it has `room` for another one.
+pub fn of_account(room: bool) -> Vec<String> {
+    let all = [
+        cap::FOLDERS,
+        cap::FOLDERS_EDIT,
+        cap::NEW_CHANNEL,
+        cap::NEW_GROUP,
+        cap::NEW_JOIN,
+        cap::PACKS,
+        cap::PACKS_ORDER,
+        cap::PACKS_OWN,
+        cap::SEND_TOKEN,
+    ];
+    all.into_iter().filter(|name| room || *name != cap::PACKS_OWN).map(String::from).collect()
 }
 
 /// What the rules go by.
@@ -239,6 +251,7 @@ impl Look<'_> {
         put(self.may_send(ban::GIFS), &[SEND_GIF]);
         put(!person && self.may_send(ban::POLLS), &[SEND_POLL, SEND_QUIZ]);
         put(text && self.me.is(flag::PREMIUM) && !channel, &[SEND_CHECKLIST]);
+        put(text && (me || self.me.is(flag::PREMIUM)), &[SEND_CUSTOM_EMOJI]);
         put(person, &[SEND_VIEW_ONCE]);
         put(self.may_send(ban::LINKS), &[SEND_PREVIEW, SEND_PREVIEW_LAYOUT]);
 
@@ -514,6 +527,8 @@ pub fn describe(shared: &Shared, chat: &mut Chat, peer: &Peer) {
             // A send that went through or was refused may know better by now.
             limits.next_send = limits.next_send.max(known.and_then(|l| l.next_send));
         }
+        let picture = |name: &String| Some((name.clone(), emoji::picture(shared, name)?));
+        limits.reaction_pictures = limits.reactions.iter().flatten().filter_map(picture).collect();
         chat.limits = Some(limits);
     } else {
         // The server has not said yet what holds.
@@ -689,7 +704,7 @@ mod tests {
         let expected = [
             "chat: folder pin mute unread draft delete clear",
             EVERY_KIND,
-            "send: poll quiz",
+            "send: poll quiz custom_emoji",
             "msg: around react react_any edit delete_all delete_me forward forward_anon",
             "info: page shared",
             "admin: disappearing",
@@ -698,6 +713,18 @@ mod tests {
         // With a subscription also a list to tick off.
         let me = Peer { flags: flag::PREMIUM, ..me };
         assert!(look_as(&me, &me, None, |l| l.chat_caps()).contains(&cap::SEND_CHECKLIST));
+    }
+
+    #[test]
+    fn without_the_plan_only_in_saved_messages() {
+        let (me, ana) = (person(1), person(5));
+        let with_plan = Peer { flags: flag::PREMIUM, ..me.clone() };
+        let can = |peer: &Peer, me: &Peer| look_as(me, peer, None, |l| l.chat_caps()).contains(&cap::SEND_CUSTOM_EMOJI);
+        assert!(can(&me, &me) && !can(&ana, &me));
+        assert!(can(&with_plan, &with_plan) && can(&ana, &with_plan));
+        // Where no text goes, neither do they.
+        let silent = Peer { default_banned: Some(ban::SEND), ..chat(Kind::Supergroup) };
+        assert!(!can(&silent, &with_plan));
     }
 
     #[test]
@@ -893,7 +920,7 @@ mod tests {
 
     #[test]
     fn account_caps_are_sorted_and_have_no_calls() {
-        let caps = of_account();
+        let caps = of_account(true);
         assert!(caps.is_sorted() && !caps.is_empty());
         assert!(!caps.iter().any(|c| c.starts_with("call.")));
     }
@@ -905,7 +932,7 @@ mod tests {
         let is_one = |name: &str| names.contains(&format!("&str = \"{name}\";"));
         assert!(is_one("send.text") && !is_one("send.nothing"));
         assert!(BUILT.is_sorted() && BUILT.iter().all(|name| is_one(name)));
-        assert!(of_account().iter().all(|name| is_one(name)));
+        assert!(of_account(true).iter().all(|name| is_one(name)));
         // Every rule there is, between all of these.
         let owner = |kind| Peer { flags: flag::CREATOR | flag::FORUM, ..chat(kind) };
         let full = channel(|c| (c.can_delete_channel, c.available_reactions) = (true, all_reactions()));
