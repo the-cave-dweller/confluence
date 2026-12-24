@@ -321,7 +321,7 @@ impl Session {
         let path = self.host.media_dir(&self.account).join(format!("pack-{}", media::file_stem(&image.mxc)));
         if !path.exists() {
             let source = MediaSource::Plain(OwnedMxcUri::from(image.mxc.as_str()));
-            if let Err(e) = media::download(&self.client, source, MediaFormat::File, &path).await {
+            if let Err(e) = media::download(&self.client, source, MediaFormat::File, &path, |_, _| ()).await {
                 let (tries, settled) = match failure(&e) {
                     Failure::Refused => (TRIES, true),
                     Failure::Unavailable => (PASSING_TRIES, false),
@@ -499,16 +499,8 @@ impl Session {
             return Ok(());
         }
         let path = file.to_str().context("the sticker has an unusable name")?.to_string();
-        let upload = media::prepare(&OutgoingMedia {
-            kind: MediaKind::Sticker,
-            path,
-            mime: None,
-            caption: None,
-            duration_ms: None,
-            waveform: Vec::new(),
-            ..Default::default()
-        })
-        .await?;
+        let upload =
+            media::prepare(&OutgoingMedia { kind: MediaKind::Sticker, path, ..Default::default() }, None).await?;
         let mxc = match known.into_iter().next() {
             Some(mxc) => OwnedMxcUri::from(mxc),
             None => {

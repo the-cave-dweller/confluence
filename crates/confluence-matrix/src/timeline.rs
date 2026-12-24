@@ -6,10 +6,18 @@
 use std::collections::{HashMap, HashSet};
 
 use confluence_core::backend::Host;
-use confluence_core::model::{Content, Delivery, Media, Message};
+use confluence_core::model::{Content, Delivery, Media, MediaKind, Message, Timestamp};
 
 use crate::links::{Edit, Links, Marks};
 use crate::mapping::Mapped;
+use crate::sync::now;
+
+/// Voice notes of the history older than this count as listened to. What came
+/// during a shorter absence is read as history too.
+const LISTENED_AFTER: Timestamp = 24 * 60 * 60 * 1000;
+/// Added to the place of a message of the history that is newer than stored
+/// ones of the same time. Those have a place of 0 or less.
+const AFTER_STORED: i64 = 1 << 40;
 
 pub struct Batch<'a> {
     host: &'a dyn Host,
@@ -21,7 +29,13 @@ pub struct Batch<'a> {
     changed: Vec<Message>,
     index: HashMap<String, usize>,
     notify: HashSet<String>,
-    added: usize,
+    /// Messages the daemon did not have.
+    added: HashSet<String>,
+    /// Time of the newest message stored before the chat's open hole.
+    hole: Option<Timestamp>,
+    /// How many of the `changed` ones come before a message stored before the
+    /// hole, and so are not in it.
+    before_hole: usize,
 }
 
 impl<'a> Batch<'a> {
@@ -36,7 +50,9 @@ impl<'a> Batch<'a> {
             changed: Vec::new(),
             index: HashMap::new(),
             notify: HashSet::new(),
-            added: 0,
+            added: HashSet::new(),
+            hole: links.gap_start(chat),
+            before_hole: 0,
         }
     }
 
@@ -93,6 +109,12 @@ impl<'a> Batch<'a> {
 
     fn message(&mut self, mut message: Message, edit: Option<Edit>, session: Option<&str>, notify: bool) {
         let old = self.get(&message.id);
+        if let Some(old) = &old
+            && self.hole.is_some_and(|since| old.ts <= since)
+            && old.order <= 0
+        {
+            self.before_hole = self.changed.len();
+        }
         let was_undecrypted = old.as_ref().is_some_and(|old| matches!(old.content, Content::Unsupported { .. }));
         match session {
             Some(_) if old.is_some() && !was_undecrypted => return,
@@ -119,6 +141,8 @@ impl<'a> Batch<'a> {
                 return;
             }
             keep_local_files(&mut message.content, &old.content);
+            message.played = old.played;
+            message.order = old.order;
             if message.outgoing {
                 raise(&mut message.status, old.status);
             }
@@ -136,7 +160,7 @@ impl<'a> Batch<'a> {
         }
 
         if old.is_none() {
-            self.added += 1;
+            self.added.insert(message.id.clone());
         }
         let announced = matches!(message.content, Content::Text { .. } | Content::Media(_) | Content::Call { .. })
             || matches!(message.content, Content::Unsupported { .. }) && session.is_none();
@@ -144,6 +168,17 @@ impl<'a> Batch<'a> {
             self.notify.insert(message.id.clone());
         }
         self.put(message);
+    }
+
+    /// Shows an edit the account made here. It is recorded when the server
+    /// sends it back, with the time the server gave it.
+    pub fn show_edit(&mut self, target: &str, content: Content) {
+        if let Some(mut message) = self.get(target)
+            && message.content != Content::Deleted
+        {
+            set_edited(&mut message, content);
+            self.put(message);
+        }
     }
 
     pub fn refresh_reactions(&mut self, target: &str) {
@@ -171,8 +206,9 @@ impl<'a> Batch<'a> {
     }
 
     /// Hands the changes to the daemon and returns how many messages are new.
-    pub fn finish(self, history: bool) -> usize {
+    pub fn finish(mut self, history: bool) -> usize {
         if history {
+            self.place_history();
             if !self.changed.is_empty() {
                 self.host.upsert_messages(self.changed);
             }
@@ -182,7 +218,39 @@ impl<'a> Batch<'a> {
                 self.host.upsert_message(message, notify);
             }
         }
-        self.added
+        self.added.len()
+    }
+
+    /// Fills in what the history does not tell about the messages the daemon
+    /// did not have.
+    fn place_history(&mut self) {
+        if self.added.is_empty() {
+            return;
+        }
+        // Each batch is in the order of the room, but the newest batch comes
+        // first. Bridged messages often share their time, also across batches.
+        let mut places = self.links.places_before(self.chat, self.added.len())..;
+        let listened = now() - LISTENED_AFTER;
+        // Time of the newest stored message that comes before in the batch.
+        let mut passed = None;
+        for (i, message) in self.changed.iter_mut().enumerate() {
+            if !self.added.contains(&message.id) {
+                passed = passed.max(Some(message.ts));
+                continue;
+            }
+            let place = places.next().unwrap_or_default();
+            let ts = Some(message.ts);
+            let in_hole = i >= self.before_hole && ts == self.hole;
+            message.order = if in_hole || ts == passed { place + AFTER_STORED } else { place };
+            // Matrix does not say what was listened to. A message that waits
+            // for its key may turn out to be a voice note.
+            let sound = match &message.content {
+                Content::Media(media) => matches!(media.kind, MediaKind::Voice | MediaKind::Audio),
+                Content::Unsupported { .. } => true,
+                _ => false,
+            };
+            message.played = sound && !message.outgoing && message.ts < listened;
+        }
     }
 }
 
@@ -253,7 +321,7 @@ pub mod tests {
     use confluence_core::model::*;
 
     use super::*;
-    use crate::links::ReactionRow;
+    use crate::links::{Gap, ReactionRow};
 
     /// In-memory stand-in for the daemon.
     #[derive(Default)]
@@ -266,6 +334,8 @@ pub mod tests {
         pub typists: Mutex<Vec<String>>,
         pub stickers: Mutex<Vec<(Vec<u8>, StickerInfo)>>,
         pub unstarred: Mutex<Vec<String>>,
+        /// `(message, done, total)` of the transfers.
+        pub progress: Mutex<Vec<(String, u64, Option<u64>)>>,
         /// What was reported about the need for the recovery key.
         pub verification: Mutex<Vec<bool>>,
         pub dir: PathBuf,
@@ -307,6 +377,9 @@ pub mod tests {
         fn remove_message(&self, _: &str, _: &str, _: &str) {}
         fn typing(&self, _: &str, _: &str, users: Vec<String>) {
             *self.typists.lock().unwrap() = users;
+        }
+        fn transfer_progress(&self, _: &str, _: &str, message: &str, done: u64, total: Option<u64>) {
+            self.progress.lock().unwrap().push((message.into(), done, total));
         }
         fn call(&self, _: CallInfo) {}
         fn login_step(&self, _: u64, _: LoginStep) {}
@@ -464,6 +537,105 @@ pub mod tests {
         run(&host, &links, true, vec![message("$2", ME, 20, text("b")), message("$0", ME, 5, text("z"))]);
         assert_eq!(stored(&host, "$2").status, Delivery::Delivered);
         assert_eq!(stored(&host, "$0").status, Delivery::Read);
+    }
+
+    fn sound(kind: MediaKind) -> Content {
+        Content::Media(Media { kind, mime: "audio/ogg".into(), ..Default::default() })
+    }
+
+    #[test]
+    fn old_history_voice_notes_are_stored_as_played() {
+        let (host, links) = (FakeHost::default(), Links::in_memory());
+        const HOUR: Timestamp = 60 * 60 * 1000;
+        let (old, recent) = (now() - 25 * HOUR, now() - HOUR);
+        let history = vec![
+            message("$old", "@ana:x", old, sound(MediaKind::Voice)),
+            message("$song", "@ana:x", old, sound(MediaKind::Audio)),
+            message("$own", ME, old, sound(MediaKind::Voice)),
+            message("$picture", "@ana:x", old, sound(MediaKind::Image)),
+            message("$recent", "@ana:x", recent, sound(MediaKind::Voice)),
+        ];
+        run(&host, &links, true, history);
+        let played = |id: &str| stored(&host, id).played;
+        assert_eq!(["$old", "$song"].map(played), [true, true]);
+        assert_eq!(["$own", "$picture", "$recent"].map(played), [false, false, false]);
+
+        // What arrived, even late, is new. It stays so when it is read again
+        // as history, and what was listened to does not become new.
+        run(&host, &links, false, vec![message("$late", "@ana:x", old, sound(MediaKind::Voice))]);
+        let again = || ["$late", "$old"].map(|id| message(id, "@ana:x", old, sound(MediaKind::Voice)));
+        run(&host, &links, true, again().into());
+        assert_eq!(["$late", "$old"].map(played), [false, true]);
+        run(&host, &links, false, again().into());
+        assert_eq!(["$late", "$old"].map(played), [false, true]);
+    }
+
+    #[test]
+    fn a_key_for_old_history_brings_no_new_voice_notes() {
+        let (host, links) = (FakeHost::default(), Links::in_memory());
+        for (id, ts) in [("$old", 1), ("$recent", now())] {
+            let mut batch = Batch::new(&host, &links, "a", "!r", ME);
+            let waiting = Content::Unsupported { description: "encrypted".into() };
+            batch.apply(message(id, "@ana:x", ts, waiting), Some("session"), false);
+            batch.finish(true);
+            run(&host, &links, false, vec![message(id, "@ana:x", ts, sound(MediaKind::Voice))]);
+        }
+        assert_eq!(["$old", "$recent"].map(|id| stored(&host, id).played), [true, false]);
+    }
+
+    /// Bridges give messages times of whole seconds, and a page of history can
+    /// end among the ones of the same second.
+    #[test]
+    fn pages_of_history_keep_the_order_within_a_time() {
+        let (host, links) = (FakeHost::default(), Links::in_memory());
+        let page = |ids: &[&str]| ids.iter().map(|id| message(id, "@ana:x", 5000, text(id))).collect::<Vec<_>>();
+        run(&host, &links, false, page(&["$6"]));
+        run(&host, &links, true, page(&["$4", "$5"]));
+        // A page may reach messages that are stored already.
+        run(&host, &links, true, page(&["$2", "$3", "$4"]));
+        run(&host, &links, true, page(&["$1"]));
+        run(&host, &links, false, page(&["$3"]));
+        let mut order: Vec<(i64, String)> =
+            host.messages.lock().unwrap().values().map(|message| (message.order, message.id.clone())).collect();
+        order.sort();
+        assert_eq!(order.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>(), ["$1", "$2", "$3", "$4", "$5", "$6"]);
+        assert_eq!(stored(&host, "$6").order, 0);
+    }
+
+    /// What fills a hole, or what the service missed at the end of a chat, is
+    /// newer than the stored messages of the same time.
+    #[test]
+    fn history_after_stored_messages_stays_after_them() {
+        let page = |ids: &[&str]| ids.iter().map(|id| message(id, "@ana:x", 5000, text(id))).collect::<Vec<_>>();
+        let shown = |host: &FakeHost| {
+            let messages = host.messages.lock().unwrap();
+            let mut shown: Vec<_> = messages.values().map(|message| (message.order, message.id.clone())).collect();
+            // Those stored live have the same place; their names tell them apart.
+            shown.sort();
+            shown.into_iter().map(|(_, id)| id).collect::<Vec<_>>()
+        };
+        let gap = Gap { chat: "!r".into(), since: 5000, head: "$9".into(), opened: 1 };
+
+        let (host, links) = (FakeHost::default(), Links::in_memory());
+        run(&host, &links, false, page(&["$3", "$4"]));
+        links.open_gap(&gap);
+        // The newest page of the hole first, with a reaction to a message from
+        // before it. The last page also has what came before the stored ones.
+        let mut newest = page(&["$7", "$8"]);
+        let row = ReactionRow { id: "$r".into(), target: "$3".into(), sender: ME.into(), key: "👍".into() };
+        newest.insert(1, Mapped::Reaction(row));
+        run(&host, &links, true, newest);
+        run(&host, &links, true, page(&["$2", "$3", "$4", "$5", "$6"]));
+        assert_eq!(shown(&host), ["$2", "$3", "$4", "$5", "$6", "$7", "$8"]);
+        links.close_gap(&gap);
+        run(&host, &links, true, page(&["$0", "$1"]));
+        assert_eq!(shown(&host), ["$0", "$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8"]);
+
+        // Without a hole, only the batch itself tells.
+        let (host, links) = (FakeHost::default(), Links::in_memory());
+        run(&host, &links, false, page(&["$2", "$3"]));
+        run(&host, &links, true, page(&["$1", "$2", "$3", "$4", "$5"]));
+        assert_eq!(shown(&host), ["$1", "$2", "$3", "$4", "$5"]);
     }
 
     #[test]

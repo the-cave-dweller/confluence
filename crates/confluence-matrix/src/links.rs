@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS pack_favorites (
     mxc TEXT PRIMARY KEY, hash TEXT NOT NULL, state INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS gaps (
     chat TEXT PRIMARY KEY, since INTEGER NOT NULL, head TEXT NOT NULL, opened INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS places (chat TEXT PRIMARY KEY, first INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS flags (name TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS notes (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
@@ -178,12 +179,31 @@ impl Links {
         })
     }
 
+    /// Time of the newest message stored before the hole of a chat, if it has
+    /// one.
+    pub fn gap_start(&self, chat: &str) -> Option<Timestamp> {
+        self.run(|db| db.query_row("SELECT since FROM gaps WHERE chat = ?1", [chat], |r| r.get(0)).optional())
+    }
+
     /// Forgets a filled hole, unless another sync has opened the chat's again
     /// since it was read.
     pub fn close_gap(&self, gap: &Gap) {
         self.run(|db| {
             db.execute("DELETE FROM gaps WHERE chat = ?1 AND opened = ?2", params![gap.chat, gap.opened])
         });
+    }
+
+    /// The first of `count` places in a row, all before the ones given out in
+    /// the chat so far, which start below 0.
+    pub fn places_before(&self, chat: &str, count: usize) -> i64 {
+        let count = count as i64;
+        self.run(|db| {
+            db.query_row(
+                "INSERT INTO places VALUES (?1, -?2) ON CONFLICT DO UPDATE SET first = first - ?2 RETURNING first",
+                params![chat, count],
+                |r| r.get(0),
+            )
+        })
     }
 
     pub fn add_reaction(&self, chat: &str, row: &ReactionRow) {
@@ -409,7 +429,7 @@ impl Links {
     }
 
     pub fn forget_chat(&self, chat: &str) {
-        for table in ["reactions", "edits", "unread_own", "marks", "undecrypted", "gaps"] {
+        for table in ["reactions", "edits", "unread_own", "marks", "undecrypted", "gaps", "places"] {
             self.run(|db| db.execute(&format!("DELETE FROM {table} WHERE chat = ?1"), [chat]));
         }
     }
@@ -504,12 +524,23 @@ mod tests {
         let read = links.gaps().remove(0);
         links.open_gap(&gap("!a", 90, "$a2", 3));
         assert_eq!(links.gaps(), vec![gap("!b", 50, "$b", 2), gap("!a", 70, "$a2", 3)]);
+        assert_eq!((links.gap_start("!a"), links.gap_start("!c")), (Some(70), None));
         // The one read before it opened again is not the one to close.
         links.close_gap(&read);
         assert_eq!(links.gaps().len(), 2);
         links.close_gap(&gap("!a", 70, "$a2", 3));
         links.forget_chat("!b");
         assert!(links.gaps().is_empty());
+    }
+
+    #[test]
+    fn places_go_back() {
+        let links = Links::in_memory();
+        assert_eq!(links.places_before("!r", 3), -3);
+        assert_eq!(links.places_before("!r", 2), -5);
+        assert_eq!(links.places_before("!other", 1), -1);
+        links.forget_chat("!r");
+        assert_eq!(links.places_before("!r", 1), -1);
     }
 
     #[test]

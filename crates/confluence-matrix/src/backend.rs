@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::io::Cursor;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -15,23 +16,24 @@ use matrix_sdk::encryption::secret_storage::SecretStorageError;
 use matrix_sdk::media::MediaFormat;
 use matrix_sdk::notification_settings::NotificationSettings;
 use matrix_sdk::room::Receipts;
+use matrix_sdk::room::edit::EditedContent;
 use matrix_sdk::room::reply::{EnforceThread, Reply};
 use matrix_sdk::ruma::events::reaction::ReactionEventContent;
 use matrix_sdk::ruma::events::relation::Annotation;
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::room::message::{
-    AddMentions, RoomMessageEventContent, RoomMessageEventContentWithoutRelation, TextMessageEventContent,
+    AddMentions, Relation, RoomMessageEventContent, RoomMessageEventContentWithoutRelation, TextMessageEventContent,
 };
 use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedUserId, RoomId};
-use matrix_sdk::{Client, Room};
+use matrix_sdk::{Client, Room, SharedObservable, TransmissionProgress};
 use serde_json::Value;
-use confluence_core::backend::{Backend, BackendRef, HostRef};
-use confluence_core::model::{AccountState, Content, MediaKind, OutgoingMedia};
+use confluence_core::backend::{Backend, BackendRef, HostRef, MediaGone};
+use confluence_core::model::{AccountState, Content, Features, MediaKind, OutgoingMedia};
 use tokio::sync::{Notify, OnceCell, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::links::{Links, ReactionRow};
-use crate::mapping::{self, Bridge};
+use crate::mapping::{self, Bridge, Mapped};
 use crate::media;
 use crate::packs::Kept;
 use crate::timeline::Batch;
@@ -105,6 +107,19 @@ impl Session {
     fn room(&self, chat: &str) -> Result<Room> {
         let id = <&RoomId>::try_from(chat).map_err(|_| anyhow!("invalid room id"))?;
         self.client.get_room(id).context("the account is not in this chat")
+    }
+
+    pub fn batch<'a>(&'a self, chat: &'a str) -> Batch<'a> {
+        Batch::new(&*self.host, &self.links, &self.account, chat, self.me.as_str())
+    }
+
+    /// Tells the daemon how far the transfer of a message is.
+    fn reporter<'a>(&'a self, chat: &'a str, message: Option<&'a str>) -> impl FnMut(u64, Option<u64>) + 'a {
+        move |done, total| {
+            if let Some(message) = message {
+                self.host.transfer_progress(&self.account, chat, message, done, total);
+            }
+        }
     }
 
     pub async fn event_cache(&self, room: &Room) -> Result<matrix_sdk::event_cache::RoomEventCache> {
@@ -220,17 +235,43 @@ impl MatrixBackend {
 impl MatrixBackend {
     /// `Room::send_attachment` only makes `m.room.message` events, which
     /// bridges deliver as pictures.
-    async fn send_sticker(&self, room: &Room, upload: media::Upload, description: Option<&str>) -> Result<String> {
+    async fn send_sticker(
+        &self,
+        chat: &str,
+        room: &Room,
+        upload: media::Upload,
+        media: &OutgoingMedia,
+    ) -> Result<String> {
+        let relation = match &media.reply_to {
+            // The SDK makes replies out of texts only; the relation is the same.
+            Some(target) => {
+                let text = RoomMessageEventContentWithoutRelation::text_plain("");
+                self.reply(room, text, target).await?.relates_to
+            }
+            None => None,
+        };
         let encrypted = room.latest_encryption_state().await.context("could not check the chat's encryption")?;
         let client = &self.session.client;
+        let report = self.session.reporter(chat, media.local_id.as_deref());
+        let progress = SharedObservable::new(TransmissionProgress::default());
+        let (watcher, size) = (progress.subscribe(), Some(upload.data.len()));
         let source = if encrypted.is_encrypted() {
-            let file = client.upload_encrypted_file(&mut upload.data.as_slice()).await;
+            let mut data = Cursor::new(upload.data.clone());
+            let request = client.upload_encrypted_file(&mut data).with_send_progress_observable(progress);
+            let file = media::watched(request, watcher, size, report).await;
             MediaSource::Encrypted(Box::new(file.context("could not upload the sticker")?))
         } else {
-            let file = client.media().upload(&upload.mime, upload.data.clone(), None).await;
+            let request = client.media().upload(&upload.mime, upload.data.clone(), None);
+            let request = request.with_send_progress_observable(progress);
+            let file = media::watched(request, watcher, size, report).await;
             MediaSource::Plain(file.context("could not upload the sticker")?.content_uri)
         };
-        let content = media::sticker_content(&upload, description, source);
+        let mut content = media::sticker_content(&upload, media.caption.as_deref(), source);
+        content.relates_to = match relation {
+            Some(Relation::Reply(reply)) => Some(Relation::Reply(reply)),
+            Some(Relation::Thread(thread)) => Some(Relation::Thread(thread)),
+            _ => None,
+        };
         let sent = room.send(content).await.context("could not send the sticker")?;
         Ok(sent.response.event_id.to_string())
     }
@@ -256,6 +297,20 @@ fn reply_to(event: &str) -> Result<Reply> {
 
 fn event_id(id: &str) -> Result<OwnedEventId> {
     EventId::parse(id).map_err(|_| anyhow!("invalid message id"))
+}
+
+/// The new text of a message, of the kind the message was sent as. Nothing for
+/// what is only shown as text, such as a place, an emote or a poll: the edit
+/// would turn it into plain text for everybody.
+fn replacement_text(original: &Value, body: &str) -> Option<RoomMessageEventContentWithoutRelation> {
+    if original["type"] != "m.room.message" {
+        return None;
+    }
+    match original["content"]["msgtype"].as_str()? {
+        "m.text" => Some(RoomMessageEventContentWithoutRelation::text_plain(body)),
+        "m.notice" => Some(RoomMessageEventContentWithoutRelation::notice_plain(body)),
+        _ => None,
+    }
 }
 
 #[async_trait]
@@ -305,18 +360,73 @@ impl Backend for MatrixBackend {
     }
 
     async fn send_media(&self, chat: &str, media: OutgoingMedia) -> Result<String> {
-        let room = self.session.room(chat)?;
-        let upload = media::prepare(&media).await?;
+        let session = &self.session;
+        let room = session.room(chat)?;
+        let network = session.host.get_chat(&session.account, chat).and_then(|chat| chat.network);
+        let upload = media::prepare(&media, network.as_deref()).await?;
         if media.kind == MediaKind::Sticker {
-            return self.send_sticker(&room, upload, media.caption.as_deref()).await;
+            return self.send_sticker(chat, &room, upload, &media).await;
         }
-        let caption = media.caption.filter(|c| !c.trim().is_empty()).map(TextMessageEventContent::plain);
-        let config = AttachmentConfig::new().info(upload.info).caption(caption);
-        let sent = room
+        let caption = media.caption.as_ref().filter(|c| !c.trim().is_empty()).map(TextMessageEventContent::plain);
+        let reply = media.reply_to.as_deref().map(reply_to).transpose()?;
+        let config = AttachmentConfig::new().info(upload.info).caption(caption).reply(reply);
+        let report = session.reporter(chat, media.local_id.as_deref());
+        let progress = SharedObservable::new(TransmissionProgress::default());
+        let (watcher, size) = (progress.subscribe(), Some(upload.data.len()));
+        let request = room
             .send_attachment(upload.file_name, &upload.mime, upload.data, config)
-            .await
-            .context("could not send the file")?;
+            .with_send_progress_observable(progress);
+        let sent = media::watched(request, watcher, size, report).await.context("could not send the file")?;
         Ok(sent.event_id.to_string())
+    }
+
+    fn features(&self) -> Features {
+        Features {
+            reply_media: true,
+            edit: true,
+            delete: true,
+            download_progress: true,
+            upload_progress: true,
+            copies_apart: true,
+            ..Default::default()
+        }
+    }
+
+    async fn edit_text(&self, chat: &str, message: &str, body: &str) -> Result<()> {
+        let session = &self.session;
+        let room = session.room(chat)?;
+        let stored = session.host.get_message(&session.account, chat, message).context("unknown message")?;
+        if !stored.outgoing {
+            bail!("Only your own messages can be edited");
+        }
+        // The new text would take the place of a file.
+        if !matches!(stored.content, Content::Text { .. }) {
+            bail!("Only text messages can be edited");
+        }
+        let target = event_id(message)?;
+        let original = room.load_or_fetch_event(&target, None).await.context("could not edit the message")?;
+        if original.kind.is_utd() {
+            bail!("could not edit the message");
+        }
+        let original: Value = original.raw().deserialize_as_unchecked()?;
+        let text = replacement_text(&original, body).context("Only text messages can be edited")?;
+        let edit = room.make_edit_event(&target, EditedContent::RoomMessage(text)).await;
+        let edit = edit.context("could not edit the message")?;
+        room.send(edit).await.context("could not edit the message")?;
+        let mut batch = session.batch(chat);
+        batch.show_edit(message, Content::Text { body: body.to_string() });
+        batch.finish(false);
+        Ok(())
+    }
+
+    async fn delete_message(&self, chat: &str, message: &str) -> Result<()> {
+        let session = &self.session;
+        let room = session.room(chat)?;
+        room.redact(&event_id(message)?, None, None).await.context("could not delete the message")?;
+        let mut batch = session.batch(chat);
+        batch.apply(Mapped::Redaction { target: message.to_string() }, None, false);
+        batch.finish(false);
+        Ok(())
     }
 
     async fn react(&self, chat: &str, message: &str, emoji: &str) -> Result<()> {
@@ -340,7 +450,7 @@ impl Backend for MatrixBackend {
             };
             session.links.add_reaction(chat, &row);
         }
-        let mut batch = Batch::new(&*session.host, &session.links, &session.account, chat, session.me.as_str());
+        let mut batch = session.batch(chat);
         batch.refresh_reactions(message);
         batch.finish(false);
         Ok(())
@@ -415,7 +525,14 @@ impl Backend for MatrixBackend {
         let file_name = media.file_name.as_deref().filter(|_| media.kind != MediaKind::Sticker);
         let name = format!("{}.{}", media::file_stem(message), media::extension(file_name, &media.mime));
         let path = session.host.media_dir(&session.account).join(name);
-        media::download(&session.client, source, MediaFormat::File, &path).await?;
+        let report = session.reporter(chat, Some(message));
+        if let Err(e) = media::download(&session.client, source, MediaFormat::File, &path, report).await {
+            if media::is_gone(&e) {
+                log::info!("[matrix] the server has no file for {message}: {e:#}");
+                return Err(MediaGone.into());
+            }
+            return Err(e);
+        }
         let path = path.to_str().context("the media directory has an unusable name")?.to_string();
 
         // Read again: a reaction or an edit may have arrived meanwhile.

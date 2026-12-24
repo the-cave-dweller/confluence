@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use confluence_core::backend::{BackendRef, Host, LoginContext};
+use confluence_core::backend::{BackendRef, Host, LoginContext, MediaGone};
 use confluence_core::model::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -911,6 +911,215 @@ async fn copies_are_kept_apart_from_favourites() {
     assert!(host.unstarred.lock().unwrap().is_empty());
     assert_eq!(host.stickers.lock().unwrap().len(), 2);
     backend.disconnect().await;
+}
+
+/// A sync with nothing but these events in the room.
+fn arrival(events: Value) -> Value {
+    json!({ROOM: {"timeline": {"limited": false, "events": events}}})
+}
+
+fn picture(id: &str, file: &str) -> Value {
+    json!({"type": "m.room.message", "event_id": id, "sender": "@ana:test", "origin_server_ts": 4000,
+        "content": {"msgtype": "m.image", "body": "a.png", "url": format!("mxc://test/{file}"),
+            "info": {"mimetype": "image/png"}}})
+}
+
+impl Session {
+    /// Writes a file and sends it. Returns the content of the event.
+    async fn send_file(&self, chat: &str, name: &str, data: &[u8], media: OutgoingMedia) -> Value {
+        let path = self.dir.path().join(name);
+        std::fs::write(&path, data).unwrap();
+        self.script.log.lock().unwrap().clear();
+        let media = OutgoingMedia { path: path.to_str().unwrap().into(), ..media };
+        assert_eq!(self.backend.send_media(chat, media).await.unwrap(), "$sent:test");
+        let log = self.script.log.lock().unwrap().clone();
+        let sent = log.iter().find(|line| line.contains("/send/")).expect("an event");
+        serde_json::from_str(sent.splitn(3, ' ').nth(2).unwrap()).unwrap()
+    }
+
+    /// Progress reported for a message.
+    fn progress(&self, message: &str) -> Vec<(u64, Option<u64>)> {
+        let progress = self.host.progress.lock().unwrap();
+        progress.iter().filter(|seen| seen.0 == message).map(|seen| (seen.1, seen.2)).collect()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_note_event_has_the_bridge_fields() {
+    let script = Script { more_rooms: vec![("!plain:test", pack_room(false, 2, &[]))], ..Default::default() };
+    let session = start_session(script).await;
+    wait_for("the live message", || stored(&session.host, "$new:test").is_some()).await;
+    let voice = || OutgoingMedia { kind: MediaKind::Voice, duration_ms: Some(700), ..Default::default() };
+
+    let sent = session.send_file(ROOM, "recording.tmp", b"OggS", voice()).await;
+    assert_eq!(sent["msgtype"], "m.audio");
+    assert_eq!(sent["org.matrix.msc3245.voice"], json!({}));
+    assert_eq!(sent["info"]["mimetype"], "audio/ogg; codecs=opus");
+    assert_eq!(sent["info"]["duration"], 1000);
+    assert_eq!(sent["org.matrix.msc1767.audio"]["duration"], 1000);
+    let bars = sent["org.matrix.msc1767.audio"]["waveform"].as_array().unwrap();
+    assert!(bars.len() == 32 && bars.iter().all(Value::is_u64), "{bars:?}");
+    assert_eq!(sent["body"], "voice.ogg");
+    let log = session.script.log.lock().unwrap().clone();
+    assert!(log.iter().any(|line| line.contains("/upload") && line.ends_with("OggS")), "{log:?}");
+
+    // No bridge takes it further from here.
+    let sent = session.send_file("!plain:test", "note.ogg", b"OggS", voice()).await;
+    assert_eq!(sent["org.matrix.msc3245.voice"], json!({}));
+    assert_eq!(sent["info"]["mimetype"], "audio/ogg");
+    assert_eq!(sent["info"]["duration"], 700);
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_media_is_reported_as_gone() {
+    let session = start_session(Script::default()).await;
+    let events = json!([picture("$gone:test", "missing"), picture("$later:test", "broken")]);
+    session.script.updates.lock().unwrap().push(arrival(events));
+    wait_for("the pictures", || stored(&session.host, "$later:test").is_some()).await;
+
+    let error = session.backend.fetch_media(ROOM, "$gone:test").await.unwrap_err();
+    assert!(error.downcast_ref::<MediaGone>().is_some(), "{error:?}");
+    // The server may have the file and be unable to give it now.
+    let error = session.backend.fetch_media(ROOM, "$later:test").await.unwrap_err();
+    assert!(error.downcast_ref::<MediaGone>().is_none(), "{error:?}");
+    // What the server answered instead is not a part of the file.
+    for id in ["$gone:test", "$later:test"] {
+        let seen = session.progress(id);
+        assert!(seen.iter().all(|(done, total)| *total != Some(*done)), "{seen:?}");
+    }
+    session.backend.disconnect().await;
+    let left = std::fs::read_dir(session.dir.path().join("media")).into_iter().flatten().flatten();
+    let left: Vec<String> = left.map(|file| file.file_name().to_string_lossy().into()).collect();
+    assert!(!left.iter().any(|name| name.ends_with(".part")), "{left:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn transfers_tell_their_progress() {
+    let data = vec![7; 300_000];
+    let session = start_session(Script { media: HashMap::from([("photo", data.clone())]), ..Default::default() }).await;
+    session.script.updates.lock().unwrap().push(arrival(json!([picture("$photo:test", "photo")])));
+    wait_for("the picture", || stored(&session.host, "$photo:test").is_some()).await;
+
+    // Both at once, as when two requests meet: neither spoils the file.
+    let (one, two) = tokio::join!(
+        session.backend.fetch_media(ROOM, "$photo:test"),
+        session.backend.fetch_media(ROOM, "$photo:test")
+    );
+    assert_eq!(one.as_ref().unwrap(), &two.unwrap());
+    assert_eq!(std::fs::read(one.unwrap()).unwrap(), data);
+    let size = data.len() as u64;
+    let seen = session.progress("$photo:test");
+    assert_eq!(seen.last(), Some(&(size, Some(size))));
+    assert!(seen.iter().all(|(done, total)| total.is_none_or(|total| *done <= total)), "{seen:?}");
+
+    // What is sent has no id of the network yet.
+    let file = OutgoingMedia { kind: MediaKind::File, local_id: Some("local-1".into()), ..Default::default() };
+    let sent = session.send_file(ROOM, "a.png", &data, file).await;
+    assert_eq!((&sent["msgtype"], &sent["body"]), (&json!("m.file"), &json!("a.png")));
+    let seen = session.progress("local-1");
+    assert_eq!(seen.last(), Some(&(size, Some(size))));
+    assert!(seen.is_sorted() && seen.iter().all(|(_, total)| *total == Some(size)), "{seen:?}");
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reply_is_carried_on_media() {
+    let session = start_session(Script::default()).await;
+    wait_for("the live message", || stored(&session.host, "$new:test").is_some()).await;
+    let answer = |kind| OutgoingMedia { kind, reply_to: Some("$old:test".into()), ..Default::default() };
+    let sent = session.send_file(ROOM, "a.png", &png(9), answer(MediaKind::Image)).await;
+    assert_eq!(sent["msgtype"], "m.image");
+    assert_eq!(sent["m.relates_to"]["m.in_reply_to"]["event_id"], "$old:test");
+    let data = crate::media::tests::webp_file(false, 512, 512);
+    let sent = session.send_file(ROOM, "a.webp", &data, answer(MediaKind::Sticker)).await;
+    assert_eq!(sent["m.relates_to"]["m.in_reply_to"]["event_id"], "$old:test");
+    assert!(session.script.log.lock().unwrap().iter().any(|line| line.contains("/send/m.sticker/")));
+    let plain = OutgoingMedia { kind: MediaKind::Image, ..Default::default() };
+    let sent = session.send_file(ROOM, "a.png", &png(9), plain).await;
+    assert!(sent.get("m.relates_to").is_none(), "{sent}");
+    session.backend.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn own_messages_are_edited_and_deleted() {
+    let session = start_session(Script::default()).await;
+    let (host, script, backend) = (&session.host, &session.script, &session.backend);
+    wait_for("the live message", || stored(host, "$new:test").is_some()).await;
+    let features = backend.features();
+    assert!(features.edit && features.delete && features.reply_media && features.upload_progress);
+    assert!(features.download_progress && features.copies_apart && !features.played && !features.recording);
+
+    assert!(backend.edit_text(ROOM, "$old:test", "not mine").await.is_err());
+    assert!(backend.edit_text(ROOM, "$sticker:test", "no text").await.is_err());
+    assert!(!script.log.lock().unwrap().iter().any(|line| line.contains("/send/")));
+    backend.edit_text(ROOM, "$mine:test", "better").await.unwrap();
+    let log = script.log.lock().unwrap().clone();
+    let sent = log.iter().find(|line| line.contains("/send/m.room.message/")).expect("an edit");
+    let sent: Value = serde_json::from_str(sent.splitn(3, ' ').nth(2).unwrap()).unwrap();
+    assert_eq!(sent["m.new_content"]["body"], "better");
+    assert_eq!(sent["m.relates_to"], json!({"rel_type": "m.replace", "event_id": "$mine:test"}));
+    let text = |id: &str| stored(host, id).map(|message| (message.content, message.edited));
+    let edited = |body: &str| Some((Content::Text { body: body.into() }, true));
+    assert_eq!(text("$mine:test"), edited("better"));
+
+    // The server's copy changes nothing, and a later edit made elsewhere holds
+    // whatever the clock of this device says.
+    let echo = |id: &str, ts: i64, body: &str| {
+        let mut event = message(id, "@me:test", ts, &format!("* {body}"));
+        event["content"]["m.new_content"] = json!({"msgtype": "m.text", "body": body});
+        event["content"]["m.relates_to"] = json!({"rel_type": "m.replace", "event_id": "$mine:test"});
+        event
+    };
+    script.updates.lock().unwrap().push(arrival(json!([echo("$sent:test", 5000, "better")])));
+    wait_for("the echo", || links(host).edit(ROOM, "$mine:test", "@me:test").is_some()).await;
+    assert_eq!(text("$mine:test"), edited("better"));
+    script.updates.lock().unwrap().push(arrival(json!([echo("$other:test", 6000, "best")])));
+    wait_for("the other edit", || text("$mine:test") == edited("best")).await;
+
+    backend.delete_message(ROOM, "$mine:test").await.unwrap();
+    let log = script.log.lock().unwrap().clone();
+    assert!(log.iter().any(|line| line.contains("/redact/") && line.contains("mine:test")), "{log:?}");
+    assert_eq!(text("$mine:test"), Some((Content::Deleted, false)));
+    assert!(stored(host, "$mine:test").unwrap().reactions.is_empty());
+    session.backend.disconnect().await;
+}
+
+/// Places, emotes and polls are shown as text, but an edit would turn them into
+/// plain text for everybody.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_what_was_sent_as_text_is_edited() {
+    let session = start_session(Script::default()).await;
+    let (host, script, backend) = (&session.host, &session.script, &session.backend);
+    let own = |id: &str, kind: &str, content: Value| {
+        json!({"type": kind, "event_id": id, "sender": "@me:test", "origin_server_ts": 4000, "content": content})
+    };
+    let place = json!({"msgtype": "m.location", "body": "Home", "geo_uri": "geo:1,2"});
+    let question = json!({"question": {"org.matrix.msc1767.text": "Tea?"}, "kind": "org.matrix.msc3381.poll.disclosed",
+        "answers": [{"id": "1", "org.matrix.msc1767.text": "Yes"}]});
+    script.updates.lock().unwrap().push(arrival(json!([
+        own("$place:test", "m.room.message", place),
+        own("$emote:test", "m.room.message", json!({"msgtype": "m.emote", "body": "waves"})),
+        own("$poll:test", "org.matrix.msc3381.poll.start", json!({"org.matrix.msc3381.poll.start": question})),
+        own("$notice:test", "m.room.message", json!({"msgtype": "m.notice", "body": "note"})),
+    ])));
+    wait_for("the messages", || stored(host, "$notice:test").is_some()).await;
+
+    for id in ["$place:test", "$emote:test", "$poll:test"] {
+        let before = stored(host, id).unwrap();
+        assert!(matches!(before.content, Content::Text { .. }), "{before:?}");
+        let error = backend.edit_text(ROOM, id, "other").await.unwrap_err();
+        assert_eq!(format!("{error:#}"), "Only text messages can be edited", "{id}");
+        assert_eq!(stored(host, id).unwrap(), before);
+    }
+    assert!(!script.log.lock().unwrap().iter().any(|line| line.contains("/send/")));
+
+    backend.edit_text(ROOM, "$notice:test", "better").await.unwrap();
+    let log = script.log.lock().unwrap().clone();
+    let sent = log.iter().find(|line| line.contains("/send/m.room.message/")).expect("an edit");
+    let sent: Value = serde_json::from_str(sent.splitn(3, ' ').nth(2).unwrap()).unwrap();
+    assert_eq!(sent["m.new_content"], json!({"msgtype": "m.notice", "body": "better"}));
+    session.backend.disconnect().await;
 }
 
 /// Without an answer about the keys when it starts, the SDK never says

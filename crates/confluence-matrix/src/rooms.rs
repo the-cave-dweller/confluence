@@ -123,7 +123,8 @@ impl Session {
             last_ts: stored.as_ref().map_or(newest, |chat| chat.last_ts),
             preview: stored.as_ref().map_or_else(String::new, |chat| chat.preview.clone()),
             network: bridge.network,
-            ..Chat::default()
+            // The daemon fills in the rest.
+            ..stored.clone().unwrap_or_default()
         };
         if stored.as_ref() != Some(&chat) {
             self.host.upsert_chat(chat);
@@ -228,10 +229,10 @@ impl Session {
                 let size = UInt::from(AVATAR_SIZE);
                 let thumbnail = MediaFormat::Thumbnail(MediaThumbnailSettings::new(size, size));
                 let source = || MediaSource::Plain(url.clone());
-                let mut result = media::download(&session.client, source(), thumbnail, &path).await;
+                let mut result = media::download(&session.client, source(), thumbnail, &path, |_, _| ()).await;
                 if result.is_err() {
                     // Some servers cannot scale the images of bridged networks.
-                    result = media::download(&session.client, source(), MediaFormat::File, &path).await;
+                    result = media::download(&session.client, source(), MediaFormat::File, &path, |_, _| ()).await;
                 }
                 if let Err(e) = result {
                     log::debug!("[matrix] avatar of {chat}: {e:#}");

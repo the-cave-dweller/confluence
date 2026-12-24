@@ -33,7 +33,7 @@ use crate::links::{Gap, Marks};
 use crate::mapping::{self, RoomContext};
 use crate::media;
 use crate::packs;
-use crate::timeline::{Batch, apply_marks};
+use crate::timeline::apply_marks;
 
 /// Set once the first sync has been stored.
 const SYNCED: &str = "synced";
@@ -416,7 +416,7 @@ impl Session {
             bot: bridge.bot.as_deref(),
             names: &names,
         };
-        let mut batch = Batch::new(&*self.host, &self.links, &self.account, chat, self.me.as_str());
+        let mut batch = self.batch(chat);
         for (event, json) in events.iter().zip(&parsed) {
             let session = match &event.kind {
                 TimelineEventKind::UnableToDecrypt { utd_info, .. } => {
@@ -462,7 +462,7 @@ impl Session {
         let _permit = self.downloads.acquire().await?;
         let path = self.host.media_dir(&self.account).join(format!("{}-preview", media::file_stem(id)));
         if !path.exists() {
-            media::download(&self.client, source, MediaFormat::File, &path).await?;
+            media::download(&self.client, source, MediaFormat::File, &path, |_, _| ()).await?;
         }
         if let Some(mut message) = self.host.get_message(&self.account, chat, id)
             && let Content::Media(media) = &mut message.content

@@ -1,21 +1,30 @@
 //! Files: naming, downloading, and describing the ones to send.
 
+use std::future::IntoFuture;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use matrix_sdk::Client;
 use matrix_sdk::attachment::{AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo, BaseVideoInfo};
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
 use matrix_sdk::ruma::UInt;
+use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::room::{ImageInfo, MediaSource};
 use matrix_sdk::ruma::events::sticker::StickerEventContent;
+use matrix_sdk::{Client, Subscriber, TransmissionProgress};
 use mime::Mime;
 use confluence_core::model::{MediaKind, OutgoingMedia};
 
 /// The SDK downloads without a time limit, which would leave a request hanging
 /// when the phone changes networks.
 const DOWNLOAD_LIMIT: Duration = Duration::from_secs(15 * 60);
+/// The bridges to WhatsApp and Telegram count a voice note in whole seconds and
+/// drop the rest, so a shorter one would last nothing.
+const SHORTEST_BRIDGED: Duration = Duration::from_secs(1);
+/// Bars sent for a voice note without its own: the SDK describes a voice note
+/// only when it has some.
+const FLAT_WAVEFORM: [f32; 32] = [0.1; 32];
 
 /// Turns a protocol identifier into a safe file name.
 pub fn file_stem(id: &str) -> String {
@@ -32,25 +41,119 @@ pub fn extension(file_name: Option<&str>, mime: &str) -> String {
     named.or_else(|| mime2ext::mime2ext(mime)).unwrap_or("bin").to_ascii_lowercase()
 }
 
+/// Counts the bytes of the attempt under way. The SDK repeats a request that
+/// the server could not serve and goes on counting where the last one ended.
+#[derive(Default)]
+struct Attempt {
+    /// Size of the file, where it is known beforehand.
+    size: Option<usize>,
+    total: usize,
+    before: usize,
+}
+
+impl Attempt {
+    /// Bytes moved, and how many there are if that is known.
+    fn count(&mut self, now: TransmissionProgress) -> (u64, Option<u64>) {
+        if now.total != self.total {
+            self.before = if self.total == 0 { 0 } else { now.current };
+            self.total = now.total;
+        }
+        let done = now.current.saturating_sub(self.before);
+        // The SDK gives an unknown size as 0.
+        match self.size.unwrap_or(now.total) {
+            0 => (done as u64, None),
+            size => (done.min(size) as u64, Some(size as u64)),
+        }
+    }
+}
+
+/// Waits for a request and tells `report` how far it is, in bytes. `size` is
+/// that of the file, where it is known beforehand, as it is for an upload. A
+/// download is reported as complete only once it has succeeded.
+pub async fn watched<T, E>(
+    request: impl IntoFuture<Output = Result<T, E>>,
+    mut progress: Subscriber<TransmissionProgress>,
+    size: Option<usize>,
+    mut report: impl FnMut(u64, Option<u64>),
+) -> Result<T, E> {
+    let mut request = pin!(request.into_future());
+    let mut attempt = Attempt { size, ..Default::default() };
+    loop {
+        tokio::select! {
+            // The progress first, to see where one attempt ends and the next
+            // one starts.
+            biased;
+            Some(now) = progress.next() => {
+                let (done, total) = attempt.count(now);
+                // The SDK also counts what the server says when it refuses.
+                if size.is_some() || total != Some(done) {
+                    report(done, total);
+                }
+            }
+            result = &mut request => {
+                if result.is_ok() {
+                    let (done, total) = attempt.count(progress.get());
+                    report(total.unwrap_or(done), total);
+                }
+                return result;
+            }
+        }
+    }
+}
+
+/// Name a file has while it is written, different in each call.
+fn partial(to: &Path) -> PathBuf {
+    let mut name = to.as_os_str().to_owned();
+    name.push(format!(".{:016x}.part", rand::random::<u64>()));
+    name.into()
+}
+
 /// Downloads, decrypts and writes a file. It appears under its final name only
-/// once complete.
-pub async fn download(client: &Client, source: MediaSource, format: MediaFormat, to: &Path) -> Result<()> {
+/// once complete, and a failure leaves nothing behind.
+pub async fn download(
+    client: &Client,
+    source: MediaSource,
+    format: MediaFormat,
+    to: &Path,
+    report: impl FnMut(u64, Option<u64>),
+) -> Result<()> {
     let request = MediaRequestParameters { source, format };
     let media = client.media();
     // Without the SDK's cache: the file on disk already is one.
-    let data = tokio::time::timeout(DOWNLOAD_LIMIT, media.get_media_content(&request, false).into_future())
+    let mut content = media.get_media_content(&request, false);
+    let progress = content.subscribe_to_recv_progress();
+    let data = tokio::time::timeout(DOWNLOAD_LIMIT, watched(content, progress, None, report))
         .await
         .context("the download took too long")?
         .context("could not download the file")?;
+    let to = to.to_path_buf();
+    // On a thread of its own it ends even if nobody waits any more, and leaves
+    // no half-written file.
+    Ok(tokio::task::spawn_blocking(move || save(&data, &to)).await??)
+}
+
+fn save(data: &[u8], to: &Path) -> std::io::Result<()> {
     if let Some(dir) = to.parent() {
-        tokio::fs::create_dir_all(dir).await?;
+        std::fs::create_dir_all(dir)?;
     }
-    let mut partial = to.as_os_str().to_owned();
-    partial.push(".part");
-    let partial = PathBuf::from(partial);
-    tokio::fs::write(&partial, &data).await?;
-    tokio::fs::rename(&partial, to).await?;
-    Ok(())
+    let partial = partial(to);
+    let written = std::fs::write(&partial, data).and_then(|()| std::fs::rename(&partial, to));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    written
+}
+
+/// Whether a download failed because the server does not have the file.
+pub fn is_gone(error: &anyhow::Error) -> bool {
+    let error = error.downcast_ref::<matrix_sdk::Error>().and_then(|error| error.as_client_api_error());
+    error.is_some_and(|error| match error.error_kind() {
+        Some(ErrorKind::NotFound) => true,
+        // The server does not know the request, which says nothing about the
+        // file.
+        Some(ErrorKind::Unrecognized) => false,
+        _ => error.status_code.as_u16() == 404,
+    })
 }
 
 /// A local file ready for `Room::send_attachment`.
@@ -62,15 +165,19 @@ pub struct Upload {
     pub info: AttachmentInfo,
 }
 
-pub async fn prepare(media: &OutgoingMedia) -> Result<Upload> {
+/// `network` is the one the chat is bridged to.
+pub async fn prepare(media: &OutgoingMedia, network: Option<&str>) -> Result<Upload> {
     let path = Path::new(&media.path);
     let data = tokio::fs::read(path).await.with_context(|| format!("could not read {}", media.path))?;
     if data.is_empty() {
         bail!("the file is empty");
     }
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
-    let mime = if media.kind == MediaKind::Sticker && is_webp(&data) { webp() } else { outgoing_mime(media) };
-    let info = attachment_info(media, &mime, &data);
+    let mut file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+    if media.kind == MediaKind::Voice && !file_name.ends_with(".ogg") {
+        file_name = "voice.ogg".to_string();
+    }
+    let mime = if media.kind == MediaKind::Sticker && is_webp(&data) { webp() } else { outgoing_mime(media, network) };
+    let info = attachment_info(media, network, &mime, &data);
     if media.kind == MediaKind::Sticker && !matches!(&info, AttachmentInfo::Image(image) if image.width.is_some()) {
         bail!("the sticker is not a valid image");
     }
@@ -79,7 +186,7 @@ pub async fn prepare(media: &OutgoingMedia) -> Result<Upload> {
 
 /// The SDK chooses the message type from the MIME type, so it has to agree with
 /// the kind the user picked.
-fn outgoing_mime(media: &OutgoingMedia) -> Mime {
+fn outgoing_mime(media: &OutgoingMedia, network: Option<&str>) -> Mime {
     let given = media.mime.as_deref().and_then(|m| m.parse::<Mime>().ok());
     let mime = given.or_else(|| mime_guess::from_path(&media.path).first());
     let fits = |kind: mime::Name| mime.clone().filter(|m| m.type_() == kind);
@@ -89,16 +196,28 @@ fn outgoing_mime(media: &OutgoingMedia) -> Mime {
         MediaKind::Sticker => fits(mime::IMAGE).unwrap_or_else(webp),
         MediaKind::Video => fits(mime::VIDEO).unwrap_or_else(|| or("video/mp4")),
         MediaKind::Audio => fits(mime::AUDIO).unwrap_or_else(|| or("audio/mpeg")),
-        MediaKind::Voice => fits(mime::AUDIO).unwrap_or_else(|| or("audio/ogg")),
-        MediaKind::File => mime.unwrap_or(mime::APPLICATION_OCTET_STREAM),
+        // Voice notes arrive here as Ogg with Opus. WhatsApp wants the codec
+        // named; the other networks and Matrix clients leave it out.
+        MediaKind::Voice if network == Some("whatsapp") => or("audio/ogg; codecs=opus"),
+        MediaKind::Voice => or("audio/ogg"),
+        // With its own type, a picture, a video or a sound would not leave as
+        // the file the user asked for.
+        MediaKind::File => mime
+            .filter(|mime| ![mime::IMAGE, mime::VIDEO, mime::AUDIO].contains(&mime.type_()))
+            .unwrap_or(mime::APPLICATION_OCTET_STREAM),
     }
 }
 
-fn attachment_info(media: &OutgoingMedia, mime: &Mime, data: &[u8]) -> AttachmentInfo {
+fn attachment_info(media: &OutgoingMedia, network: Option<&str>, mime: &Mime, data: &[u8]) -> AttachmentInfo {
     let size = UInt::try_from(data.len()).ok();
     let duration = media.duration_ms.map(Duration::from_millis);
     if media.kind == MediaKind::Voice {
-        return AttachmentInfo::Voice(BaseAudioInfo { duration, size, waveform: Some(waveform(&media.waveform)) });
+        let mut duration = duration.unwrap_or_default();
+        if matches!(network, Some("whatsapp" | "telegram")) {
+            duration = duration.max(SHORTEST_BRIDGED);
+        }
+        let waveform = Some(waveform(&media.waveform));
+        return AttachmentInfo::Voice(BaseAudioInfo { duration: Some(duration), size, waveform });
     }
     if mime.type_() == mime::IMAGE {
         // Reads the header only.
@@ -155,6 +274,9 @@ pub fn sticker_content(upload: &Upload, description: Option<&str>, source: Media
 
 /// 0–100 to the 0–1 the SDK expects, which it scales to Matrix's 0–1024.
 fn waveform(samples: &[u8]) -> Vec<f32> {
+    if samples.is_empty() {
+        return FLAT_WAVEFORM.to_vec();
+    }
     samples.iter().map(|v| f32::from((*v).min(100)) / 100.0).collect()
 }
 
@@ -184,21 +306,127 @@ pub mod tests {
 
     #[test]
     fn mime_agrees_with_the_kind() {
-        assert_eq!(outgoing_mime(&outgoing(MediaKind::Image, "a.png")), mime::IMAGE_PNG);
-        assert_eq!(outgoing_mime(&outgoing(MediaKind::Voice, "a.bin")).as_ref(), "audio/ogg");
-        assert_eq!(outgoing_mime(&outgoing(MediaKind::File, "a.unknown")), mime::APPLICATION_OCTET_STREAM);
-        let mut voice = outgoing(MediaKind::Voice, "a.ogg");
-        voice.mime = Some("audio/ogg; codecs=opus".into());
-        assert_eq!(outgoing_mime(&voice).as_ref(), "audio/ogg; codecs=opus");
+        let mime = |media: &OutgoingMedia| outgoing_mime(media, None).to_string();
+        assert_eq!(mime(&outgoing(MediaKind::Image, "a.png")), "image/png");
+        assert_eq!(mime(&outgoing(MediaKind::File, "a.unknown")), "application/octet-stream");
+        // The type of a sound is passed on as it was given.
+        let mut audio = outgoing(MediaKind::Audio, "a.ogg");
+        audio.mime = Some("audio/ogg; codecs=opus".into());
+        assert_eq!(mime(&audio), "audio/ogg; codecs=opus");
     }
 
     #[test]
-    fn voice_info() {
-        let media = outgoing(MediaKind::Voice, "a.ogg");
-        let info = attachment_info(&media, &outgoing_mime(&media), b"data");
-        let AttachmentInfo::Voice(info) = info else { panic!("not a voice note: {info:?}") };
+    fn voice_mime_follows_the_bridge() {
+        for given in [None, Some("audio/ogg; codecs=opus".to_string()), Some("audio/x-opus+ogg".to_string())] {
+            let voice = OutgoingMedia { mime: given, ..outgoing(MediaKind::Voice, "a.bin") };
+            assert_eq!(outgoing_mime(&voice, Some("whatsapp")).as_ref(), "audio/ogg; codecs=opus");
+            for network in [Some("telegram"), Some("signal"), None] {
+                assert_eq!(outgoing_mime(&voice, network).as_ref(), "audio/ogg", "{network:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_is_never_an_audio_event() {
+        for (given, sent) in [
+            ("audio/flac", "application/octet-stream"),
+            ("image/png", "application/octet-stream"),
+            ("video/mp4", "application/octet-stream"),
+            ("application/pdf", "application/pdf"),
+        ] {
+            let file = OutgoingMedia { mime: Some(given.into()), ..outgoing(MediaKind::File, "a.bin") };
+            let mime = outgoing_mime(&file, None);
+            assert_eq!(mime.as_ref(), sent);
+            assert!(matches!(attachment_info(&file, None, &mime, b"data"), AttachmentInfo::File(_)), "{given}");
+        }
+        // Nor when the type is only told by the name.
+        assert_eq!(outgoing_mime(&outgoing(MediaKind::File, "a.mp3"), None), mime::APPLICATION_OCTET_STREAM);
+    }
+
+    fn voice_info(media: &OutgoingMedia, network: Option<&str>) -> BaseAudioInfo {
+        match attachment_info(media, network, &outgoing_mime(media, network), b"data") {
+            AttachmentInfo::Voice(info) => info,
+            other => panic!("not a voice note: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn voice_info_always_has_duration_and_waveform() {
+        let mut voice = outgoing(MediaKind::Voice, "a.ogg");
+        let info = voice_info(&voice, None);
         assert_eq!(info.duration, Some(Duration::from_millis(1500)));
         assert_eq!(info.waveform, Some(vec![0.0, 0.5, 1.0]));
+        voice.duration_ms = None;
+        voice.waveform.clear();
+        let info = voice_info(&voice, None);
+        assert!(info.duration.is_some() && info.waveform.is_some_and(|bars| !bars.is_empty()));
+    }
+
+    #[test]
+    fn empty_waveform_becomes_flat() {
+        assert_eq!(waveform(&[]), vec![0.1; 32]);
+    }
+
+    #[test]
+    fn short_voice_note_counts_as_one_second_for_the_bridges() {
+        let voice = |ms| OutgoingMedia { duration_ms: Some(ms), ..outgoing(MediaKind::Voice, "a.ogg") };
+        let duration = |ms, network| voice_info(&voice(ms), network).duration.unwrap().as_millis();
+        for network in [Some("whatsapp"), Some("telegram")] {
+            assert_eq!(duration(700, network), 1000, "{network:?}");
+            assert_eq!(duration(2300, network), 2300, "{network:?}");
+        }
+        assert_eq!(duration(700, None), 700);
+        assert_eq!(duration(700, Some("signal")), 700);
+    }
+
+    #[tokio::test]
+    async fn voice_notes_are_named_as_what_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, sent) in [("note.ogg", "note.ogg"), ("recording.tmp", "voice.ogg"), ("0a1b", "voice.ogg")] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"OggS").unwrap();
+            let voice = outgoing(MediaKind::Voice, path.to_str().unwrap());
+            assert_eq!(prepare(&voice, None).await.unwrap().file_name, sent);
+        }
+    }
+
+    #[test]
+    fn an_unknown_total_is_none() {
+        let mut attempt = Attempt::default();
+        assert_eq!(attempt.count(TransmissionProgress { current: 5, total: 0 }), (5, None));
+        assert_eq!(attempt.count(TransmissionProgress { current: 9, total: 0 }), (9, None));
+        let mut attempt = Attempt::default();
+        assert_eq!(attempt.count(TransmissionProgress { current: 5, total: 10 }), (5, Some(10)));
+    }
+
+    #[test]
+    fn a_repeated_request_counts_from_the_start() {
+        let progress = |current, total| TransmissionProgress { current, total };
+        // Uploads add the size of each attempt to the total.
+        let mut upload = Attempt { size: Some(10), ..Default::default() };
+        let seen = [(0, 10), (6, 10), (6, 20), (9, 20), (16, 20)].map(|(done, all)| upload.count(progress(done, all)));
+        assert_eq!(seen.map(|(done, _)| done), [0, 6, 0, 3, 10]);
+        assert!(seen.iter().all(|(_, total)| *total == Some(10)));
+        // Downloads replace it: here an answer of 4 bytes says to try again.
+        let mut download = Attempt::default();
+        let seen = [(0, 4), (4, 4), (4, 50), (54, 50)].map(|(done, all)| download.count(progress(done, all)));
+        assert_eq!(seen, [(0, Some(4)), (4, Some(4)), (0, Some(50)), (50, Some(50))]);
+    }
+
+    #[test]
+    fn nothing_is_left_of_a_file_that_cannot_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        // A folder with something in it is in the way of the final name.
+        let to = dir.path().join("a.jpg");
+        std::fs::create_dir_all(to.join("full")).unwrap();
+        assert!(save(b"data", &to).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        let to = dir.path().join("b.jpg");
+        save(b"data", &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"data");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert_ne!(partial(&to), partial(&to));
     }
 
     /// Extended header of a WebP file.
@@ -216,7 +444,7 @@ pub mod tests {
         let path = dir.path().join("0a1b");
         std::fs::write(&path, data).unwrap();
         let media = outgoing(MediaKind::Sticker, path.to_str().unwrap());
-        serde_json::to_value(sticker_content(&prepare(&media).await.unwrap(), None, source)).unwrap()
+        serde_json::to_value(sticker_content(&prepare(&media, None).await.unwrap(), None, source)).unwrap()
     }
 
     #[tokio::test]
@@ -239,7 +467,7 @@ pub mod tests {
     async fn broken_sticker() {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), b"not an image").unwrap();
-        assert!(prepare(&outgoing(MediaKind::Sticker, file.path().to_str().unwrap())).await.is_err());
+        assert!(prepare(&outgoing(MediaKind::Sticker, file.path().to_str().unwrap()), None).await.is_err());
     }
 
     #[test]
@@ -254,7 +482,8 @@ pub mod tests {
         // Header of a 3×2 GIF.
         let data = b"GIF89a\x03\x00\x02\x00\x00\x00\x00";
         let media = outgoing(MediaKind::Image, "a.gif");
-        let AttachmentInfo::Image(info) = attachment_info(&media, &outgoing_mime(&media), data) else { panic!() };
+        let info = attachment_info(&media, None, &outgoing_mime(&media, None), data);
+        let AttachmentInfo::Image(info) = info else { panic!() };
         assert_eq!((info.width, info.height), (UInt::new(3), UInt::new(2)));
     }
 }
