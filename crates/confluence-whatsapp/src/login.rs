@@ -85,7 +85,7 @@ async fn follow(
             Some(LoginEvent::Qr(_)) => {}
             Some(LoginEvent::Code(code, valid)) => {
                 code_ends = Some(Instant::now() + valid + CODE_GRACE);
-                ctx.step(LoginStep::ShowPairCode { code });
+                ctx.step(LoginStep::ShowPairCode { code, valid_ms: None });
             }
             Some(LoginEvent::Paired) => {
                 attempt.paired = true;

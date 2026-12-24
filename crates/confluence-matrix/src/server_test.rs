@@ -374,6 +374,7 @@ async fn whole_session() {
         caption: None,
         duration_ms: Some(1200),
         waveform: vec![0, 100],
+        ..Default::default()
     };
     backend.send_media(ROOM, media).await.unwrap();
     backend.mark_read(ROOM).await.unwrap();
@@ -436,6 +437,7 @@ async fn exchange_stickers(encrypted: bool) -> (Vec<String>, Vec<u8>) {
         caption: None,
         duration_ms: None,
         waveform: vec![],
+        ..Default::default()
     };
     assert_eq!(backend.send_media(ROOM, media).await.unwrap(), "$sent:test");
     backend.disconnect().await;

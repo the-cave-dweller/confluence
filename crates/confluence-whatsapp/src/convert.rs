@@ -231,6 +231,7 @@ fn media(kind: MediaKind, mime: Option<&str>, default: &str) -> Media {
         waveform: Vec::new(),
         path: None,
         thumbnail: None,
+        ..Default::default()
     }
 }
 

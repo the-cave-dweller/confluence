@@ -255,6 +255,7 @@ impl Hub {
             pending,
             copied: all.iter().map(|s| s.mirrored.len() as u32).sum(),
             failed: failed.values().filter(|n| **n >= COPY_TRIES).count() as u32,
+            ..Default::default()
         }
     }
 
@@ -560,6 +561,8 @@ impl Hub {
                 state: AccountState::Connecting,
                 needs_verification: false,
                 calls: !matches!(s.protocol, Protocol::Matrix | Protocol::Telegram),
+                features: Features::default(),
+                bridges: Vec::new(),
             };
             lock(&self.accounts).push(Entry { account, backend: None, provisional: false });
             let hub = self.arc();
@@ -665,6 +668,8 @@ impl Hub {
                 state: AccountState::Connecting,
                 needs_verification: false,
                 calls: !matches!(protocol, Protocol::Matrix | Protocol::Telegram),
+                features: Features::default(),
+                bridges: Vec::new(),
             },
             backend: None,
             provisional: true,
@@ -775,6 +780,11 @@ impl Hub {
             reactions: Vec::new(),
             status: Delivery::Pending,
             edited: false,
+            played: false,
+            error: None,
+            mention: false,
+            order: 0,
+            replaces: None,
         };
         self.upsert_message(pending.clone(), false);
 
@@ -929,7 +939,9 @@ impl Hub {
 
     async fn dispatch(&self, request: Request) -> Result<Reply> {
         Ok(match request {
-            Request::Hello => Reply::Hello { version: PROTOCOL_VERSION, daemon: env!("CARGO_PKG_VERSION").into() },
+            Request::Hello => {
+                Reply::Hello { version: PROTOCOL_VERSION, daemon: env!("CARGO_PKG_VERSION").into(), features: Vec::new() }
+            }
             Request::ListAccounts => Reply::Accounts {
                 accounts: lock(&self.accounts).iter().filter(|e| !e.provisional).map(|e| e.account.clone()).collect(),
             },
@@ -984,6 +996,7 @@ impl Hub {
                     waveform: media.waveform.clone(),
                     path: Some(media.path.clone()),
                     thumbnail: None,
+                    ..Default::default()
                 });
                 Reply::Sent { message: self.send(&account, &chat, content, None, Some(media))? }
             }
@@ -996,7 +1009,7 @@ impl Hub {
                 self.backend(&account)?.mark_read(&chat).await?;
                 Reply::Ok
             }
-            Request::Typing { account, chat, active } => {
+            Request::Typing { account, chat, active, .. } => {
                 self.backend(&account)?.set_typing(&chat, active).await?;
                 Reply::Ok
             }
@@ -1187,7 +1200,7 @@ impl Hub {
                 self.emit(Event::Stickers);
                 Reply::Ok
             }
-            Request::SendSticker { account, chat, sticker } => {
+            Request::SendSticker { account, chat, sticker, .. } => {
                 let s = {
                     let store = lock(&self.store);
                     let mut s = store.sticker(&sticker)?.ok_or_else(|| anyhow!("no such sticker"))?;
@@ -1208,6 +1221,7 @@ impl Hub {
                     waveform: Vec::new(),
                     path: Some(s.path.clone()),
                     thumbnail: None,
+                    ..Default::default()
                 });
                 let media = OutgoingMedia {
                     kind: MediaKind::Sticker,
@@ -1216,6 +1230,7 @@ impl Hub {
                     caption: None,
                     duration_ms: None,
                     waveform: Vec::new(),
+                    ..Default::default()
                 };
                 let message = self.send(&account, &chat, content, None, Some(media))?;
                 self.emit(Event::Stickers);
@@ -1225,6 +1240,7 @@ impl Hub {
                 self.shutdown.notify_waiters();
                 Reply::Ok
             }
+            _ => Reply::Error { message: "Not supported by this service".into() },
         })
     }
 
@@ -1677,6 +1693,8 @@ mod tests {
                 state: AccountState::Online,
                 needs_verification: false,
                 calls: false,
+                features: Features::default(),
+                bridges: Vec::new(),
             },
             backend: backend.map(|b| b as BackendRef),
             provisional: false,
@@ -1713,6 +1731,11 @@ mod tests {
             reactions: Vec::new(),
             status: Delivery::Sent,
             edited: false,
+            played: false,
+            error: None,
+            mention: false,
+            order: 0,
+            replaces: None,
         }
     }
 
@@ -1781,6 +1804,7 @@ mod tests {
             caption: None,
             duration_ms: None,
             waveform: Vec::new(),
+            ..Default::default()
         };
         hub.send("demo-1", "ana", text("photo"), None, Some(photo)).unwrap();
         hub.send("demo-1", "ana", text("look at this"), None, None).unwrap();
@@ -1983,6 +2007,7 @@ mod tests {
             waveform: Vec::new(),
             path: Some(file.to_string_lossy().into_owned()),
             thumbnail: None,
+            ..Default::default()
         });
         hub.upsert_message(message("m1", 1000, received), false);
         let save = Request::SaveSticker { account: "demo-1".into(), chat: "c".into(), message: "m1".into(), network: None };

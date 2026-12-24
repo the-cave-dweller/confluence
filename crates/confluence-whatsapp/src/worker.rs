@@ -257,6 +257,11 @@ impl Shared {
             reactions: check("reading reactions", self.store.reactions(&entry.chat, &entry.id)),
             status,
             edited: false,
+            played: false,
+            error: None,
+            mention: false,
+            order: 0,
+            replaces: None,
         }
     }
 
@@ -490,6 +495,11 @@ impl Shared {
                 reactions: Vec::new(),
                 status: Delivery::Read,
                 edited: false,
+                played: false,
+                error: None,
+                mention: false,
+                order: 0,
+                replaces: None,
             },
             false,
         );

@@ -123,6 +123,7 @@ impl Session {
             last_ts: stored.as_ref().map_or(newest, |chat| chat.last_ts),
             preview: stored.as_ref().map_or_else(String::new, |chat| chat.preview.clone()),
             network: bridge.network,
+            ..Chat::default()
         };
         if stored.as_ref() != Some(&chat) {
             self.host.upsert_chat(chat);

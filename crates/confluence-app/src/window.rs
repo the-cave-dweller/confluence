@@ -649,6 +649,7 @@ impl MainWindow {
                 }
             }
             Event::OpenChat { account, chat } => self.show_chat(&(account, chat)),
+            _ => {}
         }
     }
 

@@ -12,6 +12,61 @@ use async_trait::async_trait;
 
 use crate::model::*;
 
+/// Error a backend returns from `Backend::fetch_media` (wrapped in
+/// `anyhow::Error`) when the network answered that the file does not exist
+/// any more: the server says so, or, where a device holds the files, that
+/// device says so. Not for "could not ask" (no connection, a time-out, a
+/// device that is offline): those are ordinary errors. The hub tells it
+/// apart with `error.downcast_ref::<MediaGone>()` and stores
+/// `MediaState::Gone` without trying again; any other error is retried
+/// when the transfer was automatic and ends as `Failed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaGone;
+
+impl std::fmt::Display for MediaGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The file is no longer on the server")
+    }
+}
+
+impl std::error::Error for MediaGone {}
+
+/// Error a backend returns (wrapped in `anyhow::Error`) when the network asked
+/// to wait before the same thing is tried again. The hub waits that long
+/// instead of counting tries. The text names the wait in whole units with the
+/// right number ("1 second", "2 minutes").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryAfter(pub std::time::Duration);
+
+impl std::fmt::Display for RetryAfter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let seconds = self.0.as_secs().max(1);
+        let (n, unit) = match seconds {
+            0..=119 => (seconds, "second"),
+            120..=7199 => (seconds / 60, "minute"),
+            _ => (seconds / 3600, "hour"),
+        };
+        write!(f, "The network asks to wait {n} {unit}{}", if n == 1 { "" } else { "s" })
+    }
+}
+
+impl std::error::Error for RetryAfter {}
+
+/// Error a backend returns (wrapped in `anyhow::Error`) when the network
+/// refused the thing itself, so that trying again cannot help: a sticker it
+/// does not take, a file that is too large. The hub does not retry. The text
+/// is the reason, in English.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// What the daemon offers a backend. Every method is cheap and non-blocking
 /// enough to call from async code.
 pub trait Host: Send + Sync + 'static {
@@ -33,12 +88,64 @@ pub trait Host: Send + Sync + 'static {
     /// edits, receipts or the account's own messages.
     fn upsert_message(&self, message: Message, notify: bool);
     /// Stores a batch of history in one transaction, without notifications.
+    /// The batch is oldest first. Messages of one `ts` keep the order of the
+    /// batch unless they carry `Message::order`.
     fn upsert_messages(&self, messages: Vec<Message>);
     fn get_message(&self, account: &str, chat: &str, id: &str) -> Option<Message>;
     fn remove_message(&self, account: &str, chat: &str, id: &str);
 
     /// Display names of the users typing in a chat; empty when nobody is.
     fn typing(&self, account: &str, chat: &str, users: Vec<String>);
+
+    /// Display names of the users recording a voice message in a chat;
+    /// empty when nobody is. Backends that only know "typing" never call it.
+    fn recording(&self, _account: &str, _chat: &str, _users: Vec<String>) {}
+
+    /// Progress of a transfer the hub started on this backend. `message` is
+    /// the id given to `fetch_media`, or `OutgoingMedia::local_id` for an
+    /// upload. Call it as often as convenient (the hub thins the events) and
+    /// from any thread. `total` is the whole size when known. Calls for a
+    /// transfer the hub does not know are ignored.
+    fn transfer_progress(&self, _account: &str, _chat: &str, _message: &str, _done: u64, _total: Option<u64>) {}
+
+    /// Whether the download of this message that is running now was asked
+    /// for by the user (`Request::FetchMedia`) rather than started by the
+    /// automatic rules. A backend asks from inside `fetch_media` before it
+    /// does something that costs more than a download, such as asking
+    /// another device to upload the file again: that is done for the user,
+    /// not for every expired file of a page of history. True when the hub
+    /// knows no such transfer, and by default, so that a host without a
+    /// queue behaves as before.
+    fn transfer_is_manual(&self, _account: &str, _chat: &str, _message: &str) -> bool {
+        true
+    }
+
+    /// A voice or audio message was played: by this account on another
+    /// device (incoming), or by the other side (outgoing). Sets
+    /// `Message::played` and re-sends the message; does nothing when it is
+    /// unknown or already marked.
+    fn message_played(&self, account: &str, chat: &str, message: &str) {
+        let Some(mut stored) = self.get_message(account, chat, message) else {
+            return;
+        };
+        if !stored.played {
+            stored.played = true;
+            self.upsert_message(stored, false);
+        }
+    }
+
+    /// The settings as they are now. Cheap and never blocking: backends call
+    /// it wherever they are about to do something a switch governs
+    /// (`privacy.online`, `stickers.import`). The default is for hosts without
+    /// settings (tests).
+    fn settings(&self) -> Settings {
+        Settings::default()
+    }
+
+    /// The networks a Beeper account reaches and their state, replacing what
+    /// was known. Shown as `Account::bridges`.
+    fn account_bridges(&self, _account: &str, _bridges: Vec<BridgeState>) {}
+
     /// Reports a call's new state.
     fn call(&self, call: CallInfo);
     fn login_step(&self, flow: u64, step: LoginStep);
@@ -115,8 +222,126 @@ pub trait Backend: Send + Sync + 'static {
     /// `Host::upsert_messages`. Returns whether more may exist.
     async fn load_older(&self, chat: &str, limit: u32) -> Result<bool>;
     /// Downloads a message's media into `Host::media_dir`, updates the stored
-    /// message with the path and returns it.
+    /// message with the path and returns it. A backend:
+    ///
+    /// * returns the absolute path of a complete file inside
+    ///   `Host::media_dir`, after writing the message back with that path;
+    /// * writes to a temporary name in the same folder, unique per call and
+    ///   ending in `.part`, and renames at the end, so a file with the final
+    ///   name is always whole and two calls never write to the same file;
+    /// * removes its temporary file on every error it returns (a full disk
+    ///   included). Only a call that is dropped at an await point (cancel) may
+    ///   leave a `*.part` file behind; the service removes stale ones, and a
+    ///   later call must succeed;
+    /// * passes an I/O error of the write on in the error chain, so that the
+    ///   hub can tell a full disk (`std::io::ErrorKind::StorageFull`);
+    /// * returns `Err(MediaGone.into())` when the network says the file is
+    ///   gone, and only then (see [`MediaGone`]);
+    /// * asks `Host::transfer_is_manual` before any step that should happen
+    ///   only at the user's request;
+    /// * reports progress through `Host::transfer_progress` when it can, with
+    ///   `total == None` when the size is not known (never `Some(0)`);
+    /// * keeps any cache file of its own in the media folder under a name that
+    ///   starts with `sticker-`, `pack-`, `thumb-` or `avatar-`, or ends in
+    ///   `-preview`: the service never deletes those
+    ///   (`StorageClass::Previews`).
     async fn fetch_media(&self, chat: &str, message: &str) -> Result<String>;
+
+    /// What the network supports; see `Features`. Must not block.
+    fn features(&self) -> Features {
+        Features::default()
+    }
+
+    /// Tells the network that the account listened to a voice message.
+    /// Called by the hub only for incoming messages and only when the user
+    /// allows it. The default does nothing, for networks without the notion.
+    async fn mark_played(&self, _chat: &str, _message: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// "Recording a voice message" on or off. The default reports it as
+    /// typing, which is the closest thing every network has.
+    async fn set_recording(&self, chat: &str, active: bool) -> Result<()> {
+        self.set_typing(chat, active).await
+    }
+
+    /// Replaces the text of one of the account's own messages. On success
+    /// the backend (or the network's echo) upserts the message with the new
+    /// body and `edited == true`.
+    async fn edit_text(&self, _chat: &str, _message: &str, _body: &str) -> Result<()> {
+        bail!("This network cannot edit messages")
+    }
+
+    /// Deletes a message for everybody. On success the backend (or the
+    /// network's echo) upserts it as `Content::Deleted` or removes it.
+    async fn delete_message(&self, _chat: &str, _message: &str) -> Result<()> {
+        bail!("This network cannot delete messages for everyone")
+    }
+
+    /// The chat was read here while the user does not send read receipts.
+    /// Marks it read on the account, so that its other devices agree, without
+    /// telling the senders, and drops any receipt of that chat still waiting
+    /// to leave. The hub calls this instead of `mark_read` while
+    /// `privacy.read_receipts` is off. The default does nothing, for networks
+    /// that have no private form (Telegram).
+    async fn mark_read_quietly(&self, _chat: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// Writes a mute to the network; `until` as in `Request::SetChatMuted`. On
+    /// success the backend upserts the chat with the new `muted` and
+    /// `muted_until`. Called only with `Features::mute`.
+    async fn set_muted(&self, _chat: &str, _until: Option<Timestamp>) -> Result<()> {
+        bail!("This network cannot store a mute")
+    }
+
+    /// `Features::pin`. On success the backend upserts the chat.
+    async fn set_pinned(&self, _chat: &str, _pinned: bool) -> Result<()> {
+        bail!("This network cannot pin chats from here")
+    }
+
+    /// `Features::archive`. On success the backend upserts the chat.
+    async fn set_archived(&self, _chat: &str, _archived: bool) -> Result<()> {
+        bail!("This network cannot archive chats from here")
+    }
+
+    /// `Features::delete_chat`; see `Request::DeleteChat`. The backend takes
+    /// the chat off the network; the hub removes it here after an `Ok`.
+    async fn delete_chat(&self, _chat: &str) -> Result<()> {
+        bail!("This network cannot delete chats from here")
+    }
+
+    /// `Features::contacts`; see `Request::ListContacts`.
+    async fn contacts(&self, _query: Option<&str>) -> Result<Vec<Contact>> {
+        Ok(Vec::new())
+    }
+
+    /// `Features::contacts`. Returns the id of the direct chat, after
+    /// upserting it.
+    async fn start_chat(&self, _contact: &str) -> Result<String> {
+        bail!("This network cannot start a chat from here")
+    }
+
+    /// `Features::new_group`. Returns the id of the new chat, after upserting
+    /// it.
+    async fn create_group(&self, _name: &str, _members: &[String]) -> Result<String> {
+        bail!("This network cannot create groups from here")
+    }
+
+    /// `Features::details`. `account` and `chat` of the answer are filled by
+    /// the hub.
+    async fn chat_details(&self, _chat: &str) -> Result<ChatDetails> {
+        Ok(ChatDetails::default())
+    }
+
+    /// The settings changed. Called by the hub after every change that was
+    /// stored, with the new values. A backend acts on what concerns it:
+    /// WhatsApp sends "unavailable" at once when `privacy.online` went off
+    /// while it shows as online; every backend runs its sticker `resume` when
+    /// `stickers.import` went on. Must not block: start a task for anything
+    /// that waits.
+    fn settings_changed(&self, _settings: &Settings) {}
+
     /// Tells the account that a sticker was added to or removed from the
     /// favourites here, for protocols that keep favourites on the server.
     async fn sticker_favorite(&self, _file: &std::path::Path, _favorite: bool) -> Result<()> {
@@ -178,5 +403,39 @@ impl LoginContext {
             Ok(text) => Ok(text),
             Err(_) => bail!("cancelled"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use anyhow::{Context, Error};
+
+    use super::*;
+
+    #[test]
+    fn a_wait_is_named_in_whole_units() {
+        let text = |seconds| RetryAfter(Duration::from_secs(seconds)).to_string();
+        for (seconds, wait) in [
+            (0, "1 second"),
+            (1, "1 second"),
+            (119, "119 seconds"),
+            (120, "2 minutes"),
+            (7199, "119 minutes"),
+            (7200, "2 hours"),
+        ] {
+            assert_eq!(text(seconds), format!("The network asks to wait {wait}"));
+        }
+    }
+
+    #[test]
+    fn what_a_backend_reports_is_told_apart_under_its_context() {
+        let gone: Error = Err::<(), _>(MediaGone).context("downloading").unwrap_err();
+        assert!(gone.downcast_ref::<MediaGone>().is_some() && gone.downcast_ref::<Refused>().is_none());
+        let refused: Error = Err::<(), _>(Refused("The file is too large".into())).context("sending").unwrap_err();
+        assert_eq!(refused.downcast_ref::<Refused>().unwrap().to_string(), "The file is too large");
+        let wait: Error = RetryAfter(Duration::from_secs(5)).into();
+        assert_eq!(wait.downcast_ref::<RetryAfter>().unwrap().0, Duration::from_secs(5));
     }
 }

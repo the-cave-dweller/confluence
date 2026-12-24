@@ -926,7 +926,7 @@ impl ChatView {
             }
             let first = !std::mem::replace(&mut self.state.borrow_mut().typing_sent, true);
             if first && let Some((account, chat)) = self.key() {
-                self.client.send(Request::Typing { account, chat, active: true });
+                self.client.send(Request::Typing { account, chat, active: true, voice: false });
             }
         }
     }
@@ -934,7 +934,7 @@ impl ChatView {
     fn stop_typing(&self) {
         let was = std::mem::replace(&mut self.state.borrow_mut().typing_sent, false);
         if was && let Some((account, chat)) = self.key() {
-            self.client.send(Request::Typing { account, chat, active: false });
+            self.client.send(Request::Typing { account, chat, active: false, voice: false });
         }
     }
 
@@ -1040,7 +1040,7 @@ impl ChatView {
         self.stick.set(true);
         let (client, toast) = (self.client.clone(), self.toast.clone());
         glib::spawn_future_local(async move {
-            if let Err(e) = client.request(Request::SendSticker { account, chat, sticker }).await {
+            if let Err(e) = client.request(Request::SendSticker { account, chat, sticker, reply_to: None }).await {
                 log::warn!("[ui] sending a sticker: {e:#}");
                 toast(tr("Could not send the sticker").to_string());
             }
@@ -1071,6 +1071,7 @@ impl ChatView {
                 caption: None,
                 duration_ms: None,
                 waveform: Vec::new(),
+                ..Default::default()
             };
             this.send_media(target, media);
         });
@@ -1153,6 +1154,7 @@ fn voice(recording: Recording) -> OutgoingMedia {
         caption: None,
         duration_ms: Some(recording.duration_ms),
         waveform: recording.waveform,
+        ..Default::default()
     }
 }
 
@@ -1301,6 +1303,8 @@ mod tests {
             state: AccountState::Online,
             needs_verification: false,
             calls,
+            features: Features::default(),
+            bridges: Vec::new(),
         };
         let chat = |kind| Chat { account: "whatsapp-1".into(), id: "c".into(), kind, ..Chat::default() };
         assert!(can_call(Some(&account(true)), &chat(ChatKind::Direct)));

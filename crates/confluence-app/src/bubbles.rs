@@ -608,11 +608,17 @@ mod tests {
                 waveform: Vec::new(),
                 path: path.map(str::to_string),
                 thumbnail: None,
+                ..Default::default()
             }),
             reply_to: None,
             reactions: Vec::new(),
             status: Delivery::default(),
             edited: false,
+            played: false,
+            error: None,
+            mention: false,
+            order: 0,
+            replaces: None,
         }
     }
 

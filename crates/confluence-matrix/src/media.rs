@@ -170,6 +170,7 @@ pub mod tests {
             caption: None,
             duration_ms: Some(1500),
             waveform: vec![0, 50, 200],
+            ..Default::default()
         }
     }
 

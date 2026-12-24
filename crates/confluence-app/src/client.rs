@@ -22,7 +22,7 @@ use confluence_core::paths;
 pub fn version_problem(reply: &Reply) -> Option<String> {
     match reply {
         Reply::Hello { version, .. } if *version == PROTOCOL_VERSION => None,
-        Reply::Hello { version, daemon } => {
+        Reply::Hello { version, daemon, .. } => {
             Some(format!("the daemon ({daemon}) speaks protocol {version} and this program protocol {PROTOCOL_VERSION}"))
         }
         _ => Some("the daemon did not say which protocol it speaks".into()),
@@ -235,9 +235,9 @@ mod tests {
 
     #[test]
     fn the_protocol_of_the_daemon_is_checked() {
-        let same = Reply::Hello { version: PROTOCOL_VERSION, daemon: "0.1.0".into() };
+        let same = Reply::Hello { version: PROTOCOL_VERSION, daemon: "0.1.0".into(), features: Vec::new() };
         assert!(version_problem(&same).is_none());
-        let other = Reply::Hello { version: PROTOCOL_VERSION + 1, daemon: "0.2.0".into() };
+        let other = Reply::Hello { version: PROTOCOL_VERSION + 1, daemon: "0.2.0".into(), features: Vec::new() };
         assert!(version_problem(&other).is_some_and(|p| p.contains("0.2.0")));
         assert!(version_problem(&Reply::Ok).is_some());
     }

@@ -48,6 +48,11 @@ impl Demo {
             reactions: Vec::new(),
             status: if outgoing { Delivery::Read } else { Delivery::Sent },
             edited: false,
+            played: false,
+            error: None,
+            mention: false,
+            order: 0,
+            replaces: None,
         }
     }
 
@@ -82,6 +87,7 @@ impl Demo {
             waveform: (0..48).map(|i| ((i * 37) % 90 + 10) as u8).collect(),
             path: None,
             thumbnail: None,
+            ..Default::default()
         });
         let sticker = Content::Media(Media {
             kind: MediaKind::Sticker,
@@ -95,6 +101,7 @@ impl Demo {
             waveform: Vec::new(),
             path: None,
             thumbnail: None,
+            ..Default::default()
         });
         self.host.upsert_messages(vec![
             self.message("ana", "Ana", false, now - 50 * minute, text("Are you coming on Saturday?")),

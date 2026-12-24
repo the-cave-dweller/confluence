@@ -335,6 +335,11 @@ mod tests {
             reactions: vec![],
             status: Delivery::Sent,
             edited: false,
+            played: false,
+            error: None,
+            mention: false,
+            order: 0,
+            replaces: None,
         }
     }
 

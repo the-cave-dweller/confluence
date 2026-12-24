@@ -856,6 +856,8 @@ mod tests {
             state,
             needs_verification: false,
             calls: false,
+            features: Default::default(),
+            bridges: Vec::new(),
         };
         let accounts = [
             account(Protocol::Telegram, AccountState::Online),

@@ -159,6 +159,11 @@ impl Telegram {
                 reactions: Vec::new(),
                 status: if read { Delivery::Read } else { Delivery::Sent },
                 edited: false,
+                played: false,
+                error: None,
+                mention: false,
+                order: 0,
+                replaces: None,
             },
             false,
         );

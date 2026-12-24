@@ -124,6 +124,7 @@ fn photo(m: &tl::types::MessageMediaPhoto, caption: &str) -> Body {
         waveform: Vec::new(),
         path: None,
         thumbnail: None,
+        ..Default::default()
     };
     Body {
         content: Content::Media(media),
@@ -199,6 +200,7 @@ fn document(m: &tl::types::MessageMediaDocument, caption: &str) -> Body {
         waveform: t.waveform,
         path: None,
         thumbnail: None,
+        ..Default::default()
     };
     let thumbs = d.thumbs.as_deref().unwrap_or_default();
     Body {

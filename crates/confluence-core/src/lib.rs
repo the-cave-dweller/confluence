@@ -4,6 +4,7 @@
 pub mod backend;
 pub mod ipc;
 pub mod model;
+pub mod network;
 pub mod paths;
 pub mod video;
 

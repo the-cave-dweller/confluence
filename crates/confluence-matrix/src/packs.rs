@@ -504,6 +504,7 @@ impl Session {
             caption: None,
             duration_ms: None,
             waveform: Vec::new(),
+            ..Default::default()
         })
         .await?;
         let mxc = match known.into_iter().next() {

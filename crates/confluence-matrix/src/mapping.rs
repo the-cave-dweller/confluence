@@ -166,6 +166,11 @@ fn message(
             reactions: Vec::new(),
             status: Delivery::Sent,
             edited: false,
+            played: false,
+            error: None,
+            mention: false,
+            order: 0,
+            replaces: None,
         }),
         edit: None,
     }
@@ -266,6 +271,7 @@ fn empty_media(kind: MediaKind) -> Media {
         waveform: Vec::new(),
         path: None,
         thumbnail: None,
+        ..Default::default()
     }
 }
 

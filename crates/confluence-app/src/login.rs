@@ -306,7 +306,7 @@ impl Dialog {
                 });
                 self.set_progress(&[qr_widget(data), hint.upcast()]);
             }
-            LoginStep::ShowPairCode { code } => {
+            LoginStep::ShowPairCode { code, .. } => {
                 // Shown as XXXX-XXXX, the way WhatsApp asks for it.
                 let shown = if code.len() == 8 && code.is_ascii() { format!("{}-{}", &code[..4], &code[4..]) } else { code.clone() };
                 let label = gtk::Label::new(Some(&shown));

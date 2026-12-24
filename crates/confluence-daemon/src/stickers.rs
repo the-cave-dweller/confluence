@@ -219,6 +219,8 @@ pub fn add_bytes(store: &Mutex<Store>, bytes: &[u8], favorite: bool, used_ts: Ti
         networks: Vec::new(),
         mirrored: Vec::new(),
         excluded: Vec::new(),
+        accounts: Vec::new(),
+        mirrored_accounts: Vec::new(),
     };
     store.save_sticker(&sticker)?;
     // Added on purpose again: it is no longer one the user removed.

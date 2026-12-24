@@ -352,6 +352,11 @@ pub mod tests {
                 reactions: Vec::new(),
                 status: Delivery::Sent,
                 edited: false,
+                played: false,
+                error: None,
+                mention: false,
+                order: 0,
+                replaces: None,
             }),
             edit: None,
         }
@@ -475,6 +480,7 @@ pub mod tests {
                 waveform: Vec::new(),
                 path: path.map(str::to_string),
                 thumbnail: None,
+                ..Default::default()
             })
         };
         run(&host, &links, true, vec![message("$1", "@ana:x", 1, file(Some("/tmp/a.png")))]);

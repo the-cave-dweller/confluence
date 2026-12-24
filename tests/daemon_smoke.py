@@ -242,7 +242,7 @@ def main():
         assert red["networks"] == [] and saved[0]["id"] != red["id"]
         assert sticker(saved[0]["id"])["networks"] == ["demo"]
         status = c.call("sticker_sync_status")["status"]
-        assert status == {"enabled": False, "running": False, "pending": [{"network": "demo", "count": 1}], "copied": 0, "failed": 0}, status
+        assert status == {"enabled": False, "running": False, "pending": [{"network": "demo", "count": 1}], "copied": 0, "failed": 0, "removing": False, "asked": 0}, status
         c.events.clear()
         assert c.call("set_sticker_sync", enabled=True)["status"]["enabled"] is True
         done = c.wait_event(lambda e: e["event"] == "sticker_sync" and not e["status"]["running"] and e["status"]["copied"] == 1)
