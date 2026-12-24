@@ -887,6 +887,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "async-trait",
+ "confluence-convert",
  "confluence-core",
  "confluence-matrix",
  "confluence-telegram",
@@ -970,6 +971,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tokio",
+ "ureq",
  "whatsapp-rust",
  "zip",
 ]
