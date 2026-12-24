@@ -136,6 +136,17 @@ AppDialog {
             }
         }
         Group {
+            title: T.of("Chat list")
+            ChoiceRow {
+                title: T.of("Network mark")
+                last: true
+                name: "network-mark"
+                ways: [{ id: "badge", title: T.of("Badge") }, { id: "edge", title: T.of("Coloured edge") }]
+                current: Theme.networkEdge ? "edge" : "badge"
+                onChosen: id => Theme.set("network_mark", id)
+            }
+        }
+        Group {
             title: T.of("Motion")
             ChoiceRow {
                 title: T.of("Animations")

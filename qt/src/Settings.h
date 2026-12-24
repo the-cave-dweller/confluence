@@ -37,6 +37,9 @@ public:
     Q_INVOKABLE QVariant value(const QString &name) const;
     // Changes that one and no other.
     Q_INVOKABLE void set(const QString &name, const QJsonValue &value);
+    // Changes several of one group. They are what the program remembers by
+    // itself, so the user is not told when that fails.
+    void remember(const QString &group, const QJsonObject &values);
 
     // Whether this device is on a connection that is paid by what goes over
     // it. The daemon listens to it only where it cannot ask the system itself.
@@ -48,6 +51,7 @@ Q_SIGNALS:
 
 private:
     void take(const QJsonObject &told);
+    void change(const QJsonObject &changes, bool quietly);
     void hint();
 
     Link *link_;

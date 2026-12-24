@@ -46,11 +46,17 @@ forwarded to), `Outgoing` (files that are looked at before they are sent),
 `Settings` (the ones the daemon keeps),
 `Library`, `SignIn`, `Calls`, `Recorder` and `Player` (the only one there is:
 what plays goes on whatever is on show).
+`Chats` is the list as it is shown: the tab of a network, the toggles, the
+account that narrows it down, or what is looked for. `Choice` and `Overview`, in
+`Tabs`, are the rules of that, and the same as in the GTK interface. What the
+user chooses there is remembered in the settings of the daemon; where the
+program goes by itself, to show a chat that was opened from outside, is not.
 `Link` is the only one that talks to the daemon and connects again when it goes
-away. A daemon from before this version that lacks something needed is asked to
-leave, once and never during a call, and the new one is started: `Starter` does
-that with the systemd unit when the program is installed, or else runs the one
-beside it. `Transfers` knows what is being downloaded, and `Media` says how a
+away. `Link::away` says that it has been gone for too long, or never stays long
+enough to give the lists. A daemon from before this version that lacks something
+needed is asked to leave, once and never during a call, and the new one is
+started: `Starter` does that with the systemd unit when the program is
+installed, or else runs the one beside it. `Transfers` knows what is being downloaded, and `Media` says how a
 file is shown because of it. `Film` draws a video. `Paging` is the arithmetic
 of older messages: where a row goes, which page is asked for next and, in
 `Hunt`, how far back a message is looked for. `Messages` says a message in
@@ -81,6 +87,18 @@ and in the viewer. `EmojiGrid` is any emoji, to put anywhere. `SharedMedia` and
   written where it is looked up is marked with `QT_TR_NOOP`. Texts with a
   number take one wording for one and another for the rest: `T.count` in QML,
   `textCount` in C++. What the daemon says goes through `daemonText`.
+- **Networks** are in the table of `Networks.cpp`: names, colours and order, and
+  what a bridge calls each. It is a copy of the one in
+  `crates/confluence-core/src/network.rs`; `tools/networks.py` compares them
+  during the build, which ends with an error when they differ. A chat counts as
+  the network its people are on (`networks::of`), whatever account it comes
+  through.
+- **Tabs** (`NetworkTabs`) are at the foot of a narrow window and on top of the
+  list of a wide one, and are not there with one network. `ChatListPage.ground`
+  is what they leave free, for the short notes. A toggle that is on stays in
+  sight at the end of the line (`TabLine.kept`), as it hides chats.
+- **The list says what it knows** in `Chats.state`: until the daemon has told
+  what there is, nobody is told that there are no accounts.
 - **Icons** are the ones in `icons/` and `data/icons`, painted in the colour of
   the text.
 - **Appearance** is `~/.config/confluence/appearance.json`, shared with the GTK
@@ -174,7 +192,9 @@ microphone, a camera or a sound card. The second drives the program with
 `tests/qt_tour.qml`, which the variable `CONFLUENCE_QT_TOUR` loads;
 `tests/qt_fake_daemon.py` stands in for the daemon where the demo account
 falls short: files in every state, a daemon that fails, and an older one, which
-stays (`older`) or gives way to the real one (`replaced`). The scene `voice` has
+stays (`older`) or gives way to the real one (`replaced`). The scene `tabs` has
+accounts of many networks and then of one, and in `absent` there is no daemon at
+first. The scene `voice` has
 voice messages in every state, the player and its bar, and `messages` has the
 menu, what is sent, what does not leave and what is looked for. An error of QML in
 the log makes a scene fail. With `--motion off` the pictures are of a program

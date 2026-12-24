@@ -26,6 +26,10 @@ Used by tests/qt_shots.py. Words that make it do things, sent as a text:
     fail          what is sent next, whatever it is, does not leave
     refuse        what is sent next is not even taken
     slow          a file that is sent next takes four seconds to go up
+    bridges down  two networks of the Beeper account lose their connection
+    bridges up    and have it again
+    one network   only the first WhatsApp account is left, with its chats
+    many chats    ten more chats come in on it
 
 What is sent has a row of its own at once, and becomes another one with the id
 of the network 0.3 seconds later. In "Envíos" there is one of everything that
@@ -51,6 +55,11 @@ With FAKE_TROUBLE=1 a chat changes while the list is on its way, and in every
 chat the first text sent and the first request for older messages fail. In the
 one of Marta, who has little more than a page stored, that is the first one
 that reaches the network.
+
+With FAKE_NETWORKS=1 there are two accounts more: one of Beeper with chats of
+several networks, one of them in no table, and another one of WhatsApp.
+FAKE_KEPT is the tab the settings remember. With FAKE_SLOW=SECONDS the lists of
+accounts and chats take that long, and the settings half a second more.
 
 With FAKE_OLDER=1 it is a daemon from before the optional parts of the
 protocol: it names none, fetches nothing by itself, and knows no transfers,
@@ -82,6 +91,8 @@ with open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8") as manifest:
 FEATURES = ["settings", "transfers", "storage", "played", "voice_guard", "resend", "edit", "forward", "search", "recording", "replaces"]
 OLDER = os.environ.get("FAKE_OLDER") == "1"
 TROUBLE = os.environ.get("FAKE_TROUBLE") == "1"
+NETWORKS = os.environ.get("FAKE_NETWORKS") == "1"
+SLOW = float(os.environ.get("FAKE_SLOW", "0"))
 # What an older daemon does not know.
 SINCE = ("list_transfers", "cancel_transfer", "get_settings", "set_settings", "network_hint", "storage_usage", "clear_storage", "mark_played",
          "drop_media", "set_chat_keep_media", "resend", "forward", "search_messages", "list_media")
@@ -100,6 +111,7 @@ SETTINGS = {
     "playback": {"continue_next": True, "speed": 100},
     "privacy": {"read_receipts": True, "typing": True, "played": True, "online": True, "link_previews": False},
     "notifications": {"enabled": True, "preview": True, "sound": True, "groups": "all", "calls": True, "accounts": {}},
+    "interface": {"tab": os.environ.get("FAKE_KEPT", "all"), "unread_only": False, "groups_only": False},
 }
 WAVE = [int(20 + 75 * abs(math.sin(i / 3.1) * math.cos(i / 9))) for i in range(64)]
 
@@ -211,6 +223,8 @@ class Fake:
             self.chat("whatsapp-1", "voices", "Notas de voz", "direct", 0, 42 * DAY, "🎤", avatar=os.path.join(data, "face.png")),
             self.chat("whatsapp-1", "unsent", "Envíos", "direct", 0, 43 * DAY, "Esto no salió"),
         ]
+        if NETWORKS:
+            self.more_networks()
         self.messages = {("whatsapp-1", "team"): self.showcase()}
         for chat in self.chats[1:]:
             self.messages[(chat["account"], chat["id"])] = [
@@ -242,6 +256,25 @@ class Fake:
         ]
         self.stickers.insert(0, {"id": "moving", "path": os.path.join(data, "moving.webp"), "favorite": True, "last_used": NOW, "pack": "Caritas",
                                  "animated": True, "keywords": ["👋", "hola"], "networks": ["whatsapp"], "mirrored": [], "excluded": []})
+
+    def more_networks(self):
+        """An account with bridges and another one of a network there is."""
+        up = lambda *names: [{"network": name, "connected": True, "detail": None} for name in names]
+        self.accounts += [
+            self.account("beeper-1", "matrix", "@lucia:beeper.com", "Lucía", features=ABLE, bridges=up("whatsapp", "telegram", "discord", "instagram", "signal")),
+            self.account("whatsapp-2", "whatsapp", "+52 55 1234 5678", "Lucía (trabajo)", calls=True, features=ABLE),
+        ]
+        chat = lambda id_, name, kind, unread, ago, preview, network, **more: self.chat("beeper-1", id_, name, kind, unread, ago * MINUTE, preview, network=network, **more)
+        self.chats += [
+            self.chat("whatsapp-2", "office", "Oficina", "group", 2, 25 * MINUTE, "Irene: Está en la carpeta", pinned=True),
+            chat("noor", "Noor", "direct", 1, 5, "¿Quedamos en el andén seis?", "signal"),
+            chat("readers", "Club de lectura", "group", 5, 12, "Eva: Voy por el capítulo diez", "whatsapp"),
+            chat("carla", "Carla Montenegro de la Fuente", "direct", 0, 55, "Te lo mando luego", "whatsapp"),
+            chat("general", "general", "group", 30, 65, "bot: Compilación terminada", "discord", muted=True),
+            chat("studio", "Estudio Luz", "direct", 0, 90, "Gracias, me encantan", "instagram", marked_unread=True),
+            chat("loft", "Palomar", "group", 0, 130, "Han vuelto todas", "carrier-pigeon"),
+            chat("flat", "Piso antiguo", "group", 4, 9000, "Adiós a todos", "telegram", archived=True),
+        ]
 
     @staticmethod
     def account(id_, protocol, label, name, **more):
@@ -582,7 +615,7 @@ class Fake:
         return {"settings": self.settings, "status": self.status}
 
     def on_get_settings(self, _):
-        return {"reply": "settings", **self.settings_now()}
+        return self.takes(SLOW + 0.5 if SLOW else 0, {"reply": "settings", **self.settings_now()})
 
     def on_set_settings(self, body):
         def merge(into, changes, path=()):
@@ -630,6 +663,13 @@ class Fake:
 
     # Requests.
 
+    def takes(self, seconds, answer):
+        """An answer that is given after a while."""
+        if not seconds:
+            return answer
+        self.later(seconds, self.write, self.replying.client, {"t": "res", "id": self.replying.id, "body": answer})
+        return LATER
+
     def answer(self, body):
         if OLDER and body["method"] in SINCE:
             return {"reply": "error", "message": f"bad frame: unknown variant `{body['method']}`"}
@@ -648,7 +688,7 @@ class Fake:
 
     def on_list_accounts(self, _):
         self.later(0.1, self.emit, "something_new")
-        return {"reply": "accounts", "accounts": self.accounts}
+        return self.takes(SLOW, {"reply": "accounts", "accounts": self.accounts})
 
     def on_list_chats(self, _):
         chats = [dict(chat) for chat in self.chats]
@@ -656,7 +696,7 @@ class Fake:
             # Newer than the list it overtakes.
             self.chats[1].update(unread=3, preview="Marta: ¿Me lees?")
             self.emit("chat", chat=self.chats[1])
-        return {"reply": "chats", "chats": chats}
+        return self.takes(SLOW, {"reply": "chats", "chats": chats})
 
     def on_list_calls(self, _):
         return {"reply": "calls", "calls": list(self.calls.values())}
@@ -845,6 +885,22 @@ class Fake:
         elif word in ("offline", "online"):
             self.accounts[2]["state"] = {"state": word}
             self.later(0.1, self.emit, "account", account=self.accounts[2])
+        elif word in ("bridges down", "bridges up"):
+            beeper = next(a for a in self.accounts if a.get("bridges"))
+            for bridge in beeper["bridges"]:
+                bridge["connected"] = word == "bridges up" or bridge["network"] not in ("whatsapp", "discord")
+            self.later(0.1, self.emit, "account", account=beeper)
+        elif word == "one network":
+            self.accounts, others = self.accounts[:1], self.accounts[1:]
+            self.chats = [chat for chat in self.chats if chat["account"] == self.accounts[0]["id"]]
+            for account in others:
+                self.later(0.1, self.emit, "account_removed", account=account["id"])
+        elif word == "many chats":
+            for i in range(10):
+                more = self.chat(self.accounts[0]["id"], f"more{i}", f"Vecino {i + 1}", "direct", i % 3, (50 + i) * DAY, "Hola")
+                self.chats.append(more)
+                self.messages[(more["account"], more["id"])] = []
+                self.later(0.1, self.emit, "chat", chat=more)
         return self.sent(body, body["body"], reply_to=body.get("reply_to"))
 
     def drop(self, body, how, id_):

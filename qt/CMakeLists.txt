@@ -31,10 +31,23 @@ add_custom_command(
     DEPENDS tools/texts.py texts.json "${I18N}" ${TEXT_USERS}
     VERBATIM)
 
+# The table of networks is a copy of the one of the core.
+set(NETWORKS "${CMAKE_CURRENT_BINARY_DIR}/networks.stamp")
+set(CORE_NETWORKS "${TOP}/crates/confluence-core/src/network.rs")
+set(NETWORK_ICONS "${TOP}/data/icons/hicolor/symbolic/apps")
+add_custom_command(
+    OUTPUT "${NETWORKS}"
+    COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tools/networks.py" "${CORE_NETWORKS}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/Networks.cpp" "${NETWORK_ICONS}" "${NETWORKS}"
+    DEPENDS tools/networks.py src/Networks.cpp "${CORE_NETWORKS}" "${NETWORK_ICONS}"
+    VERBATIM)
+add_custom_target(networks-in-step DEPENDS "${NETWORKS}")
+
 # Everything but main.cpp, compiled once for the program and its tests.
 file(GLOB SOURCES CONFIGURE_DEPENDS src/*.cpp src/*.h)
 list(REMOVE_ITEM SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
 qt_add_library(confluence-parts OBJECT ${SOURCES})
+add_dependencies(confluence-parts networks-in-step)
 target_compile_definitions(confluence-parts PUBLIC CONFLUENCE_VERSION="${CONFLUENCE_VERSION}" QT_NO_KEYWORDS)
 target_compile_options(confluence-parts PUBLIC -Wall -Wextra)
 target_include_directories(confluence-parts PUBLIC src)

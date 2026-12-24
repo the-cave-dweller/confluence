@@ -81,6 +81,8 @@ Link::Link(QObject *parent)
     });
     retry_.setSingleShot(true);
     connect(&retry_, &QTimer::timeout, this, &Link::connectNow);
+    patience_.setSingleShot(true);
+    connect(&patience_, &QTimer::timeout, this, &Link::giveUp);
     connect(&socket_, &QLocalSocket::connected, this, [this] {
         attempts_ = 0;
         starter_.end();
@@ -95,6 +97,10 @@ Link::Link(QObject *parent)
         holding_ = foreign_ = false;
         features_.clear();
         failAll(text("the background service went away"));
+        if (late_)
+            giveUp();
+        else if (!patience_.isActive())
+            expect();
         Q_EMIT upChanged(false);
         retry_.start(1000);
     });
@@ -110,6 +116,48 @@ Link::Link(QObject *parent)
 
 void Link::start()
 {
+    expect();
+    connectNow();
+}
+
+void Link::expect()
+{
+    late_ = false;
+    patience_.start(awayMs);
+}
+
+void Link::giveUp()
+{
+    late_ = true;
+    // One that took the connection may still be opening its store.
+    if (up())
+        return;
+    qCWarning(LOG) << "[link] nobody answers as the daemon";
+    setAway(true);
+}
+
+void Link::served()
+{
+    patience_.stop();
+    late_ = false;
+}
+
+void Link::setAway(bool away)
+{
+    if (away == away_)
+        return;
+    away_ = away;
+    Q_EMIT awayChanged();
+}
+
+void Link::tryAgain()
+{
+    if (!away_)
+        return;
+    qCInfo(LOG) << "[link] looking for the daemon once more";
+    attempts_ = 0;
+    expect();
+    setAway(false);
     connectNow();
 }
 
@@ -179,6 +227,7 @@ void Link::settle(const QJsonObject &hello, std::optional<qsizetype> calls)
     if (standing == Standing::Replace) {
         qCInfo(LOG) << "[link] the daemon is" << hello["daemon"].toString() << "and this program" << CONFLUENCE_VERSION << ": replacing it";
         replaced_ = true;
+        served();
         send({{"method", "quit"}});
         return;
     }
@@ -197,6 +246,7 @@ void Link::hold()
 
 void Link::release()
 {
+    served();
     limit_.stop();
     holding_ = false;
     const auto held = std::exchange(held_, {});
@@ -208,6 +258,8 @@ void Link::read()
 {
     while (socket_.canReadLine()) {
         const QByteArray line = socket_.readLine();
+        // Only now: one that cannot start may take the connection, too.
+        setAway(false);
         QJsonParseError problem;
         const QJsonObject frame = QJsonDocument::fromJson(line, &problem).object();
         if (problem.error != QJsonParseError::NoError) {

@@ -4,6 +4,9 @@
 #include "Paths.h"
 #include "Tests.h"
 
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <cmath>
 
 // The colours that follow from the user's.
@@ -127,6 +130,28 @@ private Q_SLOTS:
                 }
             }
         }
+    }
+
+    void oneMarkOfTheNetworkIsSeen()
+    {
+        const auto kept = [] {
+            QFile file(paths::configDir() + "/appearance.json");
+            return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
+        };
+        QVERIFY(!theme_->networkEdge());
+        theme_->set("network_mark", "edge");
+        QVERIFY(theme_->networkEdge());
+        QCOMPARE(kept()["network_mark"].toString(), "edge");
+        // It is there the next time.
+        theme_.reset();
+        theme_ = std::make_unique<Theme>();
+        QVERIFY(theme_->networkEdge());
+        // One of another version is the usual one.
+        theme_->set("network_mark", "sparkle");
+        QVERIFY(!theme_->networkEdge());
+        theme_->set("network_mark", QVariant());
+        QVERIFY(!theme_->networkEdge());
+        QCOMPARE(kept()["network_mark"].toString(), "badge");
     }
 
     // A background of a middling lightness gets white text, as in the other

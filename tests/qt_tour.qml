@@ -62,6 +62,10 @@ Item {
             tap("net-matrix"), shot("06-matrix"), tap("dialog-back"),
             tap("net-demo"),
             until(() => count("chat-row") >= 4 && !tour.find("net-demo")), wait(600), shot("07-list"),
+            // The daemon keeps the tab and the toggles.
+            pickTab("whatsapp"), [() => { Chats.unreadOnly = true; }, 300], until(() => Settings.value("interface.tab") === "whatsapp" && Settings.value("interface.unread_only") === true),
+            check("both together", () => seen("wa-neighbours")), shot("07a-unread-in-a-tab"),
+            key(Qt.Key_1, Qt.ControlModifier), [() => { Chats.showAll(); }, 300], until(() => Settings.value("interface.tab") === "all" && Settings.value("interface.unread_only") === false),
             open("family"), until(() => count("bubble") > 1), shot("08-family"), ...leaveChat(),
 
             // The daemon fetches by its own rules; the rest waits for a tap.
@@ -566,6 +570,157 @@ Item {
         ];
     }
 
+    // The button of the tabs or of the accounts for one of them, by its id.
+    function placeOf(name, id) {
+        for (let n = 0, item; (item = tour.find(name, n)); ++n)
+            if (item.key === id)
+                return n;
+        return -1;
+    }
+    function pickTab(id) { return [() => { tour.tap("network-tab", placeOf("network-tab", id)); }, 300]; }
+    function pickAccount(id) { return [() => { tour.tap("account-tab", placeOf("account-tab", id)); }, 300]; }
+    // The rows of the list, from the top. Those it keeps to use again are not
+    // in it, and `find` cannot tell.
+    function chatRows() {
+        const view = tour.find("chats"), out = [];
+        for (let n = 0, item; view && n < view.count; ++n)
+            if ((item = view.itemAtIndex(n)))
+                out.push(item);
+        return out;
+    }
+    function listed() { return chatRows().map(row => row.chat); }
+    function seen(...chats) { return listed().join() === chats.join(); }
+    function has(item, name) {
+        if (item.objectName === name)
+            return item.visible;
+        for (let n = 0; n < item.children.length; ++n)
+            if (has(item.children[n], name))
+                return true;
+        return false;
+    }
+    // How many of them have a part.
+    function having(name) { return chatRows().filter(row => has(row, name)).length; }
+    function pickChat(id) {
+        return [() => {
+            const row = chatRows().find(row => row.chat === id);
+            for (let n = 0, item; (item = tour.find("chat-row", n)); ++n)
+                if (item === row)
+                    return void tour.tap("chat-row", n);
+            return false;
+        }, 700];
+    }
+    // Whether the chosen one is in sight, with what follows it beside it.
+    function inSight(name, id) {
+        const item = tour.find(name, placeOf(name, id)), line = item?.parent.parent.parent;
+        const x = item ? item.mapToItem(line, 0, 0).x : -1;
+        return x >= 0 && x + item.width <= line.width - line.parent.keptWidth;
+    }
+    // Whether all of a toggle can be seen and touched where it is.
+    function atHand(name) {
+        const item = tour.find(name), line = item.parent.parent.parent, x = item.mapToItem(line, 0, 0).x;
+        return item.current && x >= 0 && x + item.width <= line.width;
+    }
+    function fingers(name) {
+        for (let n = 0, item; (item = tour.find(name, n)); ++n)
+            if (item.width < 44 || item.height < 44)
+                return false;
+        return tour.find(name) !== null;
+    }
+
+    // Many networks, then one.
+    function tabs() {
+        const every = ["", "whatsapp", "telegram", "matrix", "discord", "instagram", "signal", "carrier-pigeon"];
+        const say = text => [() => { Chat.sendText(text); }, 600];
+        const connections = () => tour.find("connections")?.text ?? "";
+        const badges = () => having("network-badge"), all = () => chatRows().length;
+        let before = 0;
+        return [
+            until(() => count("chat-row") >= 9), wait(300), shot("f0-all"),
+            check("a tab for each", () => Chats.tabs.map(tab => tab.id).join() === every.join() && Chats.tab === ""),
+            check("what there is to read", () => Chats.counts[""] === 6 && Chats.counts["whatsapp"] === 3 && Chats.counts["telegram"] === 1 && Chats.counts["discord"] === 0 && Chats.counts["instagram"] === 1),
+            check("under the thumb, or on top", () => { const y = tour.find("network-tab").mapToItem(null, 0, 0).y; return y === (narrow ? parseInt(tour.option("HEIGHT")) - 44 : 56); }),
+            check("large enough for a finger", () => fingers("network-tab") && fingers("only-unread") && fingers("only-groups")),
+            check("the badges", () => badges() === all() && having("chat-via") === 0 && count("account-tab") === 0),
+            check("nothing is wrong", () => connections() === ""),
+
+            // One network with four accounts.
+            pickTab("whatsapp"), check("its chats", () => seen("office", "team", "readers", "marta", "carla", "bridge", "files", "wide", "voices", "unsent")), shot("f1-whatsapp"),
+            check("its accounts", () => Chats.sharing.map(one => one.id).join() === ",whatsapp-1,matrix-1,beeper-1,whatsapp-2" && fingers("account-tab")),
+            check("which account each comes through", () => having("chat-via") === 3 && badges() === all()),
+            pickAccount("whatsapp-1"), check("one of them", () => seen("team", "marta", "files", "wide", "voices", "unsent")), shot("f1b-one-account"),
+            // The line goes with a finger, and with the wheel of a mouse.
+            [() => { tour.drag("account-line", -160, 0, 300); }, 900], pickAccount("beeper-1"), check("another", () => seen("readers", "carla") && inSight("account-tab", "beeper-1")), shot("f1c-beeper"),
+            [() => { before = tour.find("network-tab").mapToItem(null, 0, 0).x; tour.wheel("network-line", false); }, 300], shot("f1d-wheel"),
+            check("the wheel goes sideways", () => tour.find("network-line").still === (tour.find("network-tab").mapToItem(null, 0, 0).x === before)), [() => { tour.wheel("network-line", true); }, 300],
+
+            // Through all of them with the keys.
+            ...every.slice(2).map((id, n) => [key(Qt.Key_Tab, Qt.ControlModifier), check("the next one", () => Chats.tab === id && Chats.account === "" && inSight("network-tab", id)), wait(100), shot("f2-" + (n + 1) + "-" + id)]).reduce((all, some) => all.concat(some), []),
+            check("no badge where all are alike", () => badges() === 0 && having("network-edge") === 0),
+            key(Qt.Key_Tab, Qt.ControlModifier), check("after the last, the first", () => Chats.tab === ""),
+            key(Qt.Key_Backtab, Qt.ControlModifier | Qt.ShiftModifier), check("and back", () => Chats.tab === "carrier-pigeon" && seen("loft")),
+            key(Qt.Key_3, Qt.ControlModifier), check("by its number", () => Chats.tab === "telegram" && seen("news", "pablo")),
+            key(Qt.Key_9, Qt.ControlModifier), check("there is no ninth", () => Chats.tab === "telegram"),
+            check("it is remembered", () => Settings.value("interface.tab") === "telegram"),
+
+            // The toggles go along with the tab.
+            key(Qt.Key_1, Qt.ControlModifier), [() => { Chats.unreadOnly = true; }, 300], check("unread ones, muted ones too", () => seen("office", "team", "noor", "readers", "general", "studio", "news", "pablo")), shot("f3-unread"),
+            check("it can be seen that they are", () => atHand("only-unread")), [() => { tour.wheel("network-line", false); }, 300], check("also from further on", () => atHand("only-unread")), [() => { tour.wheel("network-line", true); }, 300],
+            [() => { Chats.groupsOnly = true; }, 300], check("and groups", () => seen("office", "team", "readers", "general") && atHand("only-unread") && atHand("only-groups")), shot("f3b-unread-groups"),
+            key(Qt.Key_7, Qt.ControlModifier), check("with the tab beside them", () => inSight("network-tab", "signal")), shot("f3d-far-tab"), tap("only-groups"), check("where it is touched", () => !Chats.groupsOnly && Chats.unreadOnly && atHand("only-unread")), [() => { Chats.groupsOnly = true; }, 300],
+            key(Qt.Key_4, Qt.ControlModifier), check("none of them", () => Chats.state === "nothing" && count("chats") === 0), shot("f3c-nothing"),
+            tap("instead-action"), check("all of the tab", () => Chats.tab === "matrix" && !Chats.unreadOnly && !Chats.groupsOnly && seen("room")),
+
+            // What is looked for is in all of them.
+            tap("search"), type("ar"), check("in every network", () => listed().includes("marta") && listed().includes("carla") && listed().includes("news") && badges() === all() && count("network-tab") === 0), shot("f4-search"),
+            key(Qt.Key_9, Qt.ControlModifier), check("a tab that is not there leaves it alone", () => Chats.query === "ar" && Chats.tab === "matrix" && tour.find("search").checked),
+            key(Qt.Key_2, Qt.ControlModifier), check("a key is back in the tabs", () => Chats.query === "" && Chats.tab === "whatsapp" && !tour.find("search").checked && count("network-tab") > 0),
+
+            // A chat that is opened from outside its tab, and one from the list.
+            key(Qt.Key_7, Qt.ControlModifier), check("signal", () => seen("noor")),
+            pickChat("noor"), check("the tab stays", () => Chat.chat === "noor" && Chats.tab === "signal"), ...leaveChat(),
+            [() => { App.openChat("telegram-1", "pablo"); }, 700], check("the list goes where it is", () => Chat.chat === "pablo" && Chats.tab === ""), shot("f5-from-outside"),
+            check("which is not remembered", () => Settings.value("interface.tab") === "signal"),
+
+            // Read, it stays until another one is opened.
+            ...leaveChat(), [() => { Chats.unreadOnly = true; }, 300], pickChat("readers"), ...leaveChat(),
+            check("it did not go from under the finger", () => listed().includes("readers") && !listed().includes("noor") && Chats.counts["whatsapp"] === 2), shot("f6-read"), [() => { Chats.showAll(); }, 300],
+
+            // What the header says.
+            [() => { App.openChat("matrix-1", "room"); }, 700], say("bridges down"), ...leaveChat(), check("two bridges", () => connections() === "WhatsApp, Discord (Beeper): " + T.of("offline")), shot("f7-bridges-down"),
+            [() => { App.openChat("matrix-1", "room"); }, 700], say("offline"), ...leaveChat(), check("and an account", () => connections().startsWith("Matrix · ")), shot("f7b-and-an-account"),
+            // A mouse over them gets every name.
+            tap("connections"), wait(700), shot("f7c-every-name"),
+            [() => { App.openChat("matrix-1", "room"); }, 700], say("online"), say("bridges up"), ...leaveChat(), check("all is well", () => connections() === ""),
+
+            // The other mark, in the settings of the appearance.
+            act("appearance"), reveal("network-mark"), shot("f8-appearance"), tap("network-mark", 1), closeDialog(), check("at the side", () => badges() === 0 && having("network-edge") === all() && tour.read(tour.option("LOOK")).includes('"edge"')), shot("f8b-edge"),
+            [() => { Theme.set("scheme", Theme.dark ? "light" : "dark"); }, 300], shot("f8c-edge-other-scheme"),
+            act("appearance"), reveal("network-mark"), tap("network-mark", 0), closeDialog(), check("and back", () => badges() === all()), shot("f8d-badge-other-scheme"),
+            [() => { Theme.set("scheme", Theme.dark ? "light" : "dark"); Theme.set("text_percent", 200); }, 400], pickTab("whatsapp"), shot("f9-large-text"), check("in its place", () => tour.overflow("chats") === "" && tour.overflow("chat-row") === ""),
+            check("still large enough", () => fingers("network-tab") && fingers("account-tab")), [() => { Theme.set("text_percent", 100); }, 300],
+
+            // With one network there is nothing to separate.
+            [() => { App.openChat("whatsapp-1", "unsent"); }, 700], say("one network"), ...leaveChat(), until(() => Chats.tabs.length === 0),
+            check("as it always was", () => count("network-tab") + count("only-unread") + count("account-tab") + badges() + having("chat-via") === 0 && Chats.tab === "" && seen("team", "marta", "files", "wide", "voices", "unsent")), check("and in its place", () => tour.find("chats").y === 58), shot("g0-one-network"),
+            key(Qt.Key_2, Qt.ControlModifier), check("nor for the keys", () => Chats.tab === ""),
+            [() => { App.openChat("whatsapp-1", "unsent"); }, 700], say("many chats"), ...leaveChat(), until(() => count("only-unread") === 1), check("only the toggles", () => count("network-tab") === 0 && count("only-groups") === 1), shot("g1-many-chats"),
+            tap("only-groups"), check("groups", () => seen("team", "wide")), shot("g2-groups"),
+        ];
+    }
+
+    // Nobody answers at first.
+    function absent() {
+        const loading = () => count("placeholders") === 1 && count("instead") + count("notice") + count("network-tab") === 0;
+        return [
+            check("not yet known", () => Chats.state === "loading" && loading()), shot("h0-loading"),
+            until(() => Chats.state === "away"), check("it says so, once", () => count("instead") === 1 && count("notice") + count("placeholders") === 0), shot("h1-not-running"),
+            tap("instead-action"), check("it is looked for again", loading), until(() => Chats.state === "away"),
+            [() => { tour.write(tour.option("WANTED"), ""); }, 500], tap("instead-action"), check("again", loading),
+            until(() => !Accounts.unreachable), check("it is there, and has said nothing", () => loading()), shot("h2-loading"),
+            until(() => Chats.state !== "loading"), check("as it was left", () => Chats.state === "list" && Chats.tab === "signal" && seen("noor") && count("placeholders") === 0), check("with its tab in sight", () => inSight("network-tab", "signal")), shot("h3-list"),
+        ];
+    }
+
     // With a daemon that only fetches what it is asked for.
     function older() {
         return [
@@ -758,7 +913,7 @@ Item {
         const scene = tour.option("SCENE");
         const motion = tour.option("MOTION");
         run([check("the motion asked for", () => !motion || Motion.choice === motion && Motion.on === (motion === "on")), scheme(tour.option("SCHEME") || "dark")]);
-        run(scene === "demo" ? demo() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "trouble" ? trouble() : full());
+        run(scene === "demo" ? demo() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "absent" ? absent() : scene === "trouble" ? trouble() : full());
         run([[() => { tour.finish(0); }, 100]]);
         next.start();
     }

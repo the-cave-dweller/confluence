@@ -84,8 +84,21 @@ QVariantList Accounts::list() const
     return out;
 }
 
+bool Accounts::unreachable() const
+{
+    return !link_->up();
+}
+
+void Accounts::setLoaded()
+{
+    if (std::exchange(loaded_, true))
+        return;
+    Q_EMIT changed();
+}
+
 void Accounts::replace(const QJsonArray &accounts)
 {
+    loaded_ = true;
     QJsonArray all;
     QSet<QString> newer = reported_;
     for (const QJsonValue &account : accounts) {
@@ -117,7 +130,9 @@ void Accounts::refresh()
         if (error.isEmpty() && state["state"].toString() == QLatin1String("error"))
             error = stateText(state);
     }
-    if (!link_->up()) {
+    // What is known of the accounts is of when the daemon was there.
+    trouble_ = link_->up() ? Trouble::of(accounts_) : Trouble();
+    if (unreachable()) {
         notice_ = text("Background service not reachable");
     } else if (link_->foreign()) {
         notice_ = text("The background service is from another version of Confluence. Restart it or the device.");

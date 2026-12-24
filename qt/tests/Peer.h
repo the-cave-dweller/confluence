@@ -73,6 +73,8 @@ public:
         client_->write(line + '\n');
         client_->flush();
     }
+    // The daemon ends, and the next one is there at once.
+    void drop() { client_->abort(); }
     // The daemon ends.
     void leave()
     {

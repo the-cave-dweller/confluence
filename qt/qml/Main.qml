@@ -18,9 +18,12 @@ Base.ApplicationWindow {
     property real below: player.shown ? player.height : 0
     Behavior on below { NumberAnimation { duration: Motion.normal; easing.type: Easing.OutCubic } }
     // Where short notes go when nothing covers the window.
-    readonly property Item ground: App.chatShown ? conversation.ground : contentItem
+    readonly property Item ground: App.chatShown ? conversation.ground : narrow ? list.ground : contentItem
     // Whether the user still looks at the conversation and at nothing else.
-    readonly property bool idle: App.chatShown && active && !viewer.active && Ui.covers.length === 0 && !asker.opened && !menus.opened
+    readonly property bool idle: App.chatShown && active && !covered
+    readonly property bool covered: viewer.active || Ui.covers.length > 0 || asker.opened || menus.opened
+    // Whether there are tabs to go through with the keys.
+    readonly property bool tabbed: (!narrow || !inChat) && !covered && Chats.tabs.length > 0
 
     title: Chat.open && !narrow && Chat.name ? Chat.name + " · Confluence" : "Confluence"
     width: 1040
@@ -99,6 +102,31 @@ Base.ApplicationWindow {
         enabled: (!window.narrow || !window.inChat) && !viewer.active
         onActivated: list.search()
     }
+    // The first one is the tab with everything.
+    Repeater {
+        model: 9
+        Item {
+            id: place
+            required property int index
+            Shortcut {
+                sequence: "Ctrl+" + (place.index + 1)
+                enabled: window.tabbed && place.index < Chats.tabs.length
+                onActivated: list.turn(() => Chats.goTo(place.index))
+            }
+        }
+    }
+    Shortcut {
+        sequences: ["Ctrl+Tab"]
+        enabled: window.tabbed
+        onActivated: list.turn(() => Chats.goBeside(true))
+    }
+    Shortcut {
+        // With Shift the key has another name on most systems.
+        sequences: ["Ctrl+Shift+Backtab", "Ctrl+Shift+Tab"]
+        enabled: window.tabbed
+        onActivated: list.turn(() => Chats.goBeside(false))
+        onActivatedAmbiguously: list.turn(() => Chats.goBeside(false))
+    }
 
     function showMessage(account, chat, message) {
         App.openChat(account, chat);
@@ -115,6 +143,7 @@ Base.ApplicationWindow {
         x: window.narrow && window.inChat ? -width / 4 : 0
         visible: !window.narrow || conversation.x > 0
         enabled: !viewer.active
+        narrow: window.narrow
         onWanted: screen => window.show(screen)
         Behavior on x {
             enabled: window.narrow

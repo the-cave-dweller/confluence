@@ -35,9 +35,14 @@ public:
     void setSealed() { sealed_ = true; }
     void present();
 
-    // Shows a chat, or remembers it until the list has arrived.
+    // Shows a chat, or remembers it until the list has arrived. The list goes
+    // to where the chat is, when what is chosen there hides it.
     Q_INVOKABLE void openChat(const QString &account, const QString &chat);
+    // The same for one that the user picked in the list, which stays as it is.
+    Q_INVOKABLE void pickChat(const QString &account, const QString &chat) { show({account, chat}); }
     Q_INVOKABLE void closeChat();
+    // Looks for a daemon that did not come up.
+    Q_INVOKABLE void tryAgain();
     Q_INVOKABLE void openFile(const QString &path);
     // Lets the user choose the program.
     Q_INVOKABLE void openWith(const QString &path);
@@ -77,6 +82,7 @@ private:
     struct Lists {
         std::optional<QJsonArray> accounts, chats, calls;
     };
+    void show(const ChatKey &key);
     void reportFocus();
     void refresh();
     void apply();

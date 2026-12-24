@@ -4,30 +4,83 @@
 #include "Texts.h"
 
 #include <QHash>
+#include <algorithm>
 
 namespace {
 
-// Those with an icon of their own.
-const QStringList KNOWN{QStringLiteral("whatsapp"), QStringLiteral("telegram"), QStringLiteral("matrix"), QStringLiteral("bluesky"),
-    QStringLiteral("discord"), QStringLiteral("googlechat"), QStringLiteral("gmessages"), QStringLiteral("gvoice"), QStringLiteral("groupme"),
-    QStringLiteral("imessage"), QStringLiteral("instagram"), QStringLiteral("irc"), QStringLiteral("line"), QStringLiteral("linkedin"),
-    QStringLiteral("facebook"), QStringLiteral("signal"), QStringLiteral("slack"), QStringLiteral("sms"), QStringLiteral("twitter"),
-    QStringLiteral("zulip")};
+struct Network {
+    const char *id, *name, *color;
+};
 
-// A bridge reports its network under a name of its own.
-QString bridged(const QString &name)
+// Those with an icon of their own, `confluence-ID-symbolic`, in the order of
+// their tabs. It is a copy of the table of the daemon, `network.rs` of the
+// core, and so are the names below that bridges give them: every build
+// compares them (tools/networks.py).
+constexpr Network NETWORKS[] = {
+    {"whatsapp", "WhatsApp", "#26a269"},
+    {"telegram", "Telegram", "#3584e4"},
+    {"matrix", "Matrix", "#3d3846"},
+    {"bluesky", "Bluesky", "#1c71d8"},
+    {"discord", "Discord", "#613583"},
+    {"googlechat", "Google Chat", "#1b7a4f"},
+    {"gmessages", "Google Messages", "#1a5fb4"},
+    {"gvoice", "Google Voice", "#0f6e7c"},
+    {"groupme", "GroupMe", "#0b7a9c"},
+    {"imessage", "iMessage", "#2a8f45"},
+    {"instagram", "Instagram", "#b5154f"},
+    {"irc", "IRC", "#5e5c64"},
+    {"line", "LINE", "#3a853a"},
+    {"linkedin", "LinkedIn", "#15539e"},
+    {"facebook", "Messenger", "#813d9c"},
+    {"signal", "Signal", "#2a62c9"},
+    {"slack", "Slack", "#8f5400"},
+    {"sms", "SMS", "#63452c"},
+    {"twitter", "X", "#241f31"},
+    {"zulip", "Zulip", "#a51d2d"},
+};
+constexpr const char *GENERIC_ICON = "confluence-chat-symbolic";
+constexpr const char *GENERIC_COLOR = "#5e5c64";
+
+struct Spelling {
+    const char *reported, *id;
+};
+constexpr Spelling SPELLINGS[] = {
+    {"facebookgo", "facebook"},
+    {"instagramgo", "instagram"},
+    {"slackgo", "slack"},
+    {"discordgo", "discord"},
+    {"imessagego", "imessage"},
+    {"imessagecloud", "imessage"},
+    {"imessage-sms", "imessage"},
+    {"imessage-ios", "imessage"},
+    {"imessage-nosip", "imessage"},
+    {"imessagego-sms", "imessage"},
+    {"gmessages-sms", "gmessages"},
+    {"gmessages-rcs", "gmessages"},
+    {"android-sms", "sms"},
+};
+
+// Its place in the table; the end of it for one that is not there.
+int placeOf(const QString &id)
 {
-    static const QHash<QString, QString> same{{QStringLiteral("facebookgo"), QStringLiteral("facebook")}, {QStringLiteral("instagramgo"), QStringLiteral("instagram")},
-        {QStringLiteral("slackgo"), QStringLiteral("slack")}, {QStringLiteral("discordgo"), QStringLiteral("discord")},
-        {QStringLiteral("imessagego"), QStringLiteral("imessage")}, {QStringLiteral("imessagecloud"), QStringLiteral("imessage")},
-        {QStringLiteral("imessage-sms"), QStringLiteral("imessage")}, {QStringLiteral("imessage-ios"), QStringLiteral("imessage")},
-        {QStringLiteral("imessage-nosip"), QStringLiteral("imessage")}, {QStringLiteral("imessagego-sms"), QStringLiteral("imessage")},
-        {QStringLiteral("gmessages-sms"), QStringLiteral("gmessages")}, {QStringLiteral("gmessages-rcs"), QStringLiteral("gmessages")},
-        {QStringLiteral("android-sms"), QStringLiteral("sms")}};
-    QString id = name.trimmed().toLower();
-    if (id.startsWith(QLatin1String("sh-")))
-        id.remove(0, 3);
-    return same.value(id, id);
+    static const QHash<QString, int> places = [] {
+        QHash<QString, int> out;
+        for (const Network &network : NETWORKS)
+            out.insert(QString::fromLatin1(network.id), int(out.size()));
+        return out;
+    }();
+    return places.value(id, int(std::size(NETWORKS)));
+}
+
+const Network *known(const QString &id)
+{
+    const int place = placeOf(id);
+    return place < int(std::size(NETWORKS)) ? &NETWORKS[place] : nullptr;
+}
+
+bool isBeeper(const QJsonObject &account)
+{
+    return account["protocol"].toString() == QLatin1String("matrix") && account["label"].toString().endsWith(QLatin1String(":beeper.com"), Qt::CaseInsensitive);
 }
 
 } // namespace
@@ -36,23 +89,16 @@ namespace networks {
 
 QString name(const QString &protocol)
 {
-    if (protocol == QLatin1String("matrix"))
-        return text("Matrix");
-    if (protocol == QLatin1String("whatsapp"))
-        return text("WhatsApp");
-    if (protocol == QLatin1String("telegram"))
-        return text("Telegram");
     if (protocol == QLatin1String("demo"))
         return text("Demo");
-    return protocol;
+    return known(protocol) ? displayName(protocol) : protocol;
 }
 
 QString nameFor(const QString &protocol, const QJsonArray &accounts)
 {
-    if (protocol == QLatin1String("matrix"))
-        for (const QJsonValue &a : accounts)
-            if (a["protocol"].toString() == protocol && a["label"].toString().endsWith(QLatin1String(":beeper.com"), Qt::CaseInsensitive))
-                return text("Beeper");
+    for (const QJsonValue &a : accounts)
+        if (a["protocol"].toString() == protocol && isBeeper(a.toObject()))
+            return text("Beeper");
     return name(protocol);
 }
 
@@ -63,19 +109,6 @@ QString icon(const QString &protocol)
     return QStringLiteral("confluence-%1-symbolic").arg(protocol);
 }
 
-QString of(const QString &protocol, const QJsonObject &chat)
-{
-    if (protocol == QLatin1String("whatsapp") || protocol == QLatin1String("telegram"))
-        return protocol;
-    const QString network = bridged(chat["network"].toString());
-    return network.isEmpty() ? QStringLiteral("matrix") : network;
-}
-
-QString iconOf(const QString &network)
-{
-    return QStringLiteral("confluence-%1-symbolic").arg(KNOWN.contains(network) ? network : QStringLiteral("chat"));
-}
-
 QStringList linked(const QJsonArray &accounts)
 {
     QStringList out;
@@ -83,6 +116,67 @@ QStringList linked(const QJsonArray &accounts)
         if (const QString protocol = a["protocol"].toString(); !out.contains(protocol))
             out.append(protocol);
     return out;
+}
+
+QString accountName(const QJsonObject &account)
+{
+    return isBeeper(account) ? text("Beeper") : name(account["protocol"].toString());
+}
+
+QString shortLabel(const QJsonObject &account, const QJsonArray &accounts)
+{
+    const auto beepers = std::count_if(accounts.begin(), accounts.end(), [](const QJsonValue &a) { return isBeeper(a.toObject()); });
+    return isBeeper(account) && beepers <= 1 ? text("Beeper") : account["label"].toString();
+}
+
+QString normalize(const QString &id)
+{
+    static const QHash<QString, QString> same = [] {
+        QHash<QString, QString> out;
+        for (const Spelling &spelling : SPELLINGS)
+            out.insert(QString::fromLatin1(spelling.reported), QString::fromLatin1(spelling.id));
+        return out;
+    }();
+    QString out = id.trimmed().toLower();
+    if (out.startsWith(QLatin1String("sh-")))
+        out.remove(0, 3);
+    return same.value(out, out);
+}
+
+QString of(const QString &protocol, const QJsonObject &chat)
+{
+    if (protocol.isEmpty() || protocol == QLatin1String("whatsapp") || protocol == QLatin1String("telegram"))
+        return protocol;
+    const QString network = normalize(chat["network"].toString());
+    return network.isEmpty() ? QStringLiteral("matrix") : network;
+}
+
+bool isBridged(const QString &protocol, const QJsonObject &chat)
+{
+    return of(protocol, chat) != of(protocol, {});
+}
+
+QString displayName(const QString &network)
+{
+    const Network *entry = known(network);
+    return entry ? QString::fromUtf8(entry->name) : network.left(1).toUpper() + network.mid(1);
+}
+
+QString iconOf(const QString &network)
+{
+    return known(network) ? QStringLiteral("confluence-%1-symbolic").arg(network) : QString::fromLatin1(GENERIC_ICON);
+}
+
+QString colorOf(const QString &network)
+{
+    const Network *entry = known(network);
+    return QString::fromLatin1(entry ? entry->color : GENERIC_COLOR);
+}
+
+bool before(const QString &a, const QString &b)
+{
+    const int x = placeOf(a), y = placeOf(b);
+    return x != y ? x < y : a < b;
 }
 
 } // namespace networks

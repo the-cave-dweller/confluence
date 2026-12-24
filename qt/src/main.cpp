@@ -107,9 +107,9 @@ int main(int argc, char **argv)
     Theme theme;
     Motion motion(&theme);
     Accounts accounts(&link);
-    ChatList chats(&link, &accounts);
-    Transfers transfers(&link);
     Settings settings(&link);
+    ChatList chats(&link, &accounts, &settings);
+    Transfers transfers(&link);
     Conversation chat(&link, &accounts, &chats, &transfers);
     Gallery gallery(&link, &chat);
     Shared shared(&link, &chat);

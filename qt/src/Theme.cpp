@@ -138,6 +138,8 @@ void Theme::save()
         out["text_percent"] = 0;
     if (!out.contains(QLatin1String("motion")))
         out["motion"] = "system";
+    if (!out.contains(QLatin1String("network_mark")))
+        out["network_mark"] = "badge";
     for (const char *key : {"accent", "bubble_mine", "bubble_theirs", "background", "wallpaper", "radius", "media_motion"})
         if (!out.contains(QLatin1String(key)))
             out[QLatin1String(key)] = QJsonValue::Null;

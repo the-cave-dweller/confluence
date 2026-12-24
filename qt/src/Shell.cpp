@@ -132,6 +132,11 @@ void Shell::apply()
         chats_->replace(*lists.chats);
     if (lists.calls)
         calls_->replace(*lists.calls);
+    if (missing_ == 0) {
+        // One that was refused is not waited for any longer.
+        accounts_->setLoaded();
+        chats_->setLoaded();
+    }
     link_->release();
     // Only now: the chat may be one that was just reported.
     if (const ChatKey pending = std::exchange(pending_, {}); !pending.second.isEmpty())
@@ -159,8 +164,15 @@ void Shell::openChat(const QString &account, const QString &chat)
         pending_ = key;
         return;
     }
+    chats_->reveal(key);
+    show(key);
+}
+
+void Shell::show(const ChatKey &key)
+{
     // One that was asked for before it is no longer wanted.
     pending_ = {};
+    chats_->setOpened(key);
     if (chat_->key() != key)
         chat_->show(chats_->find(key));
     Q_EMIT chatWanted();
@@ -175,6 +187,11 @@ void Shell::bringChat(const QString &account, const QString &chat)
 void Shell::closeChat()
 {
     chat_->close();
+}
+
+void Shell::tryAgain()
+{
+    link_->tryAgain();
 }
 
 void Shell::openFile(const QString &path)

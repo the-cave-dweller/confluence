@@ -5,8 +5,8 @@
 #include <QString>
 #include <QStringList>
 
-// Names and icons of the networks accounts connect to. `accounts` is the
-// list the daemon gives.
+// Names, icons and colours of the networks, for accounts and for chats.
+// `accounts` is the list the daemon gives.
 namespace networks {
 
 QString name(const QString &protocol);
@@ -14,13 +14,31 @@ QString name(const QString &protocol);
 // is Beeper to them.
 QString nameFor(const QString &protocol, const QJsonArray &accounts);
 QString icon(const QString &protocol);
-// The network a conversation is on, by its id. The accounts of WhatsApp and
-// Telegram have only their own; one of Matrix has those of its bridges too, and
-// so has the demo account.
-QString of(const QString &protocol, const QJsonObject &chat);
-// The icon of a network by its id, also of one that is only bridged.
-QString iconOf(const QString &network);
 // The networks with a linked account, each once, in the order linked.
 QStringList linked(const QJsonArray &accounts);
+
+// The network of one account, by the name the user knows it by.
+QString accountName(const QJsonObject &account);
+// What to call an account beside others: its address, or "Beeper" when that
+// says which one it is.
+QString shortLabel(const QJsonObject &account, const QJsonArray &accounts);
+
+// The id a bridge reports, as the one of the table. One that is not in it
+// comes back in lower case.
+QString normalize(const QString &id);
+// The network a conversation is on, by its id. The accounts of WhatsApp and
+// Telegram have only their own; one of Matrix has those of its bridges too, and
+// so has the demo account. Empty while the account is not known.
+QString of(const QString &protocol, const QJsonObject &chat);
+// Whether it reaches its account through a bridge of another network.
+bool isBridged(const QString &protocol, const QJsonObject &chat);
+
+// What is shown of a network by its id, also of one that is only bridged: one
+// that is not in the table is named after its id.
+QString displayName(const QString &network);
+QString iconOf(const QString &network);
+QString colorOf(const QString &network);
+// Whether the tab of `a` goes before the one of `b`.
+bool before(const QString &a, const QString &b);
 
 } // namespace networks

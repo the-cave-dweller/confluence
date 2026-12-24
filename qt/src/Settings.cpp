@@ -51,17 +51,27 @@ QVariant Settings::value(const QString &name) const
 
 void Settings::set(const QString &name, const QJsonValue &value)
 {
-    if (!link_->has(FEATURE)) {
-        Q_EMIT changed();
-        return;
-    }
-    // The others are not sent, so that two interfaces, or one that knows fewer
-    // of them than the daemon, cannot undo what they did not mean to touch.
     QStringList path = name.split(QLatin1Char('.'));
     QJsonObject changes{{path.takeLast(), value}};
     while (!path.isEmpty())
         changes = {{path.takeLast(), changes}};
-    link_->request({{"method", "set_settings"}, {"changes", changes}}, this, [this](const QJsonObject &reply, const QString &error) {
+    change(changes, false);
+}
+
+void Settings::remember(const QString &group, const QJsonObject &values)
+{
+    change({{group, values}}, true);
+}
+
+// The others are not sent, so that two interfaces, or one that knows fewer of
+// them than the daemon, cannot undo what they did not mean to touch.
+void Settings::change(const QJsonObject &changes, bool quietly)
+{
+    if (!link_->has(FEATURE)) {
+        Q_EMIT changed();
+        return;
+    }
+    link_->request({{"method", "set_settings"}, {"changes", changes}}, this, [this, quietly](const QJsonObject &reply, const QString &error) {
         if (error.isEmpty()) {
             take(reply);
             return;
@@ -69,7 +79,8 @@ void Settings::set(const QString &name, const QJsonValue &value)
         qCWarning(LOG) << "[settings] changing them:" << error;
         // What there was is still in force: the controls go back to it.
         Q_EMIT changed();
-        Q_EMIT toast(daemonText(error));
+        if (!quietly)
+            Q_EMIT toast(daemonText(error));
     });
 }
 

@@ -7,7 +7,7 @@ there is no display, the bus address leads nowhere and HOME is a new folder.
 Nor does it reach a real camera, microphone or sound card: it fails if a
 program of the run holds one open.
 
-    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene demo|full|leave|looks|media|messages|older|replaced|trouble|voice]...
+    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene absent|demo|full|leave|looks|media|messages|older|replaced|tabs|trouble|voice]...
                               [--scheme dark|light] [--motion on|off] [--lang es_MX.UTF-8]
                               [--bin DIR] [--app BINARY] [--daemon BINARY] [--older-service]
 
@@ -19,7 +19,9 @@ and messages that are too wide, and is as narrow as a phone gets, and so is
 `voice`, with voice messages in every state and the bar of the player; `messages`
 is what can be done with one, what is sent and looked for; `older` has
 a daemon made before downloads were its business, and in `replaced` the
-interface puts the real one in its place.
+interface puts the real one in its place. `tabs` is the list of chats with
+accounts of many networks, and then with one; in `absent` there is no daemon
+until the user tries again, and then it takes its time.
 
 --motion starts the interface with that choice for the animations; without it
 they follow the system, which says nothing here. `looks` makes its own choices.
@@ -50,8 +52,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 from daemon_smoke import Client, built, write_png  # noqa: E402
 
-SCENES = ["demo", "full", "leave", "looks", "media", "messages", "older", "replaced", "trouble", "voice"]
-SIZES = {"media": ["360x720", "1100x720"], "messages": ["360x720", "1100x720"], "voice": ["360x720", "1100x720"]}
+SCENES = ["absent", "demo", "full", "leave", "looks", "media", "messages", "older", "replaced", "tabs", "trouble", "voice"]
+SIZES = {scene: ["360x720", "1100x720"] for scene in ("media", "messages", "tabs", "voice")}
 
 
 # Plugins of GStreamer that look for cameras and sound cards as soon as they
@@ -174,6 +176,10 @@ def run(options, scene, size):
             env["FAKE_TROUBLE"] = "1"
         if scene in ("older", "replaced"):
             env["FAKE_OLDER"] = "1"
+        if scene in ("absent", "tabs"):
+            env["FAKE_NETWORKS"] = "1"
+        if scene == "absent":
+            env.update(FAKE_KEPT="signal", FAKE_SLOW="1.5")
         if scene == "replaced":
             del env["CONFLUENCE_KEEP_SERVICE"]
             env["PATH"] = os.path.dirname(options.daemon) + os.pathsep + env["PATH"]
@@ -182,10 +188,17 @@ def run(options, scene, size):
         socket_path = os.path.join(env["XDG_RUNTIME_DIR"], "confluence", "daemon.sock")
         data = os.path.join(home, "made-up")
         command = [options.daemon] if scene == "demo" else [sys.executable, os.path.join(ROOT, "tests", "qt_fake_daemon.py"), socket_path, data]
-        with open(os.path.join(out, "daemon.log"), "w") as log:
-            processes.append(subprocess.Popen(command, env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL))
+        # The tour writes this one when it wants the daemon to be there.
+        wanted = os.path.join(home, "daemon-wanted")
+
+        def start_daemon():
+            with open(os.path.join(out, "daemon.log"), "w") as log:
+                processes.append(subprocess.Popen(command, env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL))
+
+        if scene != "absent":
+            start_daemon()
         deadline = time.time() + 60
-        while not os.path.exists(socket_path):
+        while scene != "absent" and not os.path.exists(socket_path):
             if processes[0].poll() is not None or time.time() > deadline:
                 raise RuntimeError("the daemon did not start, see " + out + "/daemon.log")
             time.sleep(0.1)
@@ -218,6 +231,7 @@ def run(options, scene, size):
             "CONFLUENCE_QT_TOUR_PLASMA": os.path.join(env["XDG_CONFIG_HOME"], "kdeglobals"),
             "CONFLUENCE_QT_TOUR_PHOTO": os.path.join(data, "photo.jpg"),
             "CONFLUENCE_QT_TOUR_LOG": os.path.join(out, "daemon.log"),
+            "CONFLUENCE_QT_TOUR_WANTED": wanted,
         }
         with open(os.path.join(out, "app.log"), "w") as log:
             app = subprocess.Popen([options.app], env=app_env, stdout=log, stderr=log, stdin=subprocess.DEVNULL)
@@ -228,6 +242,8 @@ def run(options, scene, size):
             if time.time() > deadline:
                 raise TimeoutError("the interface did not end, see " + out + "/app.log")
             held |= devices(home)
+            if scene == "absent" and len(processes) == 1 and os.path.exists(wanted):
+                start_daemon()
             time.sleep(0.3)
         code = app.returncode
         if scene == "replaced":
@@ -246,7 +262,8 @@ def run(options, scene, size):
         if scene == "looks":
             with open(look) as f:
                 saved = json.load(f)
-            wanted = {"scheme": "dark", "accent": "#123456", "text_percent": 130, "radius": 4, "bubble_mine": None, "motion": "system", "media_motion": None, "other": "kept"}
+            wanted = {"scheme": "dark", "accent": "#123456", "text_percent": 130, "radius": 4, "bubble_mine": None, "motion": "system", "media_motion": None,
+                      "network_mark": "badge", "other": "kept"}
             if any(saved.get(key, "missing") != value for key, value in wanted.items()):
                 print("the appearance file is not as expected:", saved)
                 code = 1

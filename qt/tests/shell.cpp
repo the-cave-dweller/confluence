@@ -205,7 +205,7 @@ private Q_SLOTS:
         QSignalSpy rows(&p_->chats, &ChatList::dataChanged);
         answerLate();
         QCOMPARE(rows.size(), 1);
-        QCOMPARE(rows.first().last().value<QList<int>>(), QList<int>{ChatList::NetworkIconRole});
+        QCOMPARE(rows.first().last().value<QList<int>>(), QList<int>({ChatList::NetworkRole, ChatList::NetworkIconRole, ChatList::NetworkColorRole, ChatList::ViaRole}));
         QStringList ids;
         for (const QJsonValue &one : p_->accounts.raw())
             ids.append(one["id"].toString());

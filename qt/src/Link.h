@@ -46,6 +46,12 @@ public:
     static Standing judge(const QJsonObject &hello, std::optional<qsizetype> calls, bool mayReplace);
     // Whether the daemon is one that is `Unfit`.
     bool foreign() const { return foreign_; }
+    // Whether to say that the daemon is not there: it had some time to come up
+    // and there is none. One that goes each time before it was of any use, as
+    // `release` tells, does not get that time anew.
+    bool away() const { return away_; }
+    // Gives it that time once more, and has one started if there is none.
+    void tryAgain();
     // Whether it has something, by its name in `ipc::feature` of the core.
     // What it lacks is not asked of it, nor shown. Nothing until `greeted`.
     bool has(const QString &feature) const { return features_.contains(feature); }
@@ -60,14 +66,15 @@ public:
     // Keeps back what the daemon reports, until `release` hands it on in the
     // order it came. A daemon that leaves a request without an answer must not
     // keep it back for good: after `holdMs` it is handed on by itself, right
-    // after `overdue`.
+    // after `overdue`. With that the connection counts as a good one.
     void hold();
     void release();
-    // Tests shorten it.
-    static inline int holdMs = 15'000;
+    // Tests shorten them. The second one is how long it takes to be `away`.
+    static inline int holdMs = 15'000, awayMs = 5'000;
 
 Q_SIGNALS:
     void upChanged(bool up);
+    void awayChanged();
     // `foreign` and `has` are known for this connection. It does not come
     // from a daemon that is being replaced.
     void greeted();
@@ -83,6 +90,13 @@ private:
         QString kind;
     };
     void connectNow();
+    // Gives the daemon `awayMs` from now on.
+    void expect();
+    // That time is over.
+    void giveUp();
+    // This connection was of use: the daemon gets its time anew after it.
+    void served();
+    void setAway(bool away);
     void greet();
     void settle(const QJsonObject &hello, std::optional<qsizetype> calls);
     void read();
@@ -91,7 +105,7 @@ private:
 
     QLocalSocket socket_;
     Starter starter_;
-    QTimer retry_, limit_;
+    QTimer retry_, limit_, patience_;
     QMap<qint64, Waiter> waiting_;
     qint64 next_ = 1;
     int attempts_ = 0;
@@ -101,5 +115,7 @@ private:
     const bool keep_ = qgetenv("CONFLUENCE_KEEP_SERVICE") == "1";
     // Set once a daemon was asked to end: the next one would be no better.
     bool replaced_ = false;
-    bool holding_ = false, foreign_ = false;
+    bool holding_ = false, foreign_ = false, away_ = false;
+    // The time the daemon had was over before a connection was of any use.
+    bool late_ = false;
 };

@@ -52,8 +52,48 @@ private Q_SLOTS:
             QCOMPARE(of(protocol, " "), "matrix");
             QCOMPARE(of(protocol, nullptr), "matrix");
         }
-        QCOMPARE(networks::iconOf("signal"), "confluence-signal-symbolic");
+        // Nothing is known of a chat before its account.
+        QCOMPARE(of("", "signal"), "");
+    }
+
+    void aNetworkLooksTheSameForAnAccountAndForAChat()
+    {
+        for (const char *protocol : {"matrix", "whatsapp", "telegram"}) {
+            const QString id = networks::of(protocol, {});
+            QCOMPARE(networks::icon(protocol), networks::iconOf(id));
+            QCOMPARE(networks::name(protocol), networks::displayName(id));
+        }
+    }
+
+    void everyNetworkHasItsColour()
+    {
+        QCOMPARE(networks::displayName("facebook"), "Messenger");
+        QCOMPARE(networks::iconOf("facebook"), "confluence-facebook-symbolic");
+        QCOMPARE(networks::colorOf("facebook"), "#813d9c");
+        QCOMPARE(networks::colorOf("whatsapp"), "#26a269");
+        // One that is not in the table.
+        QCOMPARE(networks::displayName("carrier-pigeon"), "Carrier-pigeon");
         QCOMPARE(networks::iconOf("carrier-pigeon"), "confluence-chat-symbolic");
+        QCOMPARE(networks::colorOf("carrier-pigeon"), "#5e5c64");
+        QCOMPARE(networks::displayName(""), "");
+    }
+
+    void theirTabsGoInTheOrderOfTheTable()
+    {
+        QStringList tabs{"zulip", "yo", "matrix", "aol", "signal", "whatsapp"};
+        std::sort(tabs.begin(), tabs.end(), networks::before);
+        QCOMPARE(tabs, QStringList({"whatsapp", "matrix", "signal", "zulip", "aol", "yo"}));
+    }
+
+    void anAccountOfBeeperGoesByThatName()
+    {
+        const QJsonObject beeper = account("matrix", "@a:Beeper.com"), other = account("matrix", "@b:example.org"), third = account("matrix", "@c:beeper.com");
+        QCOMPARE(networks::accountName(beeper), text("Beeper"));
+        QCOMPARE(networks::accountName(other), "Matrix");
+        QCOMPARE(networks::shortLabel(beeper, {beeper, other}), text("Beeper"));
+        QCOMPARE(networks::shortLabel(other, {beeper, other}), "@b:example.org");
+        // With two of them the name says nothing.
+        QCOMPARE(networks::shortLabel(third, {beeper, third}), "@c:beeper.com");
     }
 
     void linkedOnesOnceInTheOrderLinked()
