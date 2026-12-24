@@ -254,6 +254,12 @@ impl Peer {
         self.flags & flag != 0
     }
 
+    /// Whether the account is no part of this group or channel, whoever put an
+    /// end to it.
+    pub fn is_out(&self) -> bool {
+        self.gone || self.is(flag::LEFT | flag::FORBIDDEN | flag::DEACTIVATED)
+    }
+
     /// Whether the creator or an admin of the group or channel is asking.
     pub fn is_admin(&self) -> bool {
         self.is(flag::CREATOR) || self.admin.is_some()

@@ -22,7 +22,7 @@ use crate::link::tests::silent_link;
 use crate::peers::{Peer, channel};
 use crate::shared::{Shared, lock, now_ms};
 use crate::stickers::{self, Missing};
-use crate::store::{Origin, OwnSet, SideStore};
+use crate::store::{Origin, OwnSet, SideStore, seen};
 use crate::{focus, info, origin, peers, updates};
 
 /// A directory that goes away with the test. Not in /tmp, which is memory.
@@ -255,6 +255,7 @@ pub struct Daemon {
     pages_changed: Mutex<Vec<String>>,
     /// How often a chat was told.
     upserts: AtomicUsize,
+    folders: Mutex<Vec<Vec<Folder>>>,
 }
 
 impl Daemon {
@@ -279,6 +280,11 @@ impl Daemon {
     /// The header lines told since the last look.
     pub fn headers(&self) -> Vec<Header> {
         std::mem::take(&mut lock(&self.headers))
+    }
+
+    /// Each list of folders told since the last look.
+    pub fn folders_told(&self) -> Vec<Vec<Folder>> {
+        std::mem::take(&mut lock(&self.folders))
     }
 
     pub fn import_stickers(&self, import: bool) -> Settings {
@@ -385,6 +391,9 @@ impl Host for Daemon {
         let users = users.into_iter().map(|a| (a.name, a.kind)).collect();
         lock(&self.busy).push((chat.into(), users));
     }
+    fn folders(&self, _: &str, folders: Vec<Folder>) {
+        lock(&self.folders).push(folders);
+    }
     fn chat_info_changed(&self, _: &str, chat: &str) {
         lock(&self.pages_changed).push(chat.into());
     }
@@ -397,13 +406,13 @@ impl Host for Daemon {
 pub struct Bench {
     pub host: Arc<Daemon>,
     pub shared: Arc<Shared>,
-    errands: mpsc::UnboundedReceiver<Errand>,
+    pub errands: mpsc::UnboundedReceiver<Errand>,
     stickers: mpsc::UnboundedReceiver<stickers::Errand>,
     _dir: Scratch,
 }
 
-const ME: i64 = 1;
-const ANA: i64 = 5;
+pub const ME: i64 = 1;
+pub const ANA: i64 = 5;
 
 pub fn bench(name: &str) -> Bench {
     let dir = scratch(name);
@@ -432,12 +441,12 @@ impl Bench {
     fn chat(&self, chat: i64) -> Option<Chat> {
         self.host.get_chat("", &chat.to_string())
     }
-    fn notified(&self) -> Vec<String> {
+    pub fn notified(&self) -> Vec<String> {
         std::mem::take(&mut lock(&self.host.notified))
     }
 }
 
-fn dialog(chat: i64, top: i32, read: i32, unread: i32) -> tl::types::Dialog {
+pub fn dialog(chat: i64, top: i32, read: i32, unread: i32) -> tl::types::Dialog {
     tl::types::Dialog {
         pinned: false,
         unread_mark: false,
@@ -456,6 +465,22 @@ fn dialog(chat: i64, top: i32, read: i32, unread: i32) -> tl::types::Dialog {
         folder_id: None,
         ttl_period: None,
     }
+}
+
+pub fn draft(text: &str, date: i32) -> tl::enums::DraftMessage {
+    tl::types::DraftMessage {
+        no_webpage: false,
+        invert_media: false,
+        reply_to: None,
+        message: text.into(),
+        entities: None,
+        media: None,
+        date,
+        effect: None,
+        suggested_post: None,
+        rich_message: None,
+    }
+    .into()
 }
 
 /// Builds the real backend on an empty store. It must notice that nobody is
@@ -674,6 +699,75 @@ async fn reading_goes_both_ways() {
     assert_eq!(b.shared.store.owed_reads().unwrap(), [(ANA, 12)]);
 }
 
+/// One that calls the user, who has not seen it.
+fn call(id: i32) -> tl::types::Message {
+    tl::types::Message { mentioned: true, media_unread: true, ..text(id, ANA, "@me look") }
+}
+
+#[tokio::test]
+async fn a_mention_raises_the_counter() {
+    let b = bench("mention-counter");
+    let mentions = || b.chat(ANA).unwrap().mentions;
+    b.live(call(10));
+    b.live(call(11));
+    b.live(text(12, ANA, "nothing for me"));
+    // Told twice, and one that was seen somewhere before it came here.
+    b.live(call(11));
+    b.live(tl::types::Message { media_unread: false, ..call(13) });
+    assert_eq!((mentions(), b.chat(ANA).unwrap().unread), (2, 4));
+    // Seen on another device, or deleted.
+    let seen = |messages| tl::types::UpdateReadMessagesContents { messages, pts: 0, pts_count: 0, date: None };
+    b.update(seen(vec![10, 12]));
+    assert_eq!(mentions(), 1);
+    updates::deleted(&b.shared, None, &[11]);
+    assert_eq!((mentions(), b.chat(ANA).unwrap().unread), (0, 3));
+    b.update(seen(vec![13]));
+    assert_eq!(mentions(), 0);
+}
+
+#[tokio::test]
+async fn reading_the_chat_clears_it() {
+    let b = bench("mention-read");
+    b.live(call(10));
+    b.shared.store.count_waiting(ANA, 0, 2).unwrap();
+    b.shared.update_chat(ANA, |_| {});
+    assert_eq!(b.chat(ANA).unwrap().unseen_reactions, 2);
+    b.shared.store.owe_read(ANA).unwrap();
+    b.shared.update_chat(ANA, |c| c.unread = 0);
+    let ana = b.chat(ANA).unwrap();
+    assert_eq!((ana.mentions, ana.unseen_reactions), (0, 0));
+    assert_eq!(b.shared.store.owed_seen().unwrap(), [(ANA, seen::MENTIONS | seen::REACTIONS)]);
+    // The list as the server had it before it heard of that does not count.
+    let old = tl::types::Dialog { unread_mentions_count: 1, unread_reactions_count: 2, ..dialog(ANA, 10, 9, 1) };
+    show_dialog(&b.shared, old, vec![call(10).into()], false);
+    let ana = b.chat(ANA).unwrap();
+    assert_eq!((ana.unread, ana.mentions, ana.unseen_reactions), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn a_reaction_to_an_own_message_has_the_chat_read_again() {
+    let mut b = bench("reaction-waits");
+    b.live(own(10, "a"));
+    let mut of = |unread: bool, my: bool| {
+        while b.errands.try_recv().is_ok() {}
+        let reaction = tl::types::ReactionEmoji { emoticon: "👍".into() }.into();
+        let one = tl::types::MessagePeerReaction { big: false, unread, my, peer_id: peer_user(ANA), date: 0, reaction };
+        let tl::enums::MessageReactions::Reactions(list) = reaction_list(false, vec![reaction_count("👍", 1, my)]);
+        let reactions = tl::types::MessageReactions { recent_reactions: Some(vec![one.into()]), ..list }.into();
+        b.update(tl::types::UpdateMessageReactions {
+            peer: peer_user(ANA),
+            msg_id: 10,
+            top_msg_id: None,
+            saved_peer_id: None,
+            reactions,
+        });
+        b.errands.try_recv().ok()
+    };
+    assert_eq!(of(true, false), Some(Errand::Refresh(ANA)));
+    assert_eq!((of(false, false), of(true, true)), (None, None));
+    assert_eq!(b.message(ANA, 10).unwrap().reactions.len(), 1);
+}
+
 #[tokio::test]
 async fn typing_shows_until_the_message_comes() {
     let b = bench("typing");
@@ -709,6 +803,32 @@ async fn recording_is_told_apart_from_typing() {
     in_group(6, A::SendMessageTypingAction);
     in_group(ME, A::SendMessageTypingAction);
     assert_eq!((told(&b.host.typing), told(&b.host.recording)), (vec![vec!["Leo".into()]], vec![ana()]));
+}
+
+#[tokio::test]
+async fn what_was_seen_elsewhere_and_is_not_here_has_the_chat_read_again() {
+    let mut b = bench("seen-unknown");
+    let trip = channel(9);
+    let chats = |b: &mut Bench| std::iter::from_fn(|| b.errands.try_recv().ok()).collect::<Vec<_>>();
+    let seen = |b: &Bench, messages| {
+        b.update(tl::types::UpdateChannelReadMessagesContents {
+            channel_id: 9,
+            top_msg_id: None,
+            saved_peer_id: None,
+            messages,
+        });
+    };
+    b.shared.update_chat(trip, |_| {});
+    chats(&mut b);
+    // Nothing waits there, as far as anybody has said.
+    seen(&b, vec![4, 5]);
+    assert_eq!(chats(&mut b), []);
+    // Asked once, however many were seen.
+    for (mentions, reactions) in [(2, 0), (-2, 1)] {
+        b.shared.store.count_waiting(trip, mentions, reactions).unwrap();
+        seen(&b, vec![4, 5]);
+        assert_eq!(chats(&mut b), [Errand::Refresh(trip)]);
+    }
 }
 
 /// A voice message from this user, listened to or not.
@@ -1293,7 +1413,7 @@ fn in_channel(id: i32, channel_id: i64, body: &str) -> tl::types::Message {
     m
 }
 
-fn in_group(id: i32, chat_id: i64, body: &str) -> tl::types::Message {
+pub fn in_group(id: i32, chat_id: i64, body: &str) -> tl::types::Message {
     let mut m = text(id, ANA, body);
     (m.peer_id, m.from_id) = (tl::types::PeerChat { chat_id }.into(), Some(peer_user(ANA)));
     m
@@ -1336,7 +1456,7 @@ async fn grouped_messages_share_album() {
     assert_eq!([13, 14].map(album), [Some("78".into()), None]);
 }
 
-const GROUP: i64 = -20;
+pub const GROUP: i64 = -20;
 
 /// A group with four messages, the last of which answers the one before. It
 /// has become the supergroup `Trip`, and the messages that say so come in the

@@ -141,6 +141,9 @@ async fn ask(shared: &Shared, link: &Link, id: i64) -> Result<Option<Full>, Invo
 /// Stores what the server said about a peer and shows what follows from it.
 pub fn keep(shared: &Arc<Shared>, peer: i64, full: &Full) -> Result<()> {
     shared.store.set_full(peer, &full.to_bytes(), now_ms())?;
+    if shared.knows_chat(peer) {
+        shared.store.set_ttl(peer, full.ttl().unwrap_or(0))?;
+    }
     if let Full::Channel(c) = full
         && let Some(group) = c.migrated_from_chat_id
     {

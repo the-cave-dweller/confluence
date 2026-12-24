@@ -45,9 +45,17 @@ This chat does not allow media of any kind	Este chat no permite multimedia de ni
 this chat does not allow that kind of message	este chat no admite ese tipo de mensaje
 this chat does not allow that reaction	este chat no admite esa reacción
 the text is too long for Telegram	el texto es demasiado largo para Telegram
+Telegram did not accept this	Telegram no aceptó esto
+Telegram has no way to take this request back	Telegram no permite retirar esta solicitud
+A shared folder has no rules	Una carpeta compartida no tiene reglas
+A folder needs a chat or a kind of chat	Una carpeta necesita un chat o un tipo de chat
+This folder cannot hold more chats	En esta carpeta no caben más chats
+This folder cannot be deleted from here	Esta carpeta no se puede borrar desde aquí
+There is no such folder	Esa carpeta no existe
 not a Telegram chat: {}	no es un chat de Telegram: {}
 not a Telegram message: {}	no es un mensaje de Telegram: {}
 not supported for this kind of message	no se puede con este tipo de mensaje
+this cannot be done with this chat	esto no se puede hacer con este chat
 this chat is not known yet	este chat todavía no se conoce
 Telegram did not confirm the message	Telegram no confirmó el mensaje
 Telegram already has this message, but it could not be found in the chat	Telegram ya tiene este mensaje, pero no se encontró en el chat

@@ -1,5 +1,6 @@
 //! Turns what arrives into chats and messages.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -7,12 +8,12 @@ use grammers_tl_types as tl;
 use confluence_core::model::*;
 
 use crate::background::Errand;
-use crate::ids::{ChatRef, MessageRef};
+use crate::ids::{ChatRef, MessageRef, Thread};
 use crate::origin::{self, Place};
 use crate::peers::{self, Kind, Peer, Status};
-use crate::shared::{Doing, Shared, check, lock, silenced};
+use crate::shared::{Doing, Shared, check, lock, now_ms};
 use crate::store::{Entry, Token};
-use crate::{caps, config, convert, focus, info, stickers};
+use crate::{caps, config, convert, dialogs, drafts, focus, folders, info, manage, mute, stickers};
 
 /// Prepares a message for the side store and, unless it has nothing to show,
 /// for the daemon. What only this device knows about it is kept.
@@ -182,13 +183,23 @@ fn place_files(
     }
 }
 
+/// Whether a message calls the user, who has not seen it yet.
+fn is_call(message: &tl::enums::Message) -> bool {
+    matches!(message, tl::enums::Message::Message(m) if m.mentioned && m.media_unread)
+}
+
 /// Stores a message that arrived just now or was missed while away.
 pub fn receive(shared: &Arc<Shared>, message: &tl::enums::Message, notify: bool) {
     origin::heard(shared, message);
     let notify = notify && !is_copy(shared, message);
+    let calls = is_call(message);
     let _guard = lock(&shared.messages);
     let Some((entry, message)) = compose(shared, message) else { return };
     let (chat, id, old) = (entry.chat, entry.id, entry.old);
+    if !shared.knows_chat(chat) && shared.peer(chat).is_some_and(|p| p.is_out()) {
+        // The last words of a chat that was deleted do not bring it back.
+        return;
+    }
     let fresh = check("saving a message", shared.store.add(&[entry])).first() == Some(&true);
     let Some(mut message) = message else { return };
     let ours = if fresh { sent_as(shared, chat, &mut message) } else { None };
@@ -197,6 +208,9 @@ pub fn receive(shared: &Arc<Shared>, message: &tl::enums::Message, notify: bool)
     let unread = fresh && !message.outgoing && id > read;
     if !known.filled && !shared.knows_chat(chat) {
         shared.errand(Errand::Fill(chat));
+    }
+    if unread && id > counted && calls {
+        check("saving a chat", shared.store.count_waiting(chat, 1, 0));
     }
     shared.update_chat(chat, |c| {
         if unread && id > counted {
@@ -405,23 +419,28 @@ pub fn keep_edit(shared: &Arc<Shared>, chat: i64, id: i32, body: &str, answer: &
 /// Removes messages that were deleted for everybody. Those outside channels
 /// may come without their chat.
 pub fn deleted(shared: &Shared, chat: Option<i64>, ids: &[i32]) {
-    for (chat, id) in ids.iter().filter_map(|id| locate(shared, chat, *id)) {
-        if !check("reading a message", shared.store.has(chat, id)) {
-            continue;
-        }
-        let (name, number) = (chat.to_string(), id.to_string());
-        let theirs = shared.host.get_message(&shared.account, &name, &number).is_some_and(|m| !m.outgoing);
-        let state = check("reading a chat", shared.store.chat(chat));
-        let in_the_count = id.filed().is_ok_and(|(old, id)| {
-            let (read, counted) = state.marks(old);
-            id > read && id <= counted
-        });
-        if theirs && in_the_count {
-            shared.update_known_chat(chat, |c| c.unread = c.unread.saturating_sub(1));
-        }
-        shared.host.remove_message(&shared.account, &name, &number);
-        check("deleting a message", shared.store.delete_message(chat, id));
+    ids.iter().filter_map(|id| locate(shared, chat, *id)).for_each(|(chat, id)| remove(shared, chat, id));
+}
+
+fn remove(shared: &Shared, chat: i64, id: MessageRef) {
+    if !check("reading a message", shared.store.has(chat, id)) {
+        return;
     }
+    let (name, number) = (chat.to_string(), id.to_string());
+    let theirs = shared.host.get_message(&shared.account, &name, &number).filter(|m| !m.outgoing);
+    let state = check("reading a chat", shared.store.chat(chat));
+    let in_the_count = id.filed().is_ok_and(|(old, id)| {
+        let (read, counted) = state.marks(old);
+        id > read && id <= counted
+    });
+    if let Some(theirs) = theirs.filter(|_| in_the_count) {
+        if theirs.mention {
+            check("saving a chat", shared.store.count_waiting(chat, -1, 0));
+        }
+        shared.update_known_chat(chat, |c| c.unread = c.unread.saturating_sub(1));
+    }
+    shared.host.remove_message(&shared.account, &name, &number);
+    check("deleting a message", shared.store.delete_message(chat, id));
 }
 
 /// The chat and the name of a message that came as a number, with its chat if
@@ -472,22 +491,50 @@ pub fn read_there(shared: &Shared, chat: i64, until: i32) {
 }
 
 fn react(shared: &Shared, u: &tl::types::UpdateMessageReactions) {
+    let tl::enums::MessageReactions::Reactions(news) = &u.reactions;
+    let unseen = |r: &tl::enums::MessagePeerReaction| {
+        let tl::enums::MessagePeerReaction::Reaction(r) = r;
+        r.unread && !r.my
+    };
+    if news.recent_reactions.iter().flatten().any(unseen) {
+        // Somebody reacted to a message of mine. How many of these wait is
+        // told with the chat only.
+        shared.errand(Errand::Refresh(peers::of(&u.peer)));
+    }
     change(shared, peers::of(&u.peer), u.msg_id, |m| m.reactions = convert::reactions(Some(&u.reactions), &m.reactions));
 }
 
 /// Voice messages that were listened to: here by this account on another
-/// device, there by the other side.
+/// device, there by the other side. The same news come for mentions and
+/// reactions that were seen.
 fn played(shared: &Shared, channel: Option<i64>, ids: &[i32]) {
     let _guard = lock(&shared.messages);
+    // Where how many still wait has to be asked for: of a message that is not
+    // here nobody knows what it was.
+    let mut ask = BTreeSet::new();
     for (chat, id) in ids.iter().filter_map(|id| locate(shared, channel, *id)) {
         let (name, number) = (chat.to_string(), id.to_string());
-        // The same news come for mentions and reactions that were seen.
-        let voice = shared
-            .host
-            .get_message(&shared.account, &name, &number)
-            .is_some_and(|m| matches!(m.content, Content::Media(m) if m.kind == MediaKind::Voice));
+        let Some(message) = shared.host.get_message(&shared.account, &name, &number) else {
+            ask.insert(chat);
+            continue;
+        };
+        let voice = matches!(&message.content, Content::Media(m) if m.kind == MediaKind::Voice);
         if voice {
             shared.host.message_played(&shared.account, &name, &number);
+        }
+        let waiting = check("reading a chat", shared.store.listed(chat));
+        if message.mention && !message.outgoing && waiting.mentions > 0 {
+            check("saving a chat", shared.store.count_waiting(chat, -1, 0));
+            shared.update_known_chat(chat, |_| {});
+        } else if message.outgoing && !voice && waiting.reactions > 0 {
+            // How many reactions the message had is not known here.
+            ask.insert(chat);
+        }
+    }
+    for chat in ask {
+        let waiting = check("reading a chat", shared.store.listed(chat));
+        if waiting.mentions > 0 || waiting.reactions > 0 {
+            shared.errand(Errand::Refresh(chat));
         }
     }
 }
@@ -521,22 +568,21 @@ fn doing(shared: &Arc<Shared>, chat: i64, root: Option<i32>, user: i64, action: 
 
 fn notify_settings(shared: &Shared, u: &tl::types::UpdateNotifySettings) {
     use tl::enums::NotifyPeer as N;
-    let muted = silenced(&u.notify_settings);
     let kind = match &u.peer {
-        N::Peer(p) => {
-            let id = peers::of(&p.peer);
-            let kind = shared.peer(id).map(|p| p.kind).unwrap_or_default();
-            shared.update_known_chat(id, |c| c.muted = muted.unwrap_or_else(|| shared.muted_by_default(kind)));
-            return;
+        N::Peer(p) => return mute::arrived(shared, peers::of(&p.peer).into(), &u.notify_settings),
+        N::NotifyForumTopic(p) => {
+            let topic = ChatRef { peer: peers::of(&p.peer), thread: Some(Thread::Message(p.top_msg_id)) };
+            return mute::arrived(shared, topic, &u.notify_settings);
         }
         N::NotifyUsers => Kind::User,
         N::NotifyChats => Kind::Group,
         N::NotifyBroadcasts => Kind::Channel,
-        N::NotifyForumTopic(_) | N::NotifyCommunity(_) => return,
+        N::NotifyCommunity(_) => return,
     };
-    shared.set_muted_by_default(kind, muted.unwrap_or(false));
-    // Tells again which chats follow the default.
-    shared.errand(Errand::Sync);
+    let muted = mute::silence(&u.notify_settings, now_ms()).is_some_and(|(muted, _)| muted);
+    if shared.set_muted_by_default(kind, muted) {
+        caps::describe_all(shared);
+    }
 }
 
 /// Carries out one update. The people and chats it mentions are known by now.
@@ -567,10 +613,11 @@ pub fn handle(shared: &Arc<Shared>, update: &tl::enums::Update) {
         }
         U::UserStatus(u) => focus::seen(shared, u.user_id, Status::of(&u.status)),
         U::Config => config::changed(shared),
-        U::PeerBlocked(u) => shared.update_known_chat(peers::of(&u.peer_id), |c| c.blocked = u.blocked),
+        U::PeerBlocked(u) => manage::set_blocked(shared, peers::of(&u.peer_id), u.blocked),
         U::PeerHistoryTtl(u) => {
-            let after = u.ttl_period.and_then(|s| u32::try_from(s).ok()).filter(|s| *s > 0);
-            shared.update_known_chat(peers::of(&u.peer), |c| c.disappearing = after);
+            let (chat, after) = (peers::of(&u.peer), u.ttl_period.and_then(|s| u32::try_from(s).ok()));
+            check("saving a chat", shared.store.set_ttl(chat, after.unwrap_or(0)));
+            shared.update_known_chat(chat, |_| {});
         }
         U::ChatDefaultBannedRights(u) => {
             if let Some(peer) = shared.peer(peers::of(&u.peer)) {
@@ -590,22 +637,47 @@ pub fn handle(shared: &Arc<Shared>, update: &tl::enums::Update) {
         }
         U::DialogPinned(u) => {
             if let Some(chat) = peers::of_dialog(&u.peer) {
-                shared.update_known_chat(chat, |c| c.pinned = u.pinned);
+                dialogs::pinned(shared, chat, u.folder_id.unwrap_or(0), u.pinned);
             }
         }
-        U::PinnedDialogs(_) => shared.errand(Errand::Sync),
+        U::PinnedDialogs(u) => {
+            let folder = u.folder_id.unwrap_or(0);
+            match &u.order {
+                Some(order) => {
+                    let pins: Vec<i64> = order.iter().filter_map(peers::of_dialog).collect();
+                    dialogs::take_pins(shared, folder, &pins);
+                }
+                None => shared.errand(Errand::Pins(folder)),
+            }
+        }
         U::FolderPeers(u) => {
             for tl::enums::FolderPeer::Peer(p) in &u.folder_peers {
-                shared.update_known_chat(peers::of(&p.peer), |c| c.archived = p.folder_id == 1);
+                dialogs::moved(shared, peers::of(&p.peer), p.folder_id);
             }
         }
-        U::DialogUnreadMark(u) => {
+        U::DialogFilter(_) | U::DialogFilterOrder(_) | U::DialogFilters => {
+            if folders::arrived(shared, update) {
+                shared.errand(Errand::Folders);
+            }
+        }
+        U::DraftMessage(u) => drafts::arrived(shared, u),
+        // The mark of one of many chats in one is not that of the whole.
+        U::DialogUnreadMark(u) if u.saved_peer_id.is_none() => {
             if let Some(chat) = peers::of_dialog(&u.peer) {
                 mark_unread(shared, chat, u.unread);
             }
         }
-        U::Channel(u) => joined(shared, peers::channel(u.channel_id)),
-        U::Chat(u) => joined(shared, -u.chat_id),
+        U::Channel(u) => changed(shared, peers::channel(u.channel_id)),
+        U::Chat(u) => changed(shared, -u.chat_id),
+        U::ChatParticipantDelete(u) if u.user_id == shared.me() => manage::put_out(shared, -u.chat_id),
+        U::ChatParticipants(u) => {
+            if let tl::enums::ChatParticipants::Forbidden(p) = &u.participants
+                && p.self_participant.is_none()
+            {
+                manage::put_out(shared, -p.chat_id);
+            }
+        }
+        U::ChannelAvailableMessages(u) => hidden(shared, peers::channel(u.channel_id), u.available_min_id),
         U::FavedStickers => shared.sticker_errand(stickers::Errand::Favorites),
         U::RecentStickers => shared.sticker_errand(stickers::Errand::Recents),
         U::StickerSets(_) | U::NewStickerSet(_) => shared.sticker_errand(stickers::Errand::Packs),
@@ -613,23 +685,25 @@ pub fn handle(shared: &Arc<Shared>, update: &tl::enums::Update) {
     }
 }
 
-/// A chat marked as unread by hand has no unread messages to count.
+/// The user marked a chat as unread, or took that back. It has no unread
+/// messages because of it.
 pub fn mark_unread(shared: &Shared, chat: i64, unread: bool) {
-    let was = check("reading a chat", shared.store.marked(chat));
-    if was == unread {
-        return;
-    }
     check("saving a chat", shared.store.set_marked(chat, unread));
-    shared.update_known_chat(chat, |c| match unread {
-        true => c.unread = c.unread.max(1),
-        false if c.unread == 1 => c.unread = 0,
-        false => {}
-    });
+    shared.update_known_chat(chat, |_| {});
 }
 
-/// Shows a group or channel the account has just joined.
-fn joined(shared: &Shared, chat: i64) {
-    if !shared.knows_chat(chat) && shared.peer(chat).is_some_and(|p| !p.gone) {
+/// The history of a channel was cleared for this account, up to this message.
+fn hidden(shared: &Shared, chat: i64, last: i32) {
+    let gone = check("reading the messages", shared.store.until(chat, last));
+    gone.into_iter().for_each(|id| remove(shared, chat, id));
+}
+
+/// Shows what became of a group or channel, one the account has just joined
+/// included.
+fn changed(shared: &Shared, chat: i64) {
+    if shared.knows_chat(chat) {
+        shared.update_chat(chat, |_| {});
+    } else if shared.peer(chat).is_some_and(|p| !p.is_out()) {
         shared.errand(Errand::Refresh(chat));
     }
 }

@@ -65,12 +65,23 @@ words! {
     NOT_THIS_KIND = "this chat does not allow that kind of message";
     NOT_THIS_REACTION = "this chat does not allow that reaction";
     TEXT_TOO_LONG = "the text is too long for Telegram";
+    NOT_ACCEPTED = "Telegram did not accept this";
+    REQUEST_STAYS = "Telegram has no way to take this request back";
+
+    // Folders
+
+    NO_RULES_IN_SHARED = "A shared folder has no rules";
+    FOLDER_EMPTY = "A folder needs a chat or a kind of chat";
+    FOLDER_FULL = "This folder cannot hold more chats";
+    FOLDER_STAYS = "This folder cannot be deleted from here";
+    NO_SUCH_FOLDER = "There is no such folder";
 
     // Chats and messages
 
     NOT_A_CHAT = "not a Telegram chat: {}";
     NOT_A_MESSAGE = "not a Telegram message: {}";
     NOT_FOR_THIS_KIND = "not supported for this kind of message";
+    NOT_FOR_THIS_CHAT = "this cannot be done with this chat";
     CHAT_UNKNOWN = "this chat is not known yet";
     NOT_CONFIRMED = "Telegram did not confirm the message";
     SENT_BUT_NOT_FOUND = "Telegram already has this message, but it could not be found in the chat";
@@ -176,8 +187,10 @@ words! {
                       digits";
 }
 
-/// Stands with its Spanish in the service's own list of texts.
+// These stand with their Spanish in the service's own list of texts.
 pub const TOPIC_CLOSED: &str = "This topic is closed";
+pub const PINS_FULL: &str = "The limit of pinned chats is reached";
+pub const FOLDERS_FULL: &str = "The limit of folders is reached";
 
 /// Puts a name or a number into the sentence.
 pub fn fill(sentence: &str, value: impl ToString) -> String {
@@ -236,6 +249,6 @@ mod tests {
             assert!(ALL.contains(&english), "nobody says: {english}");
         }
         // Two rows for the same words could differ.
-        assert!(!list.contains(TOPIC_CLOSED));
+        assert!(![TOPIC_CLOSED, PINS_FULL, FOLDERS_FULL].iter().any(|own| list.contains(own)));
     }
 }

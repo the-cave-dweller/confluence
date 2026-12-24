@@ -16,11 +16,14 @@ use tokio::sync::{mpsc, watch};
 
 use crate::background::Errand;
 use crate::config::Config;
+use crate::drafts::Own;
 use crate::focus::{self, Focus};
+use crate::folders::Folders;
 use crate::ids::{ChatRef, MessageRef, Thread};
 use crate::link::{Link, offline};
 use crate::media::Uploaded;
-use crate::peers::{self, Kind, Peer, flag};
+use crate::mute::Ends;
+use crate::peers::{self, Kind, Peer, ban, flag, forbids};
 use crate::store::SideStore;
 use crate::{caps, info, origin, stickers, typing, words};
 
@@ -125,9 +128,22 @@ pub struct Shared {
     pub converting: tokio::sync::Mutex<()>,
     /// By chat, what its people are doing.
     active: Mutex<HashMap<ChatRef, Busy>>,
-    /// Whether people, groups and channels are silent unless told otherwise.
-    muted: Mutex<[bool; 3]>,
+    /// Whether people, groups and channels are silent unless told otherwise;
+    /// `None` until the server has said.
+    muted: Mutex<[Option<bool>; 3]>,
+    /// When chats stop being silent.
+    pub mutes: Ends,
+    /// What was done from here to the draft of a chat.
+    pub drafts: Mutex<HashMap<ChatRef, Own>>,
+    /// The folders of the account.
+    pub folders: Mutex<Arc<Folders>>,
+    /// Held while they change on the server, which wants each of them whole:
+    /// two changes at a time would each be made without the other.
+    pub arranging: tokio::sync::Mutex<()>,
 }
+
+/// Rows of the store's `state` with the defaults of `muted`.
+const MUTED: [&str; 3] = ["muted_people", "muted_groups", "muted_channels"];
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -156,16 +172,6 @@ pub fn message_id(id: &str) -> Result<i32> {
     MessageRef::parse(id)?.plain()
 }
 
-/// Whether notification settings keep a chat silent; `None` leaves it to the
-/// default of its kind.
-pub fn silenced(settings: &tl::enums::PeerNotifySettings) -> Option<bool> {
-    let tl::enums::PeerNotifySettings::Settings(s) = settings;
-    if s.silent == Some(true) {
-        return Some(true);
-    }
-    s.mute_until.map(|until| i64::from(until) * 1000 > now_ms())
-}
-
 fn default_slot(kind: Kind) -> usize {
     match kind {
         Kind::User => 0,
@@ -186,6 +192,8 @@ impl Shared {
         check("forgetting old messages", store.drop_old_tokens(now_ms()));
         let settings = host.settings();
         let config = Config::load(&store);
+        let muted = MUTED.map(|row| check("reading what is silent", store.number(row)).map(|muted| muted != 0));
+        let folders = Folders::load(&store);
         Shared {
             host,
             account: account.to_string(),
@@ -212,7 +220,11 @@ impl Shared {
             own_sets: tokio::sync::Mutex::new(()),
             converting: tokio::sync::Mutex::new(()),
             active: Mutex::new(HashMap::new()),
-            muted: Mutex::new([false; 3]),
+            muted: Mutex::new(muted),
+            mutes: Ends::default(),
+            drafts: Mutex::new(HashMap::new()),
+            folders: Mutex::new(Arc::new(folders)),
+            arranging: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -431,10 +443,23 @@ impl Shared {
         if peer.kind == Kind::Group {
             // Replaced by a supergroup; what was said here stays here.
             self.update_known_chat(peer.id, |c| c.archived = true);
+        } else if peer.is(flag::FORBIDDEN) || forbids(peer.banned, ban::VIEW) {
+            // Thrown out: the chat says so, and what was said there stays.
+        } else if peer.username.is_some() && focus::hold(self, peer.id) {
+            // Left on another device while it is read here, which anybody may.
+            self.update_known_chat(peer.id, |c| c.membership = Membership::Visitor);
         } else {
-            self.host.remove_chat(&self.account, &peer.id.to_string());
-            check("deleting a chat", self.store.delete_chat(peer.id));
+            self.forget(peer.id);
         }
+    }
+
+    /// The chat is over: it goes away here, with all that is known of it.
+    pub fn forget(&self, id: i64) {
+        self.mutes.set(id.into(), None);
+        if self.knows_chat(id) {
+            self.host.remove_chat(&self.account, &id.to_string());
+        }
+        check("deleting a chat", self.store.delete_chat(id));
     }
 
     pub fn peer(&self, id: i64) -> Option<Peer> {
@@ -522,11 +547,27 @@ impl Shared {
         if let Some(peer) = &peer {
             caps::describe(self, &mut chat, peer);
         }
+        // Only what the server keeps ends here, which takes the peer: anything
+        // else would be over again and again.
+        let ends_here = chat.muted && !chat.muted_here && peer.is_some();
+        self.mutes.set(id.into(), chat.muted_until.filter(|_| ends_here));
         if known.as_ref() != Some(&chat) {
             self.host.upsert_chat(chat);
         }
         if created {
             self.errand(Errand::Avatar(id));
+        }
+    }
+
+    /// Changes the chat of a topic, if the daemon has one for it.
+    pub fn update_part(&self, part: ChatRef, change: impl FnOnce(&mut Chat)) {
+        let _guard = lock(&self.chats);
+        let Some(known) = self.host.get_chat(&self.account, &part.to_string()) else { return };
+        let mut chat = known.clone();
+        change(&mut chat);
+        self.mutes.set(part, chat.muted_until.filter(|_| chat.muted));
+        if known != chat {
+            self.host.upsert_chat(chat);
         }
     }
 
@@ -537,12 +578,24 @@ impl Shared {
         }
     }
 
-    pub fn muted_by_default(&self, kind: Kind) -> bool {
+    /// Whether chats of this kind are silent unless told otherwise, if the
+    /// server has said so.
+    pub fn default_mute(&self, kind: Kind) -> Option<bool> {
         lock(&self.muted)[default_slot(kind)]
     }
 
-    pub fn set_muted_by_default(&self, kind: Kind, muted: bool) {
-        lock(&self.muted)[default_slot(kind)] = muted;
+    pub fn muted_by_default(&self, kind: Kind) -> bool {
+        self.default_mute(kind).unwrap_or(false)
+    }
+
+    /// Same, from now on. Returns whether that is news.
+    pub fn set_muted_by_default(&self, kind: Kind, muted: bool) -> bool {
+        let slot = default_slot(kind);
+        if lock(&self.muted)[slot].replace(muted) == Some(muted) {
+            return false;
+        }
+        check("saving what is silent", self.store.set_number(MUTED[slot], muted.into()));
+        true
     }
 
     // Who is doing what

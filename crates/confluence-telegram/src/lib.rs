@@ -7,8 +7,10 @@
 //! `info` hold what the server says of its limits and of a peer, `caps` tells
 //! from both what a chat allows, `origin` makes one chat of a supergroup and
 //! the group it was, `focus` looks after the chat on screen and `typing` tells
-//! what the user does there. `words` has every sentence the user may get to
-//! read.
+//! what the user does there. `manage` does what is done to a whole chat, `mute`
+//! keeps the time of the silent ones, and `drafts` and `folders` keep what their
+//! names say the same as on the other devices. `words` has every sentence the
+//! user may get to read.
 
 mod api;
 mod backend;
@@ -17,15 +19,19 @@ mod caps;
 mod config;
 mod convert;
 mod dialogs;
+mod drafts;
 mod entities;
 mod errors;
 mod focus;
+mod folders;
 mod ids;
 mod info;
 mod link;
 mod login;
+mod manage;
 mod media;
 mod mirror;
+mod mute;
 mod origin;
 mod outgoing;
 mod peers;

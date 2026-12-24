@@ -79,6 +79,49 @@ impl ChatState {
     }
 }
 
+/// What the chat list says of a chat, as it was told last.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Listed {
+    /// Unread messages that mention me, and reactions to mine I have not seen.
+    pub mentions: u32,
+    pub reactions: u32,
+    /// Whether the user marked the chat as unread by hand.
+    pub marked: bool,
+    /// Place among the pinned chats of its folder.
+    pub pin_order: Option<u32>,
+    /// 1 for the archive.
+    pub folder: i32,
+    /// After how many seconds messages go away, 0 for never; `None` when
+    /// nothing was said.
+    pub ttl: Option<u32>,
+    /// Encoded notification settings.
+    pub notify: Option<Vec<u8>>,
+    pub draft: Option<String>,
+}
+
+/// One line of the chat list, as an answer of the server has it.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Line {
+    /// The newest message and its date, when that came along.
+    pub top: i32,
+    pub top_date: Option<i32>,
+    pub folder: i32,
+    pub pinned: bool,
+    pub marked: bool,
+    pub mentions: u32,
+    pub reactions: u32,
+    pub ttl: u32,
+    pub notify: Vec<u8>,
+}
+
+/// What was seen here and the server has not heard of yet, as bits.
+pub mod seen {
+    pub const MENTIONS: u32 = 1;
+    pub const REACTIONS: u32 = 1 << 1;
+    /// The mark set by hand.
+    pub const MARK: u32 = 1 << 2;
+}
+
 /// An installed sticker set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pack {
@@ -200,6 +243,21 @@ const STEPS: &[&str] = &[
      DROP TABLE msgs;
      ALTER TABLE msgs_next RENAME TO msgs;
      CREATE INDEX IF NOT EXISTS msgs_id ON msgs(id)",
+    // 3: the rest of what the chat list says, and the folders of the account.
+    "ALTER TABLE chats ADD COLUMN mentions INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE chats ADD COLUMN reactions INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE chats ADD COLUMN pin_order INTEGER;
+     ALTER TABLE chats ADD COLUMN folder INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE chats ADD COLUMN ttl INTEGER;
+     ALTER TABLE chats ADD COLUMN top INTEGER;
+     ALTER TABLE chats ADD COLUMN top_date INTEGER;
+     ALTER TABLE chats ADD COLUMN notify BLOB;
+     ALTER TABLE chats ADD COLUMN draft TEXT;
+     ALTER TABLE chats ADD COLUMN draft_ts INTEGER;
+     ALTER TABLE chats ADD COLUMN draft_saved INTEGER;
+     ALTER TABLE chats ADD COLUMN unsent_seen INTEGER NOT NULL DEFAULT 0;
+     CREATE TABLE IF NOT EXISTS folders(
+         id INTEGER PRIMARY KEY, position INTEGER NOT NULL, body BLOB NOT NULL)",
 ];
 
 /// Takes the steps a store has not seen, all of them or none, and returns how
@@ -393,6 +451,12 @@ impl SideStore {
         Ok(())
     }
 
+    /// Drops either of them.
+    pub fn forget(&self, key: &str) -> Result<()> {
+        lock(&self.db).execute("DELETE FROM state WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
     // Session
 
     pub fn home_dc(&self) -> i32 {
@@ -447,14 +511,16 @@ impl SideStore {
         Ok(self.me()?.is_some() && self.dc(self.home_dc()).is_some_and(|dc| dc.auth_key.is_some()))
     }
 
-    /// Drops the keys of a session the server no longer accepts.
+    /// Drops the keys of a session the server no longer accepts, and with them
+    /// what was asked once for all of it.
     pub fn forget_session(&self) -> Result<()> {
         for dc in lock(&self.dcs).values_mut() {
             dc.auth_key = None;
         }
         lock(&self.db).execute_batch(
             "DELETE FROM dcs; UPDATE peers SET me = 0;
-             DELETE FROM state WHERE key IN ('pts', 'qts', 'date', 'seq');",
+             DELETE FROM state WHERE key IN ('pts', 'qts', 'date', 'seq', 'walked', 'sync_offset_0',
+                 'sync_offset_1', 'drafts', 'folders_suggested_at', 'left_on_screen');",
         )?;
         Ok(())
     }
@@ -681,16 +747,202 @@ impl SideStore {
         self.set_chat(id, "filled", true)
     }
 
-    /// Whether the user marked the chat as unread by hand.
-    pub fn marked(&self, id: i64) -> Result<bool> {
+    // What the chat list says
+
+    pub fn listed(&self, id: i64) -> Result<Listed> {
         Ok(lock(&self.db)
-            .query_row("SELECT marked FROM chats WHERE id = ?1", [id], |r| r.get(0))
+            .prepare_cached(
+                "SELECT mentions, reactions, marked, pin_order, folder, ttl, notify, draft FROM chats WHERE id = ?1",
+            )?
+            .query_row([id], |r| {
+                Ok(Listed {
+                    mentions: r.get(0)?,
+                    reactions: r.get(1)?,
+                    marked: r.get(2)?,
+                    pin_order: r.get(3)?,
+                    folder: r.get(4)?,
+                    ttl: r.get(5)?,
+                    notify: r.get(6)?,
+                    draft: r.get(7)?,
+                })
+            })
             .optional()?
-            .unwrap_or(false))
+            .unwrap_or_default())
     }
 
+    /// Takes over a line of the chat list. What was seen here and not told yet
+    /// is newer, and a chat pinned meanwhile goes behind the others until their
+    /// order is known.
+    pub fn list_chat(&self, id: i64, line: &Line) -> Result<()> {
+        lock(&self.db)
+            .prepare_cached(
+                "INSERT INTO chats(id, top, top_date, folder, marked, mentions, reactions, ttl, notify, pin_order)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, CASE WHEN ?10 THEN
+                     (SELECT coalesce(max(pin_order) + 1, 0) FROM chats WHERE folder = ?4) END)
+                 ON CONFLICT(id) DO UPDATE SET top = ?2, top_date = coalesce(?3, top_date), folder = ?4,
+                     marked = CASE WHEN unsent_seen & 4 THEN marked ELSE ?5 END,
+                     mentions = CASE WHEN unsent_seen & 1 THEN mentions ELSE ?6 END,
+                     reactions = CASE WHEN unsent_seen & 2 THEN reactions ELSE ?7 END, ttl = ?8, notify = ?9,
+                     pin_order = CASE WHEN ?10 THEN coalesce(CASE WHEN chats.folder = ?4 THEN chats.pin_order END,
+                         (SELECT coalesce(max(o.pin_order) + 1, 0) FROM chats AS o WHERE o.folder = ?4)) END",
+            )?
+            .execute(params![
+                id,
+                line.top,
+                line.top_date,
+                line.folder,
+                line.marked,
+                line.mentions,
+                line.reactions,
+                line.ttl,
+                line.notify,
+                line.pinned
+            ])?;
+        Ok(())
+    }
+
+    /// Whether the user marked the chat as unread by hand, from now on and as
+    /// the server has it too.
     pub fn set_marked(&self, id: i64, marked: bool) -> Result<()> {
-        self.set_chat(id, "marked", marked)
+        self.set_chat(id, "marked", marked)?;
+        self.seen_sent(id, seen::MARK)
+    }
+
+    pub fn set_ttl(&self, id: i64, seconds: u32) -> Result<()> {
+        self.set_chat(id, "ttl", seconds)
+    }
+
+    pub fn set_notify(&self, id: i64, settings: &[u8]) -> Result<()> {
+        self.set_chat(id, "notify", settings)
+    }
+
+    /// The notification settings of every chat that has any.
+    pub fn all_notify(&self) -> Result<Vec<(i64, Vec<u8>)>> {
+        Ok(lock(&self.db)
+            .prepare("SELECT id, notify FROM chats WHERE notify IS NOT NULL")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Counts messages that mention me and reactions I have not seen, up or
+    /// down; never below none.
+    pub fn count_waiting(&self, id: i64, mentions: i32, reactions: i32) -> Result<()> {
+        lock(&self.db).execute(
+            "INSERT INTO chats(id, mentions, reactions) VALUES(?1, max(?2, 0), max(?3, 0))
+             ON CONFLICT(id) DO UPDATE SET mentions = max(mentions + ?2, 0), reactions = max(reactions + ?3, 0)",
+            params![id, mentions, reactions],
+        )?;
+        Ok(())
+    }
+
+    /// The pinned chats of a folder, the one on top first.
+    pub fn pins(&self, folder: i32) -> Result<Vec<i64>> {
+        Ok(lock(&self.db)
+            .prepare("SELECT id FROM chats WHERE pin_order IS NOT NULL AND folder = ?1 ORDER BY pin_order")?
+            .query_map([folder], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Same, from now on: these and no others.
+    pub fn set_pins(&self, folder: i32, chats: &[i64]) -> Result<()> {
+        let mut db = lock(&self.db);
+        let tx = db.transaction()?;
+        tx.execute("UPDATE chats SET pin_order = NULL WHERE folder = ?1", [folder])?;
+        for (place, chat) in chats.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO chats(id, folder, pin_order) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET folder = ?2, pin_order = ?3",
+                params![chat, folder, place as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Moves a chat to another folder, where nothing keeps it on top.
+    pub fn set_folder(&self, id: i64, folder: i32) -> Result<()> {
+        lock(&self.db).execute(
+            "INSERT INTO chats(id, folder) VALUES(?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET folder = ?2, pin_order = NULL WHERE folder != ?2",
+            params![id, folder],
+        )?;
+        Ok(())
+    }
+
+    /// When the draft of a chat was saved from here last.
+    pub fn draft_saved(&self, id: i64) -> Result<Option<Timestamp>> {
+        let saved: Option<Option<Timestamp>> = lock(&self.db)
+            .query_row("SELECT draft_saved FROM chats WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?;
+        Ok(saved.flatten())
+    }
+
+    /// Notes the draft of a chat and its date; `saved` when it was saved from
+    /// here.
+    pub fn set_draft(&self, id: i64, text: Option<&str>, at: Timestamp, saved: bool) -> Result<()> {
+        lock(&self.db).execute(
+            "INSERT INTO chats(id, draft, draft_ts, draft_saved) VALUES(?1, ?2, ?3, CASE WHEN ?4 THEN ?3 END)
+             ON CONFLICT(id) DO UPDATE SET draft = ?2, draft_ts = ?3,
+                 draft_saved = CASE WHEN ?4 THEN ?3 ELSE draft_saved END",
+            params![id, text, at, saved],
+        )?;
+        Ok(())
+    }
+
+    /// Everything that was said in a chat up to this message is gone; the chat
+    /// stays. Returns how many of the later ones are not read.
+    pub fn clear_chat(&self, id: i64, last: i32) -> Result<u32> {
+        let mut db = lock(&self.db);
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM msgs WHERE chat = ?1 AND (old OR id <= ?2)", [id, last.into()])?;
+        // What is missing after the last one is still missing.
+        tx.execute(
+            "UPDATE chats SET gap_from = CASE WHEN gap_from >= ?2 THEN gap_from END, mentions = 0, reactions = 0,
+                 marked = 0, unsent_seen = 0 WHERE id = ?1",
+            [id, last.into()],
+        )?;
+        let unread = tx.query_row(
+            "SELECT count(*) FROM msgs WHERE chat = ?1 AND NOT out
+                 AND id > coalesce((SELECT read_in FROM chats WHERE id = ?1), 0)",
+            [id],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(unread)
+    }
+
+    /// The messages of a chat up to this one, without those of the group it was
+    /// before.
+    pub fn until(&self, chat: i64, last: i32) -> Result<Vec<MessageRef>> {
+        Ok(lock(&self.db)
+            .prepare("SELECT id FROM msgs WHERE chat = ?1 AND old = 0 AND id <= ?2")?
+            .query_map(params![chat, last], |r| r.get(0).map(MessageRef::Plain))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    // The folders of the account
+
+    /// Encoded, in their order.
+    pub fn folders(&self) -> Result<Vec<Vec<u8>>> {
+        Ok(lock(&self.db)
+            .prepare("SELECT body FROM folders ORDER BY position")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Same, from now on: these and no others.
+    pub fn set_folders(&self, folders: &[(i32, Vec<u8>)]) -> Result<()> {
+        let mut db = lock(&self.db);
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM folders", [])?;
+        for (position, (id, body)) in folders.iter().enumerate() {
+            tx.execute(
+                "INSERT OR REPLACE INTO folders(id, position, body) VALUES(?1, ?2, ?3)",
+                params![id, position as i64, body],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Remembers where a gap starts; an older one still open wins.
@@ -753,12 +1005,35 @@ impl SideStore {
     }
 
     /// Marks everything known in the chat as read, to be told to the server.
+    /// With it go the mark set by hand and what waited to be seen.
     pub fn owe_read(&self, id: i64) -> Result<()> {
         let newest = self.newest(id)?.unwrap_or(0).max(self.chat(id)?.counted);
         self.read_in(id, newest)?;
         if newest > 0 {
             self.set_chat(id, "unsent_read", newest)?;
         }
+        lock(&self.db).execute(
+            "UPDATE chats SET mentions = 0, reactions = 0, marked = 0, unsent_seen = unsent_seen
+                 | CASE WHEN mentions > 0 THEN 1 ELSE 0 END | CASE WHEN reactions > 0 THEN 2 ELSE 0 END
+                 | CASE WHEN marked THEN 4 ELSE 0 END
+             WHERE id = ?1 AND (mentions > 0 OR reactions > 0 OR marked)",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    /// The chats where something was seen that the server has to hear of, and
+    /// what: bits of `seen`.
+    pub fn owed_seen(&self) -> Result<Vec<(i64, u32)>> {
+        Ok(lock(&self.db)
+            .prepare("SELECT id, unsent_seen FROM chats WHERE unsent_seen != 0")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// It has heard of this.
+    pub fn seen_sent(&self, id: i64, what: u32) -> Result<()> {
+        lock(&self.db).execute("UPDATE chats SET unsent_seen = unsent_seen & ~?2 WHERE id = ?1", params![id, what])?;
         Ok(())
     }
 
@@ -1296,6 +1571,21 @@ mod tests {
     }
 
     #[test]
+    fn a_new_session_reads_the_whole_list_again() {
+        let s = SideStore::in_memory();
+        for key in ["walked", "sync_offset_0", "sync_offset_1", "drafts", "synced"] {
+            s.set_number(key, 7).unwrap();
+        }
+        s.forget_session().unwrap();
+        for key in ["walked", "sync_offset_0", "sync_offset_1", "drafts"] {
+            assert_eq!(s.number(key).unwrap(), None, "{key}");
+        }
+        assert_eq!(s.number("synced").unwrap(), Some(7));
+        s.forget("synced").unwrap();
+        assert_eq!(s.number("synced").unwrap(), None);
+    }
+
+    #[test]
     fn ladder_runs_once() {
         let dir = scratch("ladder");
         let path = dir.path().join("telegram.db");
@@ -1329,7 +1619,7 @@ mod tests {
         db.execute_batch(SCHEMA).unwrap();
         db.execute("INSERT INTO chats(id, read_in, marked) VALUES(5, 12, 1)", []).unwrap();
         let store = SideStore::with(db, "tg-1").unwrap();
-        assert_eq!((store.chat(5).unwrap().read_in, store.marked(5).unwrap()), (12, true));
+        assert_eq!((store.chat(5).unwrap().read_in, store.listed(5).unwrap().marked), (12, true));
         assert_eq!(store.token("local-1", 0, "5", None, 7).unwrap().first_try, 7);
     }
 
@@ -1349,6 +1639,84 @@ mod tests {
         assert_eq!(s.chat_of(8).unwrap(), Some((-20, MessageRef::Plain(8))));
         let ana = s.peer(5).unwrap().unwrap();
         assert_eq!((ana.name.as_str(), ana.hash, ana.flags, ana.status), ("Ana", Some(50), 0, None));
+    }
+
+    #[test]
+    fn chats_survive_the_third_step() {
+        let mut db = Connection::open_in_memory().unwrap();
+        // As version 2 left it.
+        db.execute_batch(SCHEMA).unwrap();
+        assert_eq!(climb(&mut db, &STEPS[..2]).unwrap(), 2);
+        db.execute("INSERT INTO chats(id, read_in, marked, old_peer) VALUES(5, 12, 1, -20)", []).unwrap();
+        let s = SideStore::with(db, "tg-1").unwrap();
+        assert_eq!((s.chat(5).unwrap().read_in, s.origin(5).unwrap().unwrap().peer), (12, -20));
+        // Nothing is made up about what was never asked.
+        assert_eq!(s.listed(5).unwrap(), Listed { marked: true, ..Listed::default() });
+        assert!(s.folders().unwrap().is_empty() && s.owed_seen().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_line_of_the_list_does_not_undo_what_was_seen_here() {
+        let s = SideStore::in_memory();
+        let line = Line { top: 9, mentions: 2, reactions: 1, marked: true, notify: vec![1], ..Line::default() };
+        s.list_chat(5, &line).unwrap();
+        s.count_waiting(5, 1, -4).unwrap();
+        let listed = s.listed(5).unwrap();
+        assert_eq!((listed.mentions, listed.reactions, listed.marked, listed.ttl), (3, 0, true, Some(0)));
+        s.owe_read(5).unwrap();
+        assert_eq!(s.owed_seen().unwrap(), [(5, seen::MENTIONS | seen::MARK)]);
+        // The server has not heard of it: its reactions are news, the rest not.
+        s.list_chat(5, &line).unwrap();
+        let listed = s.listed(5).unwrap();
+        assert_eq!((listed.mentions, listed.reactions, listed.marked), (0, 1, false));
+        s.seen_sent(5, seen::MENTIONS).unwrap();
+        assert_eq!(s.owed_seen().unwrap(), [(5, seen::MARK)]);
+        // A mark set again takes the place of the word about the old one.
+        s.set_marked(5, true).unwrap();
+        assert!(s.owed_seen().unwrap().is_empty() && s.listed(5).unwrap().marked);
+        assert_eq!(s.clear_chat(5, 9).unwrap(), 0);
+        assert_eq!(s.listed(5).unwrap(), Listed { ttl: Some(0), notify: Some(vec![1]), ..Listed::default() });
+    }
+
+    #[test]
+    fn pins_keep_their_places_by_folder() {
+        let s = SideStore::in_memory();
+        let line = |folder, pinned| Line { folder, pinned, ..Line::default() };
+        for chat in [5, 6] {
+            s.list_chat(chat, &line(0, true)).unwrap();
+        }
+        s.list_chat(7, &line(1, true)).unwrap();
+        s.list_chat(8, &line(0, false)).unwrap();
+        // Told again, each keeps its place.
+        s.list_chat(5, &line(0, true)).unwrap();
+        assert_eq!((s.pins(0).unwrap(), s.pins(1).unwrap()), (vec![5, 6], vec![7]));
+        s.set_pins(0, &[8, 5]).unwrap();
+        assert_eq!((s.pins(0).unwrap(), s.listed(6).unwrap().pin_order), (vec![8, 5], None));
+        // In the other folder it starts without a place, in its own it stays.
+        s.set_folder(8, 0).unwrap();
+        s.set_folder(5, 1).unwrap();
+        assert_eq!((s.pins(0).unwrap(), s.pins(1).unwrap()), (vec![8], vec![7]));
+        s.list_chat(8, &line(1, true)).unwrap();
+        assert_eq!((s.pins(0).unwrap(), s.pins(1).unwrap()), (vec![], vec![7, 8]));
+        s.delete_chat(7).unwrap();
+        assert_eq!(s.pins(1).unwrap(), [8]);
+    }
+
+    #[test]
+    fn the_supergroup_keeps_its_own_line_when_it_takes_over() {
+        let s = SideStore::in_memory();
+        let trip = crate::peers::channel(9);
+        s.list_chat(-20, &Line { pinned: true, mentions: 3, ..Line::default() }).unwrap();
+        s.set_draft(-20, Some("old"), 5, true).unwrap();
+        s.list_chat(trip, &Line { mentions: 1, ..Line::default() }).unwrap();
+        s.set_draft(trip, Some("new"), 6, false).unwrap();
+        s.take_over(-20, trip).unwrap();
+        // The server counts each of them apart, and the group is no chat any
+        // more.
+        let listed = s.listed(trip).unwrap();
+        assert_eq!((listed.mentions, listed.draft.as_deref(), listed.pin_order), (1, Some("new"), None));
+        assert!(s.pins(0).unwrap().is_empty() && s.draft_saved(trip).unwrap().is_none());
+        assert_eq!(s.listed(-20).unwrap(), Listed::default());
     }
 
     #[test]

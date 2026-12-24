@@ -15,7 +15,7 @@ use crate::api::{self, Api};
 use crate::background::Errand;
 use crate::link::{Ends, Link, flood, is_network, is_revoked, reason};
 use crate::shared::{Shared, check, now_ms};
-use crate::{focus, origin, stickers, updates, words};
+use crate::{focus, folders, origin, stickers, updates, words};
 
 /// How often the clock is checked for a suspend.
 const CLOCK_CHECK: Duration = Duration::from_secs(5);
@@ -248,8 +248,10 @@ async fn connection(shared: &Arc<Shared>, api: &Api, online: &mut bool) -> End {
     // Here even while it is empty: the chat with oneself is where the daemon
     // looks for it.
     shared.update_chat(shared.me(), |_| {});
-    shared.errand(Errand::Config);
-    shared.errand(Errand::Sync);
+    folders::tell(shared);
+    for errand in [Errand::Config, Errand::Sync, Errand::Folders, Errand::Drafts] {
+        shared.errand(errand);
+    }
     let teller = shared.clone();
     tokio::spawn(async move { focus::tell(&teller).await });
     stickers::resume(shared);

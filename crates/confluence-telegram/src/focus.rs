@@ -40,6 +40,52 @@ pub struct Focus {
     asking: Option<i64>,
     /// What the server was told last of this account, and when.
     told: Option<(bool, Timestamp)>,
+    /// The chat the account left while it was on screen, which goes away after.
+    left: Option<i64>,
+}
+
+/// Row of the store's `state`: `Focus::left`, for when the program stops before
+/// that chat goes away.
+const LEFT: &str = "left_on_screen";
+
+/// Keeps a chat that the account has left for as long as it is on screen, if
+/// it is.
+pub fn hold(shared: &Shared, chat: i64) -> bool {
+    let mut focus = lock(&shared.focus);
+    let here = focus.chat.is_some_and(|c| c.peer == chat);
+    if here {
+        focus.left = Some(chat);
+        check("saving a chat", shared.store.set_number(LEFT, chat));
+    }
+    here
+}
+
+/// Takes the chat the account left while it was on screen, unless this is the
+/// one there.
+fn over(shared: &Shared, focus: &mut Focus) -> Option<i64> {
+    let here = focus.chat.map(|c| c.peer);
+    let left = focus.left.take_if(|left| here != Some(*left))?;
+    check("saving a chat", shared.store.forget(LEFT));
+    Some(left)
+}
+
+/// Lets that chat go, unless the account came back meanwhile.
+fn let_go(shared: &Shared, left: Option<i64>) {
+    if let Some(left) = left.filter(|left| shared.peer(*left).is_none_or(|p| p.is_out())) {
+        shared.forget(left);
+    }
+}
+
+/// Same, one that was still on screen when the program stopped.
+pub fn restore(shared: &Shared) {
+    let left = {
+        let mut focus = lock(&shared.focus);
+        if focus.left.is_none() {
+            focus.left = check("reading the chat that was left", shared.store.number(LEFT));
+        }
+        over(shared, &mut focus)
+    };
+    let_go(shared, left);
 }
 
 /// The chat on screen, `None` for none.
@@ -57,6 +103,7 @@ pub fn watch(shared: &Arc<Shared>, chat: Option<ChatRef>) {
         focus.online = None;
     }
     focus.chat = chat;
+    let left = over(shared, &mut focus);
     let next = shared.clone();
     match chat {
         Some(chat) => {
@@ -65,6 +112,8 @@ pub fn watch(shared: &Arc<Shared>, chat: Option<ChatRef>) {
         }
         None => drop(shared.runtime.spawn(async move { tell(&next).await })),
     }
+    drop(focus);
+    let_go(shared, left);
 }
 
 /// Drops what is going on, for good.

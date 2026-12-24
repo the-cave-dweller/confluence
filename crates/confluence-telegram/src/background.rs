@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use crate::ids::MessageRef;
 use crate::link::{Link, cause, flood_wait, is_network, is_revoked};
 use crate::shared::Shared;
-use crate::{config, dialogs, media};
+use crate::{config, dialogs, drafts, focus, folders, media};
 
 /// Between two pieces of work.
 pub const PAUSE: Duration = Duration::from_millis(250);
@@ -25,6 +25,14 @@ pub enum Errand {
     Config,
     /// Read the chat list again.
     Sync,
+    /// Read one more page of the whole list, of this folder.
+    Walk(i32),
+    /// Ask for the pinned chats of this folder.
+    Pins(i32),
+    /// Ask for the folders the user made.
+    Folders,
+    /// Ask for what was written and not sent.
+    Drafts,
     /// Fetch what a chat got while away.
     CatchUp(i64),
     /// Fetch the first page of a chat.
@@ -83,6 +91,7 @@ pub async fn persist<T, F: Future<Output = Result<T>>>(shared: &Shared, work: im
 }
 
 pub async fn run(shared: Arc<Shared>, mut todo: mpsc::UnboundedReceiver<Errand>) {
+    focus::restore(&shared);
     let mut quick = VecDeque::new();
     let mut slow = VecDeque::new();
     loop {
@@ -101,6 +110,10 @@ pub async fn run(shared: Arc<Shared>, mut todo: mpsc::UnboundedReceiver<Errand>)
                 match errand {
                     Errand::Config => config::fetch(shared, &link).await,
                     Errand::Sync => dialogs::sync(shared, &link).await,
+                    Errand::Walk(folder) => dialogs::walk(shared, &link, folder).await,
+                    Errand::Pins(folder) => dialogs::fetch_pins(shared, &link, folder).await,
+                    Errand::Folders => folders::fetch(shared, &link).await,
+                    Errand::Drafts => drafts::fetch(shared, &link).await,
                     Errand::CatchUp(chat) => dialogs::catch_up(shared, &link, chat).await,
                     Errand::Fill(chat) => dialogs::fill(shared, &link, chat).await,
                     Errand::Refresh(chat) => dialogs::refresh(shared, &link, chat).await,

@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Error, Result};
 use async_trait::async_trait;
@@ -20,7 +21,8 @@ use crate::session::{Session, log_out};
 use crate::shared::{Sending, Shared, chat_id, check, lock, message_id, now_ms};
 use crate::store::{Entry, SideStore, Token};
 use crate::{
-    background, caps, convert, dialogs, errors, focus, media, mirror, stickers, typing, updates, words,
+    background, caps, convert, dialogs, drafts, errors, focus, folders, manage, media, mirror, mute, stickers, typing,
+    updates, words,
 };
 
 /// Own messages asked for to find one whose answer got lost.
@@ -29,7 +31,7 @@ const LATEST: i32 = 20;
 pub struct Telegram {
     shared: Arc<Shared>,
     session: Session,
-    lanes: [JoinHandle<()>; 2],
+    lanes: [JoinHandle<()>; 3],
 }
 
 /// A message on its way, as long as its request is under way.
@@ -38,6 +40,8 @@ struct Leaving<'a> {
     to: ChatRef,
     token: Token,
     options: &'a SendOptions,
+    /// Where the drafts of the chat were when it left.
+    draft: AtomicU64,
 }
 
 /// What was sent, for the time after the answer.
@@ -78,6 +82,7 @@ impl Telegram {
         let lanes = [
             tokio::spawn(background::run(shared.clone(), todo)),
             tokio::spawn(stickers::run(shared.clone(), sticker_todo)),
+            tokio::spawn(mute::run(shared.clone())),
         ];
         Ok(Telegram { session: Session::new(shared.clone()), shared, lanes })
     }
@@ -115,7 +120,7 @@ impl Telegram {
             None => Token { random_id: random_id(), chat: chat.into(), at: options.at, ..Token::default() },
         };
         let waiting = local_id.map(|id| shared.sending(id));
-        let leaving = Leaving { link: &link, to, token, options };
+        let leaving = Leaving { link: &link, to, token, options, draft: AtomicU64::new(0) };
         let (answer, carried) = match item {
             Outgoing::Media(media) => self.media(&leaving, media).await?,
             Outgoing::Text { body, entities } => {
@@ -147,6 +152,7 @@ impl Telegram {
                 None => self.keep_short(to.peer, &sent, item, options, local_id),
             }
             shared.sent_to(to.peer, now_ms());
+            drafts::sent(shared, to, leaving.draft.load(Ordering::Relaxed));
         }
         shared.got_through(link.last_success());
         Ok(name)
@@ -156,6 +162,7 @@ impl Telegram {
     /// message its formatting and nothing else.
     async fn leave(&self, leaving: &Leaving<'_>, mut request: Request) -> Answer {
         check("saving a message on its way", self.shared.store.mark_left(&leaving.token.local_id));
+        leaving.draft.store(drafts::turn(&self.shared, leaving.to), Ordering::Relaxed);
         let answer = request.send(leaving.link).await;
         if matches!(&answer, Err(e) if e.is("ENTITY_BOUNDS_INVALID")) && request.drop_entities() {
             log::warn!("[telegram] the server did not take the formatting of a message, it goes without");
@@ -165,7 +172,7 @@ impl Telegram {
     }
 
     async fn media(&self, leaving: &Leaving<'_>, media: &OutgoingMedia) -> Result<(Answer, Carried)> {
-        let Leaving { link, to, token, options } = leaving;
+        let Leaving { link, to, token, options, .. } = leaving;
         let shared = &self.shared;
         let caption = media.caption.as_deref().filter(|_| media.kind != MediaKind::Sticker).unwrap_or_default();
         // Made before the file goes up: a chat nobody knows, or an answer to
@@ -366,6 +373,10 @@ impl Backend for Telegram {
             download_progress: true,
             upload_progress: true,
             copies_apart: true,
+            mute: true,
+            pin: true,
+            archive: true,
+            delete_chat: true,
             ..Features::default()
         }
     }
@@ -480,16 +491,81 @@ impl Backend for Telegram {
     async fn mark_read(&self, chat: &str) -> Result<()> {
         let id = chat_id(chat)?;
         self.shared.store.owe_read(id)?;
+        // The mark set by hand and what waited to be seen are gone as well.
+        self.shared.update_known_chat(id, |_| {});
         // Without network it goes out with the next connection.
         let Ok(link) = self.shared.online() else { return Ok(()) };
-        let told = match dialogs::flush_reads(&self.shared, &link).await {
-            Ok(()) => dialogs::unmark(&self.shared, &link, id).await,
-            failed => failed,
-        };
-        if let Err(e) = told {
+        if let Err(e) = dialogs::flush_reads(&self.shared, &link).await {
             log::info!("[telegram] marking a chat as read has to wait: {e:#}");
         }
         Ok(())
+    }
+
+    async fn set_unread(&self, chat: &str, unread: bool) -> Result<()> {
+        manage::mark(&self.shared, &*self.shared.online()?, chat_id(chat)?, unread).await
+    }
+
+    async fn set_muted(&self, chat: &str, until: Option<Timestamp>) -> Result<()> {
+        mute::set(&self.shared, &*self.shared.online()?, ChatRef::parse(chat)?, until).await
+    }
+
+    async fn set_pinned(&self, chat: &str, pinned: bool) -> Result<()> {
+        manage::pin(&self.shared, &*self.shared.online()?, chat_id(chat)?, pinned).await
+    }
+
+    async fn set_archived(&self, chat: &str, archived: bool) -> Result<()> {
+        manage::archive(&self.shared, &*self.shared.online()?, chat_id(chat)?, archived).await
+    }
+
+    /// The daemon keeps the messages with a star, and nothing here undoes that.
+    async fn clear_chat(&self, chat: &str, for_everyone: bool, _keep_starred: bool) -> Result<()> {
+        manage::clear(&self.shared, &*self.shared.online()?, chat_id(chat)?, for_everyone).await
+    }
+
+    async fn delete_chat(&self, chat: &str) -> Result<()> {
+        manage::delete(&self.shared, &*self.shared.online()?, chat_id(chat)?, false).await
+    }
+
+    async fn delete_chat_for_everyone(&self, chat: &str) -> Result<()> {
+        manage::delete(&self.shared, &*self.shared.online()?, chat_id(chat)?, true).await
+    }
+
+    async fn leave_chat(&self, chat: &str, delete: bool) -> Result<()> {
+        manage::leave(&self.shared, &*self.shared.online()?, chat_id(chat)?, delete).await
+    }
+
+    async fn set_blocked(&self, user: &str, blocked: bool) -> Result<()> {
+        manage::block(&self.shared, &*self.shared.online()?, chat_id(user)?, blocked).await
+    }
+
+    async fn report(
+        &self,
+        chat: &str,
+        messages: &[String],
+        option: Option<&str>,
+        text: Option<&str>,
+    ) -> Result<ReportStep> {
+        manage::report(&self.shared, &*self.shared.online()?, chat_id(chat)?, messages, option, text).await
+    }
+
+    async fn set_draft(&self, chat: &str, text: Option<&str>) -> Result<()> {
+        drafts::save(&self.shared, &*self.shared.online()?, ChatRef::parse(chat)?, text).await
+    }
+
+    async fn set_chat_folder(&self, chat: &str, folder: &str, member: bool) -> Result<()> {
+        folders::set_member(&self.shared, &*self.shared.online()?, chat_id(chat)?, folder, member).await
+    }
+
+    async fn edit_folder(&self, folder: &Folder) -> Result<String> {
+        folders::edit(&self.shared, &*self.shared.online()?, folder).await
+    }
+
+    async fn delete_folder(&self, folder: &str) -> Result<()> {
+        folders::delete(&self.shared, &*self.shared.online()?, folder).await
+    }
+
+    async fn order_folders(&self, folders: &[String]) -> Result<()> {
+        folders::order(&self.shared, &*self.shared.online()?, folders).await
     }
 
     async fn set_typing(&self, chat: &str, active: bool) -> Result<()> {
@@ -557,11 +633,16 @@ mod tests {
             download_progress: true,
             upload_progress: true,
             copies_apart: true,
+            mute: true,
+            pin: true,
+            archive: true,
+            delete_chat: true,
             ..Features::default()
         };
         assert_eq!(telegram.features(), expected);
-        assert!(!telegram.features().mute && !telegram.features().details);
-        assert_eq!((telegram.caps(), telegram.limits()), (vec!["send.token".to_string()], AccountLimits::default()));
+        assert!(!telegram.features().details && !telegram.features().contacts);
+        assert_eq!(telegram.caps(), ["folders", "folders.edit", "send.token"]);
+        assert_eq!(telegram.limits(), AccountLimits::default());
     }
 
     #[tokio::test]
@@ -779,7 +860,7 @@ mod tests {
         updates::keep_sent(shared, &own(14, "hi"), None, None);
         let link = dead_link();
         let options = named("local-2");
-        let leaving = Leaving { link: &link, to: 5.into(), token, options: &options };
+        let leaving = Leaving { link: &link, to: 5.into(), token, options: &options, draft: AtomicU64::new(0) };
         let duplicate = || rpc(400, "RANDOM_ID_DUPLICATE");
         assert_eq!(telegram.unanswered(&leaving, &carried, None, duplicate()).await.unwrap(), "14");
         assert_eq!(settled("local-2").as_deref(), Some("14"));

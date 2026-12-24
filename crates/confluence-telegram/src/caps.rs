@@ -11,6 +11,7 @@ use crate::config::Allowed;
 use crate::info::{self, Full};
 use crate::peers::{self, Kind, Peer, ban, flag, forbids, right};
 use crate::shared::{Shared, check, now_ms};
+use crate::{folders, mute};
 
 /// Where Telegram itself writes: login codes and notices.
 pub const SERVICE_CHAT: i64 = 777_000;
@@ -25,6 +26,19 @@ const DISAPPEARING: [u32; 3] = [86_400, 604_800, 2_678_400];
 /// The capabilities that something here carries out. The rules know more: a
 /// name is told once what it stands for works.
 const BUILT: &[&str] = &[
+    cap::CHAT_ARCHIVE,
+    cap::CHAT_BLOCK,
+    cap::CHAT_CLEAR,
+    cap::CHAT_CLEAR_ALL,
+    cap::CHAT_DELETE,
+    cap::CHAT_DELETE_ALL,
+    cap::CHAT_DRAFT,
+    cap::CHAT_FOLDER,
+    cap::CHAT_LEAVE,
+    cap::CHAT_MUTE,
+    cap::CHAT_PIN,
+    cap::CHAT_REPORT,
+    cap::CHAT_UNREAD,
     cap::INFO_ONLINE_COUNT,
     cap::INFO_PRESENCE,
     cap::MSG_DELETE_ALL,
@@ -32,6 +46,7 @@ const BUILT: &[&str] = &[
     cap::MSG_EDIT,
     cap::MSG_REACT,
     cap::MSG_REACT_ANY,
+    cap::MSG_REPORT,
     cap::SEND_AUDIO,
     cap::SEND_FILE,
     cap::SEND_FORMAT,
@@ -48,7 +63,7 @@ const BUILT: &[&str] = &[
 
 /// What the account can do, whatever the chat, in the order of the alphabet.
 pub fn of_account() -> Vec<String> {
-    vec![cap::SEND_TOKEN.into()]
+    [cap::FOLDERS, cap::FOLDERS_EDIT, cap::SEND_TOKEN].map(String::from).into()
 }
 
 /// What the rules go by.
@@ -91,8 +106,7 @@ impl Look<'_> {
 
     /// Whether I am part of the group or channel. Always true of a person.
     fn is_in(&self) -> bool {
-        const OUT: u32 = flag::LEFT | flag::FORBIDDEN | flag::DEACTIVATED;
-        !self.peer.gone && !self.peer.is(OUT) && !forbids(self.peer.banned, ban::VIEW)
+        !self.peer.is_out() && !forbids(self.peer.banned, ban::VIEW)
     }
 
     /// Whether I may do this as an admin.
@@ -391,12 +405,31 @@ pub fn describe(shared: &Shared, chat: &mut Chat, peer: &Peer) {
     let kept = info::kept(shared, peer.id);
     let config = shared.config();
     let allowed = config.pick(me.is(flag::PREMIUM));
+    let listed = check("reading a chat", shared.store.listed(peer.id));
+    if let Some(ttl) = listed.ttl {
+        chat.disappearing = Some(ttl).filter(|s| *s > 0);
+    }
     if let Some((full, false)) = &kept {
         chat.disappearing = full.ttl();
         if let Full::User(u) = full {
             chat.blocked = u.blocked;
         }
     }
+    let settings = listed.notify.as_deref().and_then(mute::read);
+    let over = chat.muted && !chat.muted_here && chat.muted_until.is_some_and(|end| end <= now);
+    if settings.is_some() || over {
+        // Until the default of its kind is known, a chat stays what it was, but
+        // not for longer than it was to be.
+        let default = || Some((shared.default_mute(peer.kind).or(over.then_some(false))?, None));
+        if let Some(silence) = settings.and_then(|s| mute::silence(&s, now)).or_else(default) {
+            (chat.muted, chat.muted_until) = silence;
+        }
+    }
+    chat.marked_unread = listed.marked;
+    (chat.mentions, chat.unseen_reactions) = (listed.mentions, listed.reactions);
+    chat.pin_order = listed.pin_order.filter(|_| chat.pinned);
+    chat.draft = listed.draft;
+    chat.folders = folders::holding(shared, chat, &peer);
     let state = check("reading a chat", shared.store.chat(peer.id));
     let empty = peer.bot || peer.is(flag::NEEDS_PREMIUM);
     let empty = empty && state.counted == 0 && !check("reading a chat", shared.store.has_any(peer.id));
@@ -731,12 +764,25 @@ mod tests {
     fn only_what_is_built_is_told() {
         let told = look(&person(5), None, |l| l.told_caps());
         let expected = [
+            "chat.archive",
+            "chat.block",
+            "chat.clear",
+            "chat.clear_all",
+            "chat.delete",
+            "chat.delete_all",
+            "chat.draft",
+            "chat.folder",
+            "chat.mute",
+            "chat.pin",
+            "chat.report",
+            "chat.unread",
             "info.presence",
             "msg.delete_all",
             "msg.delete_others",
             "msg.edit",
             "msg.react",
             "msg.react_any",
+            "msg.report",
             "send.audio",
             "send.file",
             "send.format",
