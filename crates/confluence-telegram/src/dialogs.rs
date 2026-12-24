@@ -6,10 +6,11 @@ use anyhow::Result;
 use grammers_tl_types as tl;
 
 use crate::background::Errand;
+use crate::ids::MessageRef;
 use crate::link::{Link, explain, is_network};
 use crate::peers::{self, Kind};
 use crate::shared::{Shared, now_ms, silenced};
-use crate::updates;
+use crate::{info, origin, updates};
 
 const PAGE: i32 = 100;
 /// Pages of the chat list read the first time, and at most later.
@@ -192,12 +193,22 @@ fn show(
     let muted = silenced(&d.notify_settings).unwrap_or_else(|| shared.muted_by_default(peer.kind));
     // Something read here that the server had not heard of yet is newer.
     let current = state.read_in <= d.read_inbox_max_id;
+    if current {
+        // First of all: a bot that has written something was started.
+        shared.store.set_counted(chat, d.top_message.max(state.counted))?;
+    }
+    let disappearing = d.ttl_period.and_then(|s| u32::try_from(s).ok()).filter(|s| *s > 0);
+    if info::kept(shared, chat).is_some_and(|(full, stale)| !stale && full.ttl() != disappearing) {
+        // It has changed since that was asked for, and nobody said so.
+        shared.store.mark_stale(chat)?;
+    }
     shared.update_chat(chat, |c| {
         c.name = shared.chat_name(&peer);
         c.kind = peer.kind.chat();
         c.muted = muted;
         c.pinned = d.pinned;
         c.archived = archived;
+        c.disappearing = disappearing;
         if current {
             c.unread = (d.unread_count.max(0) as u32).max(u32::from(d.unread_mark));
         }
@@ -205,7 +216,6 @@ fn show(
     shared.store.set_marked(chat, d.unread_mark)?;
     if current {
         shared.store.read_in(chat, d.read_inbox_max_id)?;
-        shared.store.set_counted(chat, d.top_message.max(state.counted))?;
     }
     updates::read_there(shared, chat, d.read_outbox_max_id);
     match known {
@@ -319,18 +329,54 @@ pub fn announce(shared: &Arc<Shared>, missed: &[tl::enums::Message]) {
 /// Fetches messages older than the ones here. Returns whether there may be
 /// more.
 pub async fn older(shared: &Shared, link: &Link, chat: i64, limit: u32) -> Result<bool> {
-    let before = shared.store.oldest(chat)?.unwrap_or(0);
-    let messages = history(shared, link, chat, before, 0, limit.clamp(1, 100) as i32).await?;
+    let (own, before) = older_requests(shared, chat, limit)?;
+    if let Some(own) = own {
+        let messages = take_messages(shared, link.call(&own).await.map_err(explain)?);
+        updates::keep_history(shared, &messages);
+        // Deleted ones leave no trace, so a short page is not the last one.
+        if !messages.is_empty() {
+            return Ok(true);
+        }
+    }
+    let Some(before) = before else { return Ok(false) };
+    let messages = match link.call(&before).await {
+        Ok(answer) => take_messages(shared, answer),
+        // Whoever joined later never was in the group.
+        Err(e) if matches!(&e, grammers_client::InvocationError::Rpc(r) if matches!(r.code, 400 | 403)) => {
+            log::info!("[telegram] the messages of a group from before it grew stay hidden: {e}");
+            return Ok(false);
+        }
+        Err(e) => return Err(explain(e)),
+    };
     updates::keep_history(shared, &messages);
-    // Deleted ones leave no trace, so a short page is not the last one.
     Ok(!messages.is_empty())
+}
+
+/// What to ask for older messages: the chat itself, unless its first message
+/// is here, and then the group it was before.
+fn older_requests(
+    shared: &Shared,
+    chat: i64,
+    limit: u32,
+) -> Result<(Option<tl::functions::messages::GetHistory>, Option<tl::functions::messages::GetHistory>)> {
+    let limit = limit.clamp(1, 100) as i32;
+    let oldest = shared.store.oldest(chat)?.unwrap_or(0);
+    let before = origin::before(shared, chat)?.map(|(group, from)| history_request(group, from, 0, limit));
+    let own = match &before {
+        Some(_) if oldest == 1 => None,
+        _ => Some(history_request(shared.input(chat)?, oldest, 0, limit)),
+    };
+    Ok((own, before))
 }
 
 /// Asks for one message again, for a fresh permit to download its file. `None`
 /// when the server has it no more.
-pub async fn message(shared: &Shared, link: &Link, chat: i64, id: i32) -> Result<Option<tl::enums::Message>> {
+pub async fn message(shared: &Shared, link: &Link, chat: i64, id: MessageRef) -> Result<Option<tl::enums::Message>> {
+    let (old, id) = id.filed()?;
     let ids = vec![tl::types::InputMessageId { id }.into()];
-    let answer = match shared.input_channel(chat)? {
+    // The group before counted together with all other chats.
+    let channel = if old { None } else { shared.input_channel(chat)? };
+    let answer = match channel {
         Some(channel) => link.call_now(&tl::functions::channels::GetMessages { channel, id: ids }).await,
         None => link.call_now(&tl::functions::messages::GetMessages { id: ids }).await,
     };
@@ -341,6 +387,14 @@ pub async fn message(shared: &Shared, link: &Link, chat: i64, id: i32) -> Result
 #[cfg(test)]
 pub mod testing {
     use super::*;
+
+    type Ask = Option<tl::functions::messages::GetHistory>;
+
+    /// What would be asked for older messages: of the chat, and of the group it
+    /// was before.
+    pub fn older_requests(shared: &Shared, chat: i64, limit: u32) -> (Ask, Ask) {
+        super::older_requests(shared, chat, limit).unwrap()
+    }
 
     /// Shows a dialog the way a sync does.
     pub fn show_dialog(shared: &Arc<Shared>, d: tl::types::Dialog, top: Vec<tl::enums::Message>, first: bool) -> Vec<i64> {

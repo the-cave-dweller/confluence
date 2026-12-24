@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -13,11 +14,11 @@ use confluence_core::backend::MediaGone;
 use confluence_core::model::*;
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 
-use crate::ids::ChatRef;
+use crate::ids::{ChatRef, MessageRef};
 use crate::link::{Link, flood, is};
 use crate::outgoing::Said;
 use crate::shared::{Shared, lock};
-use crate::{convert, dialogs, errors, stickers, updates, words};
+use crate::{convert, dialogs, errors, stickers, typing, updates, words};
 
 /// Bytes asked for at once; the most the server gives.
 const CHUNK: i32 = 512 * 1024;
@@ -281,7 +282,7 @@ fn gone(e: Error) -> Error {
 }
 
 /// Downloads a message's media and returns its local path.
-pub async fn fetch(shared: &Shared, chat: i64, id: i32) -> Result<String> {
+pub async fn fetch(shared: &Shared, chat: i64, id: MessageRef) -> Result<String> {
     let stored =
         shared.host.get_message(&shared.account, &chat.to_string(), &id.to_string()).context(words::NO_SUCH_MESSAGE)?;
     let Content::Media(info) = &stored.content else { bail!(words::NOTHING_TO_DOWNLOAD) };
@@ -335,7 +336,13 @@ fn follow(
 }
 
 /// Gets a sticker of a message as a WebP the UI can draw, moving or not.
-async fn fetch_sticker(shared: &Shared, link: &Link, chat: i64, id: i32, record: stickers::Record) -> Result<String> {
+async fn fetch_sticker(
+    shared: &Shared,
+    link: &Link,
+    chat: i64,
+    id: MessageRef,
+    record: stickers::Record,
+) -> Result<String> {
     // Its number is needed to send it or make it a favourite. Seeing it in a
     // chat does not put it in the library.
     shared.note_sticker(&record);
@@ -367,11 +374,11 @@ pub async fn animate(shared: &Shared, link: &Link, chat: i64, id: i32) -> Result
     let Some(stored) = shared.store.media(chat, id)? else { return Ok(()) };
     let media = convert::decode(&stored)?;
     let Some(record) = convert::document_of(&media).and_then(stickers::from_document) else { return Ok(()) };
-    fetch_sticker(shared, link, chat, id, record).await.map(|_| ())
+    fetch_sticker(shared, link, chat, id.into(), record).await.map(|_| ())
 }
 
 /// Permits to download expire after some hours; the message brings a new one.
-async fn renew(shared: &Shared, link: &Link, chat: i64, id: i32) -> Result<tl::enums::MessageMedia> {
+async fn renew(shared: &Shared, link: &Link, chat: i64, id: MessageRef) -> Result<tl::enums::MessageMedia> {
     let message = dialogs::message(shared, link, chat, id).await?;
     file_of(shared, message)
 }
@@ -387,7 +394,7 @@ fn file_of(shared: &Shared, message: Option<tl::enums::Message>) -> Result<tl::e
 }
 
 /// Records where a message's file is.
-fn set_path(shared: &Shared, chat: i64, id: i32, path: &Path) -> String {
+fn set_path(shared: &Shared, chat: i64, id: MessageRef, path: &Path) -> String {
     let path = path.to_string_lossy().into_owned();
     updates::change(shared, chat, id, |m| {
         if let Content::Media(info) = &mut m.content {
@@ -424,7 +431,7 @@ pub fn sticker_thumbnail(shared: &Shared, doc: i64) -> PathBuf {
     shared.media_dir().join(format!("thumb-doc-{doc}.webp"))
 }
 
-pub async fn fetch_thumbnail(shared: &Shared, link: &Link, chat: i64, id: i32) -> Result<()> {
+pub async fn fetch_thumbnail(shared: &Shared, link: &Link, chat: i64, id: MessageRef) -> Result<()> {
     let Some(stored) = shared.store.media(chat, id)? else { return Ok(()) };
     let mut media = convert::decode(&stored)?;
     let Some(doc) = convert::document_of(&media).map(|d| d.id) else { return Ok(()) };
@@ -614,10 +621,11 @@ pub async fn upload(
     bound: Bound<'_>,
 ) -> Result<tl::enums::InputFile> {
     let size = bytes.len();
-    upload_from(shared, link, std::io::Cursor::new(bytes), size, name, bound).await
+    upload_from(shared, link, std::io::Cursor::new(bytes), size, name, bound, None).await
 }
 
-/// Same, for what does not have to be in memory.
+/// Same, for what does not have to be in memory. A chat may be told that it is
+/// on its way.
 async fn upload_from(
     shared: &Shared,
     link: &Link,
@@ -625,11 +633,23 @@ async fn upload_from(
     size: usize,
     name: &str,
     bound: Bound<'_>,
+    seen: Option<typing::Upload>,
 ) -> Result<tl::enums::InputFile> {
-    let told = bound.map(|(chat, id)| follow(shared, chat, id, Some(size as u64)));
-    let told = told.as_ref().map_or(&unheard as Told, |told| told);
-    let mut stream = Upload::new(link, from, told);
-    let file = link.client.upload_stream(&mut stream, size, name.to_string()).await.context(words::UPLOADING)?;
+    let follower = bound.map(|(chat, id)| follow(shared, chat, id, Some(size as u64)));
+    let read = AtomicU64::new(0);
+    let told = |done| {
+        read.store(done, Ordering::Relaxed);
+        if let Some(follower) = &follower {
+            follower(done);
+        }
+    };
+    let percent = || (read.load(Ordering::Relaxed) * 100 / (size as u64).max(1)) as i32;
+    let mut stream = Upload::new(link, from, &told);
+    let file = tokio::select! {
+        biased;
+        file = link.client.upload_stream(&mut stream, size, name.to_string()) => file.context(words::UPLOADING)?,
+        _ = typing::while_uploading(shared, link, seen, percent), if seen.is_some() => unreachable!("it goes on"),
+    };
     link.heard();
     Ok(file.raw)
 }
@@ -779,12 +799,17 @@ async fn raise(
     }
     let up = if let Some(bytes) = picture {
         // What goes out may be smaller than the file.
-        up(upload(shared, link, bytes, "photo.jpg", bound).await?, true, false)
+        let (size, from) = (bytes.len(), std::io::Cursor::new(bytes));
+        let seen = Some(typing::Upload { chat, kind: MediaKind::Image, round: false });
+        up(upload_from(shared, link, from, size, "photo.jpg", bound, seen).await?, true, false)
     } else {
         // Read from disk as it goes: videos do not fit in a phone's memory.
         let from = tokio::fs::File::open(path).await?;
         let size = usize::try_from(size)?;
-        up(upload_from(shared, link, from, size, &sent_name(media), bound).await?, false, gif)
+        // A picture that comes here goes out as a file.
+        let kind = if media.kind == MediaKind::Image { MediaKind::File } else { media.kind };
+        let seen = Some(typing::Upload { chat, kind, round: media.round });
+        up(upload_from(shared, link, from, size, &sent_name(media), bound, seen).await?, false, gif)
     };
     keep_upload(shared, media, &up);
     Ok(up)

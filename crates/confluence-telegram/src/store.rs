@@ -17,7 +17,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use sha2::{Digest, Sha256};
 use confluence_core::model::Timestamp;
 
-use crate::peers::{Kind, Peer};
+use crate::ids::MessageRef;
+use crate::peers::{Kind, Peer, Status};
 use crate::stickers::Record;
 use crate::words;
 
@@ -29,6 +30,26 @@ pub struct Entry {
     pub out: bool,
     /// Encoded media with what a download needs, for media messages only.
     pub media: Option<Vec<u8>>,
+    /// From the group that the chat was before it became a supergroup, which
+    /// numbered its messages apart.
+    pub old: bool,
+}
+
+/// The group a supergroup was before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Origin {
+    pub peer: i64,
+    /// Its last message, when that is known.
+    pub last: Option<i32>,
+}
+
+/// What `info` asked about a peer, as it is kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptFull {
+    pub fetched: Timestamp,
+    /// Whether it has changed since, as far as is known.
+    pub stale: bool,
+    pub body: Vec<u8>,
 }
 
 /// What the server says about a chat, besides what the daemon shows.
@@ -39,12 +60,23 @@ pub struct ChatState {
     pub read_out: i32,
     /// Newest message already part of the unread count the server gave.
     pub counted: i32,
+    /// Both for the messages of the group it was before.
+    pub old_read: i32,
+    pub old_counted: i32,
     /// Messages after this one were missed and are still to be fetched.
     pub gap_from: Option<i32>,
     /// Profile picture on disk.
     pub avatar: Option<i64>,
     /// Whether the first page of history was fetched.
     pub filled: bool,
+}
+
+impl ChatState {
+    /// The newest message read here and the newest one in the unread count,
+    /// among the chat's own or among those of the group it was before.
+    pub fn marks(&self, old: bool) -> (i32, i32) {
+        if old { (self.old_read, self.old_counted) } else { (self.read_in, self.counted) }
+    }
 }
 
 /// An installed sticker set.
@@ -141,6 +173,33 @@ const STEPS: &[&str] = &[
          PRIMARY KEY(local_id, part));
      CREATE INDEX IF NOT EXISTS tokens_random ON tokens(random_id);
      CREATE INDEX IF NOT EXISTS tokens_sent ON tokens(sent_id)",
+    // 2: what a peer allows and what is asked about it, and the group a
+    // supergroup was before, whose messages have numbers of their own.
+    "ALTER TABLE peers ADD COLUMN flags INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE peers ADD COLUMN admin INTEGER;
+     ALTER TABLE peers ADD COLUMN banned INTEGER;
+     ALTER TABLE peers ADD COLUMN banned_until INTEGER;
+     ALTER TABLE peers ADD COLUMN default_banned INTEGER;
+     ALTER TABLE peers ADD COLUMN members INTEGER;
+     ALTER TABLE peers ADD COLUMN status_kind INTEGER;
+     ALTER TABLE peers ADD COLUMN status_ts INTEGER;
+     ALTER TABLE peers ADD COLUMN emoji_status INTEGER;
+     ALTER TABLE peers ADD COLUMN emoji_until INTEGER;
+     CREATE TABLE IF NOT EXISTS full(
+         peer INTEGER PRIMARY KEY, fetched INTEGER NOT NULL, stale INTEGER NOT NULL DEFAULT 0, body BLOB NOT NULL);
+     ALTER TABLE chats ADD COLUMN old_peer INTEGER;
+     ALTER TABLE chats ADD COLUMN old_max INTEGER;
+     ALTER TABLE chats ADD COLUMN old_read INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE chats ADD COLUMN old_counted INTEGER NOT NULL DEFAULT 0;
+     CREATE INDEX IF NOT EXISTS chats_old ON chats(old_peer);
+     ALTER TABLE msgs ADD COLUMN old INTEGER NOT NULL DEFAULT 0;
+     CREATE TABLE IF NOT EXISTS msgs_next(
+         chat INTEGER NOT NULL, id INTEGER NOT NULL, out INTEGER NOT NULL, media BLOB,
+         old INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat, old, id));
+     INSERT OR IGNORE INTO msgs_next(chat, id, out, media, old) SELECT chat, id, out, media, old FROM msgs;
+     DROP TABLE msgs;
+     ALTER TABLE msgs_next RENAME TO msgs;
+     CREATE INDEX IF NOT EXISTS msgs_id ON msgs(id)",
 ];
 
 /// Takes the steps a store has not seen, all of them or none, and returns how
@@ -193,7 +252,8 @@ pub const MARK: usize = 32;
 pub fn mark(hash: &str) -> &str {
     hash.get(..MARK).unwrap_or(hash)
 }
-const PEER: &str = "id, kind, hash, name, username, phone, photo, bot, me, gone";
+const PEER: &str = "id, kind, hash, name, username, phone, photo, bot, me, gone, flags, admin, banned, banned_until, \
+                    default_banned, members, status_kind, status_ts, emoji_status, emoji_until";
 const STICKER: &str = "doc, access_hash, reference, dc, size, set_id, set_hash, favorite, used_ts, pack, keywords, hash, path, mime";
 
 fn read_peer(r: &Row) -> rusqlite::Result<Peer> {
@@ -209,6 +269,18 @@ fn read_peer(r: &Row) -> rusqlite::Result<Peer> {
         me: r.get(8)?,
         gone: r.get(9)?,
         partial: false,
+        flags: r.get(10)?,
+        admin: r.get(11)?,
+        banned: r.get(12)?,
+        banned_until: r.get(13)?,
+        default_banned: r.get(14)?,
+        members: r.get(15)?,
+        status: match (r.get(16)?, r.get(17)?) {
+            (Some(kind), Some(number)) => Status::from_code(kind, number),
+            _ => None,
+        },
+        emoji_status: r.get(18)?,
+        emoji_until: r.get(19)?,
     })
 }
 
@@ -306,6 +378,21 @@ impl SideStore {
         Ok(())
     }
 
+    /// The same for an answer of the server, kept as it came.
+    pub fn answer(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        Ok(lock(&self.db)
+            .query_row("SELECT value FROM state WHERE key = ?1", [key], |r| {
+                r.get_ref(0).map(|v| v.as_bytes().map(<[u8]>::to_vec))
+            })
+            .optional()?
+            .transpose()?)
+    }
+
+    pub fn set_answer(&self, key: &str, value: &[u8]) -> Result<()> {
+        lock(&self.db).execute("INSERT OR REPLACE INTO state(key, value) VALUES(?1, ?2)", params![key, value])?;
+        Ok(())
+    }
+
     // Session
 
     pub fn home_dc(&self) -> i32 {
@@ -393,6 +480,9 @@ impl SideStore {
         if let Some(old) = &old {
             next.hash = new.hash.or(old.hash);
             next.me |= old.me;
+            // Left out more often than not.
+            next.members = new.members.or(old.members);
+            next.status = new.status.or(old.status);
             if new.partial {
                 next = Peer { hash: next.hash, ..old.clone() };
                 if old.name.is_empty() {
@@ -404,17 +494,151 @@ impl SideStore {
             }
         }
         let p = &next;
+        let status = p.status.map(Status::code).unzip();
         lock(&self.db)
-            .prepare_cached(&format!("INSERT OR REPLACE INTO peers({PEER}) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"))?
-            .execute(params![p.id, p.kind.code(), p.hash, p.name, p.username, p.phone, p.photo, p.bot, p.me, p.gone])?;
+            .prepare_cached(&format!(
+                "INSERT OR REPLACE INTO peers({PEER}) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                     ?14, ?15, ?16, ?17, ?18, ?19, ?20)"
+            ))?
+            .execute(params![
+                p.id,
+                p.kind.code(),
+                p.hash,
+                p.name,
+                p.username,
+                p.phone,
+                p.photo,
+                p.bot,
+                p.me,
+                p.gone,
+                p.flags,
+                p.admin,
+                p.banned,
+                p.banned_until,
+                p.default_banned,
+                p.members,
+                status.0,
+                status.1,
+                p.emoji_status,
+                p.emoji_until
+            ])?;
         Ok(Some((old, next)))
+    }
+
+    /// Notes when somebody was last there, and tells whether that is news.
+    pub fn set_status(&self, id: i64, status: Status) -> Result<bool> {
+        let (kind, number) = status.code();
+        Ok(lock(&self.db)
+            .prepare_cached(
+                "UPDATE peers SET status_kind = ?2, status_ts = ?3
+                 WHERE id = ?1 AND (status_kind IS NOT ?2 OR status_ts IS NOT ?3)",
+            )?
+            .execute(params![id, kind, number])?
+            > 0)
+    }
+
+    // What was asked about a peer
+
+    pub fn full(&self, peer: i64) -> Result<Option<KeptFull>> {
+        Ok(lock(&self.db)
+            .prepare_cached("SELECT fetched, stale, body FROM full WHERE peer = ?1")?
+            .query_row([peer], |r| Ok(KeptFull { fetched: r.get(0)?, stale: r.get(1)?, body: r.get(2)? }))
+            .optional()?)
+    }
+
+    pub fn set_full(&self, peer: i64, body: &[u8], fetched: Timestamp) -> Result<()> {
+        lock(&self.db).execute(
+            "INSERT OR REPLACE INTO full(peer, fetched, stale, body) VALUES(?1, ?2, 0, ?3)",
+            params![peer, fetched, body],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_stale(&self, peer: i64) -> Result<()> {
+        lock(&self.db).execute("UPDATE full SET stale = 1 WHERE peer = ?1", [peer])?;
+        Ok(())
     }
 
     // Chats
 
+    /// Every chat something is known about.
+    pub fn chats(&self) -> Result<Vec<i64>> {
+        self.ids("SELECT id FROM chats")
+    }
+
+    // A group that became a supergroup
+
+    /// Notes which group a supergroup was before. What is known of it already
+    /// stays when less is said later. Returns whether anything is new.
+    pub fn note_origin(&self, chat: i64, origin: Origin) -> Result<bool> {
+        Ok(lock(&self.db).execute(
+            "INSERT INTO chats(id, old_peer, old_max) VALUES(?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET old_peer = ?2, old_max = coalesce(?3, old_max)
+             WHERE old_peer IS NOT ?2 OR old_max IS NOT coalesce(?3, old_max)",
+            params![chat, origin.peer, origin.last],
+        )? > 0)
+    }
+
+    pub fn origin(&self, chat: i64) -> Result<Option<Origin>> {
+        Ok(lock(&self.db)
+            .prepare_cached("SELECT old_peer, old_max FROM chats WHERE id = ?1 AND old_peer IS NOT NULL")?
+            .query_row([chat], |r| Ok(Origin { peer: r.get(0)?, last: r.get(1)? }))
+            .optional()?)
+    }
+
+    /// The supergroup that a group became.
+    pub fn successor(&self, group: i64) -> Result<Option<i64>> {
+        Ok(lock(&self.db)
+            .prepare_cached("SELECT id FROM chats WHERE old_peer = ?1")?
+            .query_row([group], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn successors(&self) -> Result<Vec<i64>> {
+        self.ids("SELECT id FROM chats WHERE old_peer IS NOT NULL")
+    }
+
+    /// Whether a chat has messages of its own here.
+    pub fn has_any(&self, chat: i64) -> Result<bool> {
+        Ok(lock(&self.db)
+            .query_row("SELECT EXISTS(SELECT 1 FROM msgs WHERE chat = ?1 AND old = 0)", [chat], |r| r.get(0))?)
+    }
+
+    /// Files the messages of a group under the supergroup it became, all of
+    /// them or none, with the names they have from then on, and notes how far
+    /// they were read and counted.
+    pub fn take_over(&self, group: i64, chat: i64) -> Result<()> {
+        let mut db = lock(&self.db);
+        let tx = db.transaction()?;
+        tx.execute(
+            "UPDATE chats SET old_max = coalesce(old_max, (SELECT max(id) FROM msgs WHERE chat = ?1 AND old = 0))
+             WHERE id = ?2",
+            params![group, chat],
+        )?;
+        tx.execute(
+            "UPDATE chats SET old_read = max(chats.old_read, g.read_in), old_counted = max(chats.old_counted, g.counted)
+             FROM (SELECT read_in, counted FROM chats WHERE id = ?1) AS g WHERE chats.id = ?2",
+            params![group, chat],
+        )?;
+        tx.execute("UPDATE OR REPLACE msgs SET chat = ?2, old = 1 WHERE chat = ?1 AND old = 0", params![group, chat])?;
+        // What waits for its hour keeps the name it has.
+        tx.execute(
+            "UPDATE tokens SET chat = ?2, sent_id = CASE WHEN sent_id GLOB '[0-9]*' THEN 'g' || sent_id ELSE sent_id END
+             WHERE chat = ?1",
+            params![group.to_string(), chat.to_string()],
+        )?;
+        tx.execute("DELETE FROM full WHERE peer = ?1", [group])?;
+        tx.execute("DELETE FROM chats WHERE id = ?1", [group])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn chat(&self, id: i64) -> Result<ChatState> {
         Ok(lock(&self.db)
-            .prepare_cached("SELECT read_in, read_out, counted, gap_from, avatar, filled FROM chats WHERE id = ?1")?
+            .prepare_cached(
+                "SELECT read_in, read_out, counted, gap_from, avatar, filled, old_read, old_counted
+                 FROM chats WHERE id = ?1",
+            )?
             .query_row([id], |r| {
                 Ok(ChatState {
                     read_in: r.get(0)?,
@@ -423,6 +647,8 @@ impl SideStore {
                     gap_from: r.get(3)?,
                     avatar: r.get(4)?,
                     filled: r.get(5)?,
+                    old_read: r.get(6)?,
+                    old_counted: r.get(7)?,
                 })
             })
             .optional()?
@@ -440,6 +666,11 @@ impl SideStore {
 
     pub fn set_counted(&self, id: i64, counted: i32) -> Result<()> {
         self.set_chat(id, "counted", counted)
+    }
+
+    /// Same, for a message of the group it was before.
+    pub fn set_old_counted(&self, id: i64, counted: i32) -> Result<()> {
+        self.set_chat(id, "old_counted", counted)
     }
 
     pub fn set_avatar(&self, id: i64, photo: Option<i64>) -> Result<()> {
@@ -485,13 +716,26 @@ impl SideStore {
     }
 
     /// Moves the point up to which the chat was read here; never backwards.
+    /// Whatever is here of the group it was before is read with it.
     pub fn read_in(&self, id: i64, until: i32) -> Result<()> {
         lock(&self.db).execute(
             "INSERT INTO chats(id, read_in) VALUES(?1, ?2)
-             ON CONFLICT(id) DO UPDATE SET read_in = max(read_in, ?2)",
+             ON CONFLICT(id) DO UPDATE SET read_in = max(read_in, ?2), old_read = max(old_read, old_counted)",
             params![id, until],
         )?;
         Ok(())
+    }
+
+    /// Same, for the messages of the group it was before only. Returns how many
+    /// of those in the unread count became read with it.
+    pub fn read_old(&self, id: i64, until: i32) -> Result<u32> {
+        let (read, counted) = self.chat(id)?.marks(true);
+        self.set_chat(id, "old_read", until.max(read))?;
+        Ok(lock(&self.db).query_row(
+            "SELECT count(*) FROM msgs WHERE chat = ?1 AND old = 1 AND NOT out AND id > ?2 AND id <= ?3",
+            params![id, read, until.min(counted)],
+            |r| r.get(0),
+        )?)
     }
 
     /// Same for what the others read. Returns the own messages that became
@@ -503,7 +747,7 @@ impl SideStore {
         }
         self.set_chat(id, "read_out", until)?;
         Ok(lock(&self.db)
-            .prepare("SELECT id FROM msgs WHERE chat = ?1 AND out AND id > ?2 AND id <= ?3")?
+            .prepare("SELECT id FROM msgs WHERE chat = ?1 AND old = 0 AND out AND id > ?2 AND id <= ?3")?
             .query_map(params![id, before, until], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
@@ -511,8 +755,8 @@ impl SideStore {
     /// Marks everything known in the chat as read, to be told to the server.
     pub fn owe_read(&self, id: i64) -> Result<()> {
         let newest = self.newest(id)?.unwrap_or(0).max(self.chat(id)?.counted);
+        self.read_in(id, newest)?;
         if newest > 0 {
-            self.read_in(id, newest)?;
             self.set_chat(id, "unsent_read", newest)?;
         }
         Ok(())
@@ -535,6 +779,7 @@ impl SideStore {
         let db = lock(&self.db);
         db.execute("DELETE FROM msgs WHERE chat = ?1", [id])?;
         db.execute("DELETE FROM chats WHERE id = ?1", [id])?;
+        db.execute("DELETE FROM full WHERE peer = ?1", [id])?;
         // With those of its parts.
         db.execute("DELETE FROM tokens WHERE chat = ?1 OR chat LIKE ?1 || '/%'", [id.to_string()])?;
         Ok(())
@@ -627,7 +872,7 @@ impl SideStore {
     /// The newest own messages of a chat, oldest first.
     pub fn newest_out(&self, chat: i64, count: u32) -> Result<Vec<i32>> {
         let mut ids: Vec<i32> = lock(&self.db)
-            .prepare("SELECT id FROM msgs WHERE chat = ?1 AND out ORDER BY id DESC LIMIT ?2")?
+            .prepare("SELECT id FROM msgs WHERE chat = ?1 AND old = 0 AND out ORDER BY id DESC LIMIT ?2")?
             .query_map(params![chat, count], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         ids.reverse();
@@ -644,11 +889,11 @@ impl SideStore {
         let mut fresh = Vec::with_capacity(entries.len());
         for e in entries {
             let n = tx
-                .prepare_cached("INSERT OR IGNORE INTO msgs(chat, id, out, media) VALUES(?1, ?2, ?3, ?4)")?
-                .execute(params![e.chat, e.id, e.out, e.media])?;
+                .prepare_cached("INSERT OR IGNORE INTO msgs(chat, id, out, media, old) VALUES(?1, ?2, ?3, ?4, ?5)")?
+                .execute(params![e.chat, e.id, e.out, e.media, e.old])?;
             if n == 0 {
-                tx.prepare_cached("UPDATE msgs SET media = ?3 WHERE chat = ?1 AND id = ?2")?
-                    .execute(params![e.chat, e.id, e.media])?;
+                tx.prepare_cached("UPDATE msgs SET media = ?3 WHERE chat = ?1 AND old = ?4 AND id = ?2")?
+                    .execute(params![e.chat, e.id, e.media, e.old])?;
             }
             fresh.push(n > 0);
         }
@@ -656,38 +901,57 @@ impl SideStore {
         Ok(fresh)
     }
 
-    pub fn has(&self, chat: i64, id: i32) -> Result<bool> {
+    pub fn has(&self, chat: i64, id: impl Into<MessageRef>) -> Result<bool> {
+        let (old, id) = id.into().filed()?;
         Ok(lock(&self.db)
-            .query_row("SELECT 1 FROM msgs WHERE chat = ?1 AND id = ?2", params![chat, id], |_| Ok(()))
+            .query_row(
+                "SELECT 1 FROM msgs WHERE chat = ?1 AND old = ?2 AND id = ?3",
+                params![chat, old, id],
+                |_| Ok(()),
+            )
             .optional()?
             .is_some())
     }
 
-    pub fn media(&self, chat: i64, id: i32) -> Result<Option<Vec<u8>>> {
+    pub fn media(&self, chat: i64, id: impl Into<MessageRef>) -> Result<Option<Vec<u8>>> {
+        let (old, id) = id.into().filed()?;
         Ok(lock(&self.db)
-            .query_row("SELECT media FROM msgs WHERE chat = ?1 AND id = ?2", params![chat, id], |r| r.get(0))
+            .query_row(
+                "SELECT media FROM msgs WHERE chat = ?1 AND old = ?2 AND id = ?3",
+                params![chat, old, id],
+                |r| r.get(0),
+            )
             .optional()?
             .flatten())
     }
 
     pub fn oldest(&self, chat: i64) -> Result<Option<i32>> {
-        Ok(lock(&self.db).query_row("SELECT min(id) FROM msgs WHERE chat = ?1", [chat], |r| r.get(0))?)
+        Ok(lock(&self.db).query_row("SELECT min(id) FROM msgs WHERE chat = ?1 AND old = 0", [chat], |r| r.get(0))?)
+    }
+
+    /// Same, of those from the group the chat was before.
+    pub fn oldest_before(&self, chat: i64) -> Result<Option<i32>> {
+        Ok(lock(&self.db).query_row("SELECT min(id) FROM msgs WHERE chat = ?1 AND old = 1", [chat], |r| r.get(0))?)
     }
 
     pub fn newest(&self, chat: i64) -> Result<Option<i32>> {
-        Ok(lock(&self.db).query_row("SELECT max(id) FROM msgs WHERE chat = ?1", [chat], |r| r.get(0))?)
+        Ok(lock(&self.db).query_row("SELECT max(id) FROM msgs WHERE chat = ?1 AND old = 0", [chat], |r| r.get(0))?)
     }
 
-    /// The chat of a message known by its number only. Users and basic groups
-    /// share one numbering; channels have their own.
-    pub fn chat_of(&self, id: i32) -> Result<Option<i64>> {
+    /// The chat of a message known by its number only, and its name there.
+    /// Users and basic groups share one numbering, also after a group became a
+    /// supergroup; channels have their own.
+    pub fn chat_of(&self, id: i32) -> Result<Option<(i64, MessageRef)>> {
         Ok(lock(&self.db)
-            .query_row("SELECT chat FROM msgs WHERE id = ?1 AND chat > -1000000000000", [id], |r| r.get(0))
+            .query_row("SELECT chat, old FROM msgs WHERE id = ?1 AND (old OR chat > -1000000000000)", [id], |r| {
+                Ok((r.get(0)?, if r.get(1)? { MessageRef::Old(id) } else { MessageRef::Plain(id) }))
+            })
             .optional()?)
     }
 
-    pub fn delete_message(&self, chat: i64, id: i32) -> Result<()> {
-        lock(&self.db).execute("DELETE FROM msgs WHERE chat = ?1 AND id = ?2", params![chat, id])?;
+    pub fn delete_message(&self, chat: i64, id: impl Into<MessageRef>) -> Result<()> {
+        let (old, id) = id.into().filed()?;
+        lock(&self.db).execute("DELETE FROM msgs WHERE chat = ?1 AND old = ?2 AND id = ?3", params![chat, old, id])?;
         Ok(())
     }
 
@@ -1070,6 +1334,75 @@ mod tests {
     }
 
     #[test]
+    fn messages_survive_the_second_step() {
+        let mut db = Connection::open_in_memory().unwrap();
+        // As version 1 left it.
+        db.execute_batch(SCHEMA).unwrap();
+        assert_eq!(climb(&mut db, &STEPS[..1]).unwrap(), 1);
+        db.execute_batch(
+            "INSERT INTO msgs(chat, id, out, media) VALUES(5, 7, 1, x'01'), (-20, 8, 0, NULL);
+             INSERT INTO peers(id, kind, hash, name, me) VALUES(5, 0, 50, 'Ana', 0);",
+        )
+        .unwrap();
+        let s = SideStore::with(db, "tg-1").unwrap();
+        assert_eq!((s.media(5, 7).unwrap(), s.newest_out(5, 9).unwrap()), (Some(vec![1]), vec![7]));
+        assert_eq!(s.chat_of(8).unwrap(), Some((-20, MessageRef::Plain(8))));
+        let ana = s.peer(5).unwrap().unwrap();
+        assert_eq!((ana.name.as_str(), ana.hash, ana.flags, ana.status), ("Ana", Some(50), 0, None));
+    }
+
+    #[test]
+    fn two_numberings_share_one_chat() {
+        let s = SideStore::in_memory();
+        let trip = crate::peers::channel(9);
+        let e = |chat, id| Entry { chat, id, out: true, media: Some(vec![id as u8]), old: false };
+        s.add(&[e(-20, 3), e(-20, 7), e(trip, 7)]).unwrap();
+        s.note_origin(trip, Origin { peer: -20, last: None }).unwrap();
+        assert!(!s.note_origin(trip, Origin { peer: -20, last: None }).unwrap());
+        s.read_in(-20, 3).unwrap();
+        s.set_counted(-20, 7).unwrap();
+        s.set_counted(trip, 2).unwrap();
+        assert_eq!((s.successor(-20).unwrap(), s.successors().unwrap()), (Some(trip), vec![trip]));
+        s.take_over(-20, trip).unwrap();
+        // How far each of them was read and counted is kept apart, also when
+        // this is done again after it was cut short.
+        s.take_over(-20, trip).unwrap();
+        let state = s.chat(trip).unwrap();
+        assert_eq!((state.marks(true), state.marks(false)), ((3, 7), (0, 2)));
+        // Its last message is the last one that was here.
+        assert_eq!(s.origin(trip).unwrap(), Some(Origin { peer: -20, last: Some(7) }));
+        assert!(!s.has_any(-20).unwrap() && s.has(trip, 7).unwrap() && s.has(trip, MessageRef::Old(7)).unwrap());
+        assert_eq!((s.oldest(trip).unwrap(), s.oldest_before(trip).unwrap()), (Some(7), Some(3)));
+        assert_eq!((s.newest_out(trip, 9).unwrap(), s.read_out(trip, 9).unwrap()), (vec![7], vec![7]));
+        // A number without a chat never means one of a channel.
+        assert_eq!(s.chat_of(7).unwrap(), Some((trip, MessageRef::Old(7))));
+        s.delete_message(trip, MessageRef::Old(7)).unwrap();
+        assert!(s.has(trip, 7).unwrap() && s.chat_of(7).unwrap().is_none());
+        assert!(s.has(trip, MessageRef::Scheduled(7)).is_err());
+        // What is known already is not taken back by news that say less.
+        s.note_origin(trip, Origin { peer: -20, last: None }).unwrap();
+        assert_eq!(s.origin(trip).unwrap().unwrap().last, Some(7));
+        s.delete_chat(trip).unwrap();
+        assert!(s.origin(trip).unwrap().is_none() && s.oldest_before(trip).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_chat_is_read_with_the_group_it_was() {
+        let s = SideStore::in_memory();
+        let e = |id, out| Entry { chat: 1, id, out, old: true, ..Entry::default() };
+        s.add(&[e(3, false), e(4, false), e(5, true), e(6, false), e(8, false)]).unwrap();
+        s.set_old_counted(1, 6).unwrap();
+        // 4 and 5 are read, and 5 is an own one.
+        assert_eq!((s.read_old(1, 3).unwrap(), s.read_old(1, 5).unwrap(), s.read_old(1, 4).unwrap()), (1, 1, 0));
+        assert_eq!(s.chat(1).unwrap().marks(true), (5, 6));
+        // With nothing of its own yet there is nothing to tell the server.
+        s.owe_read(1).unwrap();
+        assert_eq!((s.chat(1).unwrap().marks(true), s.owed_reads().unwrap()), ((6, 6), vec![]));
+        // 8 was never in the count.
+        assert_eq!(s.read_old(1, 9).unwrap(), 0);
+    }
+
+    #[test]
     fn the_same_local_id_gives_the_same_token() {
         let s = SideStore::in_memory();
         let first = s.token("local-1", 0, "5", None, 100).unwrap();
@@ -1146,7 +1479,7 @@ mod tests {
     #[test]
     fn reading_moves_forward_only() {
         let s = SideStore::in_memory();
-        let e = |id, out| Entry { chat: 1, id, out, media: None };
+        let e = |id, out| Entry { chat: 1, id, out, ..Entry::default() };
         assert_eq!(s.add(&[e(1, true), e(2, false), e(3, true), e(4, true)]).unwrap(), [true; 4]);
         assert_eq!(s.add(&[e(4, true)]).unwrap(), [false]);
         assert_eq!(s.read_out(1, 3).unwrap(), [1, 3]);
@@ -1170,7 +1503,7 @@ mod tests {
         s.add(&[e(crate::peers::channel(5))]).unwrap();
         assert_eq!(s.chat_of(7).unwrap(), None);
         s.add(&[e(-20)]).unwrap();
-        assert_eq!(s.chat_of(7).unwrap(), Some(-20));
+        assert_eq!(s.chat_of(7).unwrap(), Some((-20, MessageRef::Plain(7))));
     }
 
     #[test]

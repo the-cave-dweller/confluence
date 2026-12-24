@@ -7,9 +7,10 @@ use std::time::Duration;
 use anyhow::{Error, Result};
 use tokio::sync::mpsc;
 
+use crate::ids::MessageRef;
 use crate::link::{Link, cause, flood_wait, is_network, is_revoked};
 use crate::shared::Shared;
-use crate::{dialogs, media};
+use crate::{config, dialogs, media};
 
 /// Between two pieces of work.
 pub const PAUSE: Duration = Duration::from_millis(250);
@@ -20,6 +21,8 @@ const LONGEST_FLOOD: u32 = 3600;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Errand {
+    /// Ask what the server allows.
+    Config,
     /// Read the chat list again.
     Sync,
     /// Fetch what a chat got while away.
@@ -31,7 +34,7 @@ pub enum Errand {
     /// Fetch the picture of a chat.
     Avatar(i64),
     /// Fetch the still picture of a sticker that moves.
-    Thumbnail { chat: i64, id: i32 },
+    Thumbnail { chat: i64, id: MessageRef },
 }
 
 impl Errand {
@@ -96,6 +99,7 @@ pub async fn run(shared: Arc<Shared>, mut todo: mpsc::UnboundedReceiver<Errand>)
             let errand = errand.clone();
             async move {
                 match errand {
+                    Errand::Config => config::fetch(shared, &link).await,
                     Errand::Sync => dialogs::sync(shared, &link).await,
                     Errand::CatchUp(chat) => dialogs::catch_up(shared, &link, chat).await,
                     Errand::Fill(chat) => dialogs::fill(shared, &link, chat).await,

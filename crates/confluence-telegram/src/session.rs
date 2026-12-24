@@ -15,7 +15,7 @@ use crate::api::{self, Api};
 use crate::background::Errand;
 use crate::link::{Ends, Link, flood, is_network, is_revoked, reason};
 use crate::shared::{Shared, check, now_ms};
-use crate::{stickers, updates, words};
+use crate::{focus, origin, stickers, updates, words};
 
 /// How often the clock is checked for a suspend.
 const CLOCK_CHECK: Duration = Duration::from_secs(5);
@@ -105,6 +105,7 @@ impl Session {
     }
 
     pub async fn stop(&self) {
+        focus::leave(&self.shared).await;
         if let Some(run) = self.run.lock().await.take() {
             let _ = run.stop.send(());
             let _ = run.task.await;
@@ -238,11 +239,19 @@ async fn connection(shared: &Arc<Shared>, api: &Api, online: &mut bool) -> End {
             Ok(receiver) => receiver,
             Err(e) => return End::Refused(e.to_string()),
         };
+    // Whatever a daemon of an earlier version could not do yet.
+    origin::settle_all(shared);
     shared.set_link(Some(link.clone()));
     shared.state(AccountState::Online);
     *online = true;
     log::info!("[telegram] {}: connected", shared.account);
+    // Here even while it is empty: the chat with oneself is where the daemon
+    // looks for it.
+    shared.update_chat(shared.me(), |_| {});
+    shared.errand(Errand::Config);
     shared.errand(Errand::Sync);
+    let teller = shared.clone();
+    tokio::spawn(async move { focus::tell(&teller).await });
     stickers::resume(shared);
     tokio::select! {
         end = listen(shared, &link, &mut receiver) => end,

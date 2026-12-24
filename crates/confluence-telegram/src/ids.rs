@@ -100,6 +100,22 @@ impl MessageRef {
             MessageRef::Old(_) | MessageRef::Scheduled(_) => bail!(words::NOT_FOR_THIS_KIND),
         }
     }
+
+    /// How the side store files a message of a chat: whether it comes from the
+    /// group before, and its number there.
+    pub fn filed(self) -> Result<(bool, i32)> {
+        match self {
+            MessageRef::Plain(id) => Ok((false, id)),
+            MessageRef::Old(id) => Ok((true, id)),
+            MessageRef::Scheduled(_) => bail!(words::NOT_FOR_THIS_KIND),
+        }
+    }
+}
+
+impl From<i32> for MessageRef {
+    fn from(id: i32) -> Self {
+        MessageRef::Plain(id)
+    }
 }
 
 impl fmt::Display for MessageRef {

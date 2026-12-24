@@ -14,13 +14,14 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::ids::{ChatRef, MessageRef};
-use crate::link::{Link, explain, random_id};
+use crate::link::{Link, random_id};
 use crate::outgoing::{self, Request, Said, Sent};
-use crate::peers;
 use crate::session::{Session, log_out};
 use crate::shared::{Sending, Shared, chat_id, check, lock, message_id, now_ms};
 use crate::store::{Entry, SideStore, Token};
-use crate::{background, convert, dialogs, errors, media, mirror, stickers, updates, words};
+use crate::{
+    background, caps, convert, dialogs, errors, focus, media, mirror, stickers, typing, updates, words,
+};
 
 /// Own messages asked for to find one whose answer got lost.
 const LATEST: i32 = 20;
@@ -283,23 +284,10 @@ impl Telegram {
         let failed = e.downcast_ref::<SendFailed>().and_then(|f| Some((f.code, f.retry_at?)));
         match (failed, chat) {
             (Some((fail::RATE, until)), _) => shared.wait_to_send(until),
-            (Some((fail::SLOW_MODE, until)), Some(chat)) => shared.next_send(chat, until),
+            (Some((fail::SLOW_MODE, until)), Some(chat)) => shared.slowed_down(chat, until),
             _ => {}
         }
         e
-    }
-
-    /// Tells a chat what the user is doing there. One that comes late is
-    /// wrong, so it does not wait for the server.
-    async fn act(&self, chat: &str, action: tl::enums::SendMessageAction) -> Result<()> {
-        let id = chat_id(chat)?;
-        let Ok(link) = self.shared.online() else { return Ok(()) };
-        if id == self.shared.me() || self.shared.peer(id).is_some_and(|p| p.kind == peers::Kind::Channel) {
-            return Ok(());
-        }
-        let peer = self.shared.input(id)?;
-        link.call_now(&tl::functions::messages::SetTyping { peer, top_msg_id: None, action }).await.map_err(explain)?;
-        Ok(())
     }
 
     /// Learns the people an answer mentions and finds the sent message in it.
@@ -316,7 +304,7 @@ impl Telegram {
         let Outgoing::Text { body, entities } = item else { return };
         let shared = &self.shared;
         let me = shared.me();
-        let entry = Entry { chat, id: sent.id, out: true, media: None };
+        let entry = Entry { chat, id: sent.id, out: true, ..Entry::default() };
         check("saving a message", shared.store.add(&[entry]));
         let read = chat == me || sent.id <= check("reading a chat", shared.store.chat(chat)).read_out;
         shared.update_chat(chat, |_| {});
@@ -345,6 +333,8 @@ impl Telegram {
 impl Drop for Telegram {
     fn drop(&mut self) {
         self.lanes.iter().for_each(JoinHandle::abort);
+        focus::stop(&self.shared);
+        typing::stop(&self.shared);
     }
 }
 
@@ -381,10 +371,26 @@ impl Backend for Telegram {
     }
 
     fn caps(&self) -> Vec<String> {
-        vec![cap::SEND_TOKEN.into()]
+        caps::of_account()
+    }
+
+    fn limits(&self) -> AccountLimits {
+        let config = self.shared.config();
+        // Until the server has said something nothing is known.
+        if config.is_known() { config.pick(self.shared.is_premium()).of_account() } else { AccountLimits::default() }
+    }
+
+    async fn watch(&self, chat: Option<&str>) {
+        focus::watch(&self.shared, chat.and_then(|chat| ChatRef::parse(chat).ok()));
     }
 
     fn settings_changed(&self, settings: &Settings) {
+        self.shared.set_privacy(settings.privacy);
+        if !settings.privacy.typing {
+            typing::stop(&self.shared);
+        }
+        let shared = self.shared.clone();
+        self.shared.runtime.spawn(async move { focus::tell(&shared).await });
         let import = settings.stickers.import;
         // Without a connection the next one brings them.
         if !self.shared.set_imports_stickers(import) && import && self.shared.online().is_ok() {
@@ -393,6 +399,9 @@ impl Backend for Telegram {
     }
 
     async fn send(&self, chat: &str, item: &Outgoing, options: &SendOptions) -> Result<String> {
+        if let Ok(to) = ChatRef::parse(chat) {
+            typing::over(&self.shared, to);
+        }
         self.deliver(chat, item, options).await.map_err(|e| self.failed(chat, e))
     }
 
@@ -484,13 +493,13 @@ impl Backend for Telegram {
     }
 
     async fn set_typing(&self, chat: &str, active: bool) -> Result<()> {
-        use tl::enums::SendMessageAction as A;
-        self.act(chat, if active { A::SendMessageTypingAction } else { A::SendMessageCancelAction }).await
+        typing::set(&self.shared, ChatRef::parse(chat)?, false, active);
+        Ok(())
     }
 
     async fn set_recording(&self, chat: &str, active: bool) -> Result<()> {
-        use tl::enums::SendMessageAction as A;
-        self.act(chat, if active { A::SendMessageRecordAudioAction } else { A::SendMessageCancelAction }).await
+        typing::set(&self.shared, ChatRef::parse(chat)?, true, active);
+        Ok(())
     }
 
     async fn load_older(&self, chat: &str, limit: u32) -> Result<bool> {
@@ -499,7 +508,7 @@ impl Backend for Telegram {
     }
 
     async fn fetch_media(&self, chat: &str, message: &str) -> Result<String> {
-        media::fetch(&self.shared, chat_id(chat)?, message_id(message)?).await.map_err(errors::or_wait)
+        media::fetch(&self.shared, chat_id(chat)?, MessageRef::parse(message)?).await.map_err(errors::or_wait)
     }
 
     async fn sticker_favorite(&self, file: &Path, favorite: bool) -> Result<()> {
@@ -523,6 +532,7 @@ mod tests {
 
     use super::*;
     use crate::link::tests::{dead_link, rpc, silent_link};
+    use crate::peers;
     use crate::tests::{Daemon, doc, document_media, reaction_list, scratch, supergroup, text, user};
 
     /// The backend of an account that is signed in and has no connection.

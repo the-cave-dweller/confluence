@@ -3,21 +3,30 @@
 //! `session` keeps the connection up, `updates` turns what arrives into chats
 //! and messages, `dialogs` fills in what was missed or is older, `backend`
 //! carries out what the UI asks for, `outgoing` prepares what is sent and
-//! `stickers` keeps the user's library in step with Telegram's. `words` has
-//! every sentence the user may get to read.
+//! `stickers` keeps the user's library in step with Telegram's. `config` and
+//! `info` hold what the server says of its limits and of a peer, `caps` tells
+//! from both what a chat allows, `origin` makes one chat of a supergroup and
+//! the group it was, `focus` looks after the chat on screen and `typing` tells
+//! what the user does there. `words` has every sentence the user may get to
+//! read.
 
 mod api;
 mod backend;
 mod background;
+mod caps;
+mod config;
 mod convert;
 mod dialogs;
 mod entities;
 mod errors;
+mod focus;
 mod ids;
+mod info;
 mod link;
 mod login;
 mod media;
 mod mirror;
+mod origin;
 mod outgoing;
 mod peers;
 mod session;
@@ -26,6 +35,7 @@ mod stickers;
 mod store;
 #[cfg(test)]
 mod tests;
+mod typing;
 mod updates;
 mod words;
 

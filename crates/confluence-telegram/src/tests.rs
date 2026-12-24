@@ -3,22 +3,27 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use grammers_tl_types as tl;
 use confluence_convert::Animated;
 use confluence_core::backend::{Host, SendFailed};
 use confluence_core::model::*;
-use tl::{Deserializable, Identifiable};
+use tl::{Deserializable, Identifiable, Serializable};
 use tokio::sync::mpsc;
 
 use crate::background::Errand;
 use crate::dialogs::{self, testing::show_dialog};
+use crate::ids::MessageRef;
+use crate::info::Full;
+use crate::link::tests::silent_link;
 use crate::peers::{Peer, channel};
-use crate::shared::{Shared, lock};
+use crate::shared::{Shared, lock, now_ms};
 use crate::stickers::{self, Missing};
-use crate::store::{OwnSet, SideStore};
-use crate::updates;
+use crate::store::{Origin, OwnSet, SideStore};
+use crate::{focus, info, origin, peers, updates};
 
 /// A directory that goes away with the test. Not in /tmp, which is memory.
 pub struct Scratch(PathBuf);
@@ -60,6 +65,64 @@ pub fn supergroup(id: i64, title: &str) -> tl::types::Channel {
     c.megagroup = true;
     c.access_hash = Some(id * 10);
     c
+}
+
+/// Those of `chatAdminRights` and `chatBannedRights`, from their bits.
+pub fn admin_rights(bits: u32) -> tl::enums::ChatAdminRights {
+    tl::types::ChatAdminRights::from_bytes(&bits.to_le_bytes()).unwrap().into()
+}
+
+pub fn banned_rights(bits: u32, until: i32) -> tl::enums::ChatBannedRights {
+    tl::types::ChatBannedRights::from_bytes(&[bits.to_le_bytes(), until.to_le_bytes()].concat()).unwrap().into()
+}
+
+pub fn group(id: i64, title: &str) -> tl::types::Chat {
+    let photo = 0x37c1011cu32.to_le_bytes();
+    let bytes = [&[0; 4][..], &id.to_le_bytes(), &[0; 4], &photo, &[0; 12]].concat();
+    let mut c = tl::types::Chat::from_bytes(&bytes).unwrap();
+    c.title = title.into();
+    c
+}
+
+// What a full object has between its number and its end.
+const NO_PHOTO: [u8; 12] = [0x2d, 0xb2, 0x31, 0x23, 0, 0, 0, 0, 0, 0, 0, 0];
+const NOTIFY: [u8; 8] = [0x0c, 0x2c, 0x62, 0x99, 0, 0, 0, 0];
+const NO_LIST: [u8; 8] = [0x15, 0xc4, 0xb5, 0x1c, 0, 0, 0, 0];
+
+pub fn user_full(id: i64) -> tl::types::UserFull {
+    let settings = [0xf7, 0x41, 0x77, 0xf4, 0, 0, 0, 0];
+    let bytes = [&[0; 8][..], &id.to_le_bytes(), &settings, &NOTIFY, &[0; 4]].concat();
+    tl::types::UserFull::from_bytes(&bytes).unwrap()
+}
+
+/// A basic group with these people in it.
+pub fn chat_full(id: i64, members: &[i64]) -> tl::types::ChatFull {
+    let member = |user_id: &i64| {
+        tl::types::ChatParticipant { user_id: *user_id, inviter_id: 0, date: 0, rank: None }.into()
+    };
+    let participants = tl::types::ChatParticipants {
+        chat_id: id,
+        participants: members.iter().map(member).collect(),
+        version: 1,
+    };
+    let participants = tl::enums::ChatParticipants::Participants(participants).to_bytes();
+    let bytes = [&[0; 4][..], &id.to_le_bytes(), &[0; 4], &participants, &NOTIFY].concat();
+    tl::types::ChatFull::from_bytes(&bytes).unwrap()
+}
+
+pub fn channel_full(id: i64) -> tl::types::ChannelFull {
+    let bytes = [&[0; 8][..], &id.to_le_bytes(), &[0; 16], &NO_PHOTO, &NOTIFY, &NO_LIST, &[0; 4]].concat();
+    tl::types::ChannelFull::from_bytes(&bytes).unwrap()
+}
+
+/// A line of a chat about itself.
+pub fn service(id: i32, peer_id: tl::enums::Peer, action: tl::enums::MessageAction) -> tl::enums::Message {
+    let peer = tl::types::PeerUser::CONSTRUCTOR_ID.to_le_bytes();
+    let done = tl::enums::MessageAction::HistoryClear.to_bytes();
+    let bytes = [&[0; 4][..], &id.to_le_bytes(), &peer, &[0; 8], &[0; 4], &done].concat();
+    let mut m = tl::types::MessageService::from_bytes(&bytes).unwrap();
+    (m.peer_id, m.action, m.date) = (peer_id, action, 1_700_000_000 + id);
+    m.into()
 }
 
 /// A message in the chat with this user, from them.
@@ -162,6 +225,8 @@ pub fn webp(width: u32, height: u32) -> Vec<u8> {
 type Transfer = (String, String, u64, Option<u64>);
 /// Chat, the daemon's name for a message and the server's, unless it failed.
 type Outcome = (String, String, Option<String>);
+/// A chat, and the names of those who do something there with what it is.
+type Doings = (String, Vec<(String, String)>);
 
 #[derive(Default)]
 pub struct Daemon {
@@ -180,6 +245,16 @@ pub struct Daemon {
     settings: Mutex<Settings>,
     waits: Mutex<Vec<Option<Timestamp>>>,
     outcomes: Mutex<Vec<Outcome>>,
+    /// Whether it can make one chat of two.
+    keeps_identity: AtomicBool,
+    /// Old name, new name and what goes in front of the messages.
+    renames: Mutex<Vec<(String, String, Option<String>)>>,
+    headers: Mutex<Vec<Header>>,
+    busy: Mutex<Vec<Doings>>,
+    /// Chats whose information page changed.
+    pages_changed: Mutex<Vec<String>>,
+    /// How often a chat was told.
+    upserts: AtomicUsize,
 }
 
 impl Daemon {
@@ -201,6 +276,11 @@ impl Daemon {
         std::mem::take(&mut lock(&self.outcomes))
     }
 
+    /// The header lines told since the last look.
+    pub fn headers(&self) -> Vec<Header> {
+        std::mem::take(&mut lock(&self.headers))
+    }
+
     pub fn import_stickers(&self, import: bool) -> Settings {
         let mut settings = lock(&self.settings);
         settings.stickers.import = import;
@@ -215,6 +295,7 @@ impl Host for Daemon {
     fn account_profile(&self, _: &str, _: &str, _: Option<&str>) {}
     fn account_needs_verification(&self, _: &str, _: bool) {}
     fn upsert_chat(&self, chat: Chat) {
+        self.upserts.fetch_add(1, Ordering::Relaxed);
         lock(&self.chats).insert(chat.id.clone(), chat);
     }
     fn get_chat(&self, _: &str, chat: &str) -> Option<Chat> {
@@ -276,6 +357,36 @@ impl Host for Daemon {
     }
     fn send_outcome(&self, _: &str, chat: &str, local_id: &str, id: Option<&str>, _: Option<SendFailed>) {
         lock(&self.outcomes).push((chat.into(), local_id.into(), id.map(str::to_string)));
+    }
+    fn keeps_identity(&self) -> bool {
+        self.keeps_identity.load(Ordering::Relaxed)
+    }
+    /// What the daemon does, as far as it concerns this side.
+    fn rename_chat(&self, _: &str, old: &str, new: &str, prefix: Option<&str>) {
+        lock(&self.renames).push((old.into(), new.into(), prefix.map(str::to_string)));
+        let mut messages = lock(&self.messages);
+        let moved: Vec<_> = messages.extract_if(|(chat, _), _| chat == old).map(|(_, m)| m).collect();
+        let name = |id: String| format!("{}{id}", prefix.unwrap_or_default());
+        for m in moved {
+            let (id, reply_to) = (name(m.id.clone()), m.reply_to.clone().map(name));
+            let m = Message { chat: new.into(), id: id.clone(), reply_to, frozen: prefix.is_some(), ..m };
+            messages.insert((new.into(), id), m);
+        }
+        let mut chats = lock(&self.chats);
+        let gone = chats.remove(old).unwrap();
+        let chat = chats.get_mut(new).unwrap();
+        chat.unread += gone.unread;
+        chat.archived |= gone.archived;
+    }
+    fn header(&self, header: Header) {
+        lock(&self.headers).push(header);
+    }
+    fn activity(&self, _: &str, chat: &str, users: Vec<Activity>) {
+        let users = users.into_iter().map(|a| (a.name, a.kind)).collect();
+        lock(&self.busy).push((chat.into(), users));
+    }
+    fn chat_info_changed(&self, _: &str, chat: &str) {
+        lock(&self.pages_changed).push(chat.into());
     }
     fn save_secret(&self, _: &str, _: &str, _: &str) {}
     fn load_secret(&self, _: &str, _: &str) -> Option<String> {
@@ -774,7 +885,7 @@ async fn moving_stickers_show_a_still_picture_until_they_are_converted() {
     };
     b.live(sticker(10));
     let queued: Vec<_> = std::iter::from_fn(|| b.errands.try_recv().ok()).collect();
-    assert!(queued.contains(&Errand::Thumbnail { chat: ANA, id: 10 }), "{queued:?}");
+    assert!(queued.contains(&Errand::Thumbnail { chat: ANA, id: 10.into() }), "{queued:?}");
     std::fs::write(crate::media::sticker_thumbnail(&b.shared, 4), b"x").unwrap();
     b.live(sticker(11));
     let Content::Media(m) = b.message(ANA, 11).unwrap().content else { panic!() };
@@ -966,7 +1077,7 @@ async fn stickers_of_the_account_stay_out_when_nobody_wants_them() {
         let mut m = text(id, ANA, "");
         m.media = Some(document_media(sticker_doc(6, "image/webp")));
         b.live(m);
-        crate::media::fetch(&b.shared, ANA, id).await.unwrap()
+        crate::media::fetch(&b.shared, ANA, id.into()).await.unwrap()
     };
     let file = stickers::file(&b.shared, 6);
     assert_eq!(Path::new(&show(10).await), file);
@@ -1172,4 +1283,638 @@ async fn strangers_need_an_introduction() {
     b.shared.learn_peer(&Peer { id: 6, name: "Leo".into(), partial: true, ..Peer::default() });
     assert!(b.shared.input(6).is_err());
     assert_eq!((b.shared.person(6), b.shared.person(ME)), ("Leo".to_string(), "You".to_string()));
+}
+
+// Albums, copies, and a group that became a supergroup
+
+fn in_channel(id: i32, channel_id: i64, body: &str) -> tl::types::Message {
+    let mut m = text(id, ANA, body);
+    (m.peer_id, m.from_id) = (tl::types::PeerChannel { channel_id }.into(), Some(peer_user(ANA)));
+    m
+}
+
+fn in_group(id: i32, chat_id: i64, body: &str) -> tl::types::Message {
+    let mut m = text(id, ANA, body);
+    (m.peer_id, m.from_id) = (tl::types::PeerChat { chat_id }.into(), Some(peer_user(ANA)));
+    m
+}
+
+fn peer_user(user_id: i64) -> tl::enums::Peer {
+    tl::types::PeerUser { user_id }.into()
+}
+
+impl Bench {
+    fn in_channel(&self, m: impl Into<tl::enums::Message>) {
+        self.update(tl::types::UpdateNewChannelMessage { message: m.into(), pts: 0, pts_count: 0 });
+    }
+    fn keep_identity(&self, does: bool) {
+        self.host.keeps_identity.store(does, Ordering::Relaxed);
+    }
+    fn renames(&self) -> Vec<(String, String, Option<String>)> {
+        std::mem::take(&mut lock(&self.host.renames))
+    }
+    /// The messages of a chat in the order the daemon shows them.
+    fn shown(&self, chat: i64) -> Vec<String> {
+        let messages = lock(&self.host.messages);
+        let mut all: Vec<&Message> = messages.values().filter(|m| m.chat == chat.to_string()).collect();
+        all.sort_by_key(|m| (m.ts, m.order));
+        all.into_iter().map(|m| m.id.clone()).collect()
+    }
+}
+
+#[tokio::test]
+async fn grouped_messages_share_album() {
+    let b = bench("album");
+    let of = |id, grouped_id| tl::types::Message { grouped_id, ..text(id, ANA, "") };
+    b.live(of(10, Some(77)));
+    updates::keep_history(&b.shared, &[of(12, Some(77)).into(), of(11, Some(77)).into()]);
+    b.live(of(13, Some(78)));
+    b.live(of(14, None));
+    let album = |id| b.message(ANA, id).unwrap().album;
+    let same = Some("77".to_string());
+    assert_eq!([10, 11, 12].map(album), [same.clone(), same.clone(), same]);
+    assert_eq!([13, 14].map(album), [Some("78".into()), None]);
+}
+
+const GROUP: i64 = -20;
+
+/// A group with four messages, the last of which answers the one before. It
+/// has become the supergroup `Trip`, and the messages that say so come in the
+/// order the server sends them.
+fn migrate(b: &Bench) {
+    b.shared.learn(&[], &[group(20, "Trip").into()]);
+    for id in [1, 2, 10] {
+        b.live(in_group(id, 20, "before"));
+    }
+    b.live(tl::types::Message { reply_to: Some(reply(10).into()), ..in_group(11, 20, "answer") });
+    let peer = tl::types::PeerChat { chat_id: 20 }.into();
+    let to = tl::types::MessageActionChatMigrateTo { channel_id: 9 }.into();
+    b.update(tl::types::UpdateNewMessage { message: service(12, peer, to), pts: 0, pts_count: 0 });
+    let new = tl::types::InputChannel { channel_id: 9, access_hash: 90 }.into();
+    let gone = tl::types::Chat { migrated_to: Some(new), deactivated: true, ..group(20, "Trip") };
+    b.shared.learn(&[], &[gone.into(), supergroup(9, "Trip").into()]);
+    let peer = tl::types::PeerChannel { channel_id: 9 }.into();
+    let from = tl::types::MessageActionChannelMigrateFrom { title: "Trip".into(), chat_id: 20 }.into();
+    let mut first = service(1, peer, from);
+    let tl::enums::Message::Service(m) = &mut first else { unreachable!() };
+    m.date += 100;
+    b.in_channel(first);
+    for id in [2, 10] {
+        let m = in_channel(id, 9, "after");
+        b.in_channel(tl::types::Message { date: m.date + 100, ..m });
+    }
+}
+
+#[tokio::test]
+async fn migrated_group_is_one_chat() {
+    let b = bench("migrated");
+    b.keep_identity(true);
+    migrate(&b);
+    let trip = channel(9);
+    assert_eq!(b.shown(trip), ["g1", "g2", "g10", "g11", "1", "2", "10"]);
+    assert!(b.chat(GROUP).is_none());
+    let chat = b.chat(trip).unwrap();
+    assert_eq!((chat.unread, chat.archived), (7, false));
+    let get = |id: &str| b.host.get_message("", &trip.to_string(), id).unwrap();
+    assert_eq!((get("g11").reply_to.as_deref(), get("g11").frozen, get("10").frozen), (Some("g10"), true, false));
+    // One line where one became the other.
+    let Content::Service(line) = get("1").content else { panic!() };
+    assert_eq!((line.kind.as_str(), line.text.as_str()), ("migrated", "The group became a supergroup"));
+    // Numbers in the supergroup mean its own messages.
+    let answer = in_channel(11, 9, "to the new one");
+    b.in_channel(tl::types::Message { reply_to: Some(reply(10).into()), date: answer.date + 100, ..answer });
+    assert_eq!(get("11").reply_to.as_deref(), Some("10"));
+    assert_eq!(b.renames().len(), 1);
+
+    // What still comes of the group goes to the same place.
+    b.update(tl::types::UpdateEditMessage { message: in_group(2, 20, "changed").into(), pts: 0, pts_count: 0 });
+    assert_eq!(get("g2").content, Content::Text { body: "changed".into() });
+    assert_eq!((get("g2").order, get("g2").frozen), (2 - 12 - 1, true));
+    b.update(tl::types::UpdateDeleteMessages { messages: vec![10], pts: 0, pts_count: 0 });
+    assert_eq!(b.shown(trip), ["g1", "g2", "g11", "1", "2", "10", "11"]);
+    assert!(b.chat(GROUP).is_none());
+}
+
+#[tokio::test]
+async fn what_the_group_said_last_counts_too() {
+    let b = bench("late-group");
+    b.keep_identity(true);
+    let trip = channel(9);
+    let unread = || b.chat(trip).unwrap().unread;
+    b.shared.learn(&[], &[group(20, "Trip").into()]);
+    b.live(in_group(1, 20, "before"));
+    b.notified();
+    // The account was away while the group became a supergroup: who is who is
+    // told first, and what was missed comes after it.
+    let new = tl::types::InputChannel { channel_id: 9, access_hash: 90 }.into();
+    let gone = tl::types::Chat { migrated_to: Some(new), deactivated: true, ..group(20, "Trip") };
+    b.shared.learn(&[], &[gone.into(), supergroup(9, "Trip").into()]);
+    assert_eq!(unread(), 1);
+    for id in [2, 3, 4] {
+        b.live(in_group(id, 20, "missed"));
+        b.live(in_group(id, 20, "missed"));
+    }
+    assert_eq!((b.shown(trip), unread()), (["g1", "g2", "g3", "g4"].map(String::from).to_vec(), 4));
+    assert_eq!(b.notified(), ["g2", "g3", "g4"]);
+    let after = |id| {
+        let m = in_channel(id, 9, "after");
+        tl::types::Message { date: m.date + 100, ..m }
+    };
+    b.in_channel(after(2));
+    assert_eq!((unread(), b.notified()), (5, vec!["2".to_string()]));
+
+    // Two of them were read on another device before that, and one is gone.
+    let read = |max_id| tl::types::UpdateReadHistoryInbox {
+        folder_id: None,
+        peer: tl::types::PeerChat { chat_id: 20 }.into(),
+        top_msg_id: None,
+        max_id,
+        still_unread_count: 2,
+        pts: 0,
+        pts_count: 0,
+    };
+    b.update(read(2));
+    b.update(read(1));
+    assert_eq!((unread(), b.chat(GROUP)), (3, None));
+    b.update(tl::types::UpdateDeleteMessages { messages: vec![1, 4], pts: 0, pts_count: 0 });
+    assert_eq!(unread(), 2);
+
+    // Reading the chat reads all of it.
+    b.shared.store.owe_read(trip).unwrap();
+    b.shared.update_chat(trip, |c| c.unread = 0);
+    b.in_channel(after(3));
+    b.update(read(3));
+    b.update(tl::types::UpdateDeleteMessages { messages: vec![3], pts: 0, pts_count: 0 });
+    assert_eq!(unread(), 1);
+}
+
+#[tokio::test]
+async fn the_rename_passes_the_prefix() {
+    let b = bench("prefix");
+    b.keep_identity(true);
+    migrate(&b);
+    let trip = channel(9).to_string();
+    assert_eq!(b.renames(), [("-20".to_string(), trip, Some("g".to_string()))]);
+    assert_eq!(b.chat(channel(9)).unwrap().replaces.as_deref(), Some("-20"));
+}
+
+#[tokio::test]
+async fn no_rename_and_no_rewrite_without_identity() {
+    let b = bench("no-identity");
+    migrate(&b);
+    let trip = channel(9);
+    assert!(b.renames().is_empty() && b.chat(trip).unwrap().replaces.is_none());
+    // Two chats, each with its own line about it, and the old one put away.
+    assert_eq!(b.shown(GROUP), ["1", "2", "10", "11", "12"]);
+    assert_eq!(b.shown(trip), ["1", "2", "10"]);
+    assert!(b.chat(GROUP).unwrap().archived);
+    let line = Content::Notice { body: "The group became a supergroup".into() };
+    assert_eq!((b.message(GROUP, 12).unwrap().content, b.message(trip, 1).unwrap().content), (line.clone(), line));
+    // The side store knows what is still to be done, and has done none of it.
+    let store = &b.shared.store;
+    assert_eq!(store.origin(trip).unwrap(), Some(Origin { peer: GROUP, last: Some(12) }));
+    assert!(store.has(GROUP, 10).unwrap() && !store.has(trip, MessageRef::Old(10)).unwrap());
+    assert_eq!(origin::before(&b.shared, trip).unwrap(), None);
+}
+
+#[tokio::test]
+async fn the_rename_happens_when_the_service_can() {
+    let b = bench("identity-later");
+    b.shared.store.token("local-1", 0, "-20", None, now_ms()).unwrap();
+    b.shared.store.settle("local-1", 0, "10").unwrap();
+    migrate(&b);
+    origin::settle_all(&b.shared);
+    assert!(b.renames().is_empty());
+    b.keep_identity(true);
+    origin::settle_all(&b.shared);
+    let trip = channel(9);
+    assert_eq!(b.renames().len(), 1);
+    assert_eq!(b.shown(trip), ["g1", "g2", "g10", "g11", "1", "2", "10"]);
+    let chat = b.chat(trip).unwrap();
+    assert_eq!((b.chat(GROUP), chat.unread, chat.archived), (None, 7, false));
+    assert!(matches!(b.message(trip, 1).unwrap().content, Content::Service(line) if line.kind == "migrated"));
+    let store = &b.shared.store;
+    assert!(!store.has_any(GROUP).unwrap() && store.has(trip, MessageRef::Old(10)).unwrap());
+    assert!(store.has(trip, 10).unwrap() && !store.has(trip, MessageRef::Old(12)).unwrap());
+    assert_eq!(store.token_of(trip, "g10").unwrap().unwrap().local_id, "local-1");
+    // Done once.
+    origin::settle_all(&b.shared);
+    assert!(b.renames().is_empty());
+}
+
+#[tokio::test]
+async fn older_crosses_the_seam() {
+    let b = bench("seam");
+    b.keep_identity(true);
+    // This device never saw the group: nothing to move, only to look back.
+    b.shared.learn(&[], &[supergroup(9, "Trip").into()]);
+    let trip = channel(9);
+    b.in_channel(in_channel(30, 9, "after"));
+    let mut full = channel_full(9);
+    (full.migrated_from_chat_id, full.migrated_from_max_id) = (Some(20), Some(12));
+    info::keep(&b.shared, trip, &Full::Channel(Box::new(full))).unwrap();
+    assert!(b.renames().is_empty());
+    let asked = || {
+        let (own, before) = dialogs::testing::older_requests(&b.shared, trip, 50);
+        (own.map(|r| r.offset_id), before.map(|r| (r.peer, r.offset_id, r.limit)))
+    };
+    let old: tl::enums::InputPeer = tl::types::InputPeerChat { chat_id: 20 }.into();
+    assert_eq!(asked(), (Some(30), Some((old.clone(), 13, 50))));
+    // With its first message here there is nothing more to ask of it.
+    updates::keep_history(&b.shared, &[in_channel(1, 9, "first").into()]);
+    assert_eq!(asked(), (None, Some((old.clone(), 13, 50))));
+    let page = [in_group(11, 20, "b").into(), in_group(8, 20, "a").into()];
+    updates::keep_history(&b.shared, &page);
+    assert_eq!(asked(), (None, Some((old, 8, 50))));
+    let get = |id: &str| b.host.get_message("", &trip.to_string(), id).unwrap();
+    assert_eq!((get("g8").order, get("g11").order, get("g11").frozen), (-5, -2, true));
+    assert!(b.chat(GROUP).is_none() && get("30").order == 30);
+    assert_eq!(b.chat(trip).unwrap().unread, 1);
+    // Another chat has nothing before its first message.
+    assert_eq!(dialogs::testing::older_requests(&b.shared, ANA, 50).1, None);
+}
+
+#[tokio::test]
+async fn linked_group_copy_does_not_notify() {
+    let b = bench("copy");
+    let news = tl::types::Channel { megagroup: false, broadcast: true, ..supergroup(30, "News") };
+    b.shared.learn(&[], &[news.into(), tl::types::Channel { has_link: true, ..supergroup(9, "Talk") }.into()]);
+    let from = |channel_id: i64| -> tl::enums::Peer { tl::types::PeerChannel { channel_id }.into() };
+    let copy = |id, channel_id: i64, sender: tl::enums::Peer| {
+        let mut forward = tl::types::MessageFwdHeader::from_bytes(&[0; 8]).unwrap();
+        (forward.saved_from_peer, forward.saved_from_msg_id) = (Some(from(channel_id)), Some(1));
+        let from_id = Some(sender);
+        tl::types::Message { fwd_from: Some(forward.into()), from_id, ..in_channel(id, 9, "post") }
+    };
+    // As long as the channel is no chat here, the copy is the only news of it.
+    b.in_channel(copy(1, 30, from(30)));
+    assert_eq!(b.notified(), ["1"]);
+    let mut post = in_channel(5, 30, "post");
+    post.from_id = None;
+    b.in_channel(post);
+    assert_eq!(b.notified(), ["5"]);
+    b.in_channel(copy(2, 30, from(30)));
+    assert!(b.notified().is_empty());
+    // It is there and counts all the same.
+    assert_eq!((b.message(channel(9), 2).is_some(), b.chat(channel(9)).unwrap().unread), (true, 2));
+    // What somebody passes on is news, and so is what others write.
+    b.in_channel(copy(3, 30, peer_user(ANA)));
+    b.in_channel(in_channel(4, 9, "hello"));
+    assert_eq!(b.notified(), ["3", "4"]);
+    // Once the group has told which channel it belongs to, that decides.
+    let linked_chat_id = Some(31);
+    let full = tl::types::ChannelFull { linked_chat_id, ..channel_full(9) };
+    info::keep(&b.shared, channel(9), &Full::Channel(Box::new(full))).unwrap();
+    b.in_channel(copy(6, 30, from(30)));
+    assert_eq!(b.notified(), ["6"]);
+}
+
+// What is known of a peer
+
+#[tokio::test]
+async fn full_round_trips_through_the_store() {
+    let b = bench("full");
+    let mut channel_info = channel_full(9);
+    (channel_info.about, channel_info.slowmode_seconds) = ("Us".into(), Some(30));
+    let mut person = user_full(ANA);
+    (person.about, person.blocked) = (Some("Hi".into()), true);
+    for (id, full) in [
+        (channel(9), Full::Channel(Box::new(channel_info))),
+        (ANA, Full::User(Box::new(person))),
+        (GROUP, Full::Chat(Box::new(chat_full(20, &[ME, ANA])))),
+    ] {
+        assert_eq!(info::kept(&b.shared, id), None);
+        info::keep(&b.shared, id, &full).unwrap();
+        assert_eq!(info::kept(&b.shared, id), Some((full, false)));
+    }
+    // Only a chat that is here has a page to change.
+    assert!(lock(&b.host.pages_changed).is_empty());
+    b.shared.update_chat(ANA, |_| {});
+    let (full, _) = info::kept(&b.shared, ANA).unwrap();
+    info::keep(&b.shared, ANA, &full).unwrap();
+    assert_eq!(*lock(&b.host.pages_changed), ["5"]);
+    let chat = b.chat(ANA).unwrap();
+    assert!(chat.blocked && chat.closed.unwrap().reason == "blocked");
+    // It goes with its chat.
+    b.shared.store.delete_chat(ANA).unwrap();
+    assert_eq!(info::kept(&b.shared, ANA), None);
+}
+
+#[tokio::test]
+async fn updates_mark_stale_and_fetch_nothing() {
+    let b = bench("stale");
+    let (link, _pool) = silent_link();
+    let link = Arc::new(link);
+    b.shared.set_link(Some(link.clone()));
+    b.shared.learn(&[], &[group(20, "Old").into()]);
+    let trip = channel(9);
+    let full = |id| match id {
+        ANA => Full::User(Box::new(user_full(ANA))),
+        GROUP => Full::Chat(Box::new(chat_full(20, &[ME]))),
+        _ => Full::Channel(Box::new(channel_full(9))),
+    };
+    let there = |id: i64| peers::testing::peer(id);
+    let bans = || banned_rights(0, 0);
+    let ttl = |id| tl::types::UpdatePeerHistoryTtl { peer: there(id), ttl_period: Some(60) };
+    let blocked = tl::types::UpdatePeerBlocked { blocked: true, blocked_my_stories_from: false, peer_id: there(ANA) };
+    let members = tl::types::ChatParticipants { chat_id: 20, participants: Vec::new(), version: 2 };
+    let updates: Vec<(i64, tl::enums::Update)> = vec![
+        (trip, tl::types::UpdateChannel { channel_id: 9 }.into()),
+        (GROUP, tl::types::UpdateChat { chat_id: 20 }.into()),
+        (ANA, tl::types::UpdateUser { user_id: ANA }.into()),
+        (ANA, blocked.into()),
+        (ANA, ttl(ANA).into()),
+        (trip, ttl(trip).into()),
+        (
+            trip,
+            tl::types::UpdateChatDefaultBannedRights { peer: there(trip), default_banned_rights: bans(), version: 1 }
+                .into(),
+        ),
+        (
+            trip,
+            tl::types::UpdatePendingJoinRequests { peer: there(trip), requests_pending: 1, recent_requesters: vec![] }
+                .into(),
+        ),
+        (GROUP, tl::types::UpdateChatParticipants { participants: members.into() }.into()),
+        (GROUP, tl::types::UpdateChatParticipantDelete { chat_id: 20, user_id: ANA, version: 3 }.into()),
+        (
+            GROUP,
+            tl::types::UpdateChatParticipantAdd { chat_id: 20, user_id: ANA, inviter_id: ME, date: 0, version: 4 }
+                .into(),
+        ),
+        (
+            GROUP,
+            tl::types::UpdateChatParticipantAdmin { chat_id: 20, user_id: ANA, is_admin: true, version: 5 }.into(),
+        ),
+        (ANA, tl::types::UpdatePeerSettings { peer: there(ANA), settings: user_full(ANA).settings }.into()),
+        (
+            trip,
+            tl::types::UpdateChannelParticipant {
+                via_chatlist: false,
+                channel_id: 9,
+                date: 0,
+                actor_id: ANA,
+                user_id: ME,
+                prev_participant: None,
+                new_participant: None,
+                invite: None,
+                qts: 0,
+            }
+            .into(),
+        ),
+    ];
+    for (id, update) in updates {
+        info::keep(&b.shared, id, &full(id)).unwrap();
+        assert!(!info::kept(&b.shared, id).unwrap().1);
+        b.update(update.clone());
+        assert!(info::kept(&b.shared, id).unwrap().1, "{update:?}");
+    }
+    tokio::task::yield_now().await;
+    assert_eq!(link.outstanding(), 0);
+}
+
+#[tokio::test]
+async fn fresh_copy_is_served_without_a_request() {
+    let b = bench("fresh");
+    // Whatever is asked of this one waits for ever.
+    let (link, _pool) = silent_link();
+    b.shared.set_link(Some(Arc::new(link)));
+    let full = Full::Channel(Box::new(channel_full(9)));
+    info::keep(&b.shared, channel(9), &full).unwrap();
+    let ask = async |age| {
+        let answer = info::full(&b.shared, channel(9), Duration::from_secs(age));
+        tokio::time::timeout(Duration::from_millis(200), answer).await.map(|full| full.unwrap())
+    };
+    assert_eq!(ask(300).await, Ok(full));
+    // Changed since, so the server has to be asked.
+    b.shared.store.mark_stale(channel(9)).unwrap();
+    assert!(ask(300).await.is_err());
+}
+
+#[tokio::test]
+async fn a_chat_from_the_dialog_list_has_caps() {
+    let b = bench("list-caps");
+    show_dialog(&b.shared, dialog(ANA, 12, 11, 1), vec![text(12, ANA, "last").into()], true);
+    let chat = b.chat(ANA).unwrap();
+    let caps = chat.caps.unwrap();
+    assert!(caps.is_sorted() && ["send.text", "msg.react", "msg.edit"].iter().all(|c| caps.iter().any(|d| d == c)));
+    assert_eq!((chat.closed, chat.membership, chat.shape.as_str()), (None, Membership::Member, ""));
+    // The server has not said what holds.
+    assert_eq!(chat.limits, None);
+
+    // The chat with oneself says that it is that one, also while it is empty.
+    b.shared.update_chat(ME, |_| {});
+    assert_eq!(b.chat(ME).unwrap().shape, "saved");
+}
+
+#[tokio::test]
+async fn full_information_widens_the_caps() {
+    let b = bench("wider-caps");
+    let trip = channel(9);
+    b.shared.update_chat(trip, |_| {});
+    let has = |name: &str| b.chat(trip).unwrap().caps.unwrap().iter().any(|c| c == name);
+    assert!(has("send.text") && !has("msg.react"));
+    let before = b.host.upserts.load(Ordering::Relaxed);
+    let all = tl::types::ChatReactionsAll { allow_custom: false }.into();
+    let full = tl::types::ChannelFull { available_reactions: Some(all), ..channel_full(9) };
+    info::keep(&b.shared, trip, &Full::Channel(Box::new(full))).unwrap();
+    assert_eq!(b.host.upserts.load(Ordering::Relaxed), before + 1);
+    assert!(has("msg.react") && has("msg.react_any"));
+    // The same again is no news.
+    b.shared.update_chat(trip, |_| {});
+    assert_eq!(b.host.upserts.load(Ordering::Relaxed), before + 1);
+}
+
+#[tokio::test]
+async fn slow_mode_reaches_the_chat_limits() {
+    let b = bench("slow-mode-known");
+    let trip = channel(9);
+    let slowed = || tl::types::Channel { slowmode_enabled: true, ..supergroup(9, "Trip") };
+    b.shared.learn(&[], &[slowed().into()]);
+    b.shared.update_chat(trip, |_| {});
+    let limits = || b.chat(trip).unwrap().limits.unwrap();
+    let next = (now_ms() / 1000 + 100) as i32;
+    let mut full = channel_full(9);
+    (full.slowmode_seconds, full.slowmode_next_send_date) = (Some(30), Some(next));
+    info::keep(&b.shared, trip, &Full::Channel(Box::new(full))).unwrap();
+    assert_eq!((limits().slow_mode, limits().next_send), (Some(30), Some(i64::from(next) * 1000)));
+    // What a send has told since is later, and stays.
+    let later = i64::from(next) * 1000 + 30_000;
+    b.shared.next_send(trip, later);
+    b.shared.update_chat(trip, |_| {});
+    assert_eq!(limits().next_send, Some(later));
+    // An admin does not have to wait.
+    b.shared.learn(&[], &[tl::types::Channel { admin_rights: Some(admin_rights(0)), ..slowed() }.into()]);
+    assert_eq!((limits().slow_mode, limits().next_send), (None, None));
+    // Nor does anybody once it is switched off.
+    b.shared.learn(&[], &[slowed().into()]);
+    b.shared.next_send(trip, later);
+    assert_eq!((limits().slow_mode, limits().next_send), (Some(30), Some(later)));
+    b.shared.learn(&[], &[supergroup(9, "Trip").into()]);
+    assert_eq!((limits().slow_mode, limits().next_send), (None, None));
+    // A refusal tells that it is on, whatever was known.
+    b.shared.slowed_down(trip, later);
+    assert_eq!(limits().next_send, Some(later));
+    assert!(info::kept(&b.shared, trip).unwrap().1);
+}
+
+#[tokio::test]
+async fn the_timer_of_the_chat_list_wins() {
+    let b = bench("timer");
+    let person = tl::types::UserFull { ttl_period: Some(60), ..user_full(ANA) };
+    let show = |ttl_period| {
+        let d = tl::types::Dialog { ttl_period, ..dialog(ANA, 12, 12, 0) };
+        show_dialog(&b.shared, d, vec![text(12, ANA, "last").into()], true);
+        (b.chat(ANA).unwrap().disappearing, info::kept(&b.shared, ANA).unwrap().1)
+    };
+    info::keep(&b.shared, ANA, &Full::User(Box::new(person))).unwrap();
+    assert_eq!(show(Some(60)), (Some(60), false));
+    // Changed since, without a word: what was asked before is out of date.
+    assert_eq!(show(Some(3600)), (Some(3600), true));
+    assert_eq!(show(None), (None, true));
+    b.shared.update_chat(ANA, |_| {});
+    assert_eq!(b.chat(ANA).unwrap().disappearing, None);
+}
+
+// The chat on screen
+
+/// Lets the tasks of the chat on screen get as far as they can.
+async fn settle_down() {
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+#[tokio::test]
+async fn header_of_a_group_counts_online() {
+    let b = bench("header");
+    let now = (now_ms() / 1000) as i32;
+    let online = |expires| Some(tl::types::UserStatusOnline { expires }.into());
+    let with = |id, name, status| tl::enums::User::from(tl::types::User { status, ..user(id, name) });
+    let left = Some(tl::types::UserStatusOffline { was_online: now - 60 }.into());
+    let all = [with(ANA, "Ana", online(now + 600)), with(6, "Leo", left), with(7, "Eva", online(now - 5))];
+    b.shared.learn(&all, &[tl::types::Chat { participants_count: 4, ..group(20, "Home") }.into()]);
+    b.shared.update_chat(GROUP, |_| {});
+    focus::watch(&b.shared, Some(GROUP.into()));
+    settle_down().await;
+    let line = |members, online| Header {
+        account: "tg-1".into(),
+        chat: "-20".into(),
+        members: Some(members),
+        online,
+        ..Header::default()
+    };
+    // Who they are is not known yet.
+    assert_eq!(b.host.headers(), [line(4, None)]);
+    info::keep(&b.shared, GROUP, &Full::Chat(Box::new(chat_full(20, &[ME, ANA, 6, 7])))).unwrap();
+    let status = |user_id, status: tl::enums::UserStatus| b.update(tl::types::UpdateUserStatus { user_id, status });
+    status(6, online(now + 300).unwrap());
+    assert_eq!(b.host.headers(), [line(4, Some(2))]);
+    // The same again, and somebody from elsewhere.
+    status(6, online(now + 300).unwrap());
+    b.shared.learn(&[user(8, "Max").into()], &[]);
+    status(8, online(now + 300).unwrap());
+    assert!(b.host.headers().is_empty());
+
+    // A person, a channel, and those with words of their own.
+    focus::watch(&b.shared, Some(ANA.into()));
+    settle_down().await;
+    let lines = b.host.headers();
+    assert_eq!((lines[0].chat.as_str(), lines[0].presence.as_ref().unwrap().online), ("5", Some(true)));
+    let news = tl::types::Channel { megagroup: false, broadcast: true, ..supergroup(30, "News") };
+    let robot = tl::types::User { bot: true, ..user(40, "Robot") };
+    b.shared.learn(&[robot.into()], &[tl::types::Channel { participants_count: Some(1500), ..news }.into()]);
+    focus::watch(&b.shared, Some(channel(30).into()));
+    settle_down().await;
+    let lines = b.host.headers();
+    assert_eq!((lines[0].members, lines[0].online, lines[0].subscribers), (Some(1500), None, true));
+    for chat in [ME, 40, 777_000] {
+        focus::watch(&b.shared, Some(chat.into()));
+        settle_down().await;
+        assert!(b.host.headers().is_empty(), "{chat}");
+    }
+    focus::watch(&b.shared, None);
+    status(ANA, online(now + 900).unwrap());
+    assert!(b.host.headers().is_empty());
+}
+
+// Who does what
+
+fn acts(b: &Bench, user_id: i64, top_msg_id: Option<i32>, action: tl::enums::SendMessageAction) {
+    let from_id = peer_user(user_id);
+    b.update(tl::types::UpdateChannelUserTyping { channel_id: 9, top_msg_id, from_id, action });
+}
+
+fn busy(b: &Bench) -> Vec<Doings> {
+    std::mem::take(&mut lock(&b.host.busy))
+}
+
+#[tokio::test]
+async fn each_action_maps_to_its_kind() {
+    use tl::enums::SendMessageAction as A;
+    use tl::types as t;
+    let b = bench("kinds");
+    let progress = 0;
+    for (action, kind) in [
+        (A::SendMessageTypingAction, "typing"),
+        (A::SendMessageRecordAudioAction, "recording_voice"),
+        (A::SendMessageRecordRoundAction, "recording_video"),
+        (A::SendMessageUploadAudioAction(t::SendMessageUploadAudioAction { progress }), "recording_voice"),
+        (A::SendMessageUploadRoundAction(t::SendMessageUploadRoundAction { progress }), "recording_video"),
+        (A::SendMessageUploadPhotoAction(t::SendMessageUploadPhotoAction { progress }), "sending_photo"),
+        (A::SendMessageUploadVideoAction(t::SendMessageUploadVideoAction { progress }), "sending_video"),
+        (A::SendMessageUploadDocumentAction(t::SendMessageUploadDocumentAction { progress }), "sending_file"),
+        (A::SendMessageRecordVideoAction, "sending_video"),
+        (A::SendMessageChooseStickerAction, "choosing_sticker"),
+        (A::SendMessageGamePlayAction, "playing"),
+    ] {
+        acts(&b, ANA, None, action);
+        let expected = vec![(channel(9).to_string(), vec![("Ana".to_string(), kind.to_string())])];
+        assert_eq!(busy(&b), expected);
+    }
+    // These are none of them, and what one does oneself is no news.
+    acts(&b, ANA, None, A::SendMessageGeoLocationAction);
+    acts(&b, ANA, None, A::SpeakingInGroupCallAction);
+    acts(&b, ME, None, A::SendMessageTypingAction);
+    assert!(busy(&b).is_empty());
+}
+
+#[tokio::test]
+async fn cancel_clears() {
+    use tl::enums::SendMessageAction as A;
+    let b = bench("cancel");
+    acts(&b, ANA, None, A::SendMessageChooseStickerAction);
+    acts(&b, ANA, None, A::SendMessageCancelAction);
+    acts(&b, ANA, None, A::SendMessageCancelAction);
+    let told: Vec<usize> = busy(&b).iter().map(|(_, users)| users.len()).collect();
+    assert_eq!(told, [1, 0]);
+}
+
+#[tokio::test]
+async fn a_message_ends_typing() {
+    let b = bench("typing-ends");
+    b.shared.learn(&[user(6, "Leo").into()], &[]);
+    for user in [ANA, 6] {
+        acts(&b, user, None, tl::enums::SendMessageAction::SendMessageTypingAction);
+    }
+    busy(&b);
+    b.in_channel(in_channel(1, 9, "done"));
+    assert_eq!(busy(&b), [(channel(9).to_string(), vec![("Leo".to_string(), "typing".to_string())])]);
+}
+
+#[tokio::test]
+async fn topic_typing_goes_to_the_topic() {
+    let b = bench("topic-typing");
+    let typing = || tl::enums::SendMessageAction::SendMessageTypingAction;
+    let topic = format!("{}/77", channel(9));
+    let chat = Chat { account: "tg-1".into(), id: topic.clone(), ..Chat::default() };
+    b.host.upsert_chat(chat);
+    acts(&b, ANA, Some(77), typing());
+    assert_eq!(busy(&b).last().unwrap().0, topic);
+    // One that is no chat here shows in the whole.
+    acts(&b, ANA, Some(78), typing());
+    assert_eq!(busy(&b).last().unwrap().0, channel(9).to_string());
+    // A message says enough, wherever it went.
+    b.in_channel(in_channel(1, 9, "done"));
+    let mut told = busy(&b);
+    told.sort();
+    assert_eq!(told, [(channel(9).to_string(), vec![]), (topic, vec![])]);
 }

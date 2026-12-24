@@ -351,7 +351,7 @@ pub fn reply_to(header: Option<&tl::enums::MessageReplyHeader>) -> Option<String
     h.reply_to_msg_id.map(|id| id.to_string())
 }
 
-fn emoji(reaction: &tl::enums::Reaction) -> Option<String> {
+pub fn emoji(reaction: &tl::enums::Reaction) -> Option<String> {
     use tl::enums::Reaction as R;
     match reaction {
         // Sent bare; without the selector it is drawn as a black sign.
@@ -366,6 +366,10 @@ fn emoji(reaction: &tl::enums::Reaction) -> Option<String> {
 /// The reaction to send for an emoji; none of the ones Telegram takes ends in
 /// the selector.
 pub fn reaction(emoji: &str) -> Vec<tl::enums::Reaction> {
+    // One of a pack, by the name the limits of the chat give it.
+    if let Some(document_id) = emoji.strip_prefix("emoji:").and_then(|id| id.parse().ok()) {
+        return vec![tl::types::ReactionCustomEmoji { document_id }.into()];
+    }
     match emoji.trim_end_matches('\u{fe0f}') {
         "" => Vec::new(),
         e => vec![tl::types::ReactionEmoji { emoticon: e.to_string() }.into()],
