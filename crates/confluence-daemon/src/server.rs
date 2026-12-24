@@ -12,6 +12,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::hub::Hub;
+use crate::transfers::BROKE_OFF;
 
 /// Clients connected right now; the focused chat is forgotten when it drops to zero.
 static CLIENTS: AtomicUsize = AtomicUsize::new(0);
@@ -121,7 +122,7 @@ fn up_to_date(hub: &Hub, frame: Frame) -> Frame {
 async fn answer(hub: Arc<Hub>, id: u64, body: Request) -> Frame {
     let body = tokio::spawn(async move { hub.handle(body).await }).await.unwrap_or_else(|e| {
         log::error!("[server] request {id} ended without an answer: {e}");
-        Reply::Error { message: "The request ended without an answer".into() }
+        Reply::Error { message: BROKE_OFF.into() }
     });
     Frame::Res { id, body }
 }

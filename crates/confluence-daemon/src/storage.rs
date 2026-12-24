@@ -27,7 +27,7 @@ const NEVER_SENT: Duration = Duration::from_secs(7 * 86_400);
 /// Age of a file that was being written when it is taken to be left behind.
 const LEFT_BEHIND: Duration = Duration::from_secs(3600);
 /// Where, in an account's folder, the files made to be sent are.
-const OUTGOING: &str = "outgoing";
+pub const OUTGOING: &str = "outgoing";
 
 const NOT_OURS: &str = "This file cannot be deleted from here";
 
@@ -106,8 +106,31 @@ pub fn protected_name(name: &str) -> bool {
     ["sticker-", "pack-", "thumb-", "avatar-"].iter().any(|start| name.starts_with(start)) || name.ends_with("-preview")
 }
 
+/// A file with a name that the user gave says nothing by it.
 fn is_protected(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| protected_name(&name.to_string_lossy()))
+    path.file_name().is_some_and(|name| protected_name(&name.to_string_lossy())) && own_folder(path).is_none()
+}
+
+/// The folder that a file made to be sent has for itself, to be in it under
+/// the name it had before. The others are together, under made up names.
+fn own_folder(path: &Path) -> Option<&Path> {
+    let folder = path.parent()?;
+    (folder.parent()?.file_name()? == OUTGOING).then_some(folder)
+}
+
+/// Deletes one file, and the folder it had for itself.
+pub fn delete(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(path)?;
+    drop_folder_of(path);
+    Ok(())
+}
+
+/// Deletes the folder that such a file had for itself, unless there is
+/// something in it.
+pub fn drop_folder_of(path: &Path) {
+    if let Some(folder) = own_folder(path) {
+        let _ = std::fs::remove_dir(folder);
+    }
 }
 
 fn class_of(kind: MediaKind) -> StorageClass {
@@ -380,7 +403,7 @@ fn remove(store: &Mutex<Store>, files: Vec<Found>) -> Result<Removed> {
         if !as_seen {
             continue;
         }
-        if let Err(e) = std::fs::remove_file(&file.path) {
+        if let Err(e) = delete(&file.path) {
             log::warn!("[storage] deleting {}: {e}", file.path.display());
             continue;
         }
@@ -659,6 +682,24 @@ mod tests {
         assert_eq!(disk.item(Other), (20, 2));
         assert_eq!(disk.pass(StorageSettings::default()).files, 1);
         assert!(!old.exists() && recent.exists() && sent.exists());
+    }
+
+    #[test]
+    fn a_converted_file_goes_whatever_its_name_and_its_folder_with_it() {
+        let disk = Disk::new("storage-named");
+        // As a file of a backend is called, but it was the user's.
+        let sent = disk.file("demo-1/outgoing/local-1/thumb-song.ogg", 10, YEAR);
+        disk.says("sent", MediaKind::Audio, &sent, |m| m.outgoing = true);
+        let orphan = disk.file("demo-1/outgoing/local-2/Tone.ogg", 10, 8 * DAY);
+        let dropped = disk.file("demo-1/outgoing/local-3/avatar-1.ogg", 10, DAY);
+        disk.says("dropped", MediaKind::Audio, &dropped, |m| m.outgoing = true);
+        assert_eq!((disk.item(Voice), disk.item(Other), disk.item(Previews)), ((20, 2), (10, 1), (0, 0)));
+        assert_eq!(disk.pass(StorageSettings::default()).files, 1);
+        assert!(sent.exists() && !orphan.parent().unwrap().exists());
+        assert_eq!(drop_media(&disk.store, &disk.roots, "demo-1", "ana", "dropped").unwrap().files, 1);
+        assert!(!dropped.parent().unwrap().exists());
+        assert_eq!(disk.clear(&[Voice]).files, 1);
+        assert!(!sent.parent().unwrap().exists() && disk.roots.media.join("demo-1/outgoing").exists());
     }
 
     #[test]

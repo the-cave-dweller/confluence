@@ -1,5 +1,6 @@
 //! The downloads: one queue for all accounts. What the user asks for goes
-//! first; the rest is what the settings let come by itself.
+//! first; the rest is what the settings let come by itself. And the uploads,
+//! which go when it is the turn of their messages and keep no download waiting.
 //!
 //! A transfer is in the queue until it ends for good. Whatever happens to it
 //! is told to the interfaces while the queue is locked, so that they hear it in
@@ -43,7 +44,9 @@ const ABORT_PATIENCE: Duration = Duration::from_secs(5);
 const OFFLINE: &str = "The account is not connected";
 const STALLED: &str = "The download stopped responding";
 const NO_SPACE: &str = "Not enough free space";
-const CANCELLED: &str = "Cancelled";
+pub const CANCELLED: &str = "Cancelled";
+pub const TOO_LATE: &str = "Too late to cancel";
+pub const BROKE_OFF: &str = "The request ended without an answer";
 pub const NO_MESSAGE: &str = "no such message";
 pub const NO_FILE: &str = "The message has no file";
 
@@ -109,6 +112,8 @@ struct Key {
 #[derive(Default)]
 struct Queue {
     items: HashMap<Key, Item>,
+    /// By the id a message has until its network gives it one.
+    uploads: HashMap<Key, Upload>,
     /// Number of the last request.
     last: u64,
     /// When downloads failed for good.
@@ -187,6 +192,41 @@ struct Item {
     /// Wakes whoever runs it, to stop it.
     signal: Arc<Notify>,
     waiters: Vec<oneshot::Sender<Result<(), String>>>,
+}
+
+/// The file of a message that is being sent.
+struct Upload {
+    number: u64,
+    phase: Phase,
+    done: u64,
+    total: Option<u64>,
+    /// Whether the backend has said how far it is. It says nothing of a file
+    /// that the network has already, whose message leaves at once.
+    told: bool,
+    /// When the interfaces last heard of it, and whether there is news since.
+    sent: Instant,
+    news: bool,
+    stop: Option<Stop>,
+    /// Wakes whoever sends it, to stop it.
+    signal: Arc<Notify>,
+    waiters: Vec<oneshot::Sender<Result<(), String>>>,
+}
+
+/// How an upload ends.
+pub(crate) enum UploadEnd {
+    Done,
+    Failed(String),
+    Stopped,
+}
+
+/// An upload, in the hands of whoever sends the message. It is over when this
+/// is gone, at the latest.
+pub(crate) struct Uploading {
+    hub: Arc<Hub>,
+    key: Key,
+    /// Tells it from a later one of the same message.
+    number: u64,
+    signal: Arc<Notify>,
 }
 
 /// What a download needs to be started.
@@ -318,6 +358,80 @@ impl Item {
             total: self.total,
             error: None,
         }
+    }
+}
+
+impl Upload {
+    fn transfer(&self, key: &Key, state: TransferState) -> Transfer {
+        Transfer {
+            account: key.account.clone(),
+            chat: key.chat.clone(),
+            message: key.message.clone(),
+            upload: true,
+            state,
+            done: self.done,
+            total: self.total,
+            error: None,
+        }
+    }
+}
+
+impl Uploading {
+    /// Does a part of the work. Nothing: it was stopped before that was done.
+    pub(crate) async fn unless_stopped<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            _ = self.signal.notified() => None,
+            done = work => Some(done),
+        }
+    }
+
+    /// Has the backend send the file, which is `work`, and returns the id the
+    /// message got. Nothing: it was stopped before it had one.
+    pub(crate) async fn run(
+        &self,
+        size: Option<u64>,
+        work: impl Future<Output = Result<String>> + Send + 'static,
+    ) -> Option<Result<String>> {
+        if !self.hub.start_upload(&self.key, size) {
+            return None;
+        }
+        let mut work = self.hub.transfers.runtime.spawn(work);
+        let ended = tokio::select! {
+            biased;
+            ended = &mut work => ended,
+            _ = self.signal.notified() => {
+                work.abort();
+                return match tokio::time::timeout(ABORT_PATIENCE, work).await {
+                    // It was faster.
+                    Ok(Ok(Ok(id))) => Some(Ok(id)),
+                    Ok(_) => None,
+                    Err(_) => {
+                        log::warn!("[transfers] an upload of {} does not stop", self.key.account);
+                        None
+                    }
+                };
+            }
+        };
+        Some(ended.unwrap_or_else(|e| {
+            log::error!("[transfers] an upload of {} broke off: {e}", self.key.account);
+            Err(anyhow!(BROKE_OFF))
+        }))
+    }
+
+    /// Whether its message is going away.
+    pub(crate) fn is_dropped(&self) -> bool {
+        lock(&self.hub.transfers.queue).uploads.get(&self.key).is_some_and(|upload| upload.stop == Some(Stop::Dropped))
+    }
+
+    pub(crate) fn end(self, end: UploadEnd) {
+        self.hub.end_upload(&self.key, self.number, end);
+    }
+}
+
+impl Drop for Uploading {
+    fn drop(&mut self) {
+        self.hub.end_upload(&self.key, self.number, UploadEnd::Failed(BROKE_OFF.into()));
     }
 }
 
@@ -904,11 +1018,111 @@ impl Hub {
         let _ = ended.await;
     }
 
+    /// Puts the file of a message that was accepted among the transfers. It
+    /// waits there until it is the turn of its message.
+    pub(crate) fn begin_upload(&self, message: &Message) -> Uploading {
+        let (key, signal) = (Key::of(message), Arc::new(Notify::new()));
+        let total = match &message.content {
+            Content::Media(media) => media.size,
+            _ => None,
+        };
+        let mut queue = lock(&self.transfers.queue);
+        let number = queue.number();
+        let upload = Upload {
+            number,
+            phase: Phase::Waiting,
+            done: 0,
+            total,
+            told: false,
+            sent: Instant::now(),
+            news: false,
+            stop: None,
+            signal: signal.clone(),
+            waiters: Vec::new(),
+        };
+        self.emit(Event::Transfer { transfer: upload.transfer(&key, TransferState::Waiting) });
+        queue.uploads.insert(key.clone(), upload);
+        Uploading { hub: self.arc(), key, number, signal }
+    }
+
+    /// The backend is about to get the file, which may be another one by now.
+    /// Returns whether it is still to be sent.
+    fn start_upload(&self, key: &Key, size: Option<u64>) -> bool {
+        let mut queue = lock(&self.transfers.queue);
+        let Some(upload) = queue.uploads.get_mut(key).filter(|upload| upload.stop.is_none()) else { return false };
+        (upload.phase, upload.total, upload.sent) = (Phase::Running, size, Instant::now());
+        self.emit(Event::Transfer { transfer: upload.transfer(key, TransferState::Running) });
+        true
+    }
+
+    /// Tells everybody how an upload ended, whoever waits for that last. The
+    /// message says it already. One that is over stays as it ended.
+    fn end_upload(&self, key: &Key, number: u64, end: UploadEnd) {
+        let (state, answer) = match end {
+            UploadEnd::Done => (TransferState::Done, Ok(())),
+            UploadEnd::Failed(why) => (TransferState::Failed, Err(why)),
+            UploadEnd::Stopped => (TransferState::Cancelled, Err(CANCELLED.to_string())),
+        };
+        let waiters = {
+            let mut queue = lock(&self.transfers.queue);
+            if queue.uploads.get(key).is_none_or(|upload| upload.number != number) {
+                return;
+            }
+            let Some(mut upload) = queue.uploads.remove(key) else { return };
+            if state == TransferState::Done {
+                upload.done = upload.total.unwrap_or(upload.done);
+            }
+            let error = answer.clone().err().filter(|_| state == TransferState::Failed);
+            self.emit(Event::Transfer { transfer: Transfer { error, ..upload.transfer(key, state) } });
+            upload.waiters
+        };
+        for waiter in waiters {
+            let _ = waiter.send(answer.clone());
+        }
+    }
+
+    /// Stops an upload at the user's request, and leaves its message as one
+    /// that was not sent. Only while the network cannot have all of it yet,
+    /// and once it was handed over, only if the backend says so: the network
+    /// would have the message although it looked as if it had not, and get it
+    /// twice when it was sent again.
+    /// Returns whether there is such an upload.
+    pub async fn cancel_upload(&self, account: &str, chat: &str, message: &str) -> Result<bool> {
+        let tells = self.features_of(account).upload_progress;
+        let (waiter, ended) = oneshot::channel();
+        {
+            let mut queue = lock(&self.transfers.queue);
+            let Some(upload) = queue.uploads.get_mut(&Key::new(account, chat, message)) else { return Ok(false) };
+            if upload.stop.is_none() {
+                let on_the_way = upload.told && upload.total.is_some_and(|total| upload.done < total);
+                if !tells || !(upload.phase == Phase::Waiting || on_the_way) {
+                    bail!(TOO_LATE);
+                }
+                upload.stop = Some(Stop::Refused);
+                upload.signal.notify_one();
+            }
+            upload.waiters.push(waiter);
+        }
+        match ended.await {
+            Ok(Ok(())) => bail!(TOO_LATE),
+            _ => Ok(true),
+        }
+    }
+
     /// Ends the transfers of messages that are going away. Each is over when
     /// its end of what is returned is told.
     fn drop_transfers(&self, which: impl Fn(&Key) -> bool) -> Vec<oneshot::Receiver<Result<(), String>>> {
         let (mut waiting, mut ends) = (Vec::new(), Vec::new());
-        for (key, item) in &mut lock(&self.transfers.queue).items {
+        let mut queue = lock(&self.transfers.queue);
+        for (_, upload) in queue.uploads.iter_mut().filter(|(key, _)| which(key)) {
+            let (waiter, ended) = oneshot::channel();
+            upload.waiters.push(waiter);
+            ends.push(ended);
+            // Also one that the user stopped: nothing is written down of it.
+            upload.stop = Some(Stop::Dropped);
+            upload.signal.notify_one();
+        }
+        for (key, item) in &mut queue.items {
             if !which(key) {
                 continue;
             }
@@ -923,6 +1137,7 @@ impl Hub {
                 item.signal.notify_one();
             }
         }
+        drop(queue);
         for key in waiting {
             self.end_transfer(&key, End::Dropped);
         }
@@ -975,10 +1190,12 @@ impl Hub {
     /// earlier may hold a transfer whose end an interface has heard of.
     pub fn transfers_reply(&self) -> Reply {
         let queue = lock(&self.transfers.queue);
-        let mut items: Vec<_> = queue.items.iter().collect();
-        items.sort_by_key(|(_, item)| item.number);
-        let state = |item: &Item| if item.phase == Phase::Waiting { TransferState::Waiting } else { TransferState::Running };
-        Reply::Transfers { transfers: items.into_iter().map(|(key, item)| item.transfer(key, state(item))).collect() }
+        let state = |phase| if phase == Phase::Waiting { TransferState::Waiting } else { TransferState::Running };
+        let downloads = queue.items.iter().map(|(key, item)| (item.number, item.transfer(key, state(item.phase))));
+        let uploads = queue.uploads.iter().map(|(key, upload)| (upload.number, upload.transfer(key, state(upload.phase))));
+        let mut all: Vec<_> = downloads.chain(uploads).collect();
+        all.sort_by_key(|(number, _)| *number);
+        Reply::Transfers { transfers: all.into_iter().map(|(_, transfer)| transfer).collect() }
     }
 
     /// Whether an account has a download running.
@@ -986,12 +1203,26 @@ impl Hub {
         lock(&self.transfers.queue).items.iter().any(|(key, item)| key.account == account && item.phase == Phase::Running)
     }
 
-    /// The backend says how far a download is.
+    /// The backend says how far a transfer is.
     pub(crate) fn note_progress(&self, account: &str, chat: &str, message: &str, done: u64, total: Option<u64>) {
         let key = Key::new(account, chat, message);
         let mut queue = lock(&self.transfers.queue);
-        let Some(item) = queue.items.get_mut(&key).filter(|item| item.phase == Phase::Running) else { return };
         let now = Instant::now();
+        if let Some(upload) = queue.uploads.get_mut(&key).filter(|upload| upload.phase == Phase::Running) {
+            upload.news |= upload.done != done || total.is_some_and(|total| upload.total != Some(total));
+            upload.told = true;
+            upload.done = done;
+            upload.total = total.or(upload.total);
+            // From the last byte on it cannot be cancelled, which must not
+            // wait for the next report.
+            let all = upload.total.is_some_and(|total| done >= total);
+            if upload.news && (all || now - upload.sent >= self.transfers.timing.report) {
+                (upload.sent, upload.news) = (now, false);
+                self.emit(Event::Transfer { transfer: upload.transfer(&key, TransferState::Running) });
+            }
+            return;
+        }
+        let Some(item) = queue.items.get_mut(&key).filter(|item| item.phase == Phase::Running) else { return };
         // Also one that repeats the last: it says that the download is alive.
         item.reported = Some(now);
         item.news |= item.done != done || total.is_some_and(|total| item.total != Some(total));

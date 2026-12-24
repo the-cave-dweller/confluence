@@ -11,6 +11,9 @@ use confluence_core::model::*;
 
 use crate::schema;
 
+/// Why a message that the last run was still sending was not sent.
+pub const STOPPED: &str = "The service stopped before this was sent";
+
 pub struct Store {
     db: Connection,
     /// Its file; none for one in memory.
@@ -293,8 +296,8 @@ impl Store {
     }
 
     /// Marks as failed the outgoing messages a previous run of the daemon
-    /// was still sending when it ended: nothing is sending them any more.
-    /// Returns them.
+    /// was still sending when it ended, and says why: nothing is sending them
+    /// any more. Returns them.
     pub fn fail_pending(&mut self) -> Result<Vec<Message>> {
         let mut unsent = Vec::new();
         {
@@ -304,7 +307,7 @@ impl Store {
                 if let Ok(m) = serde_json::from_str::<Message>(&row?)
                     && m.status == Delivery::Pending
                 {
-                    unsent.push(Message { status: Delivery::Failed, ..m });
+                    unsent.push(Message { status: Delivery::Failed, error: Some(STOPPED.into()), ..m });
                 }
             }
         }
@@ -490,17 +493,21 @@ mod tests {
     }
 
     #[test]
-    fn messages_left_unsent_are_marked_failed() {
+    fn fail_pending_sets_the_reason() {
         let mut s = Store::in_memory();
         let pending = |id: &str| Message { outgoing: true, status: Delivery::Pending, ..msg(id, 10) };
         s.save_message(&pending("local-1700000000000-4")).unwrap();
-        s.save_message(&Message { status: Delivery::Failed, ..pending("local-1700000000000-5") }).unwrap();
+        let refused = Message { status: Delivery::Failed, error: Some("no".into()), ..pending("local-1700000000000-5") };
+        s.save_message(&refused).unwrap();
         s.save_message(&msg("m1", 20)).unwrap();
 
         assert_eq!(s.fail_pending().unwrap().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["local-1700000000000-4"]);
         let unsent = s.message("a", "c", "local-1700000000000-4").unwrap().unwrap();
         assert_eq!(unsent.status, Delivery::Failed);
+        assert_eq!(unsent.error.as_deref(), Some("The service stopped before this was sent"));
         assert_eq!(unsent.content, Content::Text { body: "body local-1700000000000-4".into() });
+        // One that had failed before keeps its own reason.
+        assert_eq!(s.message("a", "c", &refused.id).unwrap().unwrap(), refused);
         assert_eq!(s.message("a", "c", "m1").unwrap().unwrap().status, Delivery::Sent);
         assert!(s.fail_pending().unwrap().is_empty());
     }

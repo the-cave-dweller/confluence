@@ -16,6 +16,7 @@ telegram = ["dep:confluence-telegram"]
 
 [dependencies]
 confluence-core.workspace = true
+confluence-convert.workspace = true
 confluence-matrix = { workspace = true, optional = true }
 confluence-whatsapp = { workspace = true, optional = true }
 confluence-telegram = { workspace = true, optional = true }

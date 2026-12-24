@@ -4,7 +4,9 @@
 Starts the daemon in a throwaway HOME, links the demo account, reads chats and
 history, sends a message, waits for the echo, restarts the daemon to check
 that everything was stored, and removes the account. Then it links it again and
-goes through the settings, and once more for the downloads and the storage.
+goes through the settings, and once more for the downloads and the storage and
+for the conversation that has a file of each kind: what arrives, what is sent,
+and with and without a program that converts audio.
 
     python3 tests/daemon_smoke.py [path/to/confluenced]
 
@@ -217,33 +219,34 @@ def downloads_and_storage(c, env):
     c.call("cancel_transfer", account=account, chat="family", message="demo-sticker")
     assert os.path.isfile(sticker()["path"])
 
-    # The demo has nothing to give for its voice message: an error, not a wait.
+    # Nor does a voice message wait for anybody to ask for it.
     def voice():
         return message("ana", lambda m: m["content"].get("kind") == "voice")
 
     note = voice()
     assert note.get("played", False) is False, note
-    try:
-        c.call("fetch_media", account=account, chat="ana", message=note["id"])
-        raise AssertionError("the demo has no file for its voice message")
-    except RuntimeError:
-        pass
-    assert voice()["content"]["state"] == "failed", voice()
+    c.call("fetch_media", account=account, chat="ana", message=note["id"])
+    voice_path = voice()["content"]["path"]
+    assert os.path.dirname(voice_path) == media, voice()
     c.events.clear()
     c.call("mark_played", account=account, chat="ana", message=note["id"])
     assert arrives(c, "ana", lambda m: m["id"] == note["id"])["played"] is True
     assert voice()["played"] is True
 
     # What the files take, by kind and by conversation.
-    size = os.path.getsize(path)
+    size, voice_size = os.path.getsize(path), os.path.getsize(voice_path)
+    assert voice()["content"]["size"] == voice_size, voice()
     usage = c.call("storage_usage")["usage"]
     items = {item["class"]: item for item in usage["items"]}
     assert len(items) == len(usage["items"]) == 9, usage
     assert items["stickers"]["bytes"] == size and items["stickers"]["files"] == 1, usage
+    assert items["voice"]["bytes"] == voice_size and items["voice"]["files"] == 1, usage
     assert not any(items[kind]["clearable"] for kind in ("previews", "library", "history")), usage
     assert all(items[kind]["clearable"] for kind in ("images", "videos", "voice", "files", "stickers", "other")), usage
     assert items["history"]["bytes"] > 0, usage
-    assert usage["chats"] == [{"account": account, "chat": "family", "bytes": size, "files": 1}], usage
+    of_chats = [{"account": account, "chat": "family", "bytes": size, "files": 1},
+                {"account": account, "chat": "ana", "bytes": voice_size, "files": 1}]
+    assert usage["chats"] == sorted(of_chats, key=lambda item: -item["bytes"]), usage
 
     # Deleting them leaves alone what a network keeps next to them, however old.
     kept = [os.path.join(media, name) for name in ("sticker-zz.webp", "pack-zz.zip", "avatar-zz.jpg")]
@@ -254,7 +257,9 @@ def downloads_and_storage(c, env):
     data = os.path.join(env["XDG_DATA_HOME"], "confluence")
     before = files_below(data)
     c.events.clear()
-    assert c.call("clear_storage", classes=["voice"], older_than_days=0, account=None)["freed"] == 0
+    assert c.call("clear_storage", classes=["voice"], older_than_days=0, account=None)["freed"] == voice_size
+    assert not os.path.exists(voice_path) and os.path.isfile(path), os.listdir(media)
+    c.wait_event(lambda e: e["event"] == "media_removed" and e["freed"] == voice_size)
     cleared = c.call("clear_storage", classes=list(items), older_than_days=0, account=None)
     assert cleared["freed"] == size and cleared["usage"]["chats"] == [], cleared
     told = c.wait_event(lambda e: e["event"] == "media_removed")
@@ -285,6 +290,220 @@ def downloads_and_storage(c, env):
     c.call("set_chat_keep_media", account=account, chat="family", keep=True)
     c.wait_event(lambda e: e["event"] == "chat" and e["chat"]["id"] == "family" and e["chat"]["keep_media"])
     return account, note["id"]
+
+
+NO_CONVERTER = "This audio is not Ogg/Opus and no converter is installed (ffmpeg or gstreamer1.0-tools)"
+# What the settings of the start let come by itself of the conversation with
+# the samples, and what waits to be asked for.
+COMES = ("m-photo", "m-voice-1", "m-voice-2", "m-video", "m-song")
+WAITS = ("m-doc", "m-flaky", "m-big")
+
+
+class Samples:
+    """The conversation of the demo account that has a file of each kind, over
+    one connection to the service."""
+
+    def __init__(self, client, account, env):
+        self.client = client
+        self.account = account
+        self.folder = os.path.join(env["XDG_CACHE_HOME"], "confluence", "media", account)
+
+    def of(self, message):
+        return {"account": self.account, "chat": "media", "message": message}
+
+    def messages(self):
+        page = self.client.call("get_messages", account=self.account, chat="media", before=None, limit=200)
+        return {m["id"]: m for m in page["messages"]}
+
+    def ends(self, message, state):
+        """Waits for the end of a transfer and returns it."""
+        ends = ("done", "failed", "gone", "cancelled")
+        found = self.client.wait_event(lambda e: e["event"] == "transfer" and e["transfer"]["message"] == message
+                                       and e["transfer"]["state"] in ends)["transfer"]
+        assert found["state"] == state, found
+        return found
+
+    def text(self, body):
+        return self.client.call("send_text", account=self.account, chat="media", body=body, reply_to=None)["message"]
+
+    def send(self, path, kind, mime):
+        media = {"kind": kind, "path": path, "mime": mime}
+        message = self.client.call("send_media", account=self.account, chat="media", media=media)["message"]
+        assert message["status"] == "pending" and message["id"].startswith("local-"), message
+        return message
+
+    def sent(self, message, answer):
+        """Waits until a file is sent and the other side says what it got.
+        Returns the message as it is then."""
+        upload = self.ends(message["id"], "done")
+        assert upload["upload"] is True and upload["done"] == upload["total"], upload
+        got = arrives(self.client, "media", lambda m: m["outgoing"] and m["status"] == "sent" and m["ts"] == message["ts"])
+        said = arrives(self.client, "media", lambda m: m["content"]["type"] == "notice")["content"]["body"]
+        assert said == answer, said
+        return got["content"]
+
+    def not_sent(self, message, why):
+        left = arrives(self.client, "media", lambda m: m["id"] == message["id"] and m["status"] == "failed")
+        assert left["error"] == why, left
+        return left
+
+
+def ask(client, method, **params):
+    """Sends a request without waiting for its answer; `answer_to` does."""
+    rid = client.next
+    client.next += 1
+    client.file.write(json.dumps({"t": "req", "id": rid, "body": {"method": method, **params}}).encode() + b"\n")
+    client.file.flush()
+    return rid
+
+
+def answer_to(client, rid):
+    while True:
+        frame = client.read()
+        if frame["t"] == "res" and frame["id"] == rid:
+            return frame["body"]
+
+
+def samples_arrive(s, other):
+    """What comes by itself, and what becomes of the rest. `other`: a second
+    connection to the service."""
+    c = s.client
+    chats = c.call("list_chats", account=s.account)["chats"]
+    assert chats[-1]["id"] == "media" and chats[-1]["network"] == "whatsapp", chats
+    c.events.clear()
+    messages = s.messages()
+    assert all(messages[name]["content"].get("path") is None for name in COMES + WAITS + ("m-gone",)), messages
+    for name in COMES:
+        done = s.ends(name, "done")
+        assert done["upload"] is False and done["done"] == done["total"] == messages[name]["content"]["size"], done
+    s.ends("m-gone", "gone")
+    messages = s.messages()
+    for name in COMES:
+        content = messages[name]["content"]
+        assert os.path.getsize(content["path"]) == content["size"], content
+    assert messages["m-gone"]["content"]["state"] == "gone", messages["m-gone"]
+    for name in WAITS:
+        assert messages[name]["content"].get("path") is None and messages[name]["content"]["state"] == "remote", messages[name]
+    assert not any(messages[name].get("played") for name in COMES), messages
+    assert c.call("list_transfers")["transfers"] == []
+
+    # One that fails says so, and can be asked for again.
+    try:
+        c.call("fetch_media", **s.of("m-flaky"))
+        raise AssertionError("the report arrives at the second try only")
+    except RuntimeError as e:
+        assert str(e) == "fetch_media: Connection lost", e
+    assert s.ends("m-flaky", "failed")["error"] == "Connection lost"
+    assert s.messages()["m-flaky"]["content"]["state"] == "failed"
+    c.call("fetch_media", **s.of("m-flaky"))
+    c.call("fetch_media", **s.of("m-doc"))
+    messages = s.messages()
+    with open(messages["m-flaky"]["content"]["path"], "rb") as f:
+        assert f.read(5) == b"%PDF-", messages["m-flaky"]
+    assert os.path.isfile(messages["m-doc"]["content"]["path"]), messages["m-doc"]
+
+    # A large one is watched, and stopped, which leaves nothing of it.
+    c.events.clear()
+    asked = ask(other, "fetch_media", **s.of("m-big"))
+    seen = [c.wait_event(lambda e: e["event"] == "transfer" and e["transfer"]["message"] == "m-big"
+                         and e["transfer"]["done"] > 0)["transfer"] for _ in range(3)]
+    assert seen[0]["done"] < seen[1]["done"] < seen[2]["done"] < seen[2]["total"] == 60 << 20, seen
+    running = c.call("list_transfers")["transfers"]
+    assert [(t["message"], t["state"], t["upload"]) for t in running] == [("m-big", "running", False)], running
+    c.call("cancel_transfer", **s.of("m-big"))
+    assert answer_to(other, asked) == {"reply": "error", "message": "Cancelled"}
+    s.ends("m-big", "cancelled")
+    # It does not come by itself after that.
+    assert s.messages()["m-big"]["content"]["state"] == "declined"
+    assert c.call("list_transfers")["transfers"] == []
+    assert not [name for name in os.listdir(s.folder) if name.endswith(".part")], os.listdir(s.folder)
+    assert not os.path.exists(os.path.join(s.folder, "Holiday.webm"))
+
+    c.call("mark_played", **s.of("m-voice-1"))
+    assert arrives(c, "media", lambda m: m["id"] == "m-voice-1")["played"] is True
+
+
+def samples_leave(s, own, converter):
+    """What the other side gets of what is sent. `own`: a folder of the user
+    with the files; `converter`: the name of the program that converts audio."""
+    c = s.client
+    voice, wav, song = (os.path.join(own, name) for name in ("voice.ogg", "Tone.wav", "song.mp3"))
+    before = {path: os.path.getsize(path) for path in (voice, wav, song)}
+    c.events.clear()
+    got = s.sent(s.send(voice, "voice", "audio/x-opus+ogg"), "Voice message received: Ogg/Opus mono, 7 s")
+    assert (got["kind"], got["mime"], got["path"]) == ("voice", "audio/ogg; codecs=opus", voice), got
+
+    # A voice message is one or does not leave, and never as something else.
+    c.events.clear()
+    message = s.send(wav, "voice", "audio/x-wav")
+    if converter:
+        got = s.sent(message, "Voice message received: Ogg/Opus mono, 3 s")
+        assert os.path.dirname(got["path"]) == os.path.join(s.folder, "outgoing"), got
+        assert got["file_name"] == "Tone.ogg" and got["size"] == os.path.getsize(got["path"]) and got["waveform"], got
+    else:
+        left = s.not_sent(message, NO_CONVERTER)
+        assert left["content"]["kind"] == "voice" and left["content"]["path"] == wav, left
+        assert s.ends(message["id"], "failed")["error"] == NO_CONVERTER
+
+    # This conversation is one of WhatsApp, which does not play every format.
+    c.events.clear()
+    got = s.sent(s.send(song, "audio", "audio/x-mp3"), "Audio received: audio/mpeg")
+    assert (got["kind"], got["mime"], got["path"]) == ("audio", "audio/mpeg", song), got
+    c.events.clear()
+    message = s.send(wav, "audio", "audio/x-wav")
+    if converter:
+        got = s.sent(message, "Audio received: audio/ogg; codecs=opus")
+        assert got["kind"] == "audio" and got["file_name"] == "Tone.ogg", got
+        # Some networks take the name from the file itself.
+        assert got["path"] == os.path.join(s.folder, "outgoing", message["id"], "Tone.ogg"), got
+    else:
+        got = s.sent(message, "File received: Tone.wav")
+        assert (got["kind"], got["mime"], got["path"]) == ("file", "audio/x-wav", wav), got
+    assert {path: os.path.getsize(path) for path in before} == before
+
+
+def upload_is_stopped(s, own):
+    """A large file is watched on its way out, and stopped."""
+    c = s.client
+    large = os.path.join(own, "large.bin")
+    with open(large, "wb") as f:
+        f.write(bytes(3 << 20))
+    c.events.clear()
+    message = s.send(large, "file", None)
+    seen = [c.wait_event(lambda e: e["event"] == "transfer" and e["transfer"]["message"] == message["id"]
+                         and e["transfer"]["done"] > 0)["transfer"] for _ in range(3)]
+    assert seen[0]["done"] < seen[1]["done"] < seen[2]["done"] < seen[2]["total"] == 3 << 20, seen
+    running = c.call("list_transfers")["transfers"]
+    assert [(t["message"], t["state"], t["upload"]) for t in running] == [(message["id"], "running", True)], running
+    c.call("cancel_transfer", **s.of(message["id"]))
+    s.not_sent(message, "Cancelled")
+    s.ends(message["id"], "cancelled")
+    time.sleep(0.6)
+    c.call("list_transfers")
+    assert not any(e["event"] == "messages" and any(m["content"]["type"] == "notice" for m in e["messages"]) for e in c.events), c.events
+    assert os.path.isfile(large)
+    return large
+
+
+def slow_converter(directory):
+    """Makes a program that converts audio, but takes far too long for it."""
+    os.makedirs(directory)
+    path = os.path.join(directory, "ffmpeg")
+    with open(path, "w") as f:
+        f.write('#!/bin/sh\ncase "$*" in\n*-encoders*) echo libopus ;;\n*) exec sleep 60 ;;\nesac\n')
+    os.chmod(path, 0o700)
+
+
+def converting(runtime):
+    """The programs at work in a folder that was made to convert a file."""
+    found = []
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            if os.readlink(f"/proc/{pid}/cwd").startswith(os.path.join(runtime, "confluence-convert-")):
+                found.append(int(pid))
+        except OSError:
+            pass
+    return found
 
 
 def main():
@@ -561,6 +780,109 @@ def main():
         assert next(m for m in messages if m["id"] == note)["played"] is True, messages
         chats = c.call("list_chats", account=account)["chats"]
         assert [ch["id"] for ch in chats if ch.get("keep_media")] == ["family"], chats
+
+        # From here on, the conversation with a file of each kind.
+        assert "voice_guard" in c.call("hello")["features"]
+        converter = c.call("get_settings")["status"]["voice_converter"]
+        assert converter in ("ffmpeg", "gstreamer", None), converter
+        if converter is None:
+            assert os.environ.get("CONFLUENCE_REQUIRE_TOOLS", "0") in ("", "0"), "no program converts audio here"
+            print("daemon smoke test: no program converts audio here, so that is left out")
+        s = Samples(c, account, env)
+        samples_arrive(s, Client(sock))
+        own = os.path.join(home, "own")
+        os.makedirs(own)
+        messages = s.messages()
+        shutil.copy(messages["m-voice-1"]["content"]["path"], os.path.join(own, "voice.ogg"))
+        shutil.copy(messages["m-song"]["content"]["path"], own)
+        with open(os.path.join(own, "song.mp3"), "wb") as f:
+            f.write(b"ID3\x04\0\0\0\0\0\0")
+        samples_leave(s, own, converter)
+        large = upload_is_stopped(s, own)
+
+        # The other side records a voice message, which comes like any other,
+        # and listens to the last one it was sent.
+        c.events.clear()
+        s.text("/voice")
+        note = arrives(c, "media", lambda m: m["id"].startswith("demo-voice-"))
+        assert note["content"]["kind"] == "voice" and not note.get("played"), note
+        s.ends(note["id"], "done")
+        assert os.path.isfile(s.messages()[note["id"]]["content"]["path"])
+        voices = [m for m in s.messages().values() if m["outgoing"] and m["content"].get("kind") == "voice" and m["status"] == "sent"]
+        assert not any(m.get("played") for m in voices), voices
+        s.text("/played")
+        assert arrives(c, "media", lambda m: m["outgoing"] and m.get("played"))["id"] == voices[-1]["id"], voices
+
+        # The service ends while it is sending.
+        message = s.send(large, "file", None)
+        c.wait_event(lambda e: e["event"] == "transfer" and e["transfer"]["message"] == message["id"] and e["transfer"]["done"] > 0)
+        there = files_below(s.folder)
+        stop(proc)
+        proc = start(daemon, {**env, "CONFLUENCE_NO_CONVERTER": "1"})
+        c = Client(sock)
+        s = Samples(c, account, env)
+        messages = s.messages()
+        left = messages[message["id"]]
+        assert left["status"] == "failed" and left["error"] == "The service stopped before this was sent", left
+        assert messages["m-voice-1"]["played"] is True and not messages["m-voice-2"].get("played"), messages
+
+        # What is here is not brought again, and what is brought again takes
+        # the place of what there was.
+        try:
+            c.call("fetch_media", **s.of("m-flaky"))
+        except RuntimeError as e:
+            raise AssertionError("it was here already") from e
+        c.call("drop_media", **s.of("m-doc"))
+        c.call("fetch_media", **s.of("m-doc"))
+        assert files_below(s.folder) == there, (files_below(s.folder), there)
+
+        # The same without a program that converts audio.
+        assert c.call("get_settings")["status"]["voice_converter"] is None
+        samples_leave(s, own, None)
+
+        # On a connection that is paid for by its use, less comes by itself.
+        freed = c.call("clear_storage", classes=["images", "videos", "voice", "files"], older_than_days=0, account=None)["freed"]
+        assert freed > 0 and not [name for name in os.listdir(s.folder) if name in ("photo.jpg", "clip.webm", "voice-a.ogg")]
+        stop(proc)
+        proc = start(daemon, {**env, "CONFLUENCE_METERED": "1"})
+        c = Client(sock)
+        s = Samples(c, account, env)
+        assert c.call("get_settings")["status"]["metered"] is True
+        c.events.clear()
+        s.messages()
+        for name in ("m-photo", "m-voice-1", "m-voice-2"):
+            s.ends(name, "done")
+        time.sleep(1)
+        messages = s.messages()
+        for name in ("m-video", "m-song"):
+            assert messages[name]["content"].get("path") is None and messages[name]["content"]["state"] == "remote", messages[name]
+
+        # The service does not wait for a conversion when it stops, and leaves
+        # neither the program nor its folder behind.
+        stop(proc)
+        tools = os.path.join(home, "tools")
+        slow_converter(tools)
+        proc = start(daemon, {**env, "PATH": tools + os.pathsep + env["PATH"]})
+        c = Client(sock)
+        s = Samples(c, account, env)
+        message = s.send(os.path.join(own, "Tone.wav"), "voice", "audio/x-wav")
+        deadline = time.time() + 10
+        while not converting(env["XDG_RUNTIME_DIR"]):
+            assert time.time() < deadline, "the conversion did not start"
+            time.sleep(0.05)
+        try:
+            stop(proc, 20)
+            assert proc.returncode == 0, proc.returncode
+            assert converting(env["XDG_RUNTIME_DIR"]) == []
+            left = [name for name in os.listdir(env["XDG_RUNTIME_DIR"]) if name.startswith("confluence-convert-")]
+            assert left == [], left
+        finally:
+            for pid in converting(env["XDG_RUNTIME_DIR"]):
+                os.kill(pid, signal.SIGKILL)
+        proc = start(daemon, env)
+        s = Samples(Client(sock), account, env)
+        left = s.messages()[message["id"]]
+        assert left["status"] == "failed" and left["error"] == "The service stopped before this was sent", left
         print("daemon smoke test: ok")
     finally:
         try:

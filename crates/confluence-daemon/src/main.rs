@@ -1,10 +1,13 @@
 //! `confluenced`: the background service. It keeps the accounts connected,
 //! stores history, raises notifications and serves the app over a socket.
 
+mod converters;
 mod demo;
 mod hub;
 mod network;
 mod notify;
+mod outgoing;
+mod samples;
 mod schema;
 mod server;
 mod settings;
@@ -15,6 +18,7 @@ mod transfers;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use confluence_core::paths;
@@ -57,7 +61,12 @@ fn main() -> Result<()> {
     // A start that fails, as next to a daemon that already serves the
     // socket, ends here with status 1. The unit names that status in
     // `RestartPreventExitStatus=`, so it must stay the one of a failed start.
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run())
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let result = runtime.block_on(run());
+    // A file being converted can take minutes, and nobody is there for it.
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    converters::end(std::process::id());
+    result
 }
 
 async fn run() -> Result<()> {
@@ -72,7 +81,8 @@ async fn run() -> Result<()> {
 
     let (notes_tx, notes_rx) = tokio::sync::mpsc::unbounded_channel();
     let settings = settings::SettingsFile::new(&paths::config_dir());
-    let hub = hub::Hub::new(store, notes_tx, settings, network::Network::of_this_device(), transfers::Transfers::new());
+    let (network, transfers) = (network::Network::of_this_device(), transfers::Transfers::new());
+    let hub = hub::Hub::new(store, notes_tx, settings, network, transfers, outgoing::Converter::of_this_device());
     tokio::spawn(notify::run(hub.clone(), notes_rx));
     hub.start();
     tokio::spawn(server::serve(hub.clone(), listener));

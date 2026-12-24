@@ -17,7 +17,7 @@ use crate::hub::lock;
 use crate::store::Store;
 
 /// Side of the square a converted sticker is drawn on; what WhatsApp uses.
-const SIDE: u32 = 512;
+pub const SIDE: u32 = 512;
 /// Largest file accepted, to keep a damaged or hostile archive from filling the disk.
 const MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// Most stickers taken from one archive or folder.
