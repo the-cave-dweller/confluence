@@ -86,6 +86,8 @@ pub struct Daemon {
     /// What became known of messages after they were sent.
     pub outcomes: Mutex<Vec<Outcome>>,
     pub waits: Mutex<Vec<Option<Timestamp>>>,
+    /// Pages that were told to have changed.
+    pub pages: Mutex<Vec<String>>,
 }
 
 impl Daemon {
@@ -219,6 +221,9 @@ impl Host for Daemon {
         }
         lock(&self.aliases).push((alias.into(), id.into()));
     }
+    fn chat_info_changed(&self, _: &str, chat: &str) {
+        lock(&self.pages).push(chat.into());
+    }
     fn send_wait(&self, _: &str, until: Option<Timestamp>) {
         lock(&self.waits).push(until);
     }
@@ -246,7 +251,7 @@ async fn an_unlinked_session_asks_for_a_login() {
 pub struct Bench {
     pub host: Arc<Daemon>,
     pub shared: Arc<Shared>,
-    errands: mpsc::UnboundedReceiver<Errand>,
+    pub errands: mpsc::UnboundedReceiver<Errand>,
 }
 
 pub const ANA: &str = "34600111222@s.whatsapp.net";
@@ -334,9 +339,10 @@ async fn an_incoming_message_notifies_once() {
     b.receive("A1", ANA, ANA, None, &wa::Message::text("hello"));
     assert_eq!(*lock(&b.host.notified), ["A1"]);
     let chat = b.chat(ANA);
-    assert_eq!((chat.unread, chat.name.as_str()), (1, "Ana"));
+    // A name people give themselves says so.
+    assert_eq!((chat.unread, chat.name.as_str()), (1, "~Ana"));
     let m = b.message(ANA, "A1");
-    assert_eq!((m.ts, m.outgoing, m.sender_name.as_str()), (1_700_000_000_000, false, "Ana"));
+    assert_eq!((m.ts, m.outgoing, m.sender_name.as_str()), (1_700_000_000_000, false, "~Ana"));
     // Answering from the phone reads the chat and does not notify.
     b.receive("A2", ANA, "34999@s.whatsapp.net", None, &wa::Message::text("hi"));
     assert_eq!(b.chat(ANA).unread, 0);
@@ -1148,7 +1154,7 @@ async fn a_revoked_message_leaves_nothing_in_the_side_store() {
     let mut m = wa::Message::default();
     m.image_message = MessageField::some(picture);
     b.receive("P1", ANA, ANA, None, &crate::outgoing::with_secret(m, [7; 32]));
-    b.shared.reaction(ANA, "P1", ANA, "👍");
+    b.shared.reaction(ANA, "P1", ANA, "👍", 1);
     let preview = b.shared.preview_file(ANA, "P1");
     assert!(preview.exists());
     assert!(b.shared.store.entry(ANA, "P1").unwrap().unwrap().proto.is_some());
@@ -1201,6 +1207,160 @@ async fn a_message_that_calls_me_says_so() {
     let old = stored("C7", false, 1_700_000_000, Some(calling("then", &["5555@lid"])));
     b.shared.on_conversation(&conversation(GROUP, vec![old]), false);
     assert!(b.message(GROUP, "C7").mention);
+}
+
+// What is written in a message, and what it answers
+
+#[tokio::test]
+async fn at_all_mentions_me() {
+    let b = bench();
+    let all = |text: &str| {
+        let mut context = wa::ContextInfo::default();
+        context.non_jid_mentions = Some(1);
+        wa::Message::text_with_context(text, context)
+    };
+    b.receive("A1", GROUP, ANA_LID, Some(ANA), &all("*hey* @all"));
+    let m = b.message(GROUP, "A1");
+    assert!(m.mention);
+    assert_eq!(m.content, Content::Text { body: "hey @all".into() });
+    let found: Vec<_> = m.entities.iter().map(|e| (e.kind.as_str(), e.start, e.len, e.value.as_deref())).collect();
+    assert_eq!(found, [("bold", 0, 3, None), ("mention", 4, 4, Some("all"))]);
+    // The word alone calls nobody.
+    b.receive("A2", GROUP, ANA_LID, Some(ANA), &wa::Message::text("@all"));
+    let m = b.message(GROUP, "A2");
+    assert!(!m.mention && m.entities.is_empty());
+}
+
+#[tokio::test]
+async fn who_is_mentioned_is_named() {
+    let b = bench();
+    let group = "120363000000000005@g.us";
+    let mut context = wa::ContextInfo::default();
+    context.mentioned_jid = vec![ANA_LID.into(), "5555@lid".into()];
+    let mut named = wa::GroupMention::default();
+    (named.group_jid, named.group_subject) = (Some(group.into()), Some("Work".into()));
+    context.group_mentions = vec![named];
+    let text = format!("@99887766 and @5555, see _@{group}_");
+    b.receive("A1", GROUP, ANA_LID, Some(ANA), &wa::Message::text_with_context(text, context));
+    let m = b.message(GROUP, "A1");
+    let Content::Text { body } = &m.content else { panic!("it is a text") };
+    assert_eq!(body, "@~Ana and @You, see @Work");
+    let words = |e: &TextEntity| body.chars().skip(e.start as usize).take(e.len as usize).collect::<String>();
+    let found: Vec<_> = m.entities.iter().map(|e| (e.kind.as_str(), words(e), e.value.as_deref())).collect();
+    let mention = |words: &str, who| ("mention", words.to_string(), Some(who));
+    assert_eq!(found[..2], [mention("@~Ana", ANA), mention("@You", "34999@s.whatsapp.net")]);
+    assert_eq!(found[2..], [("italic", "@Work".to_string(), None), mention("@Work", group)]);
+    // The same goes out again as it came.
+    let options = confluence_core::model::SendOptions::default();
+    let (text, context) = crate::outgoing::words(&b.shared, GROUP, body, &m.entities, &options).unwrap();
+    assert_eq!(text, format!("@34600111222 and @34999, see _@{group}_"));
+    assert_eq!(context.unwrap().group_mentions[0].group_jid.as_deref(), Some(group));
+}
+
+/// An answer to a message, as it carries that along.
+fn answering(id: &str, who: &str, chat: Option<&str>, quoted: Option<wa::Message>) -> wa::Message {
+    let mut context = wa::ContextInfo::default();
+    (context.stanza_id, context.participant) = (Some(id.into()), Some(who.into()));
+    context.remote_jid = chat.map(Into::into);
+    context.quoted_message = quoted.map_or_else(MessageField::none, MessageField::some);
+    wa::Message::text_with_context("yes", context)
+}
+
+#[tokio::test]
+async fn quote_of_a_photo() {
+    let dir = Scratch::new("quote-photo");
+    let b = bench_in(dir.path());
+    let mut photo = pb::ImageMessage::default();
+    (photo.caption, photo.jpeg_thumbnail) = (Some("*the* sea".into()), Some(vec![1, 2, 3]));
+    let mut quoted = wa::Message::default();
+    quoted.image_message = MessageField::some(photo);
+    b.receive("A1", GROUP, ANA_LID, Some(ANA), &answering("P1", ANA_LID, None, Some(quoted)));
+    let m = b.message(GROUP, "A1");
+    let reply = m.reply.unwrap();
+    assert_eq!((m.reply_to.as_deref(), reply.chat.as_deref()), (Some("P1"), None));
+    assert_eq!((reply.sender_name.as_str(), reply.text.as_str(), reply.kind), ("~Ana", "the sea", Some(MediaKind::Image)));
+    let picture = reply.thumbnail.unwrap();
+    assert_eq!(std::fs::read(&picture).unwrap(), [1, 2, 3]);
+    // Of a long text there is only the beginning, and of mine my name.
+    let long = answering("P2", "34999@s.whatsapp.net", None, Some(wa::Message::text("é".repeat(500))));
+    b.receive("A2", GROUP, ANA_LID, Some(ANA), &long);
+    let reply = b.message(GROUP, "A2").reply.unwrap();
+    assert_eq!((reply.text.chars().count(), reply.kind, reply.sender_name.as_str()), (200, None, "You"));
+    // Nothing of it stays with a deleted answer.
+    b.receive("A3", GROUP, ANA_LID, Some(ANA), &protocol(pb::protocol_message::Type::REVOKE, "A1", None));
+    let m = b.message(GROUP, "A1");
+    assert_eq!((m.content, m.reply), (Content::Deleted, None));
+    assert!(!Path::new(&picture).exists());
+}
+
+#[tokio::test]
+async fn quote_from_another_chat() {
+    let b = bench();
+    b.receive("G1", GROUP, "34999@s.whatsapp.net", None, &wa::Message::text("who comes?"));
+    // An answer in private to something of a group.
+    let quoted = || Some(wa::Message::text("who comes?"));
+    b.receive("A1", ANA, ANA, None, &answering("G1", "34999@s.whatsapp.net", Some(GROUP), quoted()));
+    let m = b.message(ANA, "A1");
+    let reply = m.reply.unwrap();
+    assert_eq!((m.reply_to.as_deref(), reply.chat.as_deref()), (Some("G1"), Some(GROUP)));
+    assert_eq!(reply.text, "who comes?");
+    // One to a status says so.
+    let status = "status@broadcast";
+    b.receive("A2", ANA, ANA, None, &answering("S1", "34999@s.whatsapp.net", Some(status), quoted()));
+    let reply = b.message(ANA, "A2").reply.unwrap();
+    assert_eq!((reply.text.as_str(), reply.chat.as_deref()), ("Status · who comes?", Some(status)));
+    b.receive("A3", ANA, ANA, None, &answering("S2", "34999@s.whatsapp.net", Some(status), None));
+    assert_eq!(b.message(ANA, "A3").reply.unwrap().text, "Status");
+    // The chat it is in, by its other address, is not another one.
+    b.shared.learn_pair(&ANA_LID.parse().unwrap(), &ANA.parse().unwrap());
+    b.receive("A4", ANA, ANA, None, &answering("A1", ANA, Some(ANA_LID), quoted()));
+    assert_eq!(b.message(ANA, "A4").reply.unwrap().chat, None);
+}
+
+#[tokio::test]
+async fn an_empty_quote_is_none() {
+    let b = bench();
+    for (id, quoted) in [("A1", None), ("A2", Some(wa::Message::default()))] {
+        b.receive(id, ANA, ANA, None, &answering("Q1", ANA, None, quoted));
+        let m = b.message(ANA, id);
+        // What it answers is still known.
+        assert_eq!((m.reply_to.as_deref(), m.reply), (Some("Q1"), None), "{id}");
+    }
+    b.receive("A3", ANA, ANA, None, &wa::Message::text("no"));
+    assert_eq!(b.message(ANA, "A3").reply, None);
+}
+
+#[tokio::test]
+async fn sender_tag_reaches_the_message() {
+    let b = bench();
+    crate::groups::tests::meet(&b.shared);
+    let labelled = |label: &str| {
+        let mut said = wa::MemberLabel::default();
+        said.label = Some(label.into());
+        said
+    };
+    let mut context = wa::ContextInfo::default();
+    context.member_label = MessageField::some(labelled("Treasurer"));
+    b.receive("T1", GROUP, ANA_LID, Some(ANA), &wa::Message::text_with_context("hi", context));
+    assert_eq!(b.message(GROUP, "T1").sender_tag.as_deref(), Some("Treasurer"));
+    let tag = || b.shared.store.member(GROUP, ANA).unwrap().unwrap().tag;
+    assert_eq!(tag().as_deref(), Some("Treasurer"));
+    // One that does not say it is by the same person.
+    b.receive("T2", GROUP, ANA_LID, Some(ANA), &wa::Message::text("hi"));
+    assert_eq!(b.message(GROUP, "T2").sender_tag.as_deref(), Some("Treasurer"));
+    // It can be changed and taken away without writing anything.
+    for (id, label, now) in [("L1", "Driver", Some("Driver")), ("L2", "", None)] {
+        let mut change = protocol(pb::protocol_message::Type::GROUP_MEMBER_LABEL_CHANGE, "", None);
+        change.protocol_message.as_option_mut().unwrap().member_label = MessageField::some(labelled(label));
+        b.receive(id, GROUP, ANA_LID, Some(ANA), &change);
+        assert_eq!(tag().as_deref(), now);
+        assert!(b.host.get_message("", GROUP, id).is_none());
+    }
+    b.receive("T3", GROUP, ANA_LID, Some(ANA), &wa::Message::text("hi"));
+    assert_eq!(b.message(GROUP, "T3").sender_tag, None);
+    // Nobody is anything in a chat of two.
+    b.receive("D1", ANA, ANA, None, &wa::Message::text("hi"));
+    assert_eq!(b.message(ANA, "D1").sender_tag, None);
 }
 
 // The address the settings of a chat go by

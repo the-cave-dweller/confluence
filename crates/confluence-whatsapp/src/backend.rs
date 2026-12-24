@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use confluence_core::backend::{Backend, HostRef, Refused, SendFailed};
+use confluence_core::backend::{Backend, ContactEdit, HostRef, MemberPage, Refused, SendFailed};
 use confluence_core::model::{SendOptions, *};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -18,6 +18,8 @@ use whatsapp_rust::types::presence::ChatActivity;
 use crate::changes::By;
 use crate::convert::{self, Action};
 use crate::errors::Failure;
+use crate::groups::BETWEEN;
+use crate::invites::{PACE, Wanted};
 use crate::jid::Target;
 use crate::manage::READING;
 use crate::media::Uploads;
@@ -28,9 +30,6 @@ use crate::shared::{Me, Shared, check, lock, now_ms};
 use crate::store::{ME, SideStore, Token};
 use crate::worker::{self, Job};
 use crate::{background, errors, jid, media, outgoing, stickers, texts};
-
-/// How long the phone gets to answer a request for older messages.
-const HISTORY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// While the user goes on writing, the others are told again after this long.
 const TOLD_EVERY: Duration = Duration::from_secs(10);
@@ -276,16 +275,6 @@ impl Whatsapp {
         check("saving a sticker", self.shared.store.note_sticker(&record));
     }
 
-    /// Makes a message an answer to `reply_to`, when there is one.
-    fn answering(&self, chat: &str, reply_to: Option<&str>, mut message: wa::Message) -> Result<wa::Message> {
-        if let Some(id) = reply_to
-            && let Some(context) = outgoing::quote(&self.shared, chat, id, chat)?
-        {
-            message.set_context_info(context);
-        }
-        Ok(message)
-    }
-
     fn target(&self, chat: &str, message: &str) -> Result<Target> {
         Target::of(&self.shared.store.entry(chat, message)?.context("no such message")?)
     }
@@ -360,6 +349,9 @@ impl Backend for Whatsapp {
             pin: true,
             archive: true,
             delete_chat: true,
+            contacts: true,
+            new_group: true,
+            details: true,
             ..Features::default()
         }
     }
@@ -434,11 +426,21 @@ impl Backend for Whatsapp {
         let client = self.shared.online()?;
         self.session.user_active();
         client.send_reaction(&target.reference()?, emoji).await.map_err(errors::refused)?;
-        self.shared.reaction(chat, message, ME, emoji);
+        self.shared.reaction(chat, message, ME, emoji, now_ms());
         Ok(())
     }
 
     async fn edit_text(&self, chat: &str, message: &str, body: &str) -> Result<()> {
+        self.edit_message(chat, message, body, None).await
+    }
+
+    async fn edit_message(
+        &self,
+        chat: &str,
+        message: &str,
+        body: &str,
+        entities: Option<&[TextEntity]>,
+    ) -> Result<()> {
         self.shared.may_reach(chat)?;
         let target = self.target(chat, message)?;
         let stored = self.shared.host.get_message(&self.shared.account, chat, message).context("no such message")?;
@@ -446,16 +448,23 @@ impl Backend for Whatsapp {
             return refused("Only your own messages can be edited");
         }
         // The new text would take the place of a file.
-        if !matches!(stored.content, Content::Text { .. }) {
+        let Content::Text { body: before } = &stored.content else {
             return refused("Only text messages can be edited");
-        }
+        };
         if is_past(rights::EDIT_WINDOW, stored.ts) {
             return refused("It can no longer be edited");
         }
         let client = self.shared.online()?;
         self.session.user_active();
+        // Whoever does not know of formatting changes only the words.
+        let kept = entities.is_none().then(|| outgoing::carried(before, &stored.entities, body));
         // The whole message is replaced, what it answers included.
-        let new = self.answering(chat, stored.reply_to.as_deref(), wa::Message::text(body))?;
+        let options = SendOptions {
+            reply_to: stored.reply_to,
+            reply_chat: stored.reply.and_then(|reply| reply.chat),
+            ..SendOptions::default()
+        };
+        let new = outgoing::text_message(&self.shared, chat, body, entities.or(kept.as_deref()).unwrap_or_default(), &options)?;
         let Action::Show(shown) = convert::action(&new) else { bail!("not a text") };
         client.edit_message(EditRequest::new(target.reference()?, new)).await.map_err(errors::refused)?;
         // Who changes it is not told about it.
@@ -576,6 +585,7 @@ impl Backend for Whatsapp {
             return self.mark_read_quietly(chat).await;
         }
         self.shared.store.mark_read(chat, Timestamp::MAX, true)?;
+        self.shared.store.seen(chat, now_ms())?;
         self.session.user_active();
         if self.shared.store.chat(chat)?.marked_unread {
             self.shared.read_here(chat, Duration::ZERO);
@@ -592,6 +602,7 @@ impl Backend for Whatsapp {
             self.shared.read_here(chat, if marked { Duration::ZERO } else { READING });
         }
         self.shared.store.mark_read(chat, Timestamp::MAX, false)?;
+        self.shared.store.seen(chat, now_ms())?;
         self.shared.store.forget_receipts(Some(chat))?;
         self.session.user_active();
         // Drops those of the other chats, when none is wanted.
@@ -608,39 +619,101 @@ impl Backend for Whatsapp {
     }
 
     async fn load_older(&self, chat: &str, limit: u32) -> Result<bool> {
-        self.shared.may_reach(chat)?;
-        let Some(oldest) = self.shared.store.oldest(chat)? else { return Ok(false) };
-        if self.shared.store.chat(chat)?.cleared_ts.is_some_and(|cleared| oldest.ts <= cleared) {
-            // The rest was taken out.
-            return Ok(false);
+        self.shared.load_older(chat, limit).await
+    }
+
+    async fn load_around(&self, chat: &str, message: &str, _limit: u32) -> Result<bool> {
+        self.shared.load_around(chat, message).await
+    }
+
+    async fn load_at(&self, chat: &str, anchor: &Anchor, _limit: u32) -> Result<Option<String>> {
+        self.shared.load_at(chat, anchor).await
+    }
+
+    async fn contacts(&self, query: Option<&str>) -> Result<Vec<Contact>> {
+        self.shared.find_people(query).await
+    }
+
+    async fn start_chat(&self, contact: &str) -> Result<String> {
+        self.shared.start_chat(contact).await
+    }
+
+    async fn create_group(&self, name: &str, members: &[String]) -> Result<String> {
+        self.new_chat("group", name, None, None, members, &ChatSettings::default(), None).await
+    }
+
+    async fn new_chat(
+        &self,
+        kind: &str,
+        name: &str,
+        about: Option<&str>,
+        picture: Option<&Path>,
+        members: &[String],
+        settings: &ChatSettings,
+        parent: Option<&str>,
+    ) -> Result<String> {
+        if kind != "group" || parent.is_some() {
+            bail!("only groups are made here");
         }
-        let wire = Self::chat_jid(&oldest.wire_chat)?;
-        let client = self.shared.online()?;
-        let request = client.generate_message_id();
-        // Registered first: the phone may answer before the call returns.
-        let answer = self.shared.await_history(request.as_str());
-        let asked = client
-            .fetch_message_history_with_id(
-                &wire,
-                &oldest.id,
-                oldest.from_me,
-                // Despite the parameter's name the phone expects seconds.
-                oldest.ts / 1000,
-                limit.clamp(1, 200) as i32,
-                &request,
-            )
-            .await;
-        if let Err(e) = asked {
-            self.shared.forget_history(request.as_str());
-            return Err(errors::refused(e));
+        self.session.user_active();
+        self.shared.new_group(&Wanted { name, about, picture, members, settings }).await
+    }
+
+    async fn invite_preview(&self, link: &str) -> Result<ChatInfo> {
+        self.shared.look_at(link).await
+    }
+
+    async fn join_chat(&self, link: &str, accept: bool) -> Result<String> {
+        if !accept {
+            bail!("nobody waits for an answer to an invitation");
         }
-        match tokio::time::timeout(HISTORY_TIMEOUT, answer).await {
-            Ok(Ok(more)) => Ok(more),
-            _ => {
-                self.shared.forget_history(request.as_str());
-                bail!("the phone did not answer; it has to be online to send older messages")
-            }
+        self.session.user_active();
+        self.shared.join_group(link).await
+    }
+
+    async fn chat_details(&self, chat: &str) -> Result<ChatDetails> {
+        self.shared.details(chat).await
+    }
+
+    async fn chat_info(&self, chat: &str) -> Result<ChatInfo> {
+        Ok(self.shared.open_page(chat))
+    }
+
+    async fn members(
+        &self,
+        chat: &str,
+        query: Option<&str>,
+        filter: MemberFilter,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<MemberPage> {
+        self.shared.members(chat, query, filter, cursor, limit).await
+    }
+
+    async fn administer(&self, chat: &str, action: &AdminAction) -> Result<AdminResult> {
+        self.session.user_active();
+        if let AdminAction::Invite { users } = action {
+            let send = |user: String, invitation: wa::Message| async move {
+                self.may_write(&user)?;
+                self.deliver(&user, &outgoing::made_up_id(), invitation, None).await.map(drop)
+            };
+            return self.shared.invite_people(chat, users, PACE, send).await;
         }
+        let mut result = self.shared.administer(chat, action).await?;
+        if let AdminAction::Remove { users, delete_messages: true } = action {
+            let gone = self.shared.taken_out(chat, users, &result)?;
+            let delete = |message: String| async move { self.revoke(chat, &message).await };
+            result.refused.extend(self.shared.take_back(chat, &gone, BETWEEN, delete).await?);
+        }
+        Ok(result)
+    }
+
+    async fn save_contact(&self, contact: &ContactEdit) -> Result<String> {
+        self.shared.save_contact(contact).await
+    }
+
+    async fn remove_contact(&self, user: &str) -> Result<()> {
+        self.shared.remove_contact(user).await
     }
 
     async fn fetch_media(&self, chat: &str, message: &str) -> Result<String> {
@@ -746,7 +819,7 @@ pub mod tests {
         for fill in kinds {
             let mut message = wa::Message::default();
             fill(&mut message);
-            let message = wa.answering(ANA, Some("Q1"), message).unwrap();
+            message.set_context_info(outgoing::quote(wa.shared(), ANA, "Q1", ANA).unwrap().unwrap());
             let context = message.context_info().unwrap();
             assert_eq!((context.stanza_id.as_deref(), context.participant.as_deref()), (Some("Q1"), Some(ANA)));
             assert_eq!(context.quoted_message.as_option().unwrap().text_content(), Some("where?"));
@@ -756,9 +829,8 @@ pub mod tests {
         }
         // Without a quote, or with one of something unknown, it goes as it is.
         for quoted in [None, Some("Q2")] {
-            let mut message = wa::Message::default();
-            message.image_message = MessageField::some(pb::ImageMessage::default());
-            assert!(wa.answering(ANA, quoted, message).unwrap().context_info().is_none());
+            let options = SendOptions { reply_to: quoted.map(Into::into), ..SendOptions::default() };
+            assert_eq!(outgoing::words(wa.shared(), ANA, "", &[], &options).unwrap(), (String::new(), None));
         }
     }
 
@@ -801,16 +873,23 @@ pub mod tests {
         let peer = fixture.peer().to_string();
         wa.shared().on_message(&wa::Message::text("when?"), &envelope("Q1", &peer, &peer, None), None);
         let id = answered(&wa, &fixture, None, wa.send_text(&peer, "tomorow", Some("Q1"))).await.unwrap();
+        let bold = TextEntity { start: 0, len: 8, kind: "bold".into(), ..TextEntity::default() };
+        wa.edit_message(&peer, &id, "tomorrow", Some(std::slice::from_ref(&bold))).await.unwrap();
+        assert_eq!(wa.shared().store.message(&peer, &id).unwrap().unwrap().text_content(), Some("*tomorrow*"));
+        assert_eq!(host.get_message("", &peer, &id).unwrap().entities, std::slice::from_ref(&bold));
         wa.edit_text(&peer, &id, "tomorrow").await.unwrap();
         let m = host.get_message("", &peer, &id).unwrap();
         assert_eq!(m.content, Content::Text { body: "tomorrow".into() });
         assert_eq!((m.edited, m.reply_to.as_deref()), (true, Some("Q1")));
+        // Said without a word about its formatting, it has the same.
+        assert_eq!(m.entities, [bold]);
+        assert_eq!(m.reply.unwrap().text, "when?");
         wa.delete_message(&peer, &id).await.unwrap();
         assert_eq!(host.get_message("", &peer, &id).unwrap().content, Content::Deleted);
-        // A message, its edit and its deletion, each with an id of its own.
+        // A message, its edits and its deletion, each with an id of its own.
         let messages = sent(&fixture, "message");
         let edits: Vec<_> = messages.iter().map(|n| attr(n, "edit").unwrap_or_default()).collect();
-        assert_eq!(edits, ["", "1", "7"]);
+        assert_eq!(edits, ["", "1", "1", "7"]);
         assert_eq!(attr(&messages[0], "id").as_deref(), Some(id.as_str()));
         assert!(messages[1..].iter().all(|n| attr(n, "id").as_deref() != Some(id.as_str())));
 
@@ -819,7 +898,52 @@ pub mod tests {
         assert!(wa.delete_message(&peer, "Q1").await.is_err());
         assert!(wa.edit_text(&peer, &id, "again").await.is_err());
         assert_eq!(host.get_message("", &peer, "Q1").unwrap().content, Content::Text { body: "when?".into() });
-        assert_eq!(sent(&fixture, "message").len(), 3);
+        assert_eq!(sent(&fixture, "message").len(), 4);
+        fixture.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_edit_keeps_the_formatting_it_says_nothing_of() {
+        let (_dir, host, wa, fixture) = connected("edit-kept").await;
+        let peer = fixture.peer().to_string();
+        let mention = |start: u32| TextEntity {
+            start,
+            len: 13,
+            kind: "mention".into(),
+            value: Some(ANA.into()),
+            ..TextEntity::default()
+        };
+        let bold = |start: u32| TextEntity { start, len: 9, kind: "bold".into(), ..TextEntity::default() };
+        let text = "+34600111222";
+        let body = format!("this is important, @{text}");
+        let written = Outgoing::Text { body: body.clone(), entities: vec![bold(8), mention(19)] };
+        let options = confluence_core::model::SendOptions::default();
+        let id = answered(&wa, &fixture, None, wa.send(&peer, &written, &options)).await.unwrap();
+        let shown = || {
+            let m = host.get_message("", &peer, &id).unwrap();
+            let Content::Text { body } = m.content else { panic!("not a text") };
+            (body, m.entities)
+        };
+        let kept = || {
+            let message = wa.shared().store.message(&peer, &id).unwrap().unwrap();
+            let context = message.context_info().cloned().unwrap_or_default();
+            (message.text_content().unwrap_or_default().to_string(), context.mentioned_jid)
+        };
+        assert_eq!(shown(), (body.clone(), vec![bold(8), mention(19)]));
+
+        wa.edit_message(&peer, &id, &format!("{body}!"), None).await.unwrap();
+        assert_eq!(shown(), (format!("{body}!"), vec![bold(8), mention(19)]));
+        assert_eq!(kept(), ("this is *important*, @34600111222!".into(), vec![ANA.to_string()]));
+        // Whatever is written before them moves them.
+        wa.edit_text(&peer, &id, &format!("Oh, {body}!")).await.unwrap();
+        assert_eq!(shown(), (format!("Oh, {body}!"), vec![bold(12), mention(23)]));
+        assert_eq!(kept(), ("Oh, this is *important*, @34600111222!".into(), vec![ANA.to_string()]));
+        // Without the name nobody is mentioned.
+        wa.edit_text(&peer, &id, "this is important").await.unwrap();
+        assert_eq!((shown(), kept()), (("this is important".into(), vec![bold(8)]), ("this is *important*".into(), vec![])));
+        // Whoever says that there is no formatting is taken at their word.
+        wa.edit_message(&peer, &id, "this is important", Some(&[])).await.unwrap();
+        assert_eq!((shown().1, kept().0.as_str()), (vec![], "this is important"));
         fixture.shutdown().await.unwrap();
     }
 
@@ -937,12 +1061,15 @@ pub mod tests {
     #[tokio::test]
     async fn what_this_account_can_do() {
         let (_dir, _, wa) = backend("caps");
-        assert_eq!(wa.caps(), [cap::SEND_TOKEN, cap::ACCOUNT_PROXY]);
+        let told = [cap::SEND_TOKEN, cap::ACCOUNT_PROXY, cap::CONTACTS_EDIT, cap::NEW_GROUP, cap::NEW_JOIN];
+        assert_eq!(wa.caps(), told);
         assert_eq!((wa.limits(), wa.limits().pinned_chats), (rights::account_limits(), Some(3)));
-        assert!(wa.features().copies_apart);
+        assert_eq!(wa.limits().contact_fields, ["last"]);
+        let features = wa.features();
+        assert!(features.copies_apart && features.contacts && features.new_group && features.details);
         // The server allows more than what is carried out here.
         *lock(&wa.shared().gates) = Gates { schedule: true, schedule_files: true, assign: true };
-        assert_eq!(wa.caps(), [cap::SEND_TOKEN, cap::ACCOUNT_PROXY]);
+        assert_eq!(wa.caps(), told);
     }
 
     // One message, however often it is tried
@@ -1437,8 +1564,11 @@ pub mod tests {
         let kept = wa.shared().store.message(&peer, &id).unwrap().unwrap();
         let kept = kept.image_message.as_option().unwrap();
         assert_eq!(kept.caption.as_deref(), Some("the *sea* @34600111222"));
-        let Content::Media(shown) = host.get_message("", &peer, &id).unwrap().content else { panic!("not a file") };
-        assert_eq!(shown.caption.as_deref(), Some("the *sea* @+34600111222"));
+        let m = host.get_message("", &peer, &id).unwrap();
+        let Content::Media(shown) = m.content else { panic!("not a file") };
+        assert_eq!(shown.caption.as_deref(), Some("the sea @+34600111222"));
+        let shown = m.entities.iter().map(|e| (e.kind.as_str(), e.start, e.len, e.value.as_deref()));
+        assert_eq!(shown.collect::<Vec<_>>(), [("bold", 4, 3, None), ("mention", 8, 13, Some(ANA))]);
         // Without words there is no empty caption.
         let bare = answered(&wa, &fixture, None, hand_in(&wa, &shelf, &peer, &picture(&dir, "local-2"))).await.unwrap();
         let kept = wa.shared().store.message(&peer, &bare).unwrap().unwrap();

@@ -61,3 +61,24 @@ This message can only be viewed on your primary phone.	Este mensaje solo se pued
 Messages can be written here from linked devices again	Ya se puede volver a escribir aquí desde los dispositivos vinculados
 This message was deleted by an admin	Un administrador borró este mensaje
 You left the group	Saliste del grupo
+Your phone does not share all its history with this device. You can change it on the phone, in Linked devices.	Tu teléfono no comparte todo su historial con este dispositivo. Puedes cambiarlo en el teléfono, en Dispositivos vinculados.
+Couldn't get older messages. Open WhatsApp on your phone and click here to try again.	No se pudieron obtener los mensajes anteriores. Abre WhatsApp en tu teléfono y pulsa aquí para reintentar.
+The name cannot be empty	El nombre no puede quedar vacío
+Only a person whose number is known can be saved	Solo se puede guardar a una persona cuyo número se conoce
+This person asks for a key as well	Esta persona pide además una clave
+This person could not be added	No se pudo añadir a esta persona
+An admin removed this person before; send an invitation instead	Un administrador sacó antes a esta persona; envíale una invitación
+This person does not let you add them to groups	Esta persona no permite que la añadas a grupos
+This person is no longer in the group, or the group has ended	Esta persona ya no está en el grupo, o el grupo terminó
+This person left the group recently; send an invitation instead	Esta persona salió del grupo hace poco; envíale una invitación
+This person cannot be added to the community; send the link instead	No se puede añadir a esta persona a la comunidad; envíale el enlace
+The group is full	El grupo está lleno
+An admin has to approve this person first	Antes un administrador tiene que aprobar a esta persona
+This person was already asked for; an admin has to approve it	Ya se pidió añadir a esta persona; falta que un administrador lo apruebe
+Try again later.	Inténtalo más tarde.
+Some messages of this person could not be deleted	No se pudieron borrar algunos mensajes de esta persona
+The creator of a group cannot be changed	No se puede cambiar al creador de un grupo
+A group has only one invitation link	Un grupo solo tiene un enlace de invitación
+Some people could not be added	No se pudo añadir a algunas personas
+This invitation is not valid or has expired	Esta invitación no es válida o caducó
+Status	Estado

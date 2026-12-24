@@ -24,8 +24,14 @@ const MAX_QUOTED: usize = 64 * 1024;
 pub struct Body {
     pub content: Content,
     pub reply_to: Option<String>,
+    /// What it answers, as it carries that along.
+    pub quote: Option<Quote>,
     /// Addresses mentioned in the text, as the text spells them (`@<user>`).
     pub mentions: Vec<String>,
+    /// Groups mentioned in the text, with the names they go by there.
+    pub groups: Vec<(String, String)>,
+    /// What the sender is called in the group, empty for nothing any more.
+    pub label: Option<String>,
     /// JPEG preview shipped inside the message.
     pub thumbnail: Option<Vec<u8>>,
     /// Encoded message, as `encode_kept` leaves it, unless it is not to be
@@ -37,6 +43,26 @@ pub struct Body {
     pub all: bool,
     /// It is not for another chat: what makes it work stays where it is.
     pub no_forward: bool,
+}
+
+/// The copy of another message that an answer carries.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Quote {
+    /// Address of who wrote it.
+    pub sender: Option<String>,
+    /// Address of the chat it is in.
+    pub chat: Option<String>,
+    pub body: Option<Box<Body>>,
+}
+
+impl Quote {
+    /// Reads what an answer says of the message it answers.
+    fn of(context: &wa::ContextInfo) -> Option<Self> {
+        context.stanza_id.as_ref().filter(|id| !id.is_empty())?;
+        let said = |address: &Option<String>| address.clone().filter(|address| !address.is_empty());
+        let body = context.quoted_message.as_option().and_then(body).map(Box::new);
+        Some(Quote { sender: said(&context.participant), chat: said(&context.remote_jid), body })
+    }
 }
 
 /// Whether a chat is left to the account's phone alone, as a message says it.
@@ -237,6 +263,8 @@ pub enum Action {
     Keep { target: String, kept: bool },
     /// A vote in the poll of that message.
     Vote { target: String },
+    /// What the sender is called in the group from now on, empty for nothing.
+    Label { text: String },
     /// Key exchanges and other traffic with nothing to show.
     Ignore,
 }
@@ -262,6 +290,9 @@ pub fn action(message: &wa::Message) -> Action {
             },
             (Some(ProtocolType::EPHEMERAL_SETTING), _) => {
                 Action::Timer { seconds: p.ephemeral_expiration.unwrap_or(0) }
+            }
+            (Some(ProtocolType::GROUP_MEMBER_LABEL_CHANGE), _) => {
+                Action::Label { text: p.member_label.as_option().and_then(|l| l.label.clone()).unwrap_or_default() }
             }
             _ => Action::Ignore,
         };
@@ -394,13 +425,20 @@ fn body(message: &wa::Message) -> Option<Body> {
     Some(Body {
         content,
         reply_to: context.and_then(|c| c.stanza_id.clone()).filter(|id| !id.is_empty()),
+        quote: context.and_then(Quote::of),
         mentions: context.map(|c| c.mentioned_jid.clone()).unwrap_or_default(),
+        groups: context.map(|c| c.group_mentions.iter().filter_map(group).collect()).unwrap_or_default(),
+        label: context.and_then(|c| c.member_label.as_option()).map(|l| l.label.clone().unwrap_or_default()),
         thumbnail: thumbnail.filter(|t| !t.is_empty()),
         proto: Some(encode_kept(base)),
         kind,
         all: context.and_then(|c| c.non_jid_mentions).is_some_and(|n| n > 0),
         no_forward,
     })
+}
+
+fn group(mention: &wa::GroupMention) -> Option<(String, String)> {
+    Some((mention.group_jid.clone()?, mention.group_subject.clone().unwrap_or_default()))
 }
 
 /// A word for what a message is, for the side store.
@@ -514,7 +552,10 @@ impl From<Content> for Body {
         Body {
             content,
             reply_to: None,
+            quote: None,
             mentions: Vec::new(),
+            groups: Vec::new(),
+            label: None,
             thumbnail: None,
             proto: None,
             kind: "other",
@@ -634,18 +675,6 @@ pub fn waveform(samples: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-/// Replaces `@<number>` mentions by names.
-pub fn name_mentions(text: &str, mentions: &[String], name: impl Fn(&str) -> String) -> String {
-    let mut out = text.to_string();
-    for jid in mentions {
-        let user = jid.split(['@', ':']).next().unwrap_or_default();
-        if !user.is_empty() {
-            out = out.replace(&format!("@{user}"), &format!("@{}", name(jid)));
-        }
-    }
-    out
-}
-
 pub fn status(s: Option<Status>) -> Delivery {
     match s {
         Some(Status::ERROR) => Delivery::Failed,
@@ -715,7 +744,9 @@ mod tests {
         c.mentioned_jid = vec!["99887766@lid".into()];
         let b = shown(&wa::Message::text_with_context("hi @99887766", c));
         assert_eq!(b.reply_to.as_deref(), Some("ABC"));
-        assert_eq!(name_mentions("hi @99887766", &b.mentions, |_| "Ana".into()), "hi @Ana");
+        assert_eq!(b.mentions, ["99887766@lid"]);
+        // It says what it answers, but not what that was.
+        assert_eq!(b.quote, Some(Quote { sender: None, chat: None, body: None }));
     }
 
     #[test]

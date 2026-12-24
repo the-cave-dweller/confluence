@@ -36,7 +36,7 @@ const ANSWER_WITHIN: Duration = if cfg!(test) { Duration::from_secs(2) } else { 
 /// How long it gets to say whether the account is restricted.
 const RESTRICTION_WITHIN: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(10) };
 /// Characters of the longest text.
-const LONGEST: usize = 65_536;
+pub const LONGEST: usize = 65_536;
 
 /// A secret of one message.
 pub fn new_secret() -> [u8; 32] {
@@ -84,11 +84,19 @@ pub fn words(
     options: &SendOptions,
 ) -> Result<(String, Option<wa::ContextInfo>)> {
     let mut entities = entities.to_vec();
-    let mut named = Vec::new();
+    let (mut named, mut groups) = (Vec::new(), Vec::new());
     let mut all = false;
     for e in entities.iter_mut().filter(|e| e.kind == "mention") {
         match e.value.as_deref() {
             Some("all") => all = true,
+            Some(group) if jid::kind(group) == ChatKind::Group => {
+                let mut mention = wa::GroupMention::default();
+                mention.group_jid = Some(group.to_string());
+                mention.group_subject = Some(shared.chat_name(group));
+                if !groups.contains(&mention) {
+                    groups.push(mention);
+                }
+            }
             Some(person) => {
                 e.value = address_in(shared, chat, person);
                 named.extend(e.value.clone().filter(|address| !named.contains(address)));
@@ -101,11 +109,12 @@ pub fn words(
         None => None,
     };
     let text = to_marks(body, &entities);
-    if quoted.is_none() && named.is_empty() && !all {
+    if quoted.is_none() && named.is_empty() && groups.is_empty() && !all {
         return Ok((text, None));
     }
     let mut context = quoted.unwrap_or_default();
     context.mentioned_jid = named;
+    context.group_mentions = groups;
     context.non_jid_mentions = all.then_some(1);
     Ok((text, Some(context)))
 }
@@ -125,7 +134,7 @@ pub fn quote(shared: &Shared, chat: &str, id: &str, target: &str) -> Result<Opti
     let shown = || {
         let m = shared.host.get_message(&shared.account, chat, id)?;
         Some(wa::Message::text(match m.content {
-            Content::Text { body } => body,
+            Content::Text { body } => to_marks(&body, &m.entities),
             other => other.preview(),
         }))
     };
@@ -170,8 +179,10 @@ pub fn to_marks(body: &str, entities: &[TextEntity]) -> String {
                 after.insert(place.end, format!(" ({value})"));
             }
             "mention" => {
-                if let Some(person) = jid::parse(value) {
-                    people.insert(place.start, (place.end, format!("@{}", person.user_base())));
+                if let Some(who) = jid::parse(value) {
+                    // A group is written with its whole address.
+                    let address = if jid::kind(value) == ChatKind::Group { value } else { who.user_base() };
+                    people.insert(place.start, (place.end, format!("@{address}")));
                 }
             }
             _ => {}
@@ -220,6 +231,58 @@ pub fn to_marks(body: &str, entities: &[TextEntity]) -> String {
             }
         }
     }
+}
+
+/// The formatting of a text that was changed without a word about it: it stays
+/// on what is still there, and goes with whatever was changed inside it.
+pub fn carried(before: &str, entities: &[TextEntity], after: &str) -> Vec<TextEntity> {
+    let (old, new): (Vec<char>, Vec<char>) = (before.chars().collect(), after.chars().collect());
+    let front = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let back = old[front..].iter().rev().zip(new[front..].iter().rev()).take_while(|(a, b)| a == b).count();
+    // Where the part that was changed ends in the one and in the other.
+    let (old_end, new_end) = (old.len() - back, new.len() - back);
+    let place = |e: &TextEntity| {
+        let (start, end) = (e.start as usize, e.start as usize + e.len as usize);
+        let named = e.kind == "mention";
+        if start >= end || end > old.len() {
+            return None;
+        }
+        if end <= front {
+            // A word that got more letters has them formatted like the rest.
+            let more = if end == front && !named { &new[front..new_end] } else { &[] };
+            let more = more.iter().take_while(|c| c.is_alphanumeric() && new[end - 1].is_alphanumeric()).count();
+            return Some(start..end + more);
+        }
+        if start >= old_end {
+            let place = start - old_end + new_end..end - old_end + new_end;
+            let more = if start == old_end && !named { &new[front..new_end] } else { &[] };
+            let more = more.iter().rev().take_while(|c| c.is_alphanumeric() && new[new_end].is_alphanumeric()).count();
+            return Some(place.start - more..place.end);
+        }
+        // More than one place was changed, and these words are between them.
+        let words = &old[start..end];
+        if let (Some(_), Some(at)) = (only(&old, words), only(&new, words)) {
+            return Some(at..at + words.len());
+        }
+        let around = !named && start <= front && end >= old_end;
+        // Of something else in its place there is nothing to keep.
+        let left = front.saturating_sub(start) + end.saturating_sub(old_end);
+        (around && 2 * left >= words.len()).then(|| start..end - old_end + new_end)
+    };
+    let moved = |e: &TextEntity| {
+        let place = place(e)?;
+        Some(TextEntity { start: place.start as u32, len: place.len() as u32, ..e.clone() })
+    };
+    entities.iter().filter_map(moved).collect()
+}
+
+/// Where some words stand in a text by themselves, when that is in one place.
+fn only(text: &[char], words: &[char]) -> Option<usize> {
+    let letter = |at: Option<usize>| at.and_then(|at| text.get(at)).is_some_and(|c| c.is_alphanumeric());
+    let alone = |at: usize| !letter(at.checked_sub(1)) && !letter(Some(at + words.len()));
+    let mut places = text.windows(words.len()).enumerate().filter(|(at, part)| *part == words && alone(*at));
+    let place = places.next()?.0;
+    places.next().is_none().then_some(place)
 }
 
 fn overlap(a: &Range<usize>, b: &Range<usize>) -> bool {
@@ -611,6 +674,31 @@ mod tests {
     }
 
     #[test]
+    fn formatting_stays_on_what_is_still_there() {
+        let bold = |start: u32, len: u32| [entity("bold", start, len)];
+        // Changed after it, before it and in it.
+        assert_eq!(carried("a big day", &bold(2, 3), "a big day!"), bold(2, 3));
+        assert_eq!(carried("a big day", &bold(2, 3), "what a big day"), bold(7, 3));
+        assert_eq!(carried("a bg day", &bold(2, 2), "a big day"), bold(2, 3));
+        assert_eq!(carried("a bi day", &bold(2, 2), "a big day"), bold(2, 3));
+        assert_eq!(carried("a ig day", &bold(2, 2), "a big day"), bold(2, 3));
+        assert_eq!(carried("a big day", &bold(0, 9), "a big nice day"), bold(0, 14));
+        // Other words beside it are not its own.
+        assert_eq!(carried("a big day", &bold(2, 3), "a big big day"), bold(2, 3));
+        // Changed at both ends of the text.
+        assert_eq!(carried("ah bg day", &bold(3, 2), "oh bg days"), bold(3, 2));
+        let named = [to("mention", 3, 4, ANA)];
+        assert_eq!(carried("hi @Ana ther", &named, "ho @Ana there"), named);
+        // What is not there any more takes its formatting along.
+        assert_eq!(carried("a big day", &bold(2, 3), "a fine day"), []);
+        assert_eq!(carried("a big day", &bold(2, 3), ""), []);
+        assert_eq!(carried("hi @Ana", &named, "hi @Eva"), []);
+        assert_eq!(carried("hi @Ana", &named, "hi @An"), []);
+        assert_eq!(carried("same", &bold(0, 4), "same"), bold(0, 4));
+        assert_eq!(carried("day", &bold(2, 9), "days"), []);
+    }
+
+    #[test]
     fn a_link_says_where_it_goes() {
         let link = |body: &str, len: u32, address: &str| to_marks(body, &[to("link", 0, len, address)]);
         assert_eq!(link("here it is", 4, "https://a.org/x"), "here (https://a.org/x) it is");
@@ -746,7 +834,7 @@ mod tests {
         token(&b, "local-1", "T1");
         let sent = crate::parts::tests::photo(40, 20, "/old");
         b.shared.file_sent("local-1", &sent, Some("/pictures/a.jpg".into()));
-        b.shared.reaction(ANA, "T1", ANA, "👍");
+        b.shared.reaction(ANA, "T1", ANA, "👍", 1);
         let mut before = b.message(ANA, "T1");
         (before.starred, before.pinned, before.kept) = (true, true, true);
         b.host.upsert_message(before.clone(), false);

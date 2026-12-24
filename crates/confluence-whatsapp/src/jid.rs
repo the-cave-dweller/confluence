@@ -97,6 +97,11 @@ pub fn fallback_name(id: &str) -> String {
     }
 }
 
+/// The phone number of somebody whose address does not hide it.
+pub fn number(id: &str) -> Option<String> {
+    parse(id).filter(|j| j.server.is_pn_family()).map(|_| fallback_name(id))
+}
+
 /// Digits WhatsApp accepts as a phone number, from whatever the user typed.
 pub fn phone_digits(input: &str) -> Option<String> {
     let digits: String = input.chars().filter(char::is_ascii_digit).collect();

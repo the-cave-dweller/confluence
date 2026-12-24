@@ -14,7 +14,7 @@ use crate::changes::By;
 use crate::convert::{self, Action, Body, Link};
 use crate::parts::Fit;
 use crate::shared::{Shared, check, now_ms};
-use crate::store::{ChatRow, Dated, Entry, ME};
+use crate::store::{ChatRow, Dated, Entry, HistoryEnd, ME, MemberRow, clean};
 use crate::worker::take_over;
 use crate::{jid, manage};
 
@@ -34,6 +34,15 @@ struct Line {
     service: bool,
     /// Marked as the better copy of a picture that it does not name.
     copy: bool,
+}
+
+/// What somebody is in a group.
+fn ranked(p: &wa::GroupParticipant) -> MemberRole {
+    match p.rank {
+        Some(Rank::SUPERADMIN) => MemberRole::Owner,
+        Some(Rank::ADMIN) => MemberRole::Admin,
+        _ => MemberRole::Member,
+    }
 }
 
 /// What a conversation of the history comes down to.
@@ -90,6 +99,10 @@ impl Shared {
             }
         }
         self.on_sticker_lists(rest);
+        for c in &rest.inline_contacts {
+            let addresses = [&c.pn_jid, &c.lid_jid].map(|address| address.as_deref().and_then(jid::parse));
+            self.on_card(addresses, c.full_name.as_deref(), c.first_name.as_deref(), c.username.as_deref());
+        }
         for p in &rest.pushnames {
             if let Some(j) = p.id.as_deref().and_then(jid::parse) {
                 self.learn_names(&self.canonical(&j), None, p.pushname.as_deref());
@@ -112,18 +125,26 @@ impl Shared {
         } else {
             let size = Some(c.participant.len() as u32).filter(|n| *n > 0);
             check("saving a group", self.store.set_group(&chat, name, size));
+            if check("reading a group", self.store.group_checked(&chat)).is_none() && size.is_some() {
+                // What the network said is newer than this.
+                let people: Vec<MemberRow> = c.participant.iter().filter_map(|p| self.member_then(p)).collect();
+                check("saving the members", self.store.set_members(&chat, &people, true));
+            }
             self.refresh_name(&chat);
         }
         if let Some(seconds) = c.ephemeral_expiration {
             check("saving a timer", self.store.set_timer(&chat, seconds));
         }
-        let more = c.end_of_history_transfer_type.and_then(|end| match end {
+        let end = c.end_of_history_transfer_type.and_then(|end| match end {
             End::COMPLETE_BUT_MORE_MESSAGES_REMAIN_ON_PRIMARY
-            | End::COMPLETE_ON_DEMAND_SYNC_BUT_MORE_MSG_REMAIN_ON_PRIMARY => Some(true),
-            End::COMPLETE_AND_NO_MORE_MESSAGE_REMAIN_ON_PRIMARY
-            | End::COMPLETE_ON_DEMAND_SYNC_WITH_MORE_MSG_ON_PRIMARY_BUT_NO_ACCESS => Some(false),
+            | End::COMPLETE_ON_DEMAND_SYNC_BUT_MORE_MSG_REMAIN_ON_PRIMARY => Some(HistoryEnd::More),
+            End::COMPLETE_AND_NO_MORE_MESSAGE_REMAIN_ON_PRIMARY => Some(HistoryEnd::Nothing),
+            End::COMPLETE_ON_DEMAND_SYNC_WITH_MORE_MSG_ON_PRIMARY_BUT_NO_ACCESS => Some(HistoryEnd::NoAccess),
             _ => None,
         });
+        if let Some(end) = end {
+            check("saving a chat", self.store.set_history_end(&chat, end));
+        }
 
         if let Some(setting) = c.acp2_setting.as_option() {
             self.on_limit(&chat, convert::Limit::of(setting), 0, false);
@@ -134,9 +155,15 @@ impl Shared {
         let unread = if on_demand { 0 } else { c.unread_count.unwrap_or(0) };
         let row = check("reading a chat", self.store.chat(&chat));
         let Converted { messages, parts, changes, cleared } = self.convert_history(&wire, &chat, c, unread, &row);
-        // What is older than that was taken out here.
-        let more = if cleared { Some(false) } else { more };
         let count = messages.len();
+        let more = match end {
+            // What is older than that was taken out here.
+            _ if cleared => Some(false),
+            // These were the last ones the phone gives away.
+            Some(HistoryEnd::NoAccess) => Some(count > 0),
+            Some(end) => Some(end == HistoryEnd::More),
+            None => None,
+        };
         let shown: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
         if count > 0 || self.host.get_chat(&self.account, &chat).is_some() {
             let last_ts = c.last_msg_timestamp.or(c.conversation_timestamp).unwrap_or(0) as i64 * 1000;
@@ -166,6 +193,18 @@ impl Shared {
             self.change(&chat, &by, change, &message);
         }
         Filed { messages: count, more }
+    }
+
+    /// Somebody of a group, as the phone had it in its list.
+    fn member_then(&self, p: &wa::GroupParticipant) -> Option<MemberRow> {
+        let address = jid::parse(&p.user_jid)?;
+        Some(MemberRow {
+            user: self.somebody(&address, None),
+            lid: address.server.is_lid_family().then(|| jid::bare(&address)),
+            role: ranked(p),
+            tag: p.member_label.as_option().and_then(|l| clean(l.label.as_deref()?)),
+            joined: None,
+        })
     }
 
     /// What the phone's list of chats says of one. It does not say since when,
@@ -198,11 +237,7 @@ impl Shared {
                 && group.standing.is_none()
             {
                 group.standing = Some(Membership::Member);
-                group.role = Some(match me.rank {
-                    Some(Rank::SUPERADMIN) => MemberRole::Owner,
-                    Some(Rank::ADMIN) => MemberRole::Admin,
-                    _ => MemberRole::Member,
-                });
+                group.role = Some(ranked(me));
             }
             if over {
                 group.ended = Some(true);
@@ -260,7 +295,7 @@ impl Shared {
                     person.map_or_else(|| chat.to_string(), |j| self.canonical(&j))
                 };
                 let emoji = r.text.as_deref().unwrap_or_default();
-                check("saving a reaction", self.store.react(chat, &id, &who, emoji));
+                check("saving a reaction", self.store.react(chat, &id, &who, emoji, r.sender_timestamp_ms));
             }
             let mut entry = Entry {
                 chat: chat.to_string(),
@@ -302,11 +337,11 @@ impl Shared {
                     let who = if from_me { ME.to_string() } else { sender_id };
                     // Only the last one of each person counts.
                     if reacted.insert((target.clone(), who.clone())) {
-                        check("saving a reaction", self.store.react(chat, &target, &who, &emoji));
+                        check("saving a reaction", self.store.react(chat, &target, &who, &emoji, Some(ts)));
                     }
                     continue;
                 }
-                Action::Timer { .. } | Action::Ignore => continue,
+                Action::Timer { .. } | Action::Label { .. } | Action::Ignore => continue,
                 change => {
                     // The phone only keeps the deletions it accepted itself, and
                     // its copy does not say which of them an admin made.

@@ -30,6 +30,8 @@ const RETRY_FIRST: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(300);
 /// The account shows as online this long after the user last did something.
 const ONLINE_FOR: Duration = Duration::from_secs(60);
+/// The list of groups is asked for this long after the account is connected.
+const GROUPS_AFTER: Duration = Duration::from_secs(10);
 
 struct Run {
     stop: oneshot::Sender<()>,
@@ -414,6 +416,16 @@ async fn on_connected(shared: Arc<Shared>) {
     tokio::spawn(async move { restricted.ask_about_restriction().await });
     flush_receipts(&shared).await;
     background::resume(&shared);
+    // The groups history did not tell of, once the first rush is over and
+    // unless this was another connection by then.
+    let this = shared.connections.fetch_add(1, Ordering::Relaxed) + 1;
+    let shared = Arc::downgrade(&shared);
+    tokio::spawn(async move {
+        tokio::time::sleep(GROUPS_AFTER).await;
+        if let Some(shared) = shared.upgrade().filter(|s| s.connections.load(Ordering::Relaxed) == this) {
+            let _ = shared.errands.send(background::Errand::Groups);
+        }
+    });
 }
 
 /// Sends the read receipts still owed, or forgets them when the user does not

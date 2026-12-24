@@ -15,14 +15,21 @@ use whatsapp_rust::wacore_binary::JidExt;
 
 use crate::background::Errand;
 use crate::changes::{By, WAIT_FOR};
-use crate::convert::{self, Action, Body, Limit};
+use crate::convert::{self, Action, Body, Limit, Quote};
+use crate::marks::Named;
+use crate::outgoing::LONGEST;
 use crate::shared::{Shared, check, now_ms};
-use crate::store::{Dated, Entry, Flag, GroupRow, ME, rank};
-use crate::{jid, manage, outgoing, stickers, texts};
+use crate::store::{Dated, Entry, Flag, ME, rank};
+use crate::{jid, manage, marks, outgoing, stickers, texts};
 
 /// How the network says that only the phones of its members get what is
 /// written in a group.
 const ONLY_PHONES: &str = "limit_companion_sharing_enabled";
+/// Characters shown of a message that is answered.
+const QUOTED: usize = 200;
+/// People and groups of one text that are named, at most. A group has no more
+/// members.
+const NAMED: usize = 1024;
 
 pub enum Job {
     Event(Arc<Event>),
@@ -38,6 +45,15 @@ pub enum Job {
     /// The message this copy belongs to had its time to come.
     Alone { chat: String, id: String },
     Stop,
+}
+
+/// Keeps the small picture that came inside a message.
+fn keep_preview(path: &std::path::Path, jpeg: &[u8]) -> Option<String> {
+    if let Err(e) = std::fs::write(path, jpeg) {
+        log::warn!("[whatsapp] saving a preview: {e}");
+        return None;
+    }
+    Some(path.to_string_lossy().into_owned())
 }
 
 pub fn start(shared: Arc<Shared>, jobs: async_channel::Receiver<Job>) -> std::io::Result<()> {
@@ -119,14 +135,11 @@ impl Shared {
             Event::Presence(p) => self.on_presence(p),
             Event::HistorySync(history) => self.on_history(history),
             Event::GroupUpdate(g) => self.on_group_update(g),
-            Event::ContactUpdate(c) => {
-                for other in [&c.action.lid_jid, &c.action.pn_jid].into_iter().flatten() {
-                    if let Some(j) = jid::parse(other) {
-                        self.learn_pair(&c.jid, &j);
-                    }
-                }
-                let name = c.action.full_name.as_deref().or(c.action.first_name.as_deref());
-                self.learn_names(&self.canonical(&c.jid), name, None);
+            Event::ContactUpdate(c) => self.on_contact(c),
+            Event::ContactRemoved(c) => self.not_in_contacts(&self.canonical(&c.jid)),
+            Event::BusinessStatusUpdate(b) => self.on_business(b),
+            Event::UserAboutUpdate(u) => {
+                self.know(&self.canonical(&u.jid), |names| names.about = Some(u.status.clone()));
             }
             Event::ContactNumberChanged(c) => {
                 let (old, new) = (self.canonical(&c.old_jid), self.canonical(&c.new_jid));
@@ -192,7 +205,9 @@ impl Shared {
             return None;
         }
         if !s.is_from_me && !s.chat.is_newsletter() {
-            self.learn_names(&self.canonical(&s.sender), None, Some(&info.push_name));
+            let sender = self.canonical(&s.sender);
+            self.learn_names(&sender, None, Some(&info.push_name));
+            self.learn_business(&sender, info.verified_name.as_deref(), None);
         }
         Some(self.canonical(chat))
     }
@@ -237,6 +252,11 @@ impl Shared {
                 if entry.part_of().is_some() {
                     return self.on_part(entry, body.thumbnail);
                 }
+                if let Some(label) = &body.label
+                    && jid::kind(&chat) == ChatKind::Group
+                {
+                    self.tagged(&chat, &sender, Some(label.as_str()));
+                }
                 self.show(entry, *body, to_list);
                 if from_me && let Some(sticker) = stickers::from_message(message, info.timestamp.as_millis()) {
                     // Sent from another device, so it is one the user likes.
@@ -248,10 +268,14 @@ impl Shared {
                 }
             }
             Action::React { target, emoji } => {
-                self.reaction(&chat, &target, if from_me { ME } else { &sender }, &emoji);
+                let ts = info.timestamp.as_millis();
+                self.reaction(&chat, &target, if from_me { ME } else { &sender }, &emoji, ts);
             }
             Action::Timer { seconds } if !to_list => check("saving a timer", self.store.set_timer(&chat, seconds)),
-            Action::Timer { .. } | Action::Ignore => {}
+            Action::Label { text } if jid::kind(&chat) == ChatKind::Group => {
+                self.tagged(&chat, &sender, Some(text.as_str()));
+            }
+            Action::Timer { .. } | Action::Label { .. } | Action::Ignore => {}
             change => {
                 // The server stamps what a group admin deletes; nothing in
                 // the message itself can be trusted to say so.
@@ -366,7 +390,15 @@ impl Shared {
             let name = if sender == entry.chat { self.chat_name(&sender) } else { self.person(&sender) };
             (sender, name)
         };
-        let whole = |id: &String| check("reading a message", self.store.parent_of(&entry.chat, id));
+        let (reply, elsewhere) = body.quote.as_ref().map(|q| self.quoted(entry, q)).unwrap_or_default();
+        let whole = |id: &String| {
+            // An answer to a copy is one to the message it belongs to.
+            check("reading a message", self.store.parent_of(elsewhere.as_deref().unwrap_or(&entry.chat), id))
+        };
+        let sender_tag = body.label.clone().or_else(|| self.tag_of(&entry.chat, &sender));
+        let (reply_to, no_forward) = (body.reply_to.as_ref().map(whole), body.no_forward);
+        let mention = !entry.from_me && self.calls_me(&entry.chat, &body);
+        let (content, entities) = self.finish(&entry.chat, &entry.id, body);
         Message {
             account: self.account.clone(),
             chat: entry.chat.clone(),
@@ -375,11 +407,13 @@ impl Shared {
             sender_name,
             outgoing: entry.from_me,
             ts: entry.ts,
-            // An answer to a copy is one to the message it belongs to.
-            reply_to: body.reply_to.as_ref().map(whole),
-            mention: !entry.from_me && self.calls_me(&entry.chat, &body),
-            no_forward: body.no_forward,
-            content: self.finish(&entry.chat, &entry.id, body),
+            reply_to,
+            reply,
+            mention,
+            no_forward,
+            content,
+            entities,
+            sender_tag: sender_tag.filter(|tag| !tag.is_empty()),
             reactions: check("reading reactions", self.store.reactions(&entry.chat, &entry.id)),
             status,
             edited: false,
@@ -391,31 +425,106 @@ impl Shared {
         }
     }
 
-    /// Names the people mentioned and saves the inline preview.
-    pub fn finish(&self, chat: &str, id: &str, body: Body) -> Content {
-        let name = |jid: &str| self.person_at(jid);
-        match body.content {
-            Content::Text { body: text } => {
-                Content::Text { body: convert::name_mentions(&text, &body.mentions, name) }
+    /// What somebody is called in a group.
+    fn tag_of(&self, chat: &str, person: &str) -> Option<String> {
+        if jid::kind(chat) != ChatKind::Group {
+            return None;
+        }
+        check("reading the members", self.store.member(chat, person))?.tag
+    }
+
+    /// The words of a text with the names of whom they mention, and what is
+    /// formatted in them.
+    fn worded(&self, text: &str, body: &Body) -> (String, Vec<TextEntity>) {
+        // Nobody's phone sends one this long, and reading it holds up what
+        // comes after it.
+        if text.chars().count() > LONGEST {
+            return (text.to_string(), Vec::new());
+        }
+        let user = |address: &str| address.split(['@', ':']).next().unwrap_or_default().to_string();
+        let mut named = Vec::new();
+        for address in body.mentions.iter().take(NAMED) {
+            let value = jid::parse(address).map_or_else(|| address.clone(), |j| self.somebody(&j, None));
+            named.push(Named { wrote: user(address), name: self.person(&value), value });
+        }
+        for (address, subject) in body.groups.iter().take(NAMED) {
+            let value = jid::parse(address).map_or_else(|| address.clone(), |j| self.canonical(&j));
+            let name = if subject.is_empty() { self.chat_name(&value) } else { subject.clone() };
+            for wrote in [address.clone(), user(address)] {
+                named.push(Named { wrote, name: name.clone(), value: value.clone() });
+            }
+        }
+        let (text, entities) = marks::from_marks(text);
+        marks::name_mentions(&text, entities, &named, body.all)
+    }
+
+    /// Reads the marks of a text, names the people it mentions and saves the
+    /// inline preview.
+    pub fn finish(&self, chat: &str, id: &str, mut body: Body) -> (Content, Vec<TextEntity>) {
+        let content = std::mem::replace(&mut body.content, Content::Deleted);
+        match content {
+            // What stands for something else, like a place, has no marks.
+            Content::Text { body: text } if body.kind == "text" => {
+                let (text, entities) = self.worded(&text, &body);
+                (Content::Text { body: text }, entities)
             }
             Content::Media(mut m) => {
-                m.caption = m.caption.map(|c| convert::name_mentions(&c, &body.mentions, name));
+                let (caption, entities) = m.caption.take().map(|c| self.worded(&c, &body)).unzip();
+                m.caption = caption;
                 if let Some(jpeg) = body.thumbnail {
-                    let path = self.preview_file(chat, id);
-                    match std::fs::write(&path, jpeg) {
-                        Ok(()) => m.thumbnail = Some(path.to_string_lossy().into_owned()),
-                        Err(e) => log::warn!("[whatsapp] saving a preview: {e}"),
-                    }
+                    m.thumbnail = keep_preview(&self.preview_file(chat, id), &jpeg).or(m.thumbnail);
                 }
-                Content::Media(m)
+                (Content::Media(m), entities.unwrap_or_default())
             }
-            other => other,
+            other => (other, Vec::new()),
         }
     }
 
-    pub fn reaction(&self, chat: &str, target: &str, sender: &str, emoji: &str) {
+    /// What a message shows of the one it answers, and the chat that one is in
+    /// when it is another.
+    fn quoted(&self, entry: &Entry, quote: &Quote) -> (Option<ReplyPreview>, Option<String>) {
+        let chat = quote.chat.as_deref().and_then(jid::parse).map(|j| self.canonical(&j));
+        let chat = chat.filter(|chat| *chat != entry.chat);
+        if quote.body.is_none() && chat.is_none() {
+            return (None, None);
+        }
+        let mut reply = ReplyPreview { chat: chat.clone(), ..ReplyPreview::default() };
+        let sender = quote.sender.as_deref().and_then(jid::parse).map(|j| self.canonical(&j));
+        reply.sender_name = match sender {
+            Some(me) if self.is_me(&me) => {
+                Some(self.me().name).filter(|name| !name.is_empty()).unwrap_or_else(|| self.person(&me))
+            }
+            Some(id) if jid::kind(&id) == ChatKind::Direct => self.person(&id),
+            Some(id) => self.chat_name(&id),
+            None => String::new(),
+        };
+        if let Some(body) = &quote.body {
+            let words = |text: &str| self.worded(text, body).0;
+            match &body.content {
+                Content::Text { body: text } if body.kind == "text" => reply.text = words(text),
+                Content::Text { body: text } => reply.text = text.clone(),
+                Content::Media(m) => {
+                    reply.kind = Some(m.kind);
+                    reply.text = m.caption.as_deref().map(words).unwrap_or_default();
+                    let picture = body.thumbnail.as_deref();
+                    reply.thumbnail = picture.and_then(|p| keep_preview(&self.quote_file(&entry.chat, &entry.id), p));
+                }
+                other => reply.text = other.preview(),
+            }
+        }
+        if chat.as_deref().and_then(jid::parse).is_some_and(|j| j.is_status_broadcast()) {
+            reply.text = match reply.text.as_str() {
+                "" => texts::STATUS.to_string(),
+                said => format!("{} · {said}", texts::STATUS),
+            };
+        }
+        reply.text = reply.text.chars().take(QUOTED).collect();
+        (Some(reply), chat)
+    }
+
+    pub fn reaction(&self, chat: &str, target: &str, sender: &str, emoji: &str, ts: Timestamp) {
         let target = &check("reading a message", self.store.parent_of(chat, target));
-        check("saving a reaction", self.store.react(chat, target, sender, emoji));
+        check("saving a reaction", self.store.react(chat, target, sender, emoji, Some(ts)));
         if let Some(mut m) = self.host.get_message(&self.account, chat, target) {
             m.reactions = check("reading reactions", self.store.reactions(chat, target));
             self.host.upsert_message(m, false);
@@ -520,65 +629,12 @@ impl Shared {
 
     pub fn read_elsewhere(&self, chat: &str, until: Timestamp) {
         check("marking a chat read", self.store.mark_read(chat, until, false));
+        check("marking a chat read", self.store.seen(chat, until));
         let left = check("counting unread messages", self.store.unread_count(chat));
         self.update_known_chat(chat, |c| c.unread = c.unread.min(left));
     }
 
     // Groups
-
-    /// What a change of a group means for me and for what I may do there.
-    /// Returns whether it is me who left.
-    fn regroup(&self, chat: &str, g: &whatsapp_rust::types::events::GroupUpdate) -> bool {
-        use GroupNotificationAction as Did;
-        let is_mine = |j: &Jid| self.is_me(&jid::bare(j));
-        let names_me = |list: &[GroupParticipantInfo]| {
-            list.iter().flat_map(|p| [Some(&p.jid), p.phone_number.as_ref(), p.lid.as_ref()]).flatten().any(is_mine)
-        };
-        let change = |change: &dyn Fn(&mut GroupRow)| {
-            check("saving a group", self.store.change_group(chat, change));
-        };
-        match &*g.action {
-            Did::Add { participants, .. } if names_me(participants) => {
-                change(&|group| {
-                    group.standing = Some(Membership::Member);
-                    group.role = Some(MemberRole::Member);
-                });
-                // What it is like by now.
-                let _ = self.errands.send(Errand::Group(chat.to_string()));
-            }
-            Did::Remove { participants, .. } if names_me(participants) => {
-                let by_me = [&g.participant, &g.participant_pn].into_iter().flatten().any(is_mine);
-                self.outside(chat, if by_me { Membership::Left } else { Membership::Removed });
-                return by_me;
-            }
-            Did::Promote { participants, .. } if names_me(participants) => {
-                change(&|group| {
-                    if group.role != Some(MemberRole::Owner) {
-                        group.role = Some(MemberRole::Admin);
-                    }
-                });
-            }
-            Did::Demote { participants, .. } if names_me(participants) => {
-                change(&|group| group.role = Some(MemberRole::Member));
-            }
-            Did::Announce => change(&|group| group.announce = Some(true)),
-            Did::NotAnnounce => change(&|group| group.announce = Some(false)),
-            Did::Locked { .. } => change(&|group| group.locked = Some(true)),
-            Did::Unlocked => change(&|group| group.locked = Some(false)),
-            Did::MembershipApprovalMode { enabled, .. } => change(&|group| group.approval = Some(*enabled)),
-            Did::MemberAddMode { mode, .. } => change(&|group| group.all_add = Some(mode == "all_member_add")),
-            Did::AllowAdminReports => change(&|group| group.admin_reports = Some(true)),
-            Did::NotAllowAdminReports => change(&|group| group.admin_reports = Some(false)),
-            Did::Suspended | Did::Delete { .. } => change(&|group| group.ended = Some(true)),
-            Did::Unsuspended => change(&|group| group.ended = Some(false)),
-            Did::Unknown { tag, .. } if tag == ONLY_PHONES => {
-                let ts = g.timestamp.as_millis();
-                self.on_limit(chat, Limit { on: true, since: None }, ts, true);
-            }
-            _ => {}
-        }
-        false
-    }
 
     /// A message or the network says whether a chat is left to the account's
     /// phone. Of two that say so the later one is right. `live`: it was not
@@ -613,7 +669,11 @@ impl Shared {
         };
         let was_outside = outside(&chat);
         let left = self.regroup(&chat, g);
+        if matches!(&*g.action, GroupNotificationAction::Unknown { tag, .. } if tag == ONLY_PHONES) {
+            self.on_limit(&chat, Limit { on: true, since: None }, g.timestamp.as_millis(), true);
+        }
         self.redescribe(&chat);
+        self.page_changed(&chat);
         let id = match &g.notification_id {
             Some(id) => format!("notice-{id}-{}", g.action_index),
             None => format!("notice-{}-{}", g.timestamp.as_millis(), g.action_index),
@@ -635,14 +695,8 @@ impl Shared {
             names.join(", ")
         };
         let body = match &*g.action {
-            GroupNotificationAction::Add { participants, .. } => {
-                check("resizing a group", self.store.resize_group(&chat, participants.len() as i64));
-                self.count_members(&chat);
-                convert::joined(&who, &people(participants))
-            }
+            GroupNotificationAction::Add { participants, .. } => convert::joined(&who, &people(participants)),
             GroupNotificationAction::Remove { participants, .. } => {
-                check("resizing a group", self.store.resize_group(&chat, -(participants.len() as i64)));
-                self.count_members(&chat);
                 if left {
                     // One left from here has its line already.
                     if !was_outside {
@@ -660,8 +714,7 @@ impl Shared {
                 format!("{} is no longer an admin", people(participants))
             }
             GroupNotificationAction::Subject { subject, .. } => {
-                check("renaming a group", self.store.set_group(&chat, Some(subject), None));
-                self.refresh_name(&chat);
+                self.renamed_to(&chat, subject);
                 format!("{who} renamed the group to “{subject}”")
             }
             GroupNotificationAction::Description { .. } => format!("{who} changed the group description"),

@@ -40,6 +40,30 @@ sentences! {
     NOT_LEFT = "Couldn't exit group.";
     NOTHING_TO_REPORT = "There is no received message to report yet";
     NOT_MINE = "Only your own messages can be deleted for everyone";
+    NO_ACCESS = "Your phone does not share all its history with this device. You can change it on the phone, in Linked devices.";
+    NO_OLDER = "Couldn't get older messages. Open WhatsApp on your phone and click here to try again.";
+
+    // People and groups
+
+    NAME_EMPTY = "The name cannot be empty";
+    NO_NUMBER = "Only a person whose number is known can be saved";
+    KEY_NEEDED = "This person asks for a key as well";
+    NOT_ADDED = "This person could not be added";
+    WAS_REMOVED = "An admin removed this person before; send an invitation instead";
+    ADDS_REFUSED = "This person does not let you add them to groups";
+    GROUP_OVER = "This person is no longer in the group, or the group has ended";
+    LEFT_RECENTLY = "This person left the group recently; send an invitation instead";
+    NOT_TO_COMMUNITY = "This person cannot be added to the community; send the link instead";
+    GROUP_FULL = "The group is full";
+    TO_APPROVE = "An admin has to approve this person first";
+    ASKED_ALREADY = "This person was already asked for; an admin has to approve it";
+    TRY_LATER = "Try again later.";
+    MESSAGES_STAY = "Some messages of this person could not be deleted";
+    CREATOR_STAYS = "The creator of a group cannot be changed";
+    ONE_LINK = "A group has only one invitation link";
+    SOME_NOT_ADDED = "Some people could not be added";
+    STATUS = "Status";
+    INVITATION_OVER = "This invitation is not valid or has expired";
 
     // In a chat
 

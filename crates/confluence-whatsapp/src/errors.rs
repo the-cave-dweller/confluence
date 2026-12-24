@@ -7,8 +7,9 @@ use anyhow::anyhow;
 use confluence_core::backend::{Refused, RetryAfter, SendFailed};
 use confluence_core::model::{Timestamp, fail};
 use whatsapp_rust::{
-    AppStateError, BlockingError, ChatStateError, ClientError, ClientUploadError, ErrorChainExt, GroupError, IqError,
-    MediaReuploadError, MexError, NewsletterError, PdoError, ReceiptError, ScheduledError, SendError,
+    AppStateError, BlockingError, ChatStateError, ClientError, ClientUploadError, ContactError, ErrorChainExt,
+    GroupError, IqError, MediaReuploadError, MexError, NewsletterError, PdoError, ReceiptError, ScheduledError,
+    SendError,
 };
 
 use crate::shared::now_ms;
@@ -248,6 +249,16 @@ impl From<BlockingError> for Failure {
     }
 }
 
+impl From<ContactError> for Failure {
+    fn from(e: ContactError) -> Self {
+        match e {
+            ContactError::Iq(e) => e.into(),
+            ContactError::InvalidJid(_) => Failure::new(fail::CHAT_GONE, texts::NOT_ON_WHATSAPP),
+            other => by_cause(&other, now_ms()),
+        }
+    }
+}
+
 impl From<AppStateError> for Failure {
     fn from(e: AppStateError) -> Self {
         match e {
@@ -333,6 +344,13 @@ pub fn refused(why: impl Into<Failure>) -> anyhow::Error {
         fail::NOT_ALLOWED if why.sentence == texts::NOT_ALLOWED => Refused(texts::REFUSED.into()).into(),
         _ => Refused(why.sentence).into(),
     }
+}
+
+/// Whether the network was asked too much, or limits the account: nothing like
+/// it is to be tried soon.
+pub fn is_limit(error: &anyhow::Error) -> bool {
+    let limits = |f: &SendFailed| matches!(f.code, fail::RATE | fail::ACCOUNT);
+    error.downcast_ref::<RetryAfter>().is_some() || error.downcast_ref::<SendFailed>().is_some_and(limits)
 }
 
 #[cfg(test)]

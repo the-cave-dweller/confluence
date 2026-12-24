@@ -26,17 +26,17 @@ use crate::convert::Link;
 use crate::tests::{ANA, ANA_LID, Bench, GROUP, bench, bench_in, conversation, envelope, protocol, stored, unreadable};
 use crate::tests::{Daemon, Scratch};
 
-const LUIS: &str = "34600999888@s.whatsapp.net";
-const EVA: &str = "34600777666@s.whatsapp.net";
-const ME_PN: &str = "34999@s.whatsapp.net";
-const CHANNEL: &str = "120363000000000009@newsletter";
+pub const LUIS: &str = "34600999888@s.whatsapp.net";
+pub const EVA: &str = "34600777666@s.whatsapp.net";
+pub const ME_PN: &str = "34999@s.whatsapp.net";
+pub const CHANNEL: &str = "120363000000000009@newsletter";
 /// When most of it happens, in seconds.
-const THEN: i64 = 1_700_000_000;
+pub const THEN: i64 = 1_700_000_000;
 const HOUR: Timestamp = 3_600_000;
 
 // What the phone tells
 
-fn moment(secs: i64) -> Moment {
+pub fn moment(secs: i64) -> Moment {
     from_secs(secs).unwrap()
 }
 
@@ -118,24 +118,24 @@ fn deleted_for_me(chat: &str, id: &str) -> Event {
     Event::DeleteMessageForMeUpdate(u.from_full_sync(false).build())
 }
 
-fn person(address: &str) -> GroupParticipantInfo {
+pub fn person(address: &str) -> GroupParticipantInfo {
     GroupParticipantInfo::builder().jid(address.parse().unwrap()).build()
 }
 
-fn in_group(id: &str, by: &str, did: GroupNotificationAction) -> Event {
+pub fn in_group(id: &str, by: &str, did: GroupNotificationAction) -> Event {
     let u = said::GroupUpdate::builder().group_jid(GROUP.parse().unwrap()).notification_id(id.to_string());
     let u = u.participant(by.parse::<Jid>().unwrap()).timestamp(moment(THEN + 50)).action(Box::new(did));
     Event::GroupUpdate(u.is_lid_addressing_mode(false).build())
 }
 
 /// Receives something `after` seconds later than the first.
-fn later(shared: &Arc<Shared>, id: &str, chat: &str, sender: &str, after: i64, message: &wa::Message) {
+pub fn later(shared: &Arc<Shared>, id: &str, chat: &str, sender: &str, after: i64, message: &wa::Message) {
     let mut info = envelope(id, chat, sender, None);
     info.timestamp = moment(THEN + after);
     shared.on_message(message, &info, None);
 }
 
-fn text(b: &Bench, chat: &str, id: &str, after: i64) {
+pub fn text(b: &Bench, chat: &str, id: &str, after: i64) {
     later(&b.shared, id, chat, if chat == GROUP { ANA } else { chat }, after, &wa::Message::text(id));
 }
 
@@ -173,24 +173,26 @@ impl EventHandler for Server {
             return;
         }
         let asked = sent(&self.fixture, "iq").into_iter().find(|n| attr(n, "id").as_ref() == Some(&id));
-        let Some(answer) = asked.and_then(|asked| (self.answer)(&asked)) else { return };
-        let answer = answer.attr("id", id).build();
+        let Some(asked) = asked else { return };
+        let Some(answer) = (self.answer)(&asked) else { return };
+        let from = attr(&asked, "to").unwrap_or_default();
+        let answer = answer.attr("id", id).attr("from", from).build();
         let fixture = self.fixture.clone();
         tokio::task::block_in_place(|| Handle::current().block_on(fixture.inject(answer))).unwrap();
     }
 }
 
-fn result() -> NodeBuilder {
+pub fn result() -> NodeBuilder {
     NodeBuilder::new("iq").attr("type", "result")
 }
 
-fn refusal(code: &str) -> NodeBuilder {
+pub fn refusal(code: &str) -> NodeBuilder {
     let why = NodeBuilder::new("error").attr("code", code.to_string()).attr("text", "no").build();
     NodeBuilder::new("iq").attr("type", "error").children([why])
 }
 
 /// Whether a request changes the settings of the account.
-fn patch(iq: &Node) -> Option<Vec<u8>> {
+pub fn patch(iq: &Node) -> Option<Vec<u8>> {
     let collection = iq.children()?.first()?.children()?.first()?;
     let patch = collection.children()?.iter().find(|n| n.tag == "patch")?;
     match &patch.content {
@@ -203,7 +205,7 @@ const KEY: [u8; 6] = [0, 0, 0, 0, 0, 1];
 
 /// An account whose settings came long ago, with a server that takes changes
 /// of them, and that answers the rest with `other`.
-async fn account(
+pub async fn account(
     name: &str,
     other: impl Fn(&Node) -> Option<NodeBuilder> + Send + Sync + 'static,
 ) -> (Scratch, Arc<Daemon>, Whatsapp, Arc<CallFixture>) {
@@ -213,7 +215,7 @@ async fn account(
     let store = fixture.client().persistence_manager().backend();
     let key = AppStateSyncKey { key_data: vec![5; 32], fingerprint: Vec::new(), timestamp: 1 };
     store.set_sync_key(&KEY, key).await.unwrap();
-    for collection in ["regular_low", "regular_high"] {
+    for collection in ["critical_unblock_low", "regular_low", "regular_high"] {
         let state = HashState { version: 7, bootstrapped: true, ..HashState::default() };
         store.set_version(collection, state).await.unwrap();
     }
@@ -224,7 +226,7 @@ async fn account(
     (dir, host, wa, fixture)
 }
 
-async fn plain(name: &str) -> (Scratch, Arc<Daemon>, Whatsapp, Arc<CallFixture>) {
+pub async fn plain(name: &str) -> (Scratch, Arc<Daemon>, Whatsapp, Arc<CallFixture>) {
     account(name, |_| None).await
 }
 
@@ -245,7 +247,7 @@ fn indexes(fixture: &CallFixture) -> Vec<Vec<String>> {
     changes(fixture).into_iter().map(|(index, _)| index).collect()
 }
 
-fn why(e: anyhow::Error) -> String {
+pub fn why(e: anyhow::Error) -> String {
     e.downcast::<Refused>().unwrap().0
 }
 
@@ -1109,7 +1111,7 @@ async fn a_cleared_chat_leaves_no_proto() {
     let dir = Scratch::new("cleared");
     let b = bench_in(dir.path());
     b.receive("P1", ANA, ANA, None, &crate::outgoing::with_secret(picture(), [7; 32]));
-    b.shared.reaction(ANA, "P1", ANA, "👍");
+    b.shared.reaction(ANA, "P1", ANA, "👍", 1);
     let file = dir.path().join("picture.jpg");
     let elsewhere = Scratch::new("elsewhere");
     let saved = elsewhere.path().join("saved.jpg");
@@ -1301,8 +1303,7 @@ async fn the_list_from_the_phone_replaces_ours() {
     assert_eq!((blocked(ANA), blocked(LUIS)), (true, false));
     // It is asked for when a chat with a person opens.
     wa.watch(Some(ANA)).await;
-    until("the list comes", || !blocked(ANA)).await;
-    assert!(blocked(LUIS));
+    until("the list comes", || !blocked(ANA) && blocked(LUIS)).await;
     // And not again right after.
     let asked = *lock(&wa.shared().blocked_asked);
     wa.watch(Some(LUIS)).await;

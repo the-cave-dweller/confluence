@@ -9,21 +9,19 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use confluence_core::model::{ChatKind, MemberRole, Membership};
+use confluence_core::model::ChatKind;
 use tokio::sync::mpsc;
-use whatsapp_rust::http::{HttpRequest, HttpStatusError};
 use whatsapp_rust::prelude::*;
-use whatsapp_rust::types::message::AddressingMode;
 use whatsapp_rust::{
-    AppStateResyncMode, MemberAddMode, ParticipantType, ProfilePictureRequest, ProfilePictureTarget,
+    AppStateResyncMode, GroupProfilePicture, PictureType, ProfilePictureRequest, ProfilePictureTarget,
     ProfilePictureType, WAPatchName, schemas,
 };
 
-use crate::{errors, jid};
-use crate::shared::{Shared, check, now_ms, safe_name};
+use crate::pages::fetch_picture;
+use crate::shared::{Shared, check, now_ms};
 use crate::stickers;
 use crate::store::{CHATS_REPLAYED, FAVORITES_REPLAYED};
-use crate::worker::Job;
+use crate::{errors, jid};
 
 pub const PAUSE: Duration = Duration::from_millis(250);
 /// Rest after the server refused for being asked too much without saying for
@@ -31,13 +29,19 @@ pub const PAUSE: Duration = Duration::from_millis(250);
 const REST: Duration = Duration::from_secs(5 * 60);
 /// Pictures are looked up again after this long, in case a change was missed.
 const AVATAR_LIFETIME_MS: i64 = 14 * 24 * 3600 * 1000;
+/// Groups whose pictures are asked for at once.
+const PICTURES: usize = 50;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Errand {
     /// Subject and members of a group.
     Group(String),
+    /// The list of the groups I am in.
+    Groups,
     /// Profile picture; `changed` when the server announced a new one.
     Avatar { id: String, changed: bool },
+    /// The same of several groups, made of those that wait.
+    Pictures(Vec<(String, bool)>),
     /// Tell the server that a sticker was starred or unstarred here.
     Star(String),
     /// Download of a sticker for the library.
@@ -66,7 +70,30 @@ fn next(waiting: &mut VecDeque<Errand>, stars: bool) -> Option<Errand> {
     // Nobody waits for a sticker, and a first sync brings a lot of them.
     let last = |e: &Errand| matches!(e, Errand::Sticker(_) | Errand::Pack(_));
     let at = waiting.iter().position(|e| can(e) && !last(e)).or_else(|| waiting.iter().position(can))?;
-    waiting.remove(at)
+    let errand = waiting.remove(at)?;
+    Some(if picture_of_group(&errand).is_some() { gather(waiting, errand) } else { errand })
+}
+
+/// The group whose picture an errand is about.
+fn picture_of_group(errand: &Errand) -> Option<(String, bool)> {
+    match errand {
+        Errand::Avatar { id, changed } if jid::kind(id) == ChatKind::Group => Some((id.clone(), *changed)),
+        _ => None,
+    }
+}
+
+/// Puts the pictures of groups that wait into one errand, up to as many as are
+/// asked for at once.
+fn gather(waiting: &mut VecDeque<Errand>, first: Errand) -> Errand {
+    let mut groups: Vec<_> = picture_of_group(&first).into_iter().collect();
+    waiting.retain(|e| match picture_of_group(e) {
+        Some(group) if groups.len() < PICTURES => {
+            groups.push(group);
+            false
+        }
+        _ => true,
+    });
+    Errand::Pictures(groups)
 }
 
 /// Puts an errand among those that wait, once.
@@ -76,7 +103,7 @@ fn queue(waiting: &mut VecDeque<Errand>, e: Errand) {
     }
     // A group's name matters more than anybody's picture.
     match e {
-        Errand::Group(_) | Errand::Star(_) => waiting.push_front(e),
+        Errand::Group(_) | Errand::Groups | Errand::Star(_) => waiting.push_front(e),
         _ => waiting.push_back(e),
     }
 }
@@ -143,8 +170,10 @@ pub async fn run(shared: Weak<Shared>, mut errands: mpsc::UnboundedReceiver<Erra
             continue;
         }
         let result = match &errand {
-            Errand::Group(id) => group(&shared, &client, id).await,
+            Errand::Group(id) => shared.fetch_group(&client, id).await,
+            Errand::Groups => groups(&shared, &client).await,
             Errand::Avatar { id, changed } => avatar(&shared, &client, id, *changed).await,
+            Errand::Pictures(groups) => pictures(&shared, &client, groups).await,
             Errand::Star(hash) => stickers::send_star(&shared, &client, hash).await,
             Errand::Sticker(hash) => stickers::fetch(&shared, &client, hash).await,
             Errand::Pack(hash) => stickers::fetch_pack(&shared, &client, hash).await,
@@ -160,56 +189,8 @@ pub async fn run(shared: Weak<Shared>, mut errands: mpsc::UnboundedReceiver<Erra
     }
 }
 
-async fn group(shared: &Shared, client: &Arc<Client>, id: &str) -> Result<()> {
-    let jid = jid::parse(id).context("not a group")?;
-    let meta = match client.groups().fetch_metadata(&jid).await {
-        // Only those inside are told.
-        Err(e) if errors::is_outside(&e) => {
-            shared.outside(id, Membership::Left);
-            return Ok(());
-        }
-        meta => meta?,
-    };
-    shared.store.set_group(id, meta.subject.as_deref(), Some(meta.participants.len() as u32))?;
-    shared.store.set_addressing(id, meta.addressing_mode == AddressingMode::Lid)?;
-    shared.store.set_timer(id, meta.ephemeral.as_ref().and_then(|e| e.expiration).unwrap_or(0))?;
-    let me = meta.participants.iter().find(|p| {
-        let addresses = [Some(&p.jid), p.phone_number.as_ref(), p.lid.as_ref()];
-        addresses.into_iter().flatten().any(|j| shared.is_me(&jid::bare(j)))
-    });
-    let role = me.map(|p| match p.participant_type {
-        ParticipantType::SuperAdmin => MemberRole::Owner,
-        ParticipantType::Admin => MemberRole::Admin,
-        _ => MemberRole::Member,
-    });
-    shared.store.change_group(id, |group| {
-        // The list does not name everybody in every group, so not being on it
-        // says nothing.
-        if role.is_some() || !matches!(group.standing, Some(Membership::Left | Membership::Removed)) {
-            group.standing = Some(Membership::Member);
-            group.role = role;
-        }
-        group.locked = Some(meta.is_locked);
-        group.announce = Some(meta.is_announcement);
-        group.approval = Some(meta.membership_approval);
-        group.all_add = Some(matches!(meta.member_add_mode, Some(MemberAddMode::AllMemberAdd)));
-        group.admin_reports = Some(meta.allow_admin_reports);
-        group.parent = meta.parent_group_jid.as_ref().map(jid::bare);
-        group.community = Some(meta.is_parent_group);
-        group.announcements = Some(meta.is_default_sub_group);
-        group.ended = Some(meta.is_suspended);
-    })?;
-    shared.refresh_name(id);
-    shared.redescribe(id);
-    shared.count_members(id);
-    let mut pairs = Vec::new();
-    for p in &meta.participants {
-        pairs.extend([&p.phone_number, &p.lid].into_iter().flatten().filter_map(|other| jid::lid_pair(&p.jid, other)));
-    }
-    if !pairs.is_empty() {
-        // Joining chats has to happen in order with their messages.
-        shared.jobs.send(Job::Learned(pairs)).await?;
-    }
+async fn groups(shared: &Shared, client: &Client) -> Result<()> {
+    shared.overview_apply(&client.groups().list_participating().await?);
     Ok(())
 }
 
@@ -239,39 +220,49 @@ async fn replay_chats(shared: &Shared, client: &Client) -> Result<()> {
     shared.store.set_done(CHATS_REPLAYED)
 }
 
-async fn avatar(shared: &Shared, client: &Arc<Client>, id: &str, changed: bool) -> Result<()> {
+/// Whether the picture of a chat has to be looked up.
+fn is_wanted(shared: &Shared, id: &str, changed: bool) -> Result<bool> {
     let known = shared.store.avatar(id)?;
-    if !changed && known.as_ref().is_some_and(|(_, checked)| now_ms() - checked < AVATAR_LIFETIME_MS) {
+    Ok(changed || known.is_none_or(|(_, checked)| now_ms() - checked >= AVATAR_LIFETIME_MS))
+}
+
+async fn avatar(shared: &Shared, client: &Arc<Client>, id: &str, changed: bool) -> Result<()> {
+    if !is_wanted(shared, id, changed)? {
         return Ok(());
     }
     let jid = jid::parse(id).context("not a chat")?;
-    let target = match jid::kind(id) {
-        ChatKind::Direct => ProfilePictureTarget::Contact(&jid),
-        ChatKind::Group => ProfilePictureTarget::Group(&jid),
+    if jid::kind(id) == ChatKind::Channel {
         // Channel pictures come through another request the UI can do without.
-        ChatKind::Channel => return shared.store.avatar_checked(id, None, now_ms()),
-    };
-    let request = ProfilePictureRequest::new(target, ProfilePictureType::Preview);
-    let Some(picture) = client.pictures().lookup(request).await?.into_found() else {
-        // No picture, or hidden from us.
+        return shared.store.avatar_checked(id, None, now_ms());
+    }
+    let request = ProfilePictureRequest::new(ProfilePictureTarget::Contact(&jid), ProfilePictureType::Preview);
+    let picture = client.pictures().lookup(request).await?.into_found();
+    keep_picture(shared, client, id, picture.as_ref().map(|p| (p.id.as_str(), p.url.as_str())), changed).await
+}
+
+/// Shows the picture of a chat, given as its name and its address, or that it
+/// has none, or one that is hidden from us.
+async fn keep_picture(
+    shared: &Shared,
+    client: &Arc<Client>,
+    id: &str,
+    picture: Option<(&str, &str)>,
+    changed: bool,
+) -> Result<()> {
+    let before = shared.store.avatar(id)?.and_then(|(picture, _)| picture);
+    if let Some(old) = before.filter(|old| Some(old.as_str()) != picture.map(|(name, _)| name)) {
+        shared.drop_full_picture(id, &old);
+    }
+    let Some((name, url)) = picture else {
         shared.store.avatar_checked(id, None, now_ms())?;
         if changed {
             shared.update_known_chat(id, |c| c.avatar = None);
         }
         return Ok(());
     };
-    let path = shared.media_dir().join(format!("avatar-{}-{}.jpg", safe_name(id), safe_name(&picture.id)));
-    if !path.exists() {
-        let response = client.http_client().execute(HttpRequest::get(&picture.url)).await?;
-        if response.status_code != 200 {
-            return Err(HttpStatusError { status: response.status_code }).context("downloading a picture");
-        }
-        if response.body.is_empty() {
-            bail!("a picture came empty");
-        }
-        tokio::fs::write(&path, &response.body).await?;
-    }
-    shared.store.avatar_checked(id, Some(&picture.id), now_ms())?;
+    let path = shared.small_picture(id, name);
+    fetch_picture(client, url, &path).await?;
+    shared.store.avatar_checked(id, Some(name), now_ms())?;
     let path = path.to_string_lossy().into_owned();
     let mut old = None;
     shared.update_known_chat(id, |c| old = c.avatar.replace(path.clone()));
@@ -279,6 +270,41 @@ async fn avatar(shared: &Shared, client: &Arc<Client>, id: &str, changed: bool) 
         let _ = tokio::fs::remove_file(old).await;
     }
     Ok(())
+}
+
+/// The pictures of several groups, with one request for their addresses.
+async fn pictures(shared: &Shared, client: &Arc<Client>, groups: &[(String, bool)]) -> Result<()> {
+    let mut wanted = Vec::new();
+    for (id, changed) in groups {
+        if is_wanted(shared, id, *changed)?
+            && let Some(jid) = jid::parse(id)
+        {
+            wanted.push((jid, id, *changed));
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let asked = wanted.iter().map(|(jid, ..)| jid.clone()).collect();
+    let answer = client.groups().get_profile_pictures(asked, PictureType::Preview).await?;
+    let mut failed = None;
+    for (jid, id, changed) in wanted {
+        let picture = match answer.iter().find(|p| p.group_jid == jid) {
+            Some(GroupProfilePicture { url: Some(url), photo_id: Some(name), .. }) => Some((name.as_str(), url.as_str())),
+            // The server had trouble with this one.
+            Some(p) if p.status.is_some_and(|status| status >= 500) => continue,
+            _ => None,
+        };
+        if let Err(e) = keep_picture(shared, client, id, picture, changed).await {
+            // Too much was asked: those that came are here, so the next time
+            // it is about the others.
+            if errors::pause(&e, REST).is_some() {
+                return Err(e);
+            }
+            failed = Some(e);
+        }
+    }
+    failed.map_or(Ok(()), Err)
 }
 
 /// Queues the lookups a previous run did not get to.
@@ -348,6 +374,62 @@ mod tests {
         assert_eq!(after(403, None), (PAUSE, vec![avatar.clone()]));
         let mut waiting = VecDeque::from([avatar.clone()]);
         assert_eq!((rest_after(&mut waiting, group, Ok(())), waiting.len()), (PAUSE, 1));
+    }
+
+    fn of_group(n: usize) -> Errand {
+        Errand::Avatar { id: format!("12036300000000{n:04}@g.us"), changed: n == 0 }
+    }
+
+    #[test]
+    fn pictures_go_in_batches_of_fifty() {
+        let person = Errand::Avatar { id: "34600111222@s.whatsapp.net".into(), changed: false };
+        let group = Errand::Group("g".into());
+        let mut waiting: VecDeque<_> = (0..120).map(of_group).collect();
+        waiting.insert(1, person.clone());
+        waiting.insert(70, group.clone());
+        let ids = |errand: Option<Errand>| match errand {
+            Some(Errand::Pictures(groups)) => groups,
+            other => panic!("not a batch: {other:?}"),
+        };
+        let first = ids(next(&mut waiting, true));
+        assert_eq!((first.len(), first[0].1, first[1].1), (50, true, false));
+        assert_eq!(first[49].0, "120363000000000049@g.us");
+        // The others keep their turn, and people go one by one.
+        assert_eq!(next(&mut waiting, true), Some(person));
+        assert_eq!(ids(next(&mut waiting, true)).len(), 50);
+        assert_eq!(next(&mut waiting, true), Some(group));
+        assert_eq!((ids(next(&mut waiting, true)).len(), next(&mut waiting, true)), (20, None));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_request_asks_for_a_batch() {
+        use crate::backend::tests::{attr, sent};
+        use whatsapp_rust::NodeBuilder;
+        use whatsapp_rust::wacore_binary::Node;
+        let pictures = |iq: &Node| iq.children()?.iter().find(|n| n.tag == "pictures").cloned();
+        let (_dir, _, wa, fixture) = crate::manage::tests::account("batch", move |iq| {
+            let asked = pictures(iq)?;
+            let status = |n: usize| if n == 1 { "500" } else { "204" };
+            let answer = asked.children()?.iter().enumerate().map(|(n, one)| {
+                let id = attr(one, "sub_group_jid").unwrap_or_default();
+                NodeBuilder::new("picture").attr("sub_group_jid", id).attr("status", status(n)).build()
+            });
+            let answer = NodeBuilder::new("pictures").children(answer.collect::<Vec<_>>()).build();
+            Some(crate::manage::tests::result().children([answer]))
+        })
+        .await;
+        let shared = wa.shared();
+        let id = |n: usize| of_group(n);
+        let groups: Vec<_> = (0..3).filter_map(|n| picture_of_group(&id(n))).collect();
+        // One that was looked up lately is left out.
+        shared.store.avatar_checked(&groups[2].0, None, now_ms()).unwrap();
+        super::pictures(shared, fixture.client(), &groups).await.unwrap();
+        let checked = |n: usize| shared.store.avatar(&groups[n].0).unwrap().is_some();
+        // The one the server had trouble with has another chance.
+        assert_eq!([checked(0), checked(1), checked(2)], [true, false, true]);
+        let requests: Vec<_> = sent(&fixture, "iq").iter().filter_map(pictures).collect();
+        assert_eq!((requests.len(), requests[0].children().unwrap().len()), (1, 2));
+        fixture.shutdown().await.unwrap();
     }
 
     #[tokio::test]

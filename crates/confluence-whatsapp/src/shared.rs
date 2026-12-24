@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,6 +22,8 @@ use crate::calls::Calls;
 use crate::gates::Gates;
 use crate::login::LoginEvent;
 use crate::manage::Seen;
+use crate::names::Looked;
+use crate::older::Pager;
 use crate::rights::{self, ChatFacts};
 use crate::store::SideStore;
 use crate::worker::Job;
@@ -84,6 +87,22 @@ pub struct Shared {
     pub blocked_asked: Mutex<Option<Instant>>,
     /// What the others were last told that the user does, where and when.
     pub told_doing: Mutex<Option<(String, ChatActivity, Instant)>>,
+    /// Numbers and public names the server was asked about: when, and what it
+    /// said. Held while it is asked, so that it is about one at a time.
+    pub looked_up: tokio::sync::Mutex<HashMap<String, (Instant, Looked)>>,
+    /// How many searches wanted somebody looked up.
+    pub searches: AtomicU64,
+    /// The chat whose page the user last opened, and when the network was
+    /// asked about each one.
+    pub page: Mutex<Option<String>>,
+    pub pages_asked: Mutex<HashMap<String, Instant>>,
+    /// Whether the person of the chat on screen is there.
+    pub present: Mutex<Option<(String, Presence)>>,
+    /// How many times the account was connected.
+    pub connections: AtomicU64,
+    /// Chats whose older messages the phone is being asked for, and how often
+    /// it did not answer.
+    pub pager: Mutex<Pager>,
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -155,6 +174,13 @@ impl Shared {
             reading: Mutex::new(HashMap::new()),
             blocked_asked: Mutex::new(None),
             told_doing: Mutex::new(None),
+            looked_up: Default::default(),
+            searches: AtomicU64::new(0),
+            page: Mutex::new(None),
+            pages_asked: Mutex::new(HashMap::new()),
+            present: Mutex::new(None),
+            connections: AtomicU64::new(0),
+            pager: Mutex::new(Pager::default()),
         }
     }
 
@@ -178,8 +204,15 @@ impl Shared {
         self.media_dir().join(format!("thumb-{}.jpg", message_file(chat, id)))
     }
 
+    /// Where the picture of what a message answers is kept.
+    pub fn quote_file(&self, chat: &str, id: &str) -> PathBuf {
+        self.media_dir().join(format!("thumb-quote-{}.jpg", message_file(chat, id)))
+    }
+
     pub fn forget_preview(&self, chat: &str, id: &str) {
-        let _ = std::fs::remove_file(self.preview_file(chat, id));
+        for file in [self.preview_file(chat, id), self.quote_file(chat, id)] {
+            let _ = std::fs::remove_file(file);
+        }
     }
 
     pub fn state(&self, state: AccountState) {
@@ -259,16 +292,7 @@ impl Shared {
         if self.is_me(id) {
             return "You".into();
         }
-        let names = check("reading a name", self.store.names(id));
-        names.contact.or(names.push).unwrap_or_else(|| jid::fallback_name(id))
-    }
-
-    /// Same, from an address as it came over the wire.
-    pub fn person_at(&self, address: &str) -> String {
-        match jid::parse(address) {
-            Some(j) => self.person(&self.canonical(&j)),
-            None => address.to_string(),
-        }
+        check("reading a name", self.store.names(id)).shown().unwrap_or_else(|| jid::fallback_name(id))
     }
 
     /// Name of a chat, when something better than its address is known.
@@ -280,8 +304,7 @@ impl Shared {
             let name = self.me().name;
             return Some(if name.is_empty() { "You".into() } else { format!("{name} (you)") });
         }
-        let names = check("reading a name", self.store.names(id));
-        names.contact.or(names.push)
+        check("reading a name", self.store.names(id)).shown()
     }
 
     pub fn chat_name(&self, id: &str) -> String {
@@ -324,13 +347,14 @@ impl Shared {
     pub fn facts(&self, chat: &str) -> ChatFacts {
         let row = check("reading a chat", self.store.chat(chat));
         let mine = self.is_me(chat);
+        let timer = check("reading a timer", self.store.timer(chat));
         let facts = ChatFacts {
             kind: jid::kind(chat),
             mine,
             shape: if mine { shape::SAVED } else { "" },
             phone_only: row.phone_only,
             blocked: check("reading a person", self.store.is_blocked(chat)),
-            timer: check("reading a timer", self.store.timer(chat)) > 0,
+            timer: timer > 0,
             gates: *lock(&self.gates),
             ..ChatFacts::default()
         };
@@ -349,6 +373,12 @@ impl Shared {
                 add_members: who(group.all_add.map(|all| !all)),
                 approval: group.approval,
                 admin_reports: group.admin_reports,
+                disappearing: Some(timer),
+                history_for_new: group.history_for_new,
+                invite_link: who(group.all_link.map(|all| !all)),
+                share_history: who(group.all_share.map(|all| !all)),
+                forwarded_many: group.no_many_forwards.map(|no| !no),
+                limited_sharing: group.limited_sharing,
                 ..ChatSettings::default()
             },
             shape: match (group.community, group.announcements) {
@@ -369,8 +399,10 @@ impl Shared {
         chat.limits = Some(rights::chat_limits(&facts));
         chat.blocked = facts.blocked;
         chat.shape = facts.shape.to_string();
-        if facts.kind == ChatKind::Group {
-            chat.parent = check("reading a group", self.store.group_row(&chat.id)).parent;
+        match facts.kind {
+            ChatKind::Group => chat.parent = check("reading a group", self.store.group_row(&chat.id)).parent,
+            ChatKind::Direct => chat.verified = check("reading a name", self.store.names(&chat.id)).verified,
+            ChatKind::Channel => {}
         }
     }
 
@@ -409,17 +441,11 @@ impl Shared {
         let _ = self.errands.send(Errand::Avatar { id: id.to_string(), changed: false });
     }
 
-    /// Brings a chat's name up to date after learning one.
+    /// Brings a chat's name up to date after learning one, or after losing it.
     pub fn refresh_name(&self, id: &str) {
-        if let Some(name) = self.known_name(id) {
-            self.update_known_chat(id, |c| c.name = name);
-        }
-    }
-
-    /// Saves names of a person and shows them.
-    pub fn learn_names(&self, id: &str, contact: Option<&str>, push: Option<&str>) {
-        if check("saving a name", self.store.set_names(id, contact, push)) {
-            self.refresh_name(id);
+        let name = self.known_name(id);
+        if name.is_some() || jid::kind(id) == ChatKind::Direct {
+            self.update_known_chat(id, |c| c.name = name.unwrap_or_else(|| jid::fallback_name(id)));
         }
     }
 
@@ -446,7 +472,10 @@ impl Shared {
     /// Files under `new` what was under `old`, for good.
     fn move_chat(&self, old: &str, new: &str) {
         let moved = check("joining chats", self.store.rename_chat(old, new));
-        let Some(before) = self.host.get_chat(&self.account, old) else { return self.refresh_name(new) };
+        let Some(before) = self.host.get_chat(&self.account, old) else {
+            self.refresh_name(new);
+            return self.sign_again(new);
+        };
         let there = self.host.get_chat(&self.account, new);
         self.update_chat(new, |_| {});
         self.host.rename_chat(&self.account, old, new, None);
@@ -474,6 +503,7 @@ impl Shared {
             self.host.upsert_messages(messages);
         }
         self.refresh_name(new);
+        self.sign_again(new);
     }
 
     /// Tells the service what it could not be told when it was learned.

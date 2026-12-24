@@ -31,6 +31,8 @@ use crate::{convert, stickers, texts};
 
 /// Longest side of the preview sent inside a picture message.
 const THUMBNAIL_SIDE: u32 = 96;
+/// Side of the picture of a group.
+const GROUP_SIDE: u32 = 640;
 /// WhatsApp refuses anything larger, and the upload is held in memory.
 const MAX_UPLOAD: u64 = 200 * 1024 * 1024;
 
@@ -144,24 +146,38 @@ struct Picture {
     thumbnail: Vec<u8>,
 }
 
+fn jpeg(picture: &image::DynamicImage) -> Option<Vec<u8>> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    picture.to_rgb8().write_to(&mut out, ImageFormat::Jpeg).ok()?;
+    Some(out.into_inner())
+}
+
+/// Reads a picture and turns it the way its notes say is up.
+fn upright(bytes: &[u8]) -> Option<(image::DynamicImage, ImageFormat, Orientation)> {
+    let format = image::guess_format(bytes).ok()?;
+    let orientation = image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
+        .into_decoder()
+        .and_then(|mut d| d.orientation())
+        .unwrap_or(Orientation::NoTransforms);
+    let mut picture = image::load_from_memory_with_format(bytes, format).ok()?;
+    picture.apply_orientation(orientation);
+    Some((picture, format, orientation))
+}
+
+/// Makes a picture one of a group: the square in its middle, in the size and
+/// the format WhatsApp keeps.
+pub fn group_picture(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (picture, ..) = upright(bytes)?;
+    jpeg(&picture.resize_to_fill(GROUP_SIDE, GROUP_SIDE, image::imageops::FilterType::Triangle))
+}
+
 /// Reads a picture, converting what WhatsApp does not show inline to JPEG.
 /// What goes out is the picture alone, without the notes a camera or an
 /// editor leaves in the file: place, date, device, comments, previews.
 /// `None` when it is in a format we cannot read.
 fn prepare_picture(bytes: Vec<u8>) -> Option<Picture> {
-    let format = image::guess_format(&bytes).ok()?;
-    let orientation = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format)
-        .into_decoder()
-        .and_then(|mut d| d.orientation())
-        .unwrap_or(Orientation::NoTransforms);
-    let mut picture = image::load_from_memory_with_format(&bytes, format).ok()?;
     // Which side is up is one of those notes, so the picture is turned here.
-    picture.apply_orientation(orientation);
-    let jpeg = |i: &image::DynamicImage| {
-        let mut out = std::io::Cursor::new(Vec::new());
-        i.to_rgb8().write_to(&mut out, ImageFormat::Jpeg).ok()?;
-        Some(out.into_inner())
-    };
+    let (picture, format, orientation) = upright(&bytes)?;
     let thumbnail = jpeg(&picture.thumbnail(THUMBNAIL_SIDE, THUMBNAIL_SIDE))?;
     let (width, height) = (picture.width(), picture.height());
     // A picture that needed no turning keeps its own encoding.

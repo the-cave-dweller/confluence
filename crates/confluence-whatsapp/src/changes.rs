@@ -55,7 +55,9 @@ impl Shared {
             Action::Pin { target, .. } => ("pin", target),
             Action::Keep { target, .. } => ("keep", target),
             Action::Vote { target } => ("vote", target),
-            Action::Show(_) | Action::React { .. } | Action::Timer { .. } | Action::Ignore => return,
+            Action::Show(_) | Action::React { .. } | Action::Timer { .. } | Action::Label { .. } | Action::Ignore => {
+                return;
+            }
         };
         let target = target.clone();
         let (deletes, edits) = (matches!(change, Action::Revoke { .. }), matches!(change, Action::Edit { .. }));
@@ -188,7 +190,8 @@ impl Shared {
         };
         check("saving an edit", self.store.edited(&m.chat, &m.id, proto.as_deref(), by.ts));
         m.mention = !m.outgoing && self.calls_me(&m.chat, &body);
-        let mut content = self.finish(&m.chat, &m.id, body);
+        let mut content;
+        (content, m.entities) = self.finish(&m.chat, &m.id, body);
         if let (Content::Media(new), Content::Media(old)) = (&mut content, &m.content) {
             // Editing a caption repeats the media, not the local copies.
             let thumbnail = new.thumbnail.take().or_else(|| old.thumbnail.clone());
@@ -238,6 +241,8 @@ impl Shared {
         self.forget_preview(&m.chat, &m.id);
         self.remove_files(m);
         m.content = Content::Deleted;
+        m.entities.clear();
+        m.reply = None;
         m.reactions.clear();
         m.mention = false;
         m.pinned = false;

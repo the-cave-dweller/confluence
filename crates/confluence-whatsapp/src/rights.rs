@@ -11,6 +11,14 @@ use crate::gates::Gates;
 
 /// What something here carries out with people and groups, by name.
 const BUILT: &[&str] = &[
+    cap::ADMIN_ADD,
+    cap::ADMIN_DESCRIPTION,
+    cap::ADMIN_LINK,
+    cap::ADMIN_MY_TAG,
+    cap::ADMIN_NAME,
+    cap::ADMIN_PICTURE,
+    cap::ADMIN_REMOVE,
+    cap::ADMIN_ROLES,
     cap::CHAT_ARCHIVE,
     cap::CHAT_BLOCK,
     cap::CHAT_CLEAR,
@@ -21,6 +29,8 @@ const BUILT: &[&str] = &[
     cap::CHAT_PIN,
     cap::CHAT_REPORT,
     cap::CHAT_UNREAD,
+    cap::INFO_MEMBERS,
+    cap::INFO_PAGE,
     cap::INFO_PRESENCE,
     cap::MSG_DELETE_ALL,
     cap::MSG_DELETE_ME,
@@ -43,7 +53,8 @@ const BUILT: &[&str] = &[
 /// The same in channels, where most of it is another request.
 const BUILT_IN_CHANNELS: &[&str] = &[cap::CHAT_MUTE, cap::CHAT_PIN, cap::CHAT_UNREAD];
 /// The same for the account as a whole.
-const BUILT_FOR_ACCOUNT: &[&str] = &[cap::ACCOUNT_PROXY, cap::SEND_TOKEN];
+const BUILT_FOR_ACCOUNT: &[&str] =
+    &[cap::ACCOUNT_PROXY, cap::CONTACTS_EDIT, cap::NEW_GROUP, cap::NEW_JOIN, cap::SEND_TOKEN];
 
 /// Bytes of the largest file.
 const FILE: u64 = 2_000_000_000;
@@ -180,6 +191,9 @@ pub fn account_limits() -> AccountLimits {
         group_name: Some(100),
         group_description: Some(2048),
         file: Some(FILE),
+        // The address book has no note, no picture of one's own and no word on
+        // who sees one's number.
+        contact_fields: vec!["last".into()],
         ..AccountLimits::default()
     }
 }
@@ -384,7 +398,8 @@ mod tests {
         // Told is only what is carried out, whatever the server allows.
         let gates = Gates { schedule: true, schedule_files: true, assign: true };
         assert!(account_caps(&gates, &AccountFacts::default()).contains(&cap::SEND_SCHEDULE));
-        assert_eq!(told_of_account(&gates, &AccountFacts::default()), [cap::SEND_TOKEN, cap::ACCOUNT_PROXY]);
+        let told = [cap::SEND_TOKEN, cap::ACCOUNT_PROXY, cap::CONTACTS_EDIT, cap::NEW_GROUP, cap::NEW_JOIN];
+        assert_eq!(told_of_account(&gates, &AccountFacts::default()), told);
         let limits = account_limits();
         assert_eq!((limits.pinned_chats, limits.folders, limits.forward_chats), (Some(3), Some(20), Some(5)));
         assert_eq!((limits.group_name, limits.group_description), (Some(100), Some(2048)));

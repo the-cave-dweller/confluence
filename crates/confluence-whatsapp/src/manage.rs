@@ -497,8 +497,10 @@ impl Shared {
         let online = p.status == PresenceStatus::Available;
         let last_seen = p.last_seen.map(|ts| ts.as_millis());
         let about = (!online && last_seen.is_none()).then(|| "hidden".to_string());
-        let presence = Some(Presence { online: Some(online), last_seen, about });
-        self.host.header(Header { account: self.account.clone(), chat, presence, ..Header::default() });
+        let presence = Presence { online: Some(online), last_seen, about };
+        *lock(&self.present) = Some((chat.clone(), presence.clone()));
+        self.page_changed(&chat);
+        self.host.header(Header { account: self.account.clone(), chat, presence: Some(presence), ..Header::default() });
     }
 
     /// Tells how many there are in the group on screen.
@@ -525,6 +527,7 @@ impl Shared {
 
     /// Asks not to be told any more.
     pub async fn unfollow(&self) {
+        *lock(&self.present) = None;
         let Some(person) = lock(&self.followed).take() else { return };
         let Ok(client) = self.online() else { return };
         if let Err(e) = client.presence().unsubscribe(&person).await {
@@ -781,4 +784,4 @@ fn report_of(chat: &str, entry: &Entry, subject: Option<String>) -> Result<SpamR
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;
