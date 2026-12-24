@@ -43,8 +43,16 @@ This chat does not allow games	Este chat no permite juegos
 This chat does not allow results of bots	Este chat no permite resultados de bots
 This chat does not allow media of any kind	Este chat no permite multimedia de ningún tipo
 this chat does not allow that kind of message	este chat no admite ese tipo de mensaje
-this chat does not allow that reaction	este chat no admite esa reacción
+This chat does not allow that reaction	Este chat no permite esa reacción
 the text is too long for Telegram	el texto es demasiado largo para Telegram
+In this chat a message can only be deleted for everyone	En este chat un mensaje solo se puede borrar para todos
+Telegram no longer lets this message be deleted for everyone	Telegram ya no permite borrar este mensaje para todos
+This message can no longer be edited	Este mensaje ya no se puede editar
+A message cannot be empty; delete it instead	Un mensaje no puede quedar vacío; bórralo
+These messages are gone	Estos mensajes ya no están
+This message cannot be pinned here	Este mensaje no se puede fijar aquí
+This cannot be sent as view once here	Aquí no se puede enviar para ver una sola vez
+This chat does not allow forwarding	Este chat no permite reenviar
 Telegram did not accept this	Telegram no aceptó esto
 Telegram has no way to take this request back	Telegram no permite retirar esta solicitud
 A shared folder has no rules	Una carpeta compartida no tiene reglas
@@ -138,10 +146,6 @@ Expired photo	Foto caducada
 Expired voice message	Mensaje de voz caducado
 Expired video	Vídeo caducado
 Expired file	Archivo caducado
-Disappearing photo, open it on the phone	Foto temporal, ábrela en el teléfono
-Disappearing voice message, open it on the phone	Mensaje de voz temporal, ábrelo en el teléfono
-Disappearing video, open it on the phone	Vídeo temporal, ábrelo en el teléfono
-Disappearing file, open it on the phone	Archivo temporal, ábrelo en el teléfono
 Connecting to Telegram…	Conectando con Telegram…
 Signing in…	Iniciando sesión…
 Checking the code…	Comprobando el código…

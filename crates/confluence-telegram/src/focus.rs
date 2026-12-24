@@ -18,7 +18,7 @@ use crate::info::{self, Full};
 use crate::link::Link;
 use crate::peers::{Kind, Peer, Status, flag};
 use crate::shared::{Shared, check, lock, now_ms};
-use crate::{caps, config};
+use crate::{caps, config, screen};
 
 /// How old the full information of the chat on screen may be.
 const FRESH: Duration = Duration::from_secs(300);
@@ -89,7 +89,7 @@ pub fn restore(shared: &Shared) {
 }
 
 /// The chat on screen, `None` for none.
-fn focused(shared: &Shared) -> Option<i64> {
+pub fn focused(shared: &Shared) -> Option<i64> {
     lock(&shared.focus).chat.map(|c| c.peer)
 }
 
@@ -107,7 +107,9 @@ pub fn watch(shared: &Arc<Shared>, chat: Option<ChatRef>) {
     let next = shared.clone();
     match chat {
         Some(chat) => {
-            let task = shared.runtime.spawn(async move { tokio::join!(follow(&next, chat.peer), stay(&next)) });
+            let task = shared.runtime.spawn(async move {
+                tokio::join!(follow(&next, chat.peer), stay(&next), screen::keep(&next, chat.peer))
+            });
             focus.task = Some(task.abort_handle());
         }
         None => drop(shared.runtime.spawn(async move { tell(&next).await })),

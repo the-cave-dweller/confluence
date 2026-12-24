@@ -25,6 +25,10 @@ use crate::stickers::{self, Missing};
 use crate::store::{Origin, OwnSet, SideStore, seen};
 use crate::{focus, info, origin, peers, updates};
 
+mod acting;
+pub mod messages;
+mod watching;
+
 /// A directory that goes away with the test. Not in /tmp, which is memory.
 pub struct Scratch(PathBuf);
 
@@ -240,6 +244,8 @@ pub struct Daemon {
     outcomes: Mutex<Vec<Outcome>>,
     /// Whether it can make one chat of two.
     keeps_identity: AtomicBool,
+    /// Whether it fetches files that nobody asked for.
+    by_itself: AtomicBool,
     /// Old name, new name and what goes in front of the messages.
     renames: Mutex<Vec<(String, String, Option<String>)>>,
     headers: Mutex<Vec<Header>>,
@@ -361,6 +367,9 @@ impl Host for Daemon {
     }
     fn send_outcome(&self, _: &str, chat: &str, local_id: &str, id: Option<&str>, _: Option<SendFailed>) {
         lock(&self.outcomes).push((chat.into(), local_id.into(), id.map(str::to_string)));
+    }
+    fn transfer_is_manual(&self, _: &str, _: &str, _: &str) -> bool {
+        !self.by_itself.load(Ordering::Relaxed)
     }
     fn keeps_identity(&self) -> bool {
         self.keeps_identity.load(Ordering::Relaxed)

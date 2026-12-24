@@ -122,7 +122,7 @@ fn request(shared: &Shared, chat: ChatRef, text: &str) -> Result<tl::functions::
         no_webpage: false,
         invert_media: false,
         // Which topic it is for goes where a message says what it answers.
-        reply_to: outgoing::reply(&chat, &SendOptions::default())?,
+        reply_to: outgoing::reply(shared, &chat, &SendOptions::default())?,
         peer: shared.input(chat.peer)?,
         message: text.to_string(),
         entities: None,

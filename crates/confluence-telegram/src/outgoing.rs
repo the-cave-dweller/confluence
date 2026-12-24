@@ -25,9 +25,9 @@ use confluence_core::model::*;
 
 use crate::ids::{ChatRef, MessageRef, Thread};
 use crate::link::Link;
-use crate::shared::{Shared, check, message_id};
-use crate::store::Token;
-use crate::{convert, entities, words};
+use crate::shared::{Shared, chat_id, check, message_id};
+use crate::store::{Token, bit};
+use crate::{caps, convert, entities, errors, replies, words};
 
 /// How far the clocks of the server and of this device may be apart, in
 /// milliseconds, when it comes to what was sent before something else.
@@ -42,6 +42,7 @@ const LOOKED_AT: u32 = 100;
 pub enum Request {
     Text(Box<tl::functions::messages::SendMessage>),
     Media(Box<tl::functions::messages::SendMedia>),
+    Album(Box<tl::functions::messages::SendMultiMedia>),
 }
 
 impl Request {
@@ -49,6 +50,7 @@ impl Request {
         match self {
             Request::Text(r) => link.call_now(&**r).await,
             Request::Media(r) => link.call_now(&**r).await,
+            Request::Album(r) => link.call_now(&**r).await,
         }
     }
 
@@ -57,13 +59,18 @@ impl Request {
         match self {
             Request::Text(r) => r.entities.take(),
             Request::Media(r) => r.entities.take(),
+            Request::Album(r) => {
+                let each = r.multi_media.iter_mut().map(|tl::enums::InputSingleMedia::Media(m)| m.entities.take());
+                // All of them, not only up to the first that has some.
+                each.fold(None, |any, one| any.or(one))
+            }
         }
         .is_some()
     }
 }
 
 /// What a message answers and which part of its chat it goes to.
-pub fn reply(to: &ChatRef, options: &SendOptions) -> Result<Option<tl::enums::InputReplyTo>> {
+pub fn reply(shared: &Shared, to: &ChatRef, options: &SendOptions) -> Result<Option<tl::enums::InputReplyTo>> {
     let thread = match to.thread {
         None => None,
         Some(Thread::Message(root)) => Some(root),
@@ -72,10 +79,17 @@ pub fn reply(to: &ChatRef, options: &SendOptions) -> Result<Option<tl::enums::In
     let answered = options.reply_to.as_deref().map(message_id).transpose()?;
     // What answers nothing in a thread answers the message that opened it.
     let Some(reply_to_msg_id) = answered.or(thread) else { return Ok(None) };
+    let elsewhere = replies::elsewhere(to, options).filter(|_| answered.is_some()).map(chat_id).transpose()?;
+    if let Some(chat) = elsewhere
+        && (caps::is_protected(shared, chat)
+            || check("reading a message", shared.store.flags(chat, reply_to_msg_id)) & bit::PROTECTED != 0)
+    {
+        return Err(errors::not_sent(fail::NOT_ALLOWED, words::NO_FORWARDING));
+    }
     let reply = tl::types::InputReplyToMessage {
         reply_to_msg_id,
         top_msg_id: thread,
-        reply_to_peer_id: None,
+        reply_to_peer_id: elsewhere.map(|chat| shared.input(chat)).transpose()?,
         quote_text: options.quote.clone().filter(|q| answered.is_some() && !q.is_empty()),
         quote_entities: None,
         quote_offset: None,
@@ -88,7 +102,7 @@ pub fn reply(to: &ChatRef, options: &SendOptions) -> Result<Option<tl::enums::In
 }
 
 /// When a message is to be delivered, as the server counts.
-fn schedule_date(options: &SendOptions) -> Option<i32> {
+pub fn schedule_date(options: &SendOptions) -> Option<i32> {
     options.at.map(|at| i32::try_from(at / 1000).unwrap_or(i32::MAX))
 }
 
@@ -110,7 +124,7 @@ pub fn text_request(
         invert_media: false,
         allow_paid_floodskip: false,
         peer: shared.input(to.peer)?,
-        reply_to: reply(to, options)?,
+        reply_to: reply(shared, to, options)?,
         message: body.to_string(),
         random_id,
         reply_markup: None,
@@ -145,7 +159,7 @@ pub fn media_request(
         invert_media: false,
         allow_paid_floodskip: false,
         peer: shared.input(to.peer)?,
-        reply_to: reply(to, options)?,
+        reply_to: reply(shared, to, options)?,
         media,
         message: caption.to_string(),
         random_id,
@@ -191,9 +205,19 @@ pub struct Sent {
     pub id: i32,
     /// The message as the server stored it, unless it only gave its number.
     pub message: Option<tl::enums::Message>,
+    /// What it says of a text it only gave a number to.
+    pub short: Option<Short>,
     pub date: i32,
     /// Whether it waits on the server for its hour.
     pub scheduled: bool,
+}
+
+/// The parts of a sent text that only the server knows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Short {
+    pub entities: Vec<tl::enums::MessageEntity>,
+    pub media: Option<tl::enums::MessageMedia>,
+    pub ttl_period: Option<i32>,
 }
 
 impl Sent {
@@ -208,7 +232,12 @@ pub fn find_sent(answer: &tl::enums::Updates, random: i64) -> Option<Sent> {
     use tl::enums::{Update as U, Updates as A};
     let updates = match answer {
         A::UpdateShortSentMessage(s) => {
-            return Some(Sent { id: s.id, message: None, date: s.date, scheduled: false });
+            let short = Short {
+                entities: s.entities.clone().unwrap_or_default(),
+                media: s.media.clone(),
+                ttl_period: s.ttl_period,
+            };
+            return Some(Sent { id: s.id, message: None, short: Some(short), date: s.date, scheduled: false });
         }
         A::Updates(u) => &u.updates,
         A::Combined(u) => &u.updates,
@@ -228,7 +257,15 @@ pub fn find_sent(answer: &tl::enums::Updates, random: i64) -> Option<Sent> {
         matches!(message, tl::enums::Message::Message(m) if m.id == id).then(|| (message.clone(), scheduled))
     });
     let scheduled = message.as_ref().is_some_and(|(_, scheduled)| *scheduled);
-    Some(Sent { id, message: message.map(|(message, _)| message), date: 0, scheduled })
+    Some(Sent { id, message: message.map(|(message, _)| message), short: None, date: 0, scheduled })
+}
+
+/// Same, for what left with this token.
+pub fn sent_with(answer: &tl::enums::Updates, token: &Token) -> Option<Sent> {
+    let sent = find_sent(answer, token.random_id)?;
+    // A number alone does not say what it counts.
+    let scheduled = sent.scheduled || (sent.message.is_none() && token.at.is_some());
+    Some(Sent { scheduled, ..sent })
 }
 
 /// What a message says, to know it again by.
@@ -241,6 +278,8 @@ pub enum Said {
     Gif { caption: String },
     File { caption: String, size: u64 },
     Sticker { size: i64 },
+    /// Nothing that could tell it from others.
+    Else,
 }
 
 impl Said {
@@ -358,9 +397,9 @@ mod tests {
         let opened = message_reply(r.reply_to);
         assert_eq!((opened.reply_to_msg_id, opened.top_msg_id), (77, Some(77)));
         let with = SendOptions { reply_to: Some("80".into()), ..options() };
-        let answer = message_reply(reply(&to, &with).unwrap());
+        let answer = message_reply(reply(&b.shared, &to, &with).unwrap());
         assert_eq!((answer.reply_to_msg_id, answer.top_msg_id), (80, Some(77)));
-        assert!(reply(&ChatRef::parse("-1000000000009/p5").unwrap(), &options()).is_err());
+        assert!(reply(&b.shared, &ChatRef::parse("-1000000000009/p5").unwrap(), &options()).is_err());
     }
 
     #[tokio::test]

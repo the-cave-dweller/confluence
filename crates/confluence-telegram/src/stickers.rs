@@ -757,7 +757,7 @@ async fn upload_as(
         .into(),
         tl::types::DocumentAttributeFilename { file_name: name.into() }.into(),
     ];
-    Ok((media::uploaded_document(file, mime, attributes, false), length))
+    Ok((media::uploaded_document(file, mime, attributes, false).into(), length))
 }
 
 /// The first frame of an animated WebP, as a still one.

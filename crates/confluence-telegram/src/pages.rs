@@ -20,11 +20,12 @@ use tl::functions::{channels, messages};
 
 use crate::ids::MessageRef;
 use crate::info::{self, Full};
-use crate::link::{Link, Pauses};
+use crate::link::{Link, Pauses, explain};
 use crate::manage::is_refusal;
 use crate::members::{self, MOST, PAGE_AGE};
 use crate::peers::{self, Kind, Peer, ban, flag, forbids};
 use crate::shared::{Shared, check, lock, now_ms};
+use crate::store::bit;
 use crate::{caps, contacts, dialogs, errors, focus, invites, media, origin, updates, words};
 
 /// People on the page itself.
@@ -306,8 +307,27 @@ fn take_pinned(shared: &Shared, chat: i64, answer: tl::enums::messages::Messages
     let mut found = dialogs::take_messages(shared, answer);
     found.sort_by_key(|m| std::cmp::Reverse(m.id()));
     let ids: Vec<String> = updates::keep_found(shared, &found, true).into_iter().map(|m| m.id).collect();
-    shared.update_known_chat(chat, |c| c.pinned_message = ids.first().cloned());
+    if found.len() < PINNED as usize {
+        // Those are all. Others were taken off while nobody was here.
+        let known = check("reading the pinned messages", shared.store.flagged(chat, bit::PINNED));
+        let over = |id: &MessageRef| matches!(id, MessageRef::Plain(_)) && !ids.contains(&id.to_string());
+        for id in known.into_iter().filter(over) {
+            check("saving a pinned message", shared.store.set_flag(chat, id, bit::PINNED, false));
+            updates::change(shared, chat, id, |m| m.pinned = false);
+        }
+    }
+    shared.update_known_chat(chat, |c| {
+        c.pinned_message = ids.first().cloned().or(updates::pinned_before(c.pinned_message.take()));
+    });
     ids
+}
+
+/// Asks which messages of a chat are pinned.
+pub async fn find_pinned(shared: &Shared, link: &Link, chat: i64) -> Result<()> {
+    let Some(peer) = shared.input(chat).ok().filter(|_| shared.knows_chat(chat)) else { return Ok(()) };
+    let request = search(peer, tl::enums::MessagesFilter::InputMessagesFilterPinned, 0, PINNED);
+    take_pinned(shared, chat, link.call_now(&request).await.map_err(explain)?);
+    Ok(())
 }
 
 async fn ask_pinned(shared: &Shared, link: &Link, chat: i64) -> Option<Vec<String>> {

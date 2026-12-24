@@ -9,17 +9,18 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Error, Result, bail};
 use grammers_client::InvocationError;
 use grammers_tl_types as tl;
-use image::{AnimationDecoder, ImageFormat};
-use confluence_core::backend::MediaGone;
+use image::{AnimationDecoder, ImageDecoder, ImageFormat};
+use confluence_core::backend::{MediaGone, Refused};
 use confluence_core::model::*;
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 
 use crate::background::Errand;
 use crate::ids::{ChatRef, MessageRef};
-use crate::link::{Link, flood, is};
+use crate::link::{Link, cause, flood, is};
 use crate::outgoing::Said;
 use crate::peers::Peer;
-use crate::shared::{Shared, lock};
+use crate::shared::{Shared, check, lock};
+use crate::store::bit;
 use crate::{convert, dialogs, errors, info, stickers, typing, updates, words};
 
 /// Bytes asked for at once; the most the server gives.
@@ -37,8 +38,14 @@ const UPLOAD_KEPT: Duration = Duration::from_secs(600);
 /// Limits of what is sent as a photo and not as a file.
 const MAX_PHOTO: usize = 10 * 1024 * 1024;
 const MAX_PHOTO_SIDES: u32 = 10_000;
-/// Longest side of a photo Telegram keeps.
-const PHOTO_SIDE: u32 = 2560;
+/// Longest side of a photo as it is sent, and of one whose detail matters,
+/// which is also the longest that Telegram keeps.
+const PHOTO_SIDE: u32 = 1280;
+const DETAILED_SIDE: u32 = 2560;
+/// Quality of the photos that are made here.
+const PHOTO_QUALITY: u8 = 87;
+/// How long something lives that is to be seen once: until it was.
+const ONCE: i32 = i32::MAX;
 /// What a voice message is to Telegram, whatever its recorder calls it.
 const VOICE_MIME: &str = "audio/ogg";
 const VOICE_NAME: &str = "voice.ogg";
@@ -114,20 +121,28 @@ fn document_source(d: &tl::types::Document, thumb_size: &str, size: i64) -> Sour
     Source { dc: d.dc_id, location: location.into(), size: u64::try_from(size).ok().filter(|s| *s > 0) }
 }
 
+fn photo_source(p: &tl::types::Photo, size: &convert::Size) -> Source {
+    let location = tl::types::InputPhotoFileLocation {
+        id: p.id,
+        access_hash: p.access_hash,
+        file_reference: p.file_reference.clone(),
+        thumb_size: size.name.clone(),
+    };
+    Source { dc: p.dc_id, location: location.into(), size: u64::try_from(size.bytes).ok().filter(|s| *s > 0) }
+}
+
 fn source(media: &tl::enums::MessageMedia) -> Option<Source> {
     if let tl::enums::MessageMedia::Photo(m) = media {
         let Some(tl::enums::Photo::Photo(p)) = &m.photo else { return None };
-        let largest = convert::largest(&p.sizes)?;
-        let location = tl::types::InputPhotoFileLocation {
-            id: p.id,
-            access_hash: p.access_hash,
-            file_reference: p.file_reference.clone(),
-            thumb_size: largest.name,
-        };
-        let size = u64::try_from(largest.bytes).ok().filter(|s| *s > 0);
-        return Some(Source { dc: p.dc_id, location: location.into(), size });
+        return Some(photo_source(p, &convert::largest(&p.sizes)?));
     }
     convert::document_of(media).map(|d| document_source(d, "", d.size))
+}
+
+/// Downloads one size of a picture that is no message's own.
+pub async fn fetch_photo(link: &Link, p: &tl::types::Photo, size: &convert::Size, path: &Path) -> Result<()> {
+    let from = photo_source(p, size);
+    download(link, from.dc, from.location, path, &unheard).await
 }
 
 /// Hears how many bytes of a file got through so far.
@@ -283,13 +298,38 @@ fn gone(e: Error) -> Error {
     if is_expired(&e) { e.context(MediaGone) } else { e }
 }
 
+/// Whether the user wants the file of a message now, and not a rule.
+fn is_asked_for(shared: &Shared, chat: i64, id: MessageRef) -> bool {
+    shared.host.transfer_is_manual(&shared.account, &chat.to_string(), &id.to_string())
+}
+
+/// The user has the file of a message, to look at it. When that can be done
+/// only once the server is told, a moment later: whether that works says
+/// nothing about the file. Of what is listened to, the daemon tells when it
+/// was, if the user lets it.
+fn looked_at(shared: &Shared, chat: i64, id: MessageRef, message: &Message) {
+    let Content::Media(info) = &message.content else { return };
+    if message.outgoing || !info.view_once || matches!(info.kind, MediaKind::Voice | MediaKind::Audio) {
+        return;
+    }
+    let closed = check("reading a message", shared.store.flags(chat, id)) & bit::UNOPENED != 0;
+    if closed && is_asked_for(shared, chat, id) {
+        shared.errand(Errand::Opened { chat, id });
+    }
+}
+
 /// Downloads a message's media and returns its local path.
 pub async fn fetch(shared: &Shared, chat: i64, id: MessageRef) -> Result<String> {
     let stored =
         shared.host.get_message(&shared.account, &chat.to_string(), &id.to_string()).context(words::NO_SUCH_MESSAGE)?;
     let Content::Media(info) = &stored.content else { bail!(words::NOTHING_TO_DOWNLOAD) };
     if let Some(path) = info.path.clone().filter(|p| Path::new(p).exists()) {
+        looked_at(shared, chat, id, &stored);
         return Ok(path);
+    }
+    if info.view_once && !is_asked_for(shared, chat, id) {
+        // Nobody has opened it, and it is there only once.
+        return Err(Refused(words::NOT_DOWNLOADABLE.into()).into());
     }
     let link = shared.online()?;
     let mut media = match shared.store.media(chat, id)?.map(|m| convert::decode(&m)) {
@@ -322,7 +362,44 @@ pub async fn fetch(shared: &Shared, chat: i64, id: MessageRef) -> Result<String>
         let told = follow(shared, chat, id, from.size);
         download(&link, from.dc, from.location, &path, &told).await.map_err(gone)?;
     }
-    Ok(set_path(shared, chat, id, &path))
+    let path = set_path(shared, chat, id, &path);
+    looked_at(shared, chat, id, &stored);
+    Ok(path)
+}
+
+/// Downloads the film of a photo and returns its local path.
+pub async fn fetch_film(shared: &Shared, chat: i64, id: MessageRef) -> Result<String> {
+    let stored =
+        shared.host.get_message(&shared.account, &chat.to_string(), &id.to_string()).context(words::NO_SUCH_MESSAGE)?;
+    let Content::Media(info) = &stored.content else { bail!(words::NOTHING_TO_DOWNLOAD) };
+    if let Some(path) = info.motion_path.clone().filter(|p| Path::new(p).exists()) {
+        return Ok(path);
+    }
+    let link = shared.online()?;
+    let path = shared.media_dir().join(format!("{chat}-{id}-film.mp4"));
+    let mut renewed = false;
+    loop {
+        let film = shared.store.body(chat, id)?.context(words::NOTHING_TO_DOWNLOAD)?;
+        let from = source(&convert::decode(&film)?).context(words::NOT_DOWNLOADABLE)?;
+        let told = follow(shared, chat, id, from.size);
+        match download(&link, from.dc, from.location, &path, &told).await {
+            Err(e) if is_expired(&e) && !renewed => {
+                updates::read_again(shared, &link, chat, id).await?;
+                renewed = true;
+            }
+            done => {
+                done.map_err(gone)?;
+                break;
+            }
+        }
+    }
+    let path = path.to_string_lossy().into_owned();
+    updates::change(shared, chat, id, |m| {
+        if let Content::Media(info) = &mut m.content {
+            info.motion_path = Some(path.clone());
+        }
+    });
+    Ok(path)
 }
 
 /// Tells the daemon how far the file of a message has come, by the number of
@@ -388,7 +465,7 @@ async fn renew(shared: &Shared, link: &Link, chat: i64, id: MessageRef) -> Resul
 /// The file of a message read again, or word that there is none any more.
 fn file_of(shared: &Shared, message: Option<tl::enums::Message>) -> Result<tl::enums::MessageMedia> {
     let message = message.ok_or(MediaGone)?;
-    updates::keep_history(shared, std::slice::from_ref(&message));
+    updates::keep_window(shared, std::slice::from_ref(&message));
     match message {
         tl::enums::Message::Message(m) => Ok(m.media.ok_or(MediaGone)?),
         _ => Err(MediaGone.into()),
@@ -515,27 +592,39 @@ fn moves(bytes: &[u8], format: ImageFormat) -> bool {
     }
 }
 
-/// Reads a picture and makes it fit to be sent as a photo. `None` when it has
-/// to go as a file.
-fn prepare_picture(bytes: Vec<u8>) -> Option<Vec<u8>> {
+/// Reads a picture and makes it fit to be sent as a photo with sides up to
+/// this. `None` when it has to go as a file.
+fn prepare_picture(bytes: Vec<u8>, side: u32) -> Option<Vec<u8>> {
     let format = image::guess_format(&bytes).ok()?;
     if moves(&bytes, format) {
         return None;
     }
-    let picture = image::load_from_memory_with_format(&bytes, format).ok()?;
+    let mut decoder = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format).into_decoder().ok()?;
+    let turned = decoder.orientation().ok()?;
+    let mut picture = image::DynamicImage::from_decoder(decoder).ok()?;
     let (width, height) = (picture.width(), picture.height());
     if width.max(height) > 20 * width.min(height) {
         // Telegram refuses strips.
         return None;
     }
     let plain = matches!(format, ImageFormat::Jpeg | ImageFormat::Png);
-    if plain && bytes.len() <= MAX_PHOTO && width + height <= MAX_PHOTO_SIDES {
+    if plain && bytes.len() <= MAX_PHOTO && width + height <= MAX_PHOTO_SIDES && width.max(height) <= side {
         return Some(bytes);
     }
-    let picture = if width.max(height) > PHOTO_SIDE { picture.thumbnail(PHOTO_SIDE, PHOTO_SIDE) } else { picture };
-    let mut out = std::io::Cursor::new(Vec::new());
-    picture.to_rgb8().write_to(&mut out, ImageFormat::Jpeg).ok()?;
-    Some(out.into_inner())
+    if width.max(height) > side {
+        picture = picture.thumbnail(side, side);
+    }
+    // What the camera noted about how it was held does not go along.
+    picture.apply_orientation(turned);
+    if picture.color().has_alpha() {
+        let mut paper = image::RgbaImage::from_pixel(picture.width(), picture.height(), image::Rgba([255; 4]));
+        image::imageops::overlay(&mut paper, &picture.to_rgba8(), 0, 0);
+        picture = paper.into();
+    }
+    let mut out = Vec::new();
+    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, PHOTO_QUALITY);
+    picture.to_rgb8().write_with_encoder(encoder).ok()?;
+    Some(out)
 }
 
 /// Length and picture size of an MP4 file, from its index.
@@ -690,11 +779,11 @@ async fn upload_from(
     let mut stream = Upload::new(link, from, &told);
     let file = tokio::select! {
         biased;
-        file = link.client.upload_stream(&mut stream, size, name.to_string()) => file.context(words::UPLOADING)?,
+        file = link.upload(&mut stream, size, name.to_string()) => file.context(words::UPLOADING)?,
         _ = typing::while_uploading(shared, link, seen, percent), if seen.is_some() => unreachable!("it goes on"),
     };
     link.heard();
-    Ok(file.raw)
+    Ok(file)
 }
 
 pub fn uploaded_document(
@@ -702,7 +791,7 @@ pub fn uploaded_document(
     mime: &str,
     attributes: Vec<tl::enums::DocumentAttribute>,
     force_file: bool,
-) -> tl::enums::InputMedia {
+) -> tl::types::InputMediaUploadedDocument {
     tl::types::InputMediaUploadedDocument {
         nosound_video: false,
         force_file,
@@ -716,7 +805,6 @@ pub fn uploaded_document(
         video_timestamp: None,
         ttl_seconds: None,
     }
-    .into()
 }
 
 /// What the server has to know about a file that goes out as a document: its
@@ -755,10 +843,11 @@ fn describe(
                 .into(),
             );
         }
+        MediaKind::Video if untouched(media) => {}
         MediaKind::Video => attributes.push(
             tl::types::DocumentAttributeVideo {
-                round_message: false,
-                supports_streaming: mime == "video/mp4",
+                round_message: media.round,
+                supports_streaming: mime == "video/mp4" && !media.round,
                 nosound: false,
                 duration: media.duration_ms.map_or(film.seconds, |ms| ms as f64 / 1000.0),
                 w: film.width,
@@ -771,7 +860,20 @@ fn describe(
         ),
         MediaKind::Sticker | MediaKind::Image | MediaKind::File => {}
     }
+    if plays_by_itself(media) {
+        attributes.push(tl::enums::DocumentAttribute::Animated);
+    }
     (mime, attributes)
+}
+
+/// Whether a photo or a video goes out the way its file is.
+fn untouched(media: &OutgoingMedia) -> bool {
+    media.quality == MediaQuality::Original && matches!(media.kind, MediaKind::Image | MediaKind::Video)
+}
+
+/// Whether it is a film that is shown as a GIF.
+fn plays_by_itself(media: &OutgoingMedia) -> bool {
+    media.gif && media.kind == MediaKind::Video && !untouched(media)
 }
 
 /// A file that is on the server and in no message yet.
@@ -784,6 +886,10 @@ pub struct Uploaded {
     photo: bool,
     /// Whether it is a GIF, which goes out as one.
     gif: bool,
+    /// What it was made for.
+    quality: MediaQuality,
+    /// The film that goes with the photo, once it is there too.
+    film: Option<tl::enums::InputDocument>,
     at: Instant,
 }
 
@@ -810,7 +916,8 @@ async fn size_of(media: &OutgoingMedia) -> Result<u64> {
 /// The file of this message, when it is on the server already.
 fn uploaded(shared: &Shared, media: &OutgoingMedia, size: u64) -> Option<Uploaded> {
     let known = lock(&shared.uploaded).get(media.local_id.as_ref()?).cloned()?;
-    (known.path == media.path && known.len == size && known.at.elapsed() < UPLOAD_KEPT).then_some(known)
+    let same = known.path == media.path && known.len == size && known.quality == media.quality;
+    (same && known.at.elapsed() < UPLOAD_KEPT).then_some(known)
 }
 
 /// Forgets the file of a message that was sent, or that the server no longer
@@ -830,15 +937,25 @@ async fn raise(
 ) -> Result<Uploaded> {
     let path = Path::new(&media.path);
     let bound = media.local_id.as_deref().map(|id| (chat, id));
-    let up = |file, photo, gif| Uploaded { path: media.path.clone(), len: size, file, photo, gif, at: Instant::now() };
+    let up = |file, photo, gif| Uploaded {
+        path: media.path.clone(),
+        len: size,
+        file,
+        photo,
+        gif,
+        quality: media.quality,
+        film: None,
+        at: Instant::now(),
+    };
     let mut gif = false;
     let mut picture = None;
-    if media.kind == MediaKind::Image {
+    if media.kind == MediaKind::Image && !untouched(media) {
         let source = tokio::fs::read(path).await?;
         gif = image::guess_format(&source).is_ok_and(|format| format == ImageFormat::Gif);
         // A picture Telegram would refuse, or one that moves, still arrives
         // as a file.
-        picture = tokio::task::spawn_blocking(move || prepare_picture(source)).await?;
+        let side = if media.quality == MediaQuality::Hd { DETAILED_SIDE } else { PHOTO_SIDE };
+        picture = tokio::task::spawn_blocking(move || prepare_picture(source, side)).await?;
     }
     let up = if let Some(bytes) = picture {
         // What goes out may be smaller than the file.
@@ -908,14 +1025,16 @@ pub async fn outgoing(shared: &Shared, link: &Link, chat: ChatRef, media: &Outgo
         up if up.gif => Said::Gif { caption },
         _ => Said::File { caption, size },
     };
+    let ttl_seconds = media.view_once.then_some(ONCE);
     if up.photo {
+        let video = film(shared, link, chat, media, &up).await?;
         let photo = tl::types::InputMediaUploadedPhoto {
-            spoiler: false,
-            live_photo: false,
+            spoiler: media.spoiler,
+            live_photo: video.is_some(),
             file: up.file,
             stickers: None,
-            ttl_seconds: None,
-            video: None,
+            ttl_seconds,
+            video,
         };
         return Ok(Outgoing { media: photo.into(), said, kept });
     }
@@ -926,8 +1045,73 @@ pub async fn outgoing(shared: &Shared, link: &Link, chat: ChatRef, media: &Outgo
         film = tokio::task::spawn_blocking(move || mp4_info(&from)).await?.unwrap_or_default();
     }
     let (mime, attributes) = describe(media, &path, &sent_name(media), up.gif, film);
-    let sent = uploaded_document(up.file, &mime, attributes, as_file(media.kind, up.gif));
-    Ok(Outgoing { media: sent, said, kept })
+    let force_file = untouched(media) || as_file(media.kind, up.gif);
+    let sent = tl::types::InputMediaUploadedDocument {
+        spoiler: media.spoiler,
+        ttl_seconds,
+        // Without this a video that has no sound comes out as a GIF.
+        nosound_video: media.kind == MediaKind::Video && !plays_by_itself(media) && !media.round && !force_file,
+        ..uploaded_document(up.file, &mime, attributes, force_file)
+    };
+    Ok(Outgoing { media: sent.into(), said, kept })
+}
+
+/// The film that goes with a photo. The photo is the message: it goes without
+/// a film that the server does not want, but not without one that did not get
+/// through.
+async fn film(
+    shared: &Shared,
+    link: &Link,
+    chat: ChatRef,
+    media: &OutgoingMedia,
+    up: &Uploaded,
+) -> Result<Option<tl::enums::InputDocument>> {
+    let Some(path) = media.motion_path.as_deref().filter(|path| !path.is_empty()) else { return Ok(None) };
+    if up.film.is_some() {
+        return Ok(up.film.clone());
+    }
+    match raise_film(shared, link, chat, Path::new(path)).await {
+        Ok(film) => {
+            keep_upload(shared, media, &Uploaded { film: Some(film.clone()), ..up.clone() });
+            Ok(Some(film))
+        }
+        Err(e) if cause(&e).is_some_and(|c| errors::unanswered(c) || flood(c).is_some()) => Err(e),
+        Err(e) => {
+            log::info!("[telegram] a photo goes without its film: {e:#}");
+            Ok(None)
+        }
+    }
+}
+
+async fn raise_film(shared: &Shared, link: &Link, chat: ChatRef, path: &Path) -> Result<tl::enums::InputDocument> {
+    let from = path.to_path_buf();
+    let info = tokio::task::spawn_blocking(move || mp4_info(&from)).await?.unwrap_or_default();
+    let from = tokio::fs::File::open(path).await?;
+    let size = usize::try_from(from.metadata().await?.len())?;
+    let file = upload_from(shared, link, from, size, "photo.mp4", None, None).await?;
+    let about = OutgoingMedia { kind: MediaKind::Video, mime: Some("video/mp4".into()), ..OutgoingMedia::default() };
+    let (mime, attributes) = describe(&about, path, "photo.mp4", false, info);
+    let film = tl::types::InputMediaUploadedDocument {
+        nosound_video: true,
+        ..uploaded_document(file, &mime, attributes, false)
+    };
+    let film = turn_into_file(shared, link, chat, film.into()).await?;
+    let d = convert::document_of(&film).context(words::NOT_ACCEPTED)?;
+    let (id, access_hash, file_reference) = (d.id, d.access_hash, d.file_reference.clone());
+    Ok(tl::types::InputDocument { id, access_hash, file_reference }.into())
+}
+
+/// Makes a file of the server out of parts that went up, for more than one
+/// message or together with others.
+pub async fn turn_into_file(
+    shared: &Shared,
+    link: &Link,
+    chat: ChatRef,
+    media: tl::enums::InputMedia,
+) -> Result<tl::enums::MessageMedia> {
+    let peer = shared.input(chat.peer)?;
+    let request = tl::functions::messages::UploadMedia { business_connection_id: None, peer, media };
+    Ok(link.call_now(&request).await?)
 }
 
 /// Whether what goes out as a document has to stay a plain file. Left to
@@ -938,6 +1122,8 @@ fn as_file(kind: MediaKind, gif: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use tl::{Deserializable, Serializable};
+
     use super::*;
     use crate::tests::{ANA, bench, scratch, user};
 
@@ -1010,11 +1196,11 @@ mod tests {
             out.into_inner()
         };
         let jpeg = encode(40, 30, ImageFormat::Jpeg);
-        assert_eq!(prepare_picture(jpeg.clone()), Some(jpeg));
-        let from_webp = prepare_picture(encode(40, 30, ImageFormat::WebP)).unwrap();
+        assert_eq!(prepare_picture(jpeg.clone(), PHOTO_SIDE), Some(jpeg));
+        let from_webp = prepare_picture(encode(40, 30, ImageFormat::WebP), PHOTO_SIDE).unwrap();
         assert_eq!(image::guess_format(&from_webp).unwrap(), ImageFormat::Jpeg);
-        assert_eq!(prepare_picture(encode(210, 10, ImageFormat::Png)), None);
-        assert_eq!(prepare_picture(b"plain text".to_vec()), None);
+        assert_eq!(prepare_picture(encode(210, 10, ImageFormat::Png), PHOTO_SIDE), None);
+        assert_eq!(prepare_picture(b"plain text".to_vec(), PHOTO_SIDE), None);
     }
 
     #[test]
@@ -1028,12 +1214,12 @@ mod tests {
             drop(encoder);
             out
         };
-        assert_eq!(prepare_picture(gif(3)), None);
-        let still = prepare_picture(gif(1)).unwrap();
+        assert_eq!(prepare_picture(gif(3), PHOTO_SIDE), None);
+        let still = prepare_picture(gif(1), PHOTO_SIDE).unwrap();
         assert_eq!(image::guess_format(&still).unwrap(), ImageFormat::Jpeg);
         let mut webp = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
         webp.extend([0x02, 0, 0, 0, 7, 0, 0, 7, 0, 0]);
-        assert_eq!(prepare_picture(webp), None);
+        assert_eq!(prepare_picture(webp, PHOTO_SIDE), None);
         // A GIF goes out as the animation it is, anything else as a file.
         assert!(!as_file(MediaKind::Image, true));
         assert!(as_file(MediaKind::Image, false) && as_file(MediaKind::File, false));
@@ -1249,7 +1435,8 @@ mod tests {
     /// What an upload of it leaves.
     fn there(media: &OutgoingMedia, len: u64) -> Uploaded {
         let file = tl::types::InputFile { id: 70, parts: 1, name: "a.bin".into(), md5_checksum: String::new() }.into();
-        Uploaded { path: media.path.clone(), len, file, photo: false, gif: false, at: Instant::now() }
+        let (path, quality, at) = (media.path.clone(), media.quality, Instant::now());
+        Uploaded { path, len, file, photo: false, gif: false, quality, film: None, at }
     }
 
     #[tokio::test]
@@ -1348,5 +1535,172 @@ mod tests {
         assert_eq!(extension("application/pdf", Some("a.TXT")), "txt");
         assert_eq!(extension("application/pdf", Some("a.../../x")), "pdf");
         assert_eq!(extension("video/webm", None), "webm");
+    }
+
+    fn encoded(picture: image::DynamicImage, format: ImageFormat) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        picture.write_to(&mut out, format).unwrap();
+        out.into_inner()
+    }
+
+    fn sides(picture: &[u8]) -> (u32, u32) {
+        let picture = image::load_from_memory(picture).unwrap();
+        (picture.width(), picture.height())
+    }
+
+    #[test]
+    fn standard_photos_are_1280() {
+        let large = encoded(image::RgbImage::new(3000, 1500).into(), ImageFormat::Jpeg);
+        let of = |side| sides(&prepare_picture(large.clone(), side).unwrap());
+        assert_eq!((of(PHOTO_SIDE), of(DETAILED_SIDE)), ((1280, 640), (2560, 1280)));
+        // One that fits is not touched.
+        let small = encoded(image::RgbImage::new(1280, 640).into(), ImageFormat::Jpeg);
+        assert_eq!(prepare_picture(small.clone(), PHOTO_SIDE), Some(small));
+        // What the camera noted is carried out, since the note does not go.
+        let mut turned = large.clone();
+        let mut note = b"\xff\xe1\0\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0".to_vec();
+        note.extend([0; 4]);
+        turned.splice(2..2, note);
+        assert_eq!(sides(&prepare_picture(turned, PHOTO_SIDE).unwrap()), (640, 1280));
+        // Nothing shows through a photo: it lies on white.
+        let clear = encoded(image::RgbaImage::new(2000, 1000).into(), ImageFormat::Png);
+        let photo = image::load_from_memory(&prepare_picture(clear, PHOTO_SIDE).unwrap()).unwrap().to_rgb8();
+        assert!(photo.pixels().all(|p| p.0.iter().all(|c| *c > 250)));
+    }
+
+    /// Sends a file through a server that takes every part, and gives what
+    /// would carry it.
+    async fn carried(name: &str, media: OutgoingMedia) -> Outgoing {
+        let b = bench(name);
+        let link = crate::link::tests::scripted(|_, _| Ok(true.to_bytes()));
+        outgoing(&b.shared, &link, 5.into(), &media).await.unwrap()
+    }
+
+    /// A file with these bytes.
+    fn holding(dir: &crate::tests::Scratch, name: &str, bytes: &[u8]) -> String {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn as_document(sent: Outgoing) -> tl::types::InputMediaUploadedDocument {
+        match sent.media {
+            tl::enums::InputMedia::UploadedDocument(d) => d,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn shape(d: &tl::types::InputMediaUploadedDocument) -> Option<&tl::types::DocumentAttributeVideo> {
+        d.attributes.iter().find_map(|a| match a {
+            tl::enums::DocumentAttribute::Video(v) => Some(v),
+            _ => None,
+        })
+    }
+
+    #[tokio::test]
+    async fn each_flag_is_sent() {
+        let dir = scratch("flags-sent");
+        let still = encoded(image::RgbImage::new(40, 30).into(), ImageFormat::Jpeg);
+        let image = OutgoingMedia { path: holding(&dir, "a.jpg", &still), mime: None, ..file(MediaKind::Image) };
+        let film = OutgoingMedia { path: holding(&dir, "a.mp4", b"film"), mime: None, ..file(MediaKind::Video) };
+        let photo = |sent: Outgoing| match sent.media {
+            tl::enums::InputMedia::UploadedPhoto(p) => p,
+            other => panic!("{other:?}"),
+        };
+        let plain = photo(carried("flag-photo", image.clone()).await);
+        assert_eq!((plain.spoiler, plain.ttl_seconds, plain.live_photo, plain.video), (false, None, false, None));
+        let veiled = photo(carried("flag-photo", OutgoingMedia { spoiler: true, view_once: true, ..image }).await);
+        assert_eq!((veiled.spoiler, veiled.ttl_seconds), (true, Some(0x7fff_ffff)));
+
+        let round = as_document(carried("flag-round", OutgoingMedia { round: true, ..film.clone() }).await);
+        assert!(shape(&round).is_some_and(|v| v.round_message && !v.supports_streaming) && !round.nosound_video);
+        let veiled = OutgoingMedia { spoiler: true, view_once: true, ..film.clone() };
+        let veiled = as_document(carried("flag-video", veiled).await);
+        assert_eq!((veiled.spoiler, veiled.ttl_seconds), (true, Some(0x7fff_ffff)));
+        assert!(shape(&veiled).is_some_and(|v| !v.round_message && v.supports_streaming));
+        let gif = as_document(carried("flag-gif", OutgoingMedia { gif: true, ..film }).await);
+        assert!(gif.attributes.contains(&tl::enums::DocumentAttribute::Animated) && !gif.nosound_video);
+    }
+
+    #[tokio::test]
+    async fn original_goes_as_a_file() {
+        let dir = scratch("original");
+        let still = encoded(image::RgbImage::new(3000, 30).into(), ImageFormat::Jpeg);
+        let of = |kind, path| OutgoingMedia { path, mime: None, quality: MediaQuality::Original, ..file(kind) };
+        let sent = carried("original-photo", of(MediaKind::Image, holding(&dir, "a.jpg", &still))).await;
+        assert_eq!(sent.said, Said::File { caption: String::new(), size: still.len() as u64 });
+        let sent = as_document(sent);
+        assert_eq!((sent.force_file, sent.mime_type.as_str(), sent.attributes.len()), (true, "image/jpeg", 1));
+        // Untouched: as many bytes went up as there are.
+        assert!(matches!(&sent.file, tl::enums::InputFile::File(f) if f.id == still.len() as i64));
+        let sent = as_document(carried("original-video", of(MediaKind::Video, holding(&dir, "a.mp4", b"film"))).await);
+        assert!(sent.force_file && !sent.nosound_video && shape(&sent).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_silent_video_is_not_turned_into_a_gif() {
+        let dir = scratch("silent-video");
+        let film = OutgoingMedia { path: holding(&dir, "a.mp4", b"film"), mime: None, ..file(MediaKind::Video) };
+        let sent = as_document(carried("silent-video-sent", film).await);
+        assert!(sent.nosound_video && !sent.force_file);
+        assert!(!sent.attributes.contains(&tl::enums::DocumentAttribute::Animated));
+    }
+
+    /// A photo with its film, on its way.
+    fn moving(dir: &crate::tests::Scratch) -> OutgoingMedia {
+        let still = encoded(image::RgbImage::new(40, 30).into(), ImageFormat::Jpeg);
+        let motion_path = Some(holding(dir, "a.mp4", b"film"));
+        let path = holding(dir, "a.jpg", &still);
+        OutgoingMedia { path, motion_path, mime: None, local_id: Some("local-7".into()), ..file(MediaKind::Image) }
+    }
+
+    fn photo_of(sent: Outgoing) -> tl::types::InputMediaUploadedPhoto {
+        match sent.media {
+            tl::enums::InputMedia::UploadedPhoto(p) => p,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_live_photo_is_sent_with_its_film() {
+        use crate::link::tests::{is_a, scripted};
+        let (b, dir) = (bench("film-sent"), scratch("film-files"));
+        let link = scripted(|_, request| {
+            if is_a::<tl::functions::upload::SaveFilePart>(request) {
+                return Ok(true.to_bytes());
+            }
+            let film = crate::tests::doc(44, "video/mp4", Vec::new());
+            Ok(crate::tests::document_media(film).to_bytes())
+        });
+        let media = moving(&dir);
+        let sent = photo_of(outgoing(&b.shared, &link, 5.into(), &media).await.unwrap());
+        assert!(sent.live_photo && matches!(&sent.video, Some(tl::enums::InputDocument::Document(d)) if d.id == 44));
+        let asked = link.asked();
+        let turned = asked.iter().find(|r| is_a::<tl::functions::messages::UploadMedia>(r)).unwrap();
+        let turned = tl::functions::messages::UploadMedia::from_bytes(&turned[4..]).unwrap();
+        let tl::enums::InputMedia::UploadedDocument(film) = turned.media else { panic!("{:?}", turned.media) };
+        assert!(film.nosound_video && shape(&film).is_some() && film.mime_type == "video/mp4");
+        // Neither goes up again for another try.
+        assert!(outgoing(&b.shared, &link, 5.into(), &media).await.is_ok() && link.asked().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_film_leaves_the_photo() {
+        use crate::link::tests::{is_a, rpc, scripted};
+        let (b, dir) = (bench("film-refused"), scratch("film-refused-files"));
+        let with = |why: fn() -> InvocationError| {
+            scripted(move |_, request| match is_a::<tl::functions::upload::SaveFilePart>(request) {
+                true => Ok(true.to_bytes()),
+                false => Err(why()),
+            })
+        };
+        let refusing = with(|| rpc(400, "MEDIA_INVALID"));
+        let sent = photo_of(outgoing(&b.shared, &refusing, 5.into(), &moving(&dir)).await.unwrap());
+        assert!(!sent.live_photo && sent.video.is_none());
+        // A line that broke is no refusal: the whole is tried again.
+        let broken = with(|| InvocationError::Dropped("x"));
+        assert!(outgoing(&b.shared, &broken, 5.into(), &moving(&dir)).await.is_err());
+        let missing = OutgoingMedia { motion_path: Some("/nowhere.mp4".into()), ..moving(&dir) };
+        assert!(!photo_of(outgoing(&b.shared, &broken, 5.into(), &missing).await.unwrap()).live_photo);
     }
 }

@@ -332,6 +332,24 @@ impl Link {
         result
     }
 
+    /// Sends a file up.
+    pub async fn upload(
+        &self,
+        from: &mut (impl tokio::io::AsyncRead + Unpin),
+        size: usize,
+        name: String,
+    ) -> io::Result<tl::enums::InputFile> {
+        #[cfg(test)]
+        if let Some(script) = &self.script {
+            let bytes = name.clone().into_bytes();
+            let part = tl::functions::upload::SaveFilePart { file_id: size as i64, file_part: 0, bytes };
+            script.answer(&part).map_err(io::Error::other)?;
+            let file = tl::types::InputFile { id: size as i64, parts: 1, name, md5_checksum: String::new() };
+            return Ok(file.into());
+        }
+        Ok(self.client.upload_stream(from, size, name).await?.raw)
+    }
+
     /// Asks a data centre for part of a file. Nobody else waits for it: it may
     /// take a slow line a while, and says for itself when it took too long.
     pub async fn part(
@@ -339,6 +357,10 @@ impl Link {
         dc: i32,
         request: &tl::functions::upload::GetFile,
     ) -> Result<tl::enums::upload::File, InvocationError> {
+        #[cfg(test)]
+        if let Some(script) = &self.script {
+            return script.answer(request);
+        }
         if dc != self.home() {
             return self.client.invoke_in_dc(dc, request).await;
         }
@@ -513,6 +535,8 @@ pub fn reason(e: &InvocationError) -> Option<String> {
         "VOICE_MESSAGES_FORBIDDEN" => words::NO_VOICE_FOR_PERSON,
         "ALLOW_PAYMENT_REQUIRED" => words::ONLY_PAID_FOR_PERSON,
         "PEER_FLOOD" => words::ACCOUNT_LIMITED,
+        "TTL_MEDIA_INVALID" => words::NOT_ONCE,
+        "CHAT_FORWARDS_RESTRICTED" => words::NO_FORWARDING,
         "REACTION_INVALID" | "REACTIONS_TOO_MANY" => words::NOT_THIS_REACTION,
         "CHANNEL_PRIVATE" | "CHAT_FORBIDDEN" | "USER_NOT_PARTICIPANT" => words::LEFT_THE_CHAT,
         "CHAT_SEND_MEDIA_FORBIDDEN" => words::NO_MEDIA_AT_ALL,

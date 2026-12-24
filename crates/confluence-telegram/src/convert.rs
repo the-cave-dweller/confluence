@@ -13,8 +13,8 @@ const WAVEFORM_SAMPLES: usize = 64;
 const SENT_SAMPLES: usize = 100;
 
 pub const TGS: &str = "application/x-tgsticker";
-/// Shown for reactions that are pictures.
-const CUSTOM_REACTION: &str = "🧩";
+/// The reaction that costs something. None of these is ever sent from here.
+pub const PAID_REACTION: &str = "⭐";
 
 /// What a message shows.
 #[derive(Debug, Clone, PartialEq)]
@@ -24,15 +24,17 @@ pub struct Body {
     pub media: Option<Vec<u8>>,
     /// Small preview that came inside the message.
     pub preview: Option<Vec<u8>>,
+    /// Encoded media that are no file, or the film of a photo that has one.
+    pub extra: Option<Vec<u8>>,
 }
 
 impl Body {
     fn plain(content: Content) -> Self {
-        Body { content, media: None, preview: None }
+        Body { content, media: None, preview: None, extra: None }
     }
 }
 
-fn unsupported(description: impl Into<String>) -> Body {
+pub fn unsupported(description: impl Into<String>) -> Body {
     Body::plain(Content::Unsupported { description: description.into() })
 }
 
@@ -53,6 +55,15 @@ fn plain(t: &tl::enums::TextWithEntities) -> &str {
 
 /// Content of a message with this text and media.
 pub fn body(message: &str, media: Option<&tl::enums::MessageMedia>) -> Body {
+    use tl::enums::MessageMedia as M;
+    let shown = shown(message, media);
+    match media {
+        None | Some(M::Empty | M::Unsupported | M::Photo(_) | M::Document(_)) => shown,
+        Some(other) => Body { extra: Some(other.to_bytes()), ..shown },
+    }
+}
+
+fn shown(message: &str, media: Option<&tl::enums::MessageMedia>) -> Body {
     use tl::enums::MessageMedia as M;
     let with_text = |s: &str| if message.is_empty() { s.to_string() } else { format!("{s}\n{message}") };
     match media {
@@ -106,12 +117,58 @@ fn side(n: i32) -> Option<u32> {
     u32::try_from(n).ok().filter(|n| *n > 0)
 }
 
-fn photo(m: &tl::types::MessageMediaPhoto, caption: &str) -> Body {
-    let Some(tl::enums::Photo::Photo(p)) = &m.photo else { return unsupported(words::EXPIRED_PHOTO) };
-    if m.ttl_seconds.is_some() {
-        return unsupported(words::DISAPPEARING_PHOTO);
+/// Longest side, in pixels, of a photo that was not sent for its detail.
+const PLAIN_SIDE: u32 = 1280;
+
+/// What is left of a file the server gives no more: one that was to be seen
+/// once, or just words.
+fn lost(once: bool, kind: MediaKind, caption: &str, words: &str) -> Body {
+    if !once {
+        return unsupported(words);
     }
+    let mime = match kind {
+        MediaKind::Image => "image/jpeg",
+        MediaKind::Video => "video/mp4",
+        MediaKind::Voice => "audio/ogg",
+        _ => "application/octet-stream",
+    };
+    Body::plain(Content::Media(Media {
+        kind,
+        mime: mime.into(),
+        caption: some(caption),
+        view_once: true,
+        state: MediaState::Gone,
+        ..Default::default()
+    }))
+}
+
+/// The film of a photo that moves for a moment, as a file of its own.
+fn film(m: &tl::types::MessageMediaPhoto) -> Option<Vec<u8>> {
+    let film = m.video.clone().filter(|v| m.live_photo && matches!(v, tl::enums::Document::Document(_)))?;
+    let film = tl::types::MessageMediaDocument {
+        nopremium: false,
+        spoiler: false,
+        video: true,
+        round: false,
+        voice: false,
+        document: Some(film),
+        alt_documents: None,
+        video_cover: None,
+        video_timestamp: None,
+        ttl_seconds: None,
+    };
+    Some(tl::enums::MessageMedia::from(film).to_bytes())
+}
+
+fn photo(m: &tl::types::MessageMediaPhoto, caption: &str) -> Body {
+    let once = m.ttl_seconds.is_some();
+    let Some(tl::enums::Photo::Photo(p)) = &m.photo else {
+        return lost(once, MediaKind::Image, caption, words::EXPIRED_PHOTO);
+    };
     let largest = largest(&p.sizes);
+    let film = film(m);
+    let (width, height) = largest.as_ref().map_or((None, None), |s| (side(s.width), side(s.height)));
+    let detailed = width.max(height).is_some_and(|longest| longest > PLAIN_SIDE);
     let media = Media {
         kind: MediaKind::Image,
         mime: "image/jpeg".into(),
@@ -119,17 +176,23 @@ fn photo(m: &tl::types::MessageMediaPhoto, caption: &str) -> Body {
         size: largest.as_ref().map(|s| s.bytes as u64),
         caption: some(caption),
         duration_ms: None,
-        width: largest.as_ref().and_then(|s| side(s.width)),
-        height: largest.as_ref().and_then(|s| side(s.height)),
+        width,
+        height,
         waveform: Vec::new(),
         path: None,
         thumbnail: None,
+        quality: if detailed { MediaQuality::Hd } else { MediaQuality::Standard },
+        motion: film.is_some(),
+        view_once: once,
+        spoiler: m.spoiler,
+        has_stickers: p.has_stickers,
         ..Default::default()
     };
     Body {
         content: Content::Media(media),
         media: Some(tl::enums::MessageMedia::from(m.clone()).to_bytes()),
         preview: preview(&p.sizes),
+        extra: film,
     }
 }
 
@@ -141,16 +204,29 @@ struct Traits {
     duration_ms: Option<u64>,
     size: Option<(i32, i32)>,
     waveform: Vec<u8>,
+    /// Plays by itself, over and over and without sound.
+    animated: bool,
+    /// The set of a sticker, by the name the interfaces ask for it.
+    pack: Option<String>,
+    has_stickers: bool,
+}
+
+/// What a sticker set is called outside this crate.
+fn pack(set: &tl::enums::InputStickerSet) -> Option<String> {
+    match set {
+        tl::enums::InputStickerSet::Id(set) => Some(format!("telegram:{}", set.id)),
+        tl::enums::InputStickerSet::ShortName(set) => Some(format!("telegram:name:{}", set.short_name)),
+        _ => None,
+    }
 }
 
 fn traits(d: &tl::types::Document) -> Traits {
     use tl::enums::DocumentAttribute as A;
     let mut t = Traits::default();
-    let mut animated = false;
     for a in &d.attributes {
         match a {
             // Video stickers carry a video attribute too.
-            A::Sticker(_) => t.kind = Some(MediaKind::Sticker),
+            A::Sticker(s) => (t.kind, t.pack) = (Some(MediaKind::Sticker), pack(&s.stickerset)),
             A::Video(v) => {
                 t.kind = t.kind.or(Some(MediaKind::Video));
                 t.duration_ms = Some((v.duration * 1000.0) as u64);
@@ -163,11 +239,12 @@ fn traits(d: &tl::types::Document) -> Traits {
             }
             A::ImageSize(s) => t.size = t.size.or(Some((s.w, s.h))),
             A::Filename(f) => t.name = some(&f.file_name),
-            A::Animated => animated = true,
-            A::HasStickers | A::CustomEmoji(_) => {}
+            A::Animated => t.animated = true,
+            A::HasStickers => t.has_stickers = true,
+            A::CustomEmoji(_) => {}
         }
     }
-    if animated && t.kind.is_none() {
+    if t.animated && t.kind.is_none() {
         // A GIF that was never converted.
         t.kind = Some(if d.mime_type.starts_with("video/") { MediaKind::Video } else { MediaKind::Image });
     }
@@ -175,17 +252,17 @@ fn traits(d: &tl::types::Document) -> Traits {
 }
 
 fn document(m: &tl::types::MessageMediaDocument, caption: &str) -> Body {
-    let (expired, disappearing) = if m.voice {
-        (words::EXPIRED_VOICE, words::DISAPPEARING_VOICE)
-    } else if m.video || m.round {
-        (words::EXPIRED_VIDEO, words::DISAPPEARING_VIDEO)
-    } else {
-        (words::EXPIRED_FILE, words::DISAPPEARING_FILE)
+    let once = m.ttl_seconds.is_some();
+    let Some(tl::enums::Document::Document(d)) = &m.document else {
+        let (kind, words) = if m.voice {
+            (MediaKind::Voice, words::EXPIRED_VOICE)
+        } else if m.video || m.round {
+            (MediaKind::Video, words::EXPIRED_VIDEO)
+        } else {
+            (MediaKind::File, words::EXPIRED_FILE)
+        };
+        return lost(once, kind, caption, words);
     };
-    let Some(tl::enums::Document::Document(d)) = &m.document else { return unsupported(expired) };
-    if m.ttl_seconds.is_some() {
-        return unsupported(disappearing);
-    }
     let t = traits(d);
     let kind = t.kind.unwrap_or(MediaKind::File);
     let media = Media {
@@ -200,6 +277,12 @@ fn document(m: &tl::types::MessageMediaDocument, caption: &str) -> Body {
         waveform: t.waveform,
         path: None,
         thumbnail: None,
+        gif: t.animated && kind == MediaKind::Video,
+        round: m.round,
+        view_once: once,
+        spoiler: m.spoiler,
+        pack: t.pack,
+        has_stickers: t.has_stickers,
         ..Default::default()
     };
     let thumbs = d.thumbs.as_deref().unwrap_or_default();
@@ -208,6 +291,7 @@ fn document(m: &tl::types::MessageMediaDocument, caption: &str) -> Body {
         media: Some(tl::enums::MessageMedia::from(m.clone()).to_bytes()),
         // What stickers carry is an outline, not a picture.
         preview: if kind == MediaKind::Sticker { None } else { preview(thumbs) },
+        extra: None,
     }
 }
 
@@ -226,8 +310,8 @@ pub struct Size {
     pub bytes: i32,
 }
 
-/// The largest version the server keeps as a file.
-pub fn largest(sizes: &[tl::enums::PhotoSize]) -> Option<Size> {
+/// The versions the server keeps as files.
+pub fn sizes(sizes: &[tl::enums::PhotoSize]) -> Vec<Size> {
     use tl::enums::PhotoSize as P;
     sizes
         .iter()
@@ -241,7 +325,12 @@ pub fn largest(sizes: &[tl::enums::PhotoSize]) -> Option<Size> {
             }),
             _ => None,
         })
-        .max_by_key(|s| i64::from(s.width) * i64::from(s.height))
+        .collect()
+}
+
+/// The largest of them.
+pub fn largest(all: &[tl::enums::PhotoSize]) -> Option<Size> {
+    sizes(all).into_iter().max_by_key(|s| i64::from(s.width) * i64::from(s.height))
 }
 
 /// The preview that came along, as a picture file.
@@ -339,26 +428,17 @@ pub fn pack_waveform(samples: &[u8]) -> Option<Vec<u8>> {
     Some(packed)
 }
 
-// Replies and reactions
+// Reactions
 
-/// The message this one answers, when it is in the same chat.
-pub fn reply_to(header: Option<&tl::enums::MessageReplyHeader>) -> Option<String> {
-    let tl::enums::MessageReplyHeader::Header(h) = header? else { return None };
-    // Every message of a topic points at the message that opened it.
-    if (h.forum_topic && h.reply_to_top_id.is_none()) || h.reply_to_peer_id.is_some() {
-        return None;
-    }
-    h.reply_to_msg_id.map(|id| id.to_string())
-}
-
+/// The name of a reaction: itself, or `emoji:<id>` for a picture.
 pub fn emoji(reaction: &tl::enums::Reaction) -> Option<String> {
     use tl::enums::Reaction as R;
     match reaction {
         // Sent bare; without the selector it is drawn as a black sign.
         R::Emoji(e) if e.emoticon == "❤" => Some("❤\u{fe0f}".into()),
         R::Emoji(e) => Some(e.emoticon.clone()),
-        R::CustomEmoji(_) => Some(CUSTOM_REACTION.into()),
-        R::Paid => Some("⭐".into()),
+        R::CustomEmoji(e) => Some(format!("emoji:{}", e.document_id)),
+        R::Paid => Some(PAID_REACTION.into()),
         R::Empty => None,
     }
 }
@@ -383,17 +463,24 @@ pub fn reactions(all: Option<&tl::enums::MessageReactions>, before: &[Reaction])
     let mut out: Vec<Reaction> = Vec::new();
     for tl::enums::ReactionCount::Count(c) in &all.results {
         let Some(emoji) = emoji(&c.reaction).filter(|_| c.count > 0) else { continue };
-        let mine = if all.min { before.iter().any(|b| b.emoji == emoji && b.mine) } else { c.chosen_order.is_some() };
-        match out.iter_mut().find(|r| r.emoji == emoji) {
-            // Different pictures share one stand-in.
-            Some(same) => {
-                same.count += c.count as u32;
-                same.mine |= mine;
-            }
-            None => out.push(Reaction { emoji, count: c.count as u32, mine, ..Default::default() }),
-        }
+        let known = before.iter().find(|b| b.emoji == emoji);
+        let mine = if all.min { known.is_some_and(|b| b.mine) } else { c.chosen_order.is_some() };
+        out.push(Reaction { emoji, count: c.count as u32, mine, picture: known.and_then(|b| b.picture.clone()) });
     }
     out
+}
+
+/// The own ones among them, the oldest first, as the side store keeps them.
+pub fn chosen(all: Option<&tl::enums::MessageReactions>) -> Option<String> {
+    let Some(tl::enums::MessageReactions::Reactions(all)) = all else { return Some(String::new()) };
+    if all.min {
+        return None;
+    }
+    let one = |tl::enums::ReactionCount::Count(c): &_| Some((c.chosen_order?, emoji(&c.reaction)?));
+    let own = all.results.iter().filter_map(one);
+    let mut own: Vec<_> = own.collect();
+    own.sort();
+    Some(own.into_iter().map(|(_, name)| name).collect::<Vec<_>>().join(" "))
 }
 
 // Service messages
@@ -602,15 +689,14 @@ mod tests {
         };
         assert!(b.ends_with("?mlat=40.25&mlon=-3.5#map=17/40.25/-3.5"), "{b}");
         assert!(matches!(body("", Some(&tl::enums::MessageMedia::Unsupported)).content, Content::Unsupported { .. }));
-        let gone =
-            tl::types::MessageMediaPhoto { spoiler: false, live_photo: false, photo: None, ttl_seconds: Some(5), video: None };
+        let gone = tl::types::MessageMediaPhoto {
+            spoiler: false,
+            live_photo: false,
+            photo: None,
+            ttl_seconds: None,
+            video: None,
+        };
         assert_eq!(body("", Some(&gone.into())).content, Content::Unsupported { description: "Expired photo".into() });
-        let mut secret = crate::tests::photo_media(5, Vec::new());
-        if let tl::enums::MessageMedia::Photo(p) = &mut secret {
-            p.ttl_seconds = Some(5);
-        }
-        let b = body("", Some(&secret));
-        assert!(matches!(b.content, Content::Unsupported { .. }) && b.media.is_none());
     }
 
     #[test]
@@ -653,12 +739,27 @@ mod tests {
     }
 
     #[test]
-    fn topics_are_not_replies() {
-        let mut h = crate::tests::reply(7);
-        assert_eq!(reply_to(Some(&h.clone().into())).as_deref(), Some("7"));
-        h.forum_topic = true;
-        assert_eq!(reply_to(Some(&h.clone().into())), None);
-        h.reply_to_top_id = Some(3);
-        assert_eq!(reply_to(Some(&h.into())).as_deref(), Some("7"));
+    fn a_custom_reaction_keeps_its_name() {
+        use crate::tests::reaction_list as all;
+        let picture = |document_id, chosen_order| {
+            let reaction = tl::types::ReactionCustomEmoji { document_id }.into();
+            tl::types::ReactionCount { chosen_order, reaction, count: 1 }.into()
+        };
+        let both = all(false, vec![picture(71, Some(1)), picture(72, Some(0))]);
+        let names: Vec<_> = reactions(Some(&both), &[]).into_iter().map(|r| r.emoji).collect();
+        assert_eq!(names, ["emoji:71", "emoji:72"]);
+        assert_eq!(chosen(Some(&both)).as_deref(), Some("emoji:72 emoji:71"));
+        assert_eq!(reaction(&names[0]), [tl::types::ReactionCustomEmoji { document_id: 71 }.into()]);
+        // The picture of one stays when the numbers change.
+        let known = Reaction { emoji: "emoji:71".into(), picture: Some("/p.webp".into()), ..Reaction::default() };
+        assert_eq!(reactions(Some(&both), &[known])[0].picture.as_deref(), Some("/p.webp"));
+    }
+
+    #[test]
+    fn min_reactions_keep_mine() {
+        use crate::tests::{reaction_count as count, reaction_list as all};
+        assert_eq!(chosen(Some(&all(true, vec![count("👍", 1, false)]))), None);
+        assert_eq!(chosen(Some(&all(false, vec![count("👍", 1, false)]))).as_deref(), Some(""));
+        assert_eq!(chosen(None).as_deref(), Some(""));
     }
 }

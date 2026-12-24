@@ -12,11 +12,18 @@
 //! names say the same as on the other devices. `pages` puts together the page of
 //! a chat, `members` tells who is in one, `contacts` who is in the address book.
 //! `admin` changes groups and channels, `create` makes them, `invites` reads the
-//! links to them and `actions` the log of their admins. `words` has every
-//! sentence the user may get to read.
+//! links to them and `actions` the log of their admins.
+//!
+//! Of a message, `replies` has what it answers, `marks` where it comes from and
+//! what the chat says about it, and `kinds` what it brings besides its text.
+//! `albums` sends several files as one, `forwards` passes messages on, and
+//! `messages` does what is done to those that are there. `screen` counts what
+//! was seen and keeps it true. `words` has every sentence the user may get to
+//! read.
 
 mod actions;
 mod admin;
+mod albums;
 mod api;
 mod backend;
 mod background;
@@ -31,20 +38,26 @@ mod entities;
 mod errors;
 mod focus;
 mod folders;
+mod forwards;
 mod ids;
 mod info;
 mod invites;
+mod kinds;
 mod link;
 mod login;
 mod manage;
+mod marks;
 mod media;
 mod members;
+mod messages;
 mod mirror;
 mod mute;
 mod origin;
 mod outgoing;
 mod pages;
 mod peers;
+mod replies;
+mod screen;
 mod session;
 mod shared;
 mod stickers;

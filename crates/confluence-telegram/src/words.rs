@@ -63,8 +63,16 @@ words! {
     NO_BOT_RESULTS = "This chat does not allow results of bots";
     NO_MEDIA_AT_ALL = "This chat does not allow media of any kind";
     NOT_THIS_KIND = "this chat does not allow that kind of message";
-    NOT_THIS_REACTION = "this chat does not allow that reaction";
+    NOT_THIS_REACTION = "This chat does not allow that reaction";
     TEXT_TOO_LONG = "the text is too long for Telegram";
+    ONLY_FOR_EVERYONE = "In this chat a message can only be deleted for everyone";
+    TOO_LATE_TO_DELETE = "Telegram no longer lets this message be deleted for everyone";
+    TOO_LATE_TO_EDIT = "This message can no longer be edited";
+    EMPTY_MESSAGE = "A message cannot be empty; delete it instead";
+    MESSAGES_GONE = "These messages are gone";
+    NOT_PINNED_HERE = "This message cannot be pinned here";
+    NOT_ONCE = "This cannot be sent as view once here";
+    NO_FORWARDING = "This chat does not allow forwarding";
     NOT_ACCEPTED = "Telegram did not accept this";
     REQUEST_STAYS = "Telegram has no way to take this request back";
 
@@ -177,10 +185,6 @@ words! {
     EXPIRED_VOICE = "Expired voice message";
     EXPIRED_VIDEO = "Expired video";
     EXPIRED_FILE = "Expired file";
-    DISAPPEARING_PHOTO = "Disappearing photo, open it on the phone";
-    DISAPPEARING_VOICE = "Disappearing voice message, open it on the phone";
-    DISAPPEARING_VIDEO = "Disappearing video, open it on the phone";
-    DISAPPEARING_FILE = "Disappearing file, open it on the phone";
 
     // Signing in
 

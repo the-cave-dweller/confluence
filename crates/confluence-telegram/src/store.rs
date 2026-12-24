@@ -30,12 +30,45 @@ pub struct Entry {
     pub out: bool,
     /// Encoded media with what a download needs, for media messages only.
     pub media: Option<Vec<u8>>,
+    /// What else it carries, encoded: media that are no file, or the film of a
+    /// photo that has one.
+    pub body: Option<Vec<u8>>,
+    /// Its buttons, encoded.
+    pub markup: Option<Vec<u8>>,
+    /// What it was sent together with.
+    pub album: Option<i64>,
+    /// See `bit`.
+    pub flags: u32,
+    /// The own reactions to it, the oldest first, with blanks between; `None`
+    /// when what came does not say.
+    pub chosen: Option<String>,
+    /// When it was last edited, in seconds.
+    pub edited: Option<i32>,
+    /// How often a post was passed on.
+    pub forwards: Option<i32>,
     /// From the group that the chat was before it became a supergroup, which
     /// numbered its messages apart.
     pub old: bool,
     /// Found by a search: what lies between it and the rest of what is here is
     /// not known.
     pub apart: bool,
+}
+
+/// What the server says about a message, as the bits of `Entry::flags`.
+pub mod bit {
+    /// Nobody has listened to it, or looked at it, yet.
+    pub const UNOPENED: u32 = 1;
+    /// Goes away once it was opened.
+    pub const ONCE: u32 = 1 << 1;
+    pub const VIA_BOT: u32 = 1 << 2;
+    pub const FORWARDED: u32 = 1 << 3;
+    pub const PROTECTED: u32 = 1 << 4;
+    pub const COMMENTS: u32 = 1 << 5;
+    /// Written in the name of a channel.
+    pub const POST: u32 = 1 << 6;
+    /// Who reacted to it may be asked for.
+    pub const LISTED: u32 = 1 << 7;
+    pub const PINNED: u32 = 1 << 8;
 }
 
 /// The group a supergroup was before.
@@ -269,6 +302,18 @@ const STEPS: &[&str] = &[
      ALTER TABLE peers ADD COLUMN created INTEGER;
      ALTER TABLE msgs ADD COLUMN apart INTEGER NOT NULL DEFAULT 0;
      CREATE TABLE IF NOT EXISTS resolved(name TEXT PRIMARY KEY, peer INTEGER NOT NULL, at INTEGER NOT NULL)",
+    // 5: what a message has besides its file, and the web pages the server was
+    // still reading when their messages came.
+    "ALTER TABLE msgs ADD COLUMN body BLOB;
+     ALTER TABLE msgs ADD COLUMN markup BLOB;
+     ALTER TABLE msgs ADD COLUMN album INTEGER;
+     ALTER TABLE msgs ADD COLUMN flags INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE msgs ADD COLUMN chosen TEXT;
+     ALTER TABLE msgs ADD COLUMN edited INTEGER;
+     ALTER TABLE msgs ADD COLUMN forwards INTEGER;
+     CREATE TABLE IF NOT EXISTS pages(
+         id INTEGER NOT NULL, chat INTEGER NOT NULL, old INTEGER NOT NULL DEFAULT 0, msg INTEGER NOT NULL,
+         at INTEGER NOT NULL, PRIMARY KEY(id, chat, old, msg))",
 ];
 
 /// Takes the steps a store has not seen, all of them or none, and returns how
@@ -295,6 +340,8 @@ fn climb(db: &mut Connection, steps: &[&str]) -> Result<usize> {
 /// Numbers of messages are forgotten this long after they were first tried, or
 /// after their hour. Nothing that waits to be sent gets this old.
 const TOKEN_LIFETIME: Timestamp = 30 * 24 * 3600 * 1000;
+/// The server gives up on reading a web page long before that.
+const PAGE_LIFETIME: Timestamp = 24 * 3600 * 1000;
 const TOKEN: &str = "local_id, part, random_id, chat, first_try, \"left\", at, sent_id";
 
 fn read_token(r: &Row) -> rusqlite::Result<Token> {
@@ -653,6 +700,15 @@ impl SideStore {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The one who has this public name, when nobody else is known to have had
+    /// it.
+    pub fn username(&self, name: &str) -> Result<Option<i64>> {
+        Ok(match self.with_username(name)?.as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        })
+    }
+
     /// Whoever had this public name when it was asked last, unless that was
     /// before `since`.
     pub fn resolved(&self, name: &str, since: Timestamp) -> Result<Option<i64>> {
@@ -773,6 +829,7 @@ impl SideStore {
             params![group, chat],
         )?;
         tx.execute("UPDATE OR REPLACE msgs SET chat = ?2, old = 1 WHERE chat = ?1 AND old = 0", params![group, chat])?;
+        tx.execute("UPDATE OR REPLACE pages SET chat = ?2, old = 1 WHERE chat = ?1 AND old = 0", params![group, chat])?;
         // What waits for its hour keeps the name it has.
         tx.execute(
             "UPDATE tokens SET chat = ?2, sent_id = CASE WHEN sent_id GLOB '[0-9]*' THEN 'g' || sent_id ELSE sent_id END
@@ -981,6 +1038,7 @@ impl SideStore {
         let mut db = lock(&self.db);
         let tx = db.transaction()?;
         tx.execute("DELETE FROM msgs WHERE chat = ?1 AND (old OR id <= ?2)", [id, last.into()])?;
+        tx.execute("DELETE FROM pages WHERE chat = ?1 AND (old OR msg <= ?2)", [id, last.into()])?;
         // What is missing after the last one is still missing.
         tx.execute(
             "UPDATE chats SET gap_from = CASE WHEN gap_from >= ?2 THEN gap_from END, mentions = 0, reactions = 0,
@@ -1139,6 +1197,7 @@ impl SideStore {
     pub fn delete_chat(&self, id: i64) -> Result<()> {
         let db = lock(&self.db);
         db.execute("DELETE FROM msgs WHERE chat = ?1", [id])?;
+        db.execute("DELETE FROM pages WHERE chat = ?1", [id])?;
         db.execute("DELETE FROM chats WHERE id = ?1", [id])?;
         db.execute("DELETE FROM full WHERE peer = ?1", [id])?;
         // With those of its parts.
@@ -1252,13 +1311,24 @@ impl SideStore {
         for e in entries {
             let mut new = tx
                 .prepare_cached(
-                    "INSERT OR IGNORE INTO msgs(chat, id, out, media, old, apart) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT OR IGNORE INTO msgs(chat, id, out, media, old, apart, body, markup, album, flags, chosen,
+                         edited, forwards)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 )?
-                .execute(params![e.chat, e.id, e.out, e.media, e.old, e.apart])?
+                .execute(params![
+                    e.chat, e.id, e.out, e.media, e.old, e.apart, e.body, e.markup, e.album, e.flags, e.chosen,
+                    e.edited, e.forwards
+                ])?
                 > 0;
             if !new {
-                tx.prepare_cached("UPDATE msgs SET media = ?3 WHERE chat = ?1 AND old = ?4 AND id = ?2")?
-                    .execute(params![e.chat, e.id, e.media, e.old])?;
+                tx.prepare_cached(
+                    "UPDATE msgs SET media = ?3, body = ?5, markup = ?6, album = ?7, flags = ?8,
+                         chosen = coalesce(?9, chosen), edited = ?10, forwards = ?11
+                     WHERE chat = ?1 AND old = ?4 AND id = ?2",
+                )?
+                .execute(params![
+                    e.chat, e.id, e.media, e.old, e.body, e.markup, e.album, e.flags, e.chosen, e.edited, e.forwards
+                ])?;
                 new = !e.apart
                     && tx
                         .prepare_cached("UPDATE msgs SET apart = 0 WHERE chat = ?1 AND old = ?3 AND id = ?2 AND apart")?
@@ -1284,15 +1354,148 @@ impl SideStore {
     }
 
     pub fn media(&self, chat: i64, id: impl Into<MessageRef>) -> Result<Option<Vec<u8>>> {
-        let (old, id) = id.into().filed()?;
+        self.blob("media", chat, id.into())
+    }
+
+    /// What a message carries besides its file.
+    pub fn body(&self, chat: i64, id: impl Into<MessageRef>) -> Result<Option<Vec<u8>>> {
+        self.blob("body", chat, id.into())
+    }
+
+    fn blob(&self, column: &str, chat: i64, id: MessageRef) -> Result<Option<Vec<u8>>> {
+        let (old, id) = id.filed()?;
         Ok(lock(&self.db)
-            .query_row(
-                "SELECT media FROM msgs WHERE chat = ?1 AND old = ?2 AND id = ?3",
-                params![chat, old, id],
-                |r| r.get(0),
-            )
+            .prepare_cached(&format!("SELECT {column} FROM msgs WHERE chat = ?1 AND old = ?2 AND id = ?3"))?
+            .query_row(params![chat, old, id], |r| r.get(0))
             .optional()?
             .flatten())
+    }
+
+    pub fn set_body(&self, chat: i64, id: impl Into<MessageRef>, body: Option<&[u8]>) -> Result<()> {
+        let (old, id) = id.into().filed()?;
+        lock(&self.db).execute(
+            "UPDATE msgs SET body = ?4 WHERE chat = ?1 AND old = ?2 AND id = ?3",
+            params![chat, old, id, body],
+        )?;
+        Ok(())
+    }
+
+    /// What `bit` says about a message; nothing about one that is not here.
+    pub fn flags(&self, chat: i64, id: impl Into<MessageRef>) -> Result<u32> {
+        let (old, id) = id.into().filed()?;
+        Ok(lock(&self.db)
+            .prepare_cached("SELECT flags FROM msgs WHERE chat = ?1 AND old = ?2 AND id = ?3")?
+            .query_row(params![chat, old, id], |r| r.get(0))
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// Somebody listened to a message, or looked at it.
+    pub fn set_opened(&self, chat: i64, id: impl Into<MessageRef>) -> Result<()> {
+        self.set_flag(chat, id, bit::UNOPENED, false)
+    }
+
+    /// Sets or takes back one of `bit`.
+    pub fn set_flag(&self, chat: i64, id: impl Into<MessageRef>, bit: u32, on: bool) -> Result<()> {
+        let (old, id) = id.into().filed()?;
+        lock(&self.db).execute(
+            "UPDATE msgs SET flags = (flags & ~?4) | ?5 WHERE chat = ?1 AND old = ?2 AND id = ?3",
+            params![chat, old, id, bit, if on { bit } else { 0 }],
+        )?;
+        Ok(())
+    }
+
+    /// When a message was edited and how often it was passed on.
+    pub fn facts(&self, chat: i64, id: impl Into<MessageRef>) -> Result<(Option<i32>, Option<i32>)> {
+        let (old, id) = id.into().filed()?;
+        Ok(lock(&self.db)
+            .prepare_cached("SELECT edited, forwards FROM msgs WHERE chat = ?1 AND old = ?2 AND id = ?3")?
+            .query_row(params![chat, old, id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    pub fn set_forwards(&self, chat: i64, id: i32, forwards: i32) -> Result<()> {
+        let set = "UPDATE msgs SET forwards = ?3 WHERE chat = ?1 AND old = 0 AND id = ?2";
+        lock(&self.db).execute(set, params![chat, id, forwards])?;
+        Ok(())
+    }
+
+    /// The messages of a chat with one of `bit`, the newest first.
+    pub fn flagged(&self, chat: i64, bit: u32) -> Result<Vec<MessageRef>> {
+        self.names(
+            "SELECT old, id FROM msgs WHERE chat = ?1 AND flags & ?2 ORDER BY old, id DESC",
+            params![chat, bit],
+        )
+    }
+
+    /// The newest messages of a chat, the newest first.
+    pub fn latest(&self, chat: i64, count: u32) -> Result<Vec<MessageRef>> {
+        self.names(
+            "SELECT old, id FROM msgs WHERE chat = ?1 AND NOT apart ORDER BY old, id DESC LIMIT ?2",
+            params![chat, count],
+        )
+    }
+
+    fn names(&self, sql: &str, which: impl rusqlite::Params) -> Result<Vec<MessageRef>> {
+        let name = |r: &rusqlite::Row| {
+            let (old, id) = (r.get(0)?, r.get(1)?);
+            Ok(if old { MessageRef::Old(id) } else { MessageRef::Plain(id) })
+        };
+        Ok(lock(&self.db).prepare_cached(sql)?.query_map(which, name)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// See `Entry::chosen`.
+    pub fn chosen(&self, chat: i64, id: impl Into<MessageRef>) -> Result<Option<String>> {
+        let (old, id) = id.into().filed()?;
+        Ok(lock(&self.db)
+            .prepare_cached("SELECT chosen FROM msgs WHERE chat = ?1 AND old = ?2 AND id = ?3")?
+            .query_row(params![chat, old, id], |r| r.get(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_chosen(&self, chat: i64, id: impl Into<MessageRef>, chosen: &str) -> Result<()> {
+        let (old, id) = id.into().filed()?;
+        lock(&self.db).execute(
+            "UPDATE msgs SET chosen = ?4 WHERE chat = ?1 AND old = ?2 AND id = ?3",
+            params![chat, old, id, chosen],
+        )?;
+        Ok(())
+    }
+
+    // Web pages the server has not read yet
+
+    /// Notes that a message waits for this page.
+    pub fn await_page(&self, page: i64, chat: i64, id: MessageRef, now: Timestamp) -> Result<()> {
+        let (old, id) = id.filed()?;
+        lock(&self.db).execute(
+            "INSERT OR REPLACE INTO pages(id, chat, old, msg, at) VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![page, chat, old, id, now],
+        )?;
+        Ok(())
+    }
+
+    /// The messages that wait for this page.
+    pub fn awaiting_page(&self, page: i64) -> Result<Vec<(i64, MessageRef)>> {
+        Ok(lock(&self.db)
+            .prepare("SELECT chat, old, msg FROM pages WHERE id = ?1")?
+            .query_map([page], |r| {
+                let id = r.get(2)?;
+                Ok((r.get(0)?, if r.get(1)? { MessageRef::Old(id) } else { MessageRef::Plain(id) }))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn page_came(&self, page: i64) -> Result<()> {
+        lock(&self.db).execute("DELETE FROM pages WHERE id = ?1", [page])?;
+        Ok(())
+    }
+
+    /// Forgets the pages that never came.
+    pub fn drop_old_pages(&self, now: Timestamp) -> Result<()> {
+        lock(&self.db).execute("DELETE FROM pages WHERE at < ?1", [now - PAGE_LIFETIME])?;
+        Ok(())
     }
 
     /// The oldest message that is here with all that came after it. What a
@@ -1780,6 +1983,50 @@ mod tests {
     }
 
     #[test]
+    fn messages_survive_the_fifth_step() {
+        let mut db = Connection::open_in_memory().unwrap();
+        // As version 4 left it.
+        db.execute_batch(SCHEMA).unwrap();
+        assert_eq!(climb(&mut db, &STEPS[..4]).unwrap(), 4);
+        db.execute_batch("INSERT INTO msgs(chat, id, out, media, old, apart) VALUES(5, 7, 1, x'01', 0, 1)").unwrap();
+        // One that has a part of it already.
+        db.execute_batch("ALTER TABLE msgs ADD COLUMN album INTEGER").unwrap();
+        let s = SideStore::with(db, "tg-1").unwrap();
+        assert_eq!((s.media(5, 7).unwrap(), s.body(5, 7).unwrap(), s.flags(5, 7).unwrap()), (Some(vec![1]), None, 0));
+        assert_eq!((s.oldest(5).unwrap(), s.newest_out(5, 9).unwrap()), (None, vec![7]));
+        let e = Entry { chat: 5, id: 7, body: Some(vec![2]), flags: bit::UNOPENED | bit::ONCE, ..Entry::default() };
+        s.add(&[e]).unwrap();
+        s.set_opened(5, 7).unwrap();
+        assert_eq!((s.body(5, 7).unwrap(), s.flags(5, 7).unwrap()), (Some(vec![2]), bit::ONCE));
+        assert_eq!((s.flags(5, 8).unwrap(), s.body(5, 8).unwrap()), (0, None));
+    }
+
+    #[test]
+    fn pages_wait_with_their_messages() {
+        let s = SideStore::in_memory();
+        let waiting = |page| s.awaiting_page(page).unwrap();
+        let wait = |page, chat, id| s.await_page(page, chat, MessageRef::Plain(id), 1000).unwrap();
+        wait(70, 5, 7);
+        wait(70, 5, 7);
+        wait(70, -20, 8);
+        wait(71, 6, 9);
+        assert_eq!(waiting(70), [(-20, MessageRef::Plain(8)), (5, MessageRef::Plain(7))]);
+        // A group that became a supergroup takes them along.
+        s.take_over(-20, -1000000000009).unwrap();
+        assert_eq!(waiting(70)[0], (-1000000000009, MessageRef::Old(8)));
+        s.clear_chat(-1000000000009, 1).unwrap();
+        s.delete_chat(6).unwrap();
+        assert_eq!((waiting(70), waiting(71)), (vec![(5, MessageRef::Plain(7))], vec![]));
+        s.page_came(70).unwrap();
+        assert!(waiting(70).is_empty());
+        wait(72, 5, 7);
+        s.drop_old_pages(1000 + PAGE_LIFETIME).unwrap();
+        assert_eq!(waiting(72).len(), 1);
+        s.drop_old_pages(1001 + PAGE_LIFETIME).unwrap();
+        assert!(waiting(72).is_empty());
+    }
+
+    #[test]
     fn what_a_search_brought_is_no_part_of_the_history() {
         let s = SideStore::in_memory();
         let e = |id, apart| Entry { chat: 5, id, apart, ..Entry::default() };
@@ -1890,7 +2137,7 @@ mod tests {
     fn two_numberings_share_one_chat() {
         let s = SideStore::in_memory();
         let trip = crate::peers::channel(9);
-        let e = |chat, id| Entry { chat, id, out: true, media: Some(vec![id as u8]), old: false, apart: false };
+        let e = |chat, id| Entry { chat, id, out: true, media: Some(vec![id as u8]), ..Entry::default() };
         s.add(&[e(-20, 3), e(-20, 7), e(trip, 7)]).unwrap();
         s.note_origin(trip, Origin { peer: -20, last: None }).unwrap();
         assert!(!s.note_origin(trip, Origin { peer: -20, last: None }).unwrap());

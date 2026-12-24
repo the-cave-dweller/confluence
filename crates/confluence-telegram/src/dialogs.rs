@@ -2,19 +2,19 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use grammers_client::InvocationError;
 use grammers_tl_types as tl;
 use tl::Serializable;
 
 use crate::background::Errand;
-use crate::ids::MessageRef;
+use crate::ids::{ChatRef, MessageRef, Thread};
 use crate::link::{Link, explain, is_network};
 use crate::manage::{ARCHIVE, in_pieces, mark_request};
 use crate::peers::{self, Kind};
 use crate::shared::{Shared, check, now_ms};
 use crate::store::{Line, seen};
-use crate::{caps, drafts, info, mute, origin, updates};
+use crate::{caps, drafts, errors, info, mute, origin, screen, updates, words};
 
 const PAGE: i32 = 100;
 /// Pages of the chat list that are looked at again, at most.
@@ -497,17 +497,41 @@ pub async fn refresh(shared: &Arc<Shared>, link: &Link, chat: i64) -> Result<()>
     Ok(())
 }
 
-fn history_request(
-    peer: tl::enums::InputPeer,
-    before: i32,
-    after: i32,
+/// A stretch of history, as the server counts it: so many messages, the newest
+/// of them so many places away from one of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Window {
+    offset_id: i32,
+    offset_date: i32,
+    add_offset: i32,
     limit: i32,
-) -> tl::functions::messages::GetHistory {
+}
+
+impl Window {
+    /// The end of the history.
+    fn newest(limit: i32) -> Self {
+        Self::older_than(0, limit)
+    }
+
+    /// Older than this message; zero for the end.
+    fn older_than(id: i32, limit: i32) -> Self {
+        Window { offset_id: id, offset_date: 0, add_offset: 0, limit }
+    }
+
+    /// With this message in the middle. A window for one has that one.
+    fn around(id: i32, limit: i32) -> Self {
+        Window { add_offset: -(limit / 2).max(1), ..Self::older_than(id, limit) }
+    }
+}
+
+/// Asks for a window of the history, of what is newer than `after` in it.
+fn history_request(peer: tl::enums::InputPeer, window: Window, after: i32) -> tl::functions::messages::GetHistory {
+    let Window { offset_id, offset_date, add_offset, limit } = window;
     tl::functions::messages::GetHistory {
         peer,
-        offset_id: before,
-        offset_date: 0,
-        add_offset: 0,
+        offset_id,
+        offset_date,
+        add_offset,
         limit,
         max_id: 0,
         min_id: after,
@@ -515,24 +539,38 @@ fn history_request(
     }
 }
 
-/// A page of messages before `before` (zero for the end) and after `after`,
-/// newest first.
+/// Same for what is under one message: a topic, or the comments of a post.
+fn thread_request(peer: tl::enums::InputPeer, root: i32, window: Window) -> tl::functions::messages::GetReplies {
+    let Window { offset_id, offset_date, add_offset, limit } = window;
+    tl::functions::messages::GetReplies {
+        peer,
+        msg_id: root,
+        offset_id,
+        offset_date,
+        add_offset,
+        limit,
+        max_id: 0,
+        min_id: 0,
+        hash: 0,
+    }
+}
+
+/// The messages of a window that are newer than `after`, newest first.
 async fn history(
     shared: &Shared,
     link: &Link,
     chat: i64,
-    before: i32,
+    window: Window,
     after: i32,
-    limit: i32,
 ) -> Result<Vec<tl::enums::Message>> {
-    let request = history_request(shared.input(chat)?, before, after, limit);
+    let request = history_request(shared.input(chat)?, window, after);
     Ok(take_messages(shared, link.call(&request).await.map_err(explain)?))
 }
 
 /// The latest messages of a chat, newest first, without a word to anybody.
 /// Whoever asks for them does not wait for the server.
 pub async fn latest(shared: &Shared, link: &Link, chat: i64, limit: i32) -> Result<Vec<tl::enums::Message>> {
-    let request = history_request(shared.input(chat)?, 0, 0, limit);
+    let request = history_request(shared.input(chat)?, Window::newest(limit), 0);
     Ok(take_messages(shared, link.call_now(&request).await.map_err(explain)?))
 }
 
@@ -542,7 +580,7 @@ pub async fn fill(shared: &Shared, link: &Link, chat: i64) -> Result<()> {
     if shared.store.chat(chat)?.filled || !shared.knows_chat(chat) {
         return Ok(());
     }
-    let messages = history(shared, link, chat, 0, 0, FIRST_MESSAGES).await?;
+    let messages = history(shared, link, chat, Window::newest(FIRST_MESSAGES), 0).await?;
     updates::keep_history(shared, &messages);
     shared.store.set_filled(chat)
 }
@@ -553,7 +591,7 @@ pub async fn catch_up(shared: &Arc<Shared>, link: &Link, chat: i64) -> Result<()
     let mut missed = Vec::new();
     let mut before = 0;
     for page in 0..MAX_MISSED_PAGES {
-        let messages = history(shared, link, chat, before, from, PAGE).await?;
+        let messages = history(shared, link, chat, Window::older_than(before, PAGE), from).await?;
         let Some(oldest) = messages.iter().filter_map(position).map(|p| p.1).min() else { break };
         missed.extend(messages);
         before = oldest;
@@ -610,12 +648,59 @@ fn older_requests(
 ) -> Result<(Option<tl::functions::messages::GetHistory>, Option<tl::functions::messages::GetHistory>)> {
     let limit = limit.clamp(1, 100) as i32;
     let oldest = shared.store.oldest(chat)?.unwrap_or(0);
-    let before = origin::before(shared, chat)?.map(|(group, from)| history_request(group, from, 0, limit));
+    let page = |peer, from| history_request(peer, Window::older_than(from, limit), 0);
+    let before = origin::before(shared, chat)?.map(|(group, from)| page(group, from));
     let own = match &before {
         Some(_) if oldest == 1 => None,
-        _ => Some(history_request(shared.input(chat)?, oldest, 0, limit)),
+        _ => Some(page(shared.input(chat)?, oldest)),
     };
     Ok((own, before))
+}
+
+/// What to ask for the messages around one.
+#[derive(Debug, PartialEq)]
+enum Around {
+    History(tl::functions::messages::GetHistory),
+    Thread(tl::functions::messages::GetReplies),
+}
+
+/// `None` when the message is in no history the server has.
+fn around_request(shared: &Shared, to: ChatRef, id: MessageRef, limit: u32) -> Result<Option<Around>> {
+    let limit = limit.clamp(1, 100) as i32;
+    Ok(match (id, to.thread) {
+        // What waits for its hour is in no history yet.
+        (MessageRef::Scheduled(_), _) => None,
+        (MessageRef::Old(id), None) => {
+            let group = origin::before(shared, to.peer)?.map(|(group, _)| group);
+            group.map(|group| Around::History(history_request(group, Window::around(id, limit), 0)))
+        }
+        (MessageRef::Plain(id), None) => {
+            Some(Around::History(history_request(shared.input(to.peer)?, Window::around(id, limit), 0)))
+        }
+        (MessageRef::Plain(id), Some(Thread::Message(root))) => {
+            Some(Around::Thread(thread_request(shared.input(to.peer)?, root, Window::around(id, limit))))
+        }
+        _ => bail!(words::NOT_FOR_THIS_KIND),
+    })
+}
+
+/// Fetches the messages around one. Returns whether it is still there.
+pub async fn around(shared: &Shared, link: &Link, to: ChatRef, id: MessageRef, limit: u32) -> Result<bool> {
+    let Some(request) = around_request(shared, to, id, limit)? else { return Ok(false) };
+    let answer = match &request {
+        Around::History(request) => link.call(request).await,
+        Around::Thread(request) => link.call(request).await,
+    };
+    let messages = match answer {
+        Ok(answer) => take_messages(shared, answer),
+        Err(e) if e.is("MSG_ID_INVALID") || e.is("MESSAGE_ID_INVALID") => return Ok(false),
+        Err(e) => return Err(errors::refused(e)),
+    };
+    // It may lie far from all that is here.
+    let shown = updates::keep_window(shared, &messages);
+    screen::handed(shared, to.peer, &shown);
+    let (_, id) = id.filed()?;
+    Ok(messages.iter().filter_map(position).any(|p| p.1 == id))
 }
 
 /// Asks for one message again, for a fresh permit to download its file. `None`
@@ -623,14 +708,26 @@ fn older_requests(
 pub async fn message(shared: &Shared, link: &Link, chat: i64, id: MessageRef) -> Result<Option<tl::enums::Message>> {
     let (old, id) = id.filed()?;
     let ids = vec![tl::types::InputMessageId { id }.into()];
+    let messages = by_name(shared, link, chat, old, ids).await?;
+    Ok(messages.into_iter().find(|m| position(m).is_some_and(|p| p.1 == id)))
+}
+
+/// Asks for some messages of a chat, or of the group it was before. Whoever
+/// asks does not wait for the server when it wants a pause.
+pub async fn by_name(
+    shared: &Shared,
+    link: &Link,
+    chat: i64,
+    old: bool,
+    id: Vec<tl::enums::InputMessage>,
+) -> Result<Vec<tl::enums::Message>> {
     // The group before counted together with all other chats.
     let channel = if old { None } else { shared.input_channel(chat)? };
     let answer = match channel {
-        Some(channel) => link.call_now(&tl::functions::channels::GetMessages { channel, id: ids }).await,
-        None => link.call_now(&tl::functions::messages::GetMessages { id: ids }).await,
+        Some(channel) => link.call_now(&tl::functions::channels::GetMessages { channel, id }).await,
+        None => link.call_now(&tl::functions::messages::GetMessages { id }).await,
     };
-    let messages = take_messages(shared, answer.map_err(explain)?);
-    Ok(messages.into_iter().find(|m| position(m).is_some_and(|p| p.1 == id)))
+    Ok(take_messages(shared, answer.map_err(explain)?))
 }
 
 #[cfg(test)]
@@ -662,8 +759,8 @@ mod tests {
     use confluence_core::model::Chat;
 
     use super::*;
-    use crate::errors;
-    use crate::link::tests::{rpc, silent_link};
+    use crate::link::tests::{rpc, scripted, silent_link};
+    use crate::tests::messages::found;
     use crate::tests::{ANA, Bench, bench, dialog, draft, text, user};
     use crate::updates::handle;
 
@@ -893,5 +990,100 @@ mod tests {
     fn a_full_list_has_its_sentence() {
         let e = errors::refused(rpc(400, "PINNED_DIALOGS_TOO_MUCH"));
         assert_eq!(e.downcast_ref::<Refused>().unwrap().0, "The limit of pinned chats is reached");
+    }
+
+    fn history_of(chat: i64, id: &str, b: &Bench) -> tl::functions::messages::GetHistory {
+        let asked = around_request(&b.shared, chat.into(), MessageRef::parse(id).unwrap(), 50).unwrap();
+        let Some(Around::History(request)) = asked else { panic!("{asked:?}") };
+        request
+    }
+
+    #[tokio::test]
+    async fn the_newest_window_starts_at_the_end() {
+        let b = bench("window-newest");
+        let r = history_request(b.shared.input(ANA).unwrap(), Window::newest(FIRST_MESSAGES), 0);
+        assert_eq!((r.offset_id, r.offset_date, r.add_offset, r.limit, r.min_id, r.max_id), (0, 0, 0, 30, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn the_window_around_a_message_has_it_in_the_middle() {
+        let b = bench("window-around");
+        let r = history_of(ANA, "40", &b);
+        assert_eq!((r.offset_id, r.add_offset, r.limit), (40, -25, 50));
+        assert_eq!(r.peer, b.shared.input(ANA).unwrap());
+        // Under one message it is the same.
+        let to = ChatRef::parse("-1000000000009/77").unwrap();
+        let asked = around_request(&b.shared, to, 80.into(), 500).unwrap();
+        let Some(Around::Thread(r)) = asked else { panic!("{asked:?}") };
+        assert_eq!((r.msg_id, r.offset_id, r.add_offset, r.limit), (77, 80, -50, 100));
+        // What waits for its hour is nowhere yet, and there was no group.
+        for id in ["s40", "g40"] {
+            assert_eq!(around_request(&b.shared, ANA.into(), MessageRef::parse(id).unwrap(), 50).unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_window_of_any_size_has_its_message() {
+        use tl::Deserializable;
+        let b = bench("window-small");
+        // What the server does with a history of a hundred messages.
+        let link = scripted(|_, request| {
+            let r = tl::functions::messages::GetHistory::from_bytes(&request[4..]).unwrap();
+            let first = (101 - r.offset_id + r.add_offset).max(0) as usize;
+            let all = (1..=100).rev().map(|id| text(id, ANA, "x").into());
+            found(all.skip(first).take(r.limit as usize).collect())
+        });
+        for limit in [1, 2, 3, 50] {
+            assert!(around(&b.shared, &link, ANA.into(), 40.into(), limit).await.unwrap(), "{limit}");
+        }
+        assert_eq!(link.asked().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn the_window_before_a_message_ends_with_it() {
+        let b = bench("window-older");
+        updates::keep_history(&b.shared, &[text(40, ANA, "x").into()]);
+        let r = testing::older_requests(&b.shared, ANA, 50).0.unwrap();
+        assert_eq!((r.offset_id, r.add_offset, r.limit), (40, 0, 50));
+    }
+
+    #[tokio::test]
+    async fn a_window_leaves_the_gap_marks_alone() {
+        let b = bench("window-gap");
+        updates::keep_history(&b.shared, &[text(90, ANA, "b").into(), text(80, ANA, "a").into()]);
+        b.shared.store.open_gap(ANA, 90).unwrap();
+        let before = b.shared.store.chat(ANA).unwrap();
+        let link = scripted(|_, _| found(vec![text(41, ANA, "z").into(), text(40, ANA, "y").into()]));
+        assert!(around(&b.shared, &link, ANA.into(), 40.into(), 50).await.unwrap());
+        let state = b.shared.store.chat(ANA).unwrap();
+        assert_eq!((state.gap_from, state.filled, state.read_in), (before.gap_from, before.filled, before.read_in));
+        // Paging back goes on where the history that is here ends.
+        assert_eq!(testing::older_requests(&b.shared, ANA, 50).0.unwrap().offset_id, 80);
+        assert_eq!(b.shared.store.newest(ANA).unwrap(), Some(90));
+        assert!(b.host.get_message("", "5", "40").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_missing_target_is_false() {
+        let b = bench("window-missing");
+        let ask = async |link: Link| around(&b.shared, &link, ANA.into(), 40.into(), 50).await;
+        let others = || found(vec![text(41, ANA, "z").into(), text(39, ANA, "y").into()]);
+        assert!(!ask(scripted(move |_, _| others())).await.unwrap());
+        assert!(!ask(scripted(|_, _| Err(rpc(400, "MSG_ID_INVALID")))).await.unwrap());
+        let e = ask(scripted(|_, _| Err(rpc(400, "CHANNEL_PRIVATE")))).await.unwrap_err();
+        assert!(e.downcast_ref::<Refused>().is_some());
+        // Without a connection nobody knows.
+        assert!(ask(crate::link::tests::dead_link()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_album_at_the_edge() {
+        let b = bench("window-album");
+        let of = |id| tl::enums::Message::from(tl::types::Message { grouped_id: Some(77), ..text(id, ANA, "") });
+        // Its other pictures are outside of the window.
+        let link = scripted(move |_, _| found(vec![text(41, ANA, "z").into(), of(40), of(39)]));
+        assert!(around(&b.shared, &link, ANA.into(), 40.into(), 50).await.unwrap());
+        assert_eq!(b.host.get_message("", "5", "39").unwrap().album.as_deref(), Some("77"));
+        assert!(b.host.get_message("", "5", "38").is_none());
     }
 }

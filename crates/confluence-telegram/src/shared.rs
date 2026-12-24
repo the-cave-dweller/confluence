@@ -25,7 +25,7 @@ use crate::media::Uploaded;
 use crate::mute::Ends;
 use crate::peers::{self, Kind, Peer, ban, flag, forbids};
 use crate::store::SideStore;
-use crate::{actions, caps, info, origin, pages, stickers, typing, words};
+use crate::{actions, caps, info, origin, pages, replies, screen, stickers, typing, words};
 
 /// How long a word of what somebody does lasts without a new one. Telegram
 /// repeats it every five seconds.
@@ -144,6 +144,10 @@ pub struct Shared {
     pub pages: pages::Kept,
     /// What the spam filter took away, as the logs told it that were read last.
     pub filtered: Mutex<actions::Filtered>,
+    /// Messages whose original has to be asked for.
+    pub wanted: Mutex<replies::Wanted>,
+    /// Posts that were on screen.
+    pub viewed: Mutex<screen::Viewed>,
 }
 
 /// Rows of the store's `state` with the defaults of `muted`.
@@ -194,6 +198,7 @@ impl Shared {
     ) -> Self {
         let me = check("reading the own user", store.me()).unwrap_or_default();
         check("forgetting old messages", store.drop_old_tokens(now_ms()));
+        check("forgetting old web pages", store.drop_old_pages(now_ms()));
         let settings = host.settings();
         let config = Config::load(&store);
         let muted = MUTED.map(|row| check("reading what is silent", store.number(row)).map(|muted| muted != 0));
@@ -231,6 +236,8 @@ impl Shared {
             arranging: tokio::sync::Mutex::new(()),
             pages: pages::Kept::default(),
             filtered: Mutex::default(),
+            wanted: Mutex::default(),
+            viewed: Mutex::default(),
         }
     }
 
@@ -274,6 +281,15 @@ impl Shared {
 
     pub fn errand(&self, errand: Errand) {
         let _ = self.errands.send(errand);
+    }
+
+    /// Same, some time from now.
+    pub fn errand_after(&self, wait: Duration, errand: Errand) {
+        let errands = self.errands.clone();
+        self.runtime.spawn(async move {
+            tokio::time::sleep(wait).await;
+            let _ = errands.send(errand);
+        });
     }
 
     /// Queues work on stickers, unless it is about bringing in those of the
@@ -511,6 +527,12 @@ impl Shared {
             return words::YOU.into();
         }
         self.peer(id).map(|p| p.name).filter(|n| !n.is_empty()).unwrap_or_else(|| words::fill(words::SOME_USER, id))
+    }
+
+    /// The name that stands above what somebody wrote. The own messages have it
+    /// too.
+    pub fn name_in_a_message(&self, id: i64) -> String {
+        if id == self.me() { self.peer(id).map(|p| p.name).unwrap_or_default() } else { self.person(id) }
     }
 
     pub fn chat_name(&self, peer: &Peer) -> String {

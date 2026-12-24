@@ -42,7 +42,8 @@ pub fn send_failed(e: &InvocationError, now: Timestamp, private: bool) -> SendFa
         "CHAT_SEND_MEDIA_FORBIDDEN" | "CHAT_SEND_PHOTOS_FORBIDDEN" | "CHAT_SEND_VIDEOS_FORBIDDEN"
         | "CHAT_SEND_DOCS_FORBIDDEN" | "CHAT_SEND_AUDIOS_FORBIDDEN" | "CHAT_SEND_VOICES_FORBIDDEN"
         | "CHAT_SEND_ROUNDVIDEOS_FORBIDDEN" | "CHAT_SEND_STICKERS_FORBIDDEN" | "CHAT_SEND_GIFS_FORBIDDEN"
-        | "CHAT_SEND_POLL_FORBIDDEN" | "CHAT_SEND_GAME_FORBIDDEN" | "CHAT_SEND_INLINE_FORBIDDEN" => {
+        | "CHAT_SEND_POLL_FORBIDDEN" | "CHAT_SEND_GAME_FORBIDDEN" | "CHAT_SEND_INLINE_FORBIDDEN"
+        | "TTL_MEDIA_INVALID" => {
             failed(fail::KIND_NOT_ALLOWED)
         }
         "USER_IS_BLOCKED" | "VOICE_MESSAGES_FORBIDDEN" | "ALLOW_PAYMENT_REQUIRED" => failed(fail::REFUSED_BY_PEER),
@@ -125,6 +126,12 @@ pub fn unconfirmed() -> Error {
 /// number would send it twice, so this is where it ends.
 pub fn lost_sight() -> Error {
     not_sent(fail::OTHER, words::SENT_BUT_NOT_FOUND)
+}
+
+/// Whether that is what happened, which says nothing about other messages.
+pub fn is_lost_sight(e: &Error) -> bool {
+    let detail = e.downcast_ref::<SendFailed>().and_then(|failed| failed.detail.as_deref());
+    detail == Some(words::SENT_BUT_NOT_FOUND)
 }
 
 /// A send without a connection, and when the next one is tried.
@@ -225,7 +232,8 @@ mod tests {
                 &["CHAT_SEND_MEDIA_FORBIDDEN", "CHAT_SEND_PHOTOS_FORBIDDEN", "CHAT_SEND_VIDEOS_FORBIDDEN",
                     "CHAT_SEND_DOCS_FORBIDDEN", "CHAT_SEND_AUDIOS_FORBIDDEN", "CHAT_SEND_VOICES_FORBIDDEN",
                     "CHAT_SEND_ROUNDVIDEOS_FORBIDDEN", "CHAT_SEND_STICKERS_FORBIDDEN", "CHAT_SEND_GIFS_FORBIDDEN",
-                    "CHAT_SEND_POLL_FORBIDDEN", "CHAT_SEND_GAME_FORBIDDEN", "CHAT_SEND_INLINE_FORBIDDEN"],
+                    "CHAT_SEND_POLL_FORBIDDEN", "CHAT_SEND_GAME_FORBIDDEN", "CHAT_SEND_INLINE_FORBIDDEN",
+                    "TTL_MEDIA_INVALID"],
             ),
             (fail::REFUSED_BY_PEER, &["USER_IS_BLOCKED", "VOICE_MESSAGES_FORBIDDEN", "ALLOW_PAYMENT_REQUIRED"]),
             (fail::BLOCKED, &["YOU_BLOCKED_USER"]),

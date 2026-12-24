@@ -21,8 +21,8 @@ use crate::session::{Session, log_out};
 use crate::shared::{Sending, Shared, chat_id, check, lock, message_id, now_ms};
 use crate::store::{SideStore, Token};
 use crate::{
-    admin, background, caps, contacts, convert, create, dialogs, drafts, errors, focus, folders, invites, manage,
-    media, members, mirror, mute, pages, stickers, typing, updates, words,
+    admin, albums, background, caps, contacts, create, dialogs, drafts, errors, focus, folders, forwards, invites,
+    manage, media, members, messages, mirror, mute, pages, replies, stickers, typing, updates, words,
 };
 
 /// Own messages asked for to find one whose answer got lost.
@@ -35,41 +35,24 @@ pub struct Telegram {
 }
 
 /// A message on its way, as long as its request is under way.
-struct Leaving<'a> {
-    link: &'a Link,
-    to: ChatRef,
-    token: Token,
-    options: &'a SendOptions,
+pub struct Leaving<'a> {
+    pub link: &'a Link,
+    pub to: ChatRef,
+    pub token: Token,
+    pub options: &'a SendOptions,
     /// Where the drafts of the chat were when it left.
-    draft: AtomicU64,
+    pub draft: AtomicU64,
 }
 
 /// What was sent, for the time after the answer.
-struct Carried {
-    said: Said,
+pub struct Carried {
+    pub said: Said,
     /// The file it was made from.
-    path: Option<String>,
-    sticker: Option<stickers::Outgoing>,
+    pub path: Option<String>,
+    pub sticker: Option<stickers::Outgoing>,
 }
 
 type Answer = Result<tl::enums::Updates, InvocationError>;
-
-fn edit_request(peer: tl::enums::InputPeer, id: i32, body: &str) -> tl::functions::messages::EditMessage {
-    tl::functions::messages::EditMessage {
-        no_webpage: false,
-        invert_media: false,
-        peer,
-        id,
-        message: Some(body.to_string()),
-        media: None,
-        reply_markup: None,
-        entities: None,
-        schedule_date: None,
-        schedule_repeat_period: None,
-        quick_reply_shortcut_id: None,
-        rich_message: None,
-    }
-}
 
 impl Telegram {
     pub fn new(host: HostRef, account: &str) -> Result<Self> {
@@ -92,12 +75,12 @@ impl Telegram {
     }
 
     /// The connection a send needs, or word of when there may be one.
-    fn link(&self) -> Result<Arc<Link>> {
+    pub fn link(&self) -> Result<Arc<Link>> {
         self.shared.online().map_err(|_| errors::no_connection(self.shared.next_attempt()))
     }
 
     /// Sends one item. See the module `outgoing` for what holds for all of them.
-    async fn deliver(&self, chat: &str, item: &Outgoing, options: &SendOptions) -> Result<String> {
+    pub async fn deliver(&self, chat: &str, item: &Outgoing, options: &SendOptions) -> Result<String> {
         let shared = &self.shared;
         let to = ChatRef::parse(chat)?;
         let of_file = match item {
@@ -140,27 +123,41 @@ impl Telegram {
         let Some(sent) = self.settle(&answer, &leaving.token).filter(shown) else {
             return self.settled_meanwhile(&leaving.token, waiting)?.ok_or_else(errors::unconfirmed);
         };
-        let name = sent.name();
-        check("saving a sent message", shared.store.settle(&leaving.token.local_id, 0, &name));
-        if let Some(id) = local_id {
-            media::forget_upload(shared, id);
-        }
-        // What waits for its hour is no message of the chat yet.
+        let name = self.sent(&leaving.token, &carried, &sent);
         if !sent.scheduled {
-            match &sent.message {
-                Some(message) => self.keep(message, &carried, local_id),
-                None => self.keep_short(to.peer, &sent, item, options, local_id),
+            if sent.message.is_none() {
+                self.keep_short(to.peer, &sent, item, options, local_id);
             }
-            shared.sent_to(to.peer, now_ms());
-            drafts::sent(shared, to, leaving.draft.load(Ordering::Relaxed));
+            self.over(&leaving);
         }
         shared.got_through(link.last_success());
         Ok(name)
     }
 
+    /// Notes which message something became, shows it when the server has
+    /// given it whole, and returns its name.
+    pub fn sent(&self, token: &Token, carried: &Carried, sent: &Sent) -> String {
+        let (name, local_id) = (sent.name(), Some(token.local_id.as_str()).filter(|id| !id.is_empty()));
+        check("saving a sent message", self.shared.store.settle(&token.local_id, token.part, &name));
+        if let Some(id) = local_id {
+            media::forget_upload(&self.shared, id);
+        }
+        // What waits for its hour is no message of the chat yet.
+        if let Some(message) = sent.message.as_ref().filter(|_| !sent.scheduled) {
+            self.keep(message, carried, local_id);
+        }
+        name
+    }
+
+    /// Something has just gone to its chat.
+    pub fn over(&self, leaving: &Leaving<'_>) {
+        self.shared.sent_to(leaving.to.peer, now_ms());
+        drafts::sent(&self.shared, leaving.to, leaving.draft.load(Ordering::Relaxed));
+    }
+
     /// Lets a message leave. Formatting the server does not take costs the
     /// message its formatting and nothing else.
-    async fn leave(&self, leaving: &Leaving<'_>, mut request: Request) -> Answer {
+    pub async fn leave(&self, leaving: &Leaving<'_>, mut request: Request) -> Answer {
         check("saving a message on its way", self.shared.store.mark_left(&leaving.token.local_id));
         leaving.draft.store(drafts::turn(&self.shared, leaving.to), Ordering::Relaxed);
         let answer = request.send(leaving.link).await;
@@ -216,7 +213,7 @@ impl Telegram {
 
     /// The message that something became, when the updates told it before the
     /// answer did.
-    fn settled_meanwhile(&self, token: &Token, waiting: Option<Sending<'_>>) -> Result<Option<String>> {
+    pub fn settled_meanwhile(&self, token: &Token, waiting: Option<Sending<'_>>) -> Result<Option<String>> {
         // From here on they tell the daemon themselves.
         let _guard = lock(&self.shared.messages);
         drop(waiting);
@@ -232,19 +229,25 @@ impl Telegram {
         e: InvocationError,
     ) -> Result<String> {
         let Leaving { link, to, token, .. } = leaving;
-        let shared = &self.shared;
         if let Some(id) = self.settled_meanwhile(token, waiting)? {
             return Ok(id);
         }
         if !e.is("RANDOM_ID_DUPLICATE") {
             return Err(e.into());
         }
-        // An earlier try arrived. What waits for its hour is in no history.
+        self.find_again(link, *to, token, carried).await
+    }
+
+    /// Finds the message that an earlier try became, which the server says it
+    /// has.
+    pub async fn find_again(&self, link: &Link, to: ChatRef, token: &Token, carried: &Carried) -> Result<String> {
+        let shared = &self.shared;
+        // What waits for its hour is in no history.
         if token.at.is_some() {
             return Err(errors::lost_sight());
         }
         if let Some(id) = outgoing::match_known(shared, to.peer, token, &carried.said) {
-            shared.store.settle(&token.local_id, 0, &id.to_string())?;
+            shared.store.settle(&token.local_id, token.part, &id.to_string())?;
             updates::found(shared, to.peer, id, &token.local_id, carried.path.as_deref());
             return Ok(id.to_string());
         }
@@ -284,7 +287,7 @@ impl Telegram {
 
     /// Says why a message was not sent, and tells the daemon how long the
     /// server wants none.
-    fn failed(&self, chat: &str, e: Error) -> Error {
+    pub fn failed(&self, chat: &str, e: Error) -> Error {
         let shared = &self.shared;
         let chat = ChatRef::parse(chat).ok().map(|to| to.peer);
         let e = errors::of_send(e, now_ms(), chat.is_some_and(|id| shared.is_private(id)));
@@ -300,19 +303,19 @@ impl Telegram {
     /// Learns the people an answer mentions and finds the sent message in it.
     fn settle(&self, answer: &tl::enums::Updates, token: &Token) -> Option<Sent> {
         self.shared.learn_from(answer);
-        let sent = outgoing::find_sent(answer, token.random_id)?;
-        // A number alone does not say what it counts.
-        let scheduled = sent.scheduled || (sent.message.is_none() && token.at.is_some());
-        Some(Sent { scheduled, ..sent })
+        outgoing::sent_with(answer, token)
     }
 
-    /// Stores a text the server only gave a number to.
+    /// Stores a text the server only gave a number to, with the formatting it
+    /// left with where the answer names none.
     fn keep_short(&self, chat: i64, sent: &Sent, item: &Outgoing, options: &SendOptions, local_id: Option<&str>) {
         let Outgoing::Text { body, entities } = item else { return };
         let text = Message {
             content: Content::Text { body: body.clone() },
             entities: entities.clone(),
             reply_to: options.reply_to.clone(),
+            reply: replies::of_sent(&self.shared, &chat.into(), options),
+            silent: options.silent,
             replaces: local_id.map(str::to_string),
             ..Message::default()
         };
@@ -398,7 +401,11 @@ impl Backend for Telegram {
         if let Ok(to) = ChatRef::parse(chat) {
             typing::over(&self.shared, to);
         }
-        self.deliver(chat, item, options).await.map_err(|e| self.failed(chat, e))
+        let sent = match item {
+            Outgoing::Album { items } => albums::send(self, chat, items, options).await,
+            item => self.deliver(chat, item, options).await,
+        };
+        sent.map_err(|e| self.failed(chat, e))
     }
 
     async fn prepare(&self, chat: &str, media: &OutgoingMedia) -> Result<()> {
@@ -424,53 +431,72 @@ impl Backend for Telegram {
     }
 
     async fn edit_text(&self, chat: &str, message: &str, body: &str) -> Result<()> {
-        let (chat, id) = (chat_id(chat)?, message_id(message)?);
-        let request = edit_request(self.shared.input(chat)?, id, body);
-        match self.shared.online()?.call(&request).await {
-            Ok(answer) => updates::keep_edit(&self.shared, chat, id, body, &answer),
-            // It says so already.
-            Err(e) if e.is("MESSAGE_NOT_MODIFIED") => {}
-            Err(e) => return Err(errors::refused(e)),
-        }
-        Ok(())
+        self.edit_message(chat, message, body, None).await
+    }
+
+    async fn edit_message(
+        &self,
+        chat: &str,
+        message: &str,
+        body: &str,
+        entities: Option<&[TextEntity]>,
+    ) -> Result<()> {
+        let (to, id) = (ChatRef::parse(chat)?, MessageRef::parse(message)?);
+        messages::edit(&self.shared, &*self.shared.online()?, to, id, body, entities).await
     }
 
     async fn delete_message(&self, chat: &str, message: &str) -> Result<()> {
-        let (chat, id) = (chat_id(chat)?, message_id(message)?);
-        let link = self.shared.online()?;
-        let result = match self.shared.input_channel(chat)? {
-            Some(channel) => link.call(&tl::functions::channels::DeleteMessages { channel, id: vec![id] }).await,
-            None => link.call(&tl::functions::messages::DeleteMessages { revoke: true, id: vec![id] }).await,
-        };
-        result.map_err(errors::refused)?;
-        // Who asks for it gets no news of it.
-        updates::deleted(&self.shared, Some(chat), &[id]);
-        Ok(())
+        self.delete_messages(chat, &[message.to_string()], true).await
+    }
+
+    async fn delete_messages(&self, chat: &str, messages: &[String], for_everyone: bool) -> Result<()> {
+        let ids = messages.iter().map(|id| MessageRef::parse(id)).collect::<Result<Vec<_>>>()?;
+        messages::delete(&self.shared, &*self.shared.online()?, ChatRef::parse(chat)?, &ids, for_everyone).await
+    }
+
+    async fn pin_message(
+        &self,
+        chat: &str,
+        message: &str,
+        pinned: bool,
+        _duration: Option<u32>,
+        notify: bool,
+        only_me: bool,
+    ) -> Result<()> {
+        let (to, link) = (ChatRef::parse(chat)?, self.shared.online()?);
+        if message.is_empty() && !pinned {
+            return messages::unpin_all(&self.shared, &link, to).await;
+        }
+        let pin = messages::Pin { id: MessageRef::parse(message)?, pinned, notify, only_me };
+        messages::pin(&self.shared, &link, to, pin).await
+    }
+
+    async fn message_info(&self, chat: &str, message: &str) -> Result<MessageInfo> {
+        let (to, id) = (ChatRef::parse(chat)?, MessageRef::parse(message)?);
+        messages::info(&self.shared, &*self.shared.online()?, to, id).await
+    }
+
+    async fn forward(
+        &self,
+        chat: &str,
+        messages: &[String],
+        to: &str,
+        with_author: bool,
+        with_captions: bool,
+        local_ids: &[String],
+    ) -> Result<Vec<String>> {
+        let wanted = forwards::Wanted { chat, messages, to, with_author, with_captions, local_ids };
+        forwards::send(self, &wanted).await.map_err(|e| self.failed(to, e))
     }
 
     async fn mark_played(&self, chat: &str, message: &str) -> Result<()> {
-        let (chat, id) = (chat_id(chat)?, message_id(message)?);
-        let link = self.shared.online()?;
-        let result = match self.shared.input_channel(chat)? {
-            Some(channel) => {
-                link.call(&tl::functions::channels::ReadMessageContents { channel, id: vec![id] }).await.map(|_| ())
-            }
-            None => link.call(&tl::functions::messages::ReadMessageContents { id: vec![id] }).await.map(|_| ()),
-        };
-        result.map_err(errors::refused)
+        let (to, id) = (ChatRef::parse(chat)?, MessageRef::parse(message)?);
+        messages::open(&self.shared, &*self.shared.online()?, to, id).await
     }
 
     async fn react(&self, chat: &str, message: &str, emoji: &str) -> Result<()> {
-        let request = tl::functions::messages::SendReaction {
-            big: false,
-            add_to_recent: false,
-            peer: self.shared.input(chat_id(chat)?)?,
-            msg_id: message_id(message)?,
-            reaction: Some(convert::reaction(emoji)),
-        };
-        let answer = self.shared.online()?.call(&request).await.map_err(errors::refused)?;
-        updates::apply(&self.shared, &answer, |u| matches!(u, tl::enums::Update::MessageReactions(_)));
-        Ok(())
+        let (to, id) = (ChatRef::parse(chat)?, message_id(message)?);
+        messages::react(&self.shared, &*self.shared.online()?, to.peer, id, emoji).await
     }
 
     async fn mark_read(&self, chat: &str) -> Result<()> {
@@ -635,8 +661,23 @@ impl Backend for Telegram {
         dialogs::older(&self.shared, &link, chat_id(chat)?, limit).await
     }
 
+    async fn load_around(&self, chat: &str, message: &str, limit: u32) -> Result<bool> {
+        let link = self.shared.online()?;
+        dialogs::around(&self.shared, &link, ChatRef::parse(chat)?, MessageRef::parse(message)?, limit).await
+    }
+
     async fn fetch_media(&self, chat: &str, message: &str) -> Result<String> {
         media::fetch(&self.shared, chat_id(chat)?, MessageRef::parse(message)?).await.map_err(errors::or_wait)
+    }
+
+    async fn fetch_media_part(&self, chat: &str, message: &str, part: MediaPart) -> Result<String> {
+        match part {
+            MediaPart::Main => self.fetch_media(chat, message).await,
+            MediaPart::Motion => {
+                let path = media::fetch_film(&self.shared, chat_id(chat)?, MessageRef::parse(message)?).await;
+                path.map_err(errors::or_wait)
+            }
+        }
     }
 
     async fn sticker_favorite(&self, file: &Path, favorite: bool) -> Result<()> {
@@ -1051,6 +1092,18 @@ mod tests {
         let kept = host.get_message("", "5", "12").unwrap();
         assert_eq!((kept.order, kept.reply_to.as_deref(), kept.status), (12, Some("10"), Delivery::Sent));
         assert_eq!(kept.replaces.as_deref(), Some("local-1"));
+        // The server found an address in it, and counts without the blanks.
+        let found = tl::types::UpdateShortSentMessage {
+            entities: Some(vec![tl::types::MessageEntityUrl { offset: 3, length: 9 }.into()]),
+            ..answer.clone()
+        };
+        let sent = telegram.settle(&found.into(), &token).unwrap();
+        let see = Outgoing::Text { body: " 🎉 a.example 🎉".into(), entities: Vec::new() };
+        telegram.keep_short(5, &sent, &see, &options, None);
+        let kept = host.get_message("", "5", "12").unwrap().entities;
+        let value = Some("https://a.example".into());
+        let link = TextEntity { start: 3, len: 9, kind: "link".into(), value, emoji: None };
+        assert_eq!(kept, [link]);
         // The same number for something that waits for its hour.
         let later = Token { at: Some(1_800_000_000_000), ..token.clone() };
         assert_eq!(telegram.settle(&answer.into(), &later).unwrap().name(), "s12");
@@ -1066,8 +1119,6 @@ mod tests {
         let mut own = text(10, 5, "helo");
         own.out = true;
         updates::keep_sent(shared, &own.clone().into(), None, None);
-        let request = edit_request(shared.input(5).unwrap(), 10, "hello");
-        assert_eq!((request.id, request.message.as_deref(), request.media), (10, Some("hello"), None));
 
         own.message = "hello".into();
         own.edit_date = Some(1_700_000_100);
@@ -1075,7 +1126,7 @@ mod tests {
         let answer = |updates| {
             tl::types::Updates { updates, users: Vec::new(), chats: Vec::new(), date: 0, seq: 0 }.into()
         };
-        updates::keep_edit(shared, 5, 10, "ignored", &answer(vec![edit.into()]));
+        updates::keep_edit(shared, 5, 10.into(), "ignored", Vec::new(), &answer(vec![edit.into()]));
         let shown = || host.get_message("", "5", "10").unwrap();
         assert_eq!((shown().content, shown().edited), (Content::Text { body: "hello".into() }, true));
         // An answer that speaks of something else.
@@ -1086,13 +1137,13 @@ mod tests {
             saved_peer_id: None,
             reactions: reaction_list(false, Vec::new()),
         };
-        updates::keep_edit(shared, 5, 10, "hello!", &answer(vec![other.into()]));
+        updates::keep_edit(shared, 5, 10.into(), "hello!", Vec::new(), &answer(vec![other.into()]));
         assert_eq!(shown().content, Content::Text { body: "hello!".into() });
         // Under a file the text is its caption, and the file stays.
         let mut film = text(11, 5, "old");
         film.media = Some(document_media(doc(4, "video/mp4", Vec::new())));
         updates::keep_sent(shared, &film.into(), None, None);
-        updates::keep_edit(shared, 5, 11, "new", &answer(Vec::new()));
+        updates::keep_edit(shared, 5, 11.into(), "new", Vec::new(), &answer(Vec::new()));
         let Content::Media(info) = host.get_message("", "5", "11").unwrap().content else { panic!() };
         assert_eq!((info.caption.as_deref(), info.mime.as_str()), (Some("new"), "video/mp4"));
     }

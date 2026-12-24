@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use crate::ids::MessageRef;
 use crate::link::{Link, cause, flood_wait, is_network, is_revoked};
 use crate::shared::Shared;
-use crate::{config, dialogs, drafts, focus, folders, media};
+use crate::{config, dialogs, drafts, focus, folders, kinds, media, messages, pages, replies, screen};
 
 /// Between two pieces of work.
 pub const PAUSE: Duration = Duration::from_millis(250);
@@ -45,13 +45,25 @@ pub enum Errand {
     Picture(i64),
     /// Fetch the still picture of a sticker that moves.
     Thumbnail { chat: i64, id: MessageRef },
+    /// Fetch the picture of the page a message links to.
+    Preview { chat: i64, id: MessageRef },
+    /// Ask for what the messages of a chat answer.
+    Originals(i64),
+    /// Ask which messages of a chat are pinned.
+    Pinned(i64),
+    /// Tell which posts of a channel were on screen.
+    Views(i64),
+    /// Tell that a message is here, to whoever paid to know.
+    Delivered { chat: i64, id: i32 },
+    /// Tell that what can be seen only once was looked at.
+    Opened { chat: i64, id: MessageRef },
 }
 
 impl Errand {
     /// Pictures wait until the messages are here, but for the one somebody
     /// looks at.
     fn slow(&self) -> bool {
-        matches!(self, Errand::Avatar(_) | Errand::Thumbnail { .. })
+        matches!(self, Errand::Avatar(_) | Errand::Thumbnail { .. } | Errand::Preview { .. })
     }
 }
 
@@ -123,6 +135,12 @@ pub async fn run(shared: Arc<Shared>, mut todo: mpsc::UnboundedReceiver<Errand>)
                     Errand::Avatar(id) => media::fetch_avatar(shared, &link, id).await,
                     Errand::Picture(id) => media::fetch_picture(shared, &link, id).await,
                     Errand::Thumbnail { chat, id } => media::fetch_thumbnail(shared, &link, chat, id).await,
+                    Errand::Preview { chat, id } => kinds::fetch_picture(shared, &link, chat, id).await,
+                    Errand::Originals(chat) => replies::fetch(shared, &link, chat).await,
+                    Errand::Pinned(chat) => pages::find_pinned(shared, &link, chat).await,
+                    Errand::Views(chat) => screen::tell_views(shared, &link, chat).await,
+                    Errand::Delivered { chat, id } => screen::tell_delivery(shared, &link, chat, id).await,
+                    Errand::Opened { chat, id } => messages::open(shared, &link, chat.into(), id).await,
                 }
             }
         })

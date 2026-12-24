@@ -11,12 +11,12 @@ use crate::config::Allowed;
 use crate::info::{self, Full};
 use crate::peers::{self, Kind, Peer, ban, flag, forbids, right};
 use crate::shared::{Shared, check, now_ms};
-use crate::{folders, mute};
+use crate::{folders, mute, updates};
 
 /// Where Telegram itself writes: login codes and notices.
 pub const SERVICE_CHAT: i64 = 777_000;
 /// Pictures and films that go out together.
-const ALBUM: u32 = 10;
+pub const ALBUM: u32 = 10;
 /// How far ahead a message may be scheduled, in seconds.
 const SCHEDULE_MIN: u32 = 10;
 const SCHEDULE_MAX: u32 = 365 * 24 * 3600;
@@ -25,7 +25,7 @@ const DISAPPEARING: [u32; 3] = [86_400, 604_800, 2_678_400];
 
 /// The capabilities that something here carries out. The rules know more: a
 /// name is told once what it stands for works.
-const BUILT: &[&str] = &[
+pub const BUILT: &[&str] = &[
     cap::ADMIN_ADD,
     cap::ADMIN_BAN,
     cap::ADMIN_DESCRIPTION,
@@ -62,23 +62,38 @@ const BUILT: &[&str] = &[
     cap::INFO_PAGE,
     cap::INFO_PRESENCE,
     cap::INFO_SHARED,
+    cap::MSG_AROUND,
     cap::MSG_DELETE_ALL,
+    cap::MSG_DELETE_ME,
     cap::MSG_DELETE_OTHERS,
     cap::MSG_EDIT,
+    cap::MSG_FORWARD,
+    cap::MSG_FORWARD_ANON,
+    cap::MSG_INFO,
+    cap::MSG_PIN,
+    cap::MSG_PIN_ME,
     cap::MSG_REACT,
     cap::MSG_REACT_ANY,
     cap::MSG_REPORT,
+    cap::SEND_ALBUM,
     cap::SEND_AUDIO,
     cap::SEND_FILE,
     cap::SEND_FORMAT,
+    cap::SEND_GIF,
+    cap::SEND_HD,
     cap::SEND_MENTION,
     cap::SEND_PHOTO,
     cap::SEND_PREVIEW,
     cap::SEND_QUOTE,
     cap::SEND_REPLY,
+    cap::SEND_REPLY_CHAT,
+    cap::SEND_ROUND,
+    cap::SEND_SILENT,
+    cap::SEND_SPOILER,
     cap::SEND_STICKER,
     cap::SEND_TEXT,
     cap::SEND_VIDEO,
+    cap::SEND_VIEW_ONCE,
     cap::SEND_VOICE,
 ];
 
@@ -236,13 +251,15 @@ impl Look<'_> {
         put(user || group, &[MSG_DELETE_ME]);
         put(if user { !me && self.allowed.delete_theirs } else { deletes }, &[MSG_DELETE_OTHERS]);
         let kept = peer.is(flag::PROTECTED) || self.user().is_some_and(|u| u.noforwards_peer_enabled);
-        put(!kept, &[MSG_FORWARD, MSG_FORWARD_ANON]);
+        put(!kept, &[MSG_FORWARD, MSG_FORWARD_ANON, SEND_REPLY_CHAT]);
         let pins = match peer.kind {
             Kind::User => self.user().is_some_and(|u| u.can_pin_message),
             Kind::Channel => self.may(right::PIN) || self.may(right::EDIT),
             Kind::Group | Kind::Supergroup => self.may(right::PIN) || self.is_free(ban::PIN),
         };
         put(pins, &[MSG_PIN]);
+        // With a person it may also be for me alone.
+        put(pins && user && !me, &[MSG_PIN_ME]);
         let few = peer.members.is_some_and(|n| n.unsigned_abs() <= self.allowed.seen_by_members);
         put(person || ((group || supergroup) && self.is_in() && few), &[MSG_INFO]);
         put(supergroup || channel, &[MSG_LINK]);
@@ -447,7 +464,8 @@ pub fn describe(shared: &Shared, chat: &mut Chat, peer: &Peer) {
     }
     if let Some((full, false)) = &kept {
         chat.disappearing = full.ttl();
-        chat.pinned_message = full.pinned().map(|id| id.to_string());
+        let before = updates::pinned_before(chat.pinned_message.take());
+        chat.pinned_message = full.pinned().map(|id| id.to_string()).or(before);
         if let Full::User(u) = full {
             chat.blocked = u.blocked;
         }
@@ -501,6 +519,13 @@ pub fn describe(shared: &Shared, chat: &mut Chat, peer: &Peer) {
         // The server has not said yet what holds.
         chat.limits = known;
     }
+}
+
+/// Whether nothing may be taken out of a chat: forwarded, copied or saved.
+pub fn is_protected(shared: &Shared, chat: i64) -> bool {
+    let by_person = |full: &Full| matches!(full, Full::User(u) if u.noforwards_peer_enabled);
+    shared.peer(chat).is_some_and(|p| p.is(flag::PROTECTED))
+        || info::kept(shared, chat).is_some_and(|(full, _)| by_person(&full))
 }
 
 /// Describes every chat again, once what holds for all of them has changed.
@@ -612,8 +637,9 @@ mod tests {
         assert!(missing.is_empty() && extra.is_empty(), "missing {missing:?}, extra {extra:?}");
     }
 
-    const EVERY_KIND: &str = "send: text mention format location contact reply quote silent schedule spoiler hd album \
-                              photo video file audio voice round sticker dice gif preview preview_layout";
+    const EVERY_KIND: &str = "send: text mention format location contact reply reply_chat quote silent schedule \
+                              spoiler hd album photo video file audio voice round sticker dice gif preview \
+                              preview_layout";
 
     #[test]
     fn caps_of_a_person() {
@@ -622,7 +648,8 @@ mod tests {
             "chat: archive folder pin mute unread draft delete report clear clear_all delete_all block",
             EVERY_KIND,
             "send: view_once",
-            "msg: around report react react_any edit delete_all delete_me delete_others forward forward_anon pin info",
+            "msg: around report react react_any edit delete_all delete_me delete_others forward forward_anon pin \
+             pin_me info",
             "info: page shared common presence",
             "admin: disappearing",
         ];
@@ -636,7 +663,9 @@ mod tests {
         assert!(look_as(&me, &person(5), None, |l| l.chat_caps()).contains(&cap::ADMIN_SETTINGS));
         // A deleted account is nobody to write to.
         let gone = Peer { flags: flag::DELETED, ..person(5) };
-        let caps = look(&gone, None, |l| l.chat_caps());
+        let mut caps = look(&gone, None, |l| l.chat_caps());
+        // What it said can still be answered somewhere else.
+        caps.retain(|c| *c != cap::SEND_REPLY_CHAT);
         assert!(!caps.iter().any(|c| c.starts_with("send.") || *c == cap::INFO_PRESENCE || *c == cap::CHAT_CLEAR_ALL));
     }
 
@@ -710,8 +739,8 @@ mod tests {
         });
         let expected = [
             "chat: archive folder pin mute unread draft delete report leave",
-            "send: text mention format location contact reply quote silent schedule sticker dice gif preview \
-             preview_layout",
+            "send: text mention format location contact reply reply_chat quote silent schedule sticker dice gif \
+             preview preview_layout",
             "msg: around report edit delete_all forward forward_anon link",
             "info: page shared members member_search online_count",
             "admin: my_tag",
@@ -786,6 +815,7 @@ mod tests {
         let expected = [
             "chat: archive folder pin mute unread draft delete report clear",
             "msg: around report forward forward_anon link",
+            "send: reply_chat",
             "info: page shared online_count",
         ];
         assert_caps(look(&left, Some(&full), |l| l.chat_caps()), &expected);
@@ -826,23 +856,36 @@ mod tests {
             "info.page",
             "info.presence",
             "info.shared",
+            "msg.around",
             "msg.delete_all",
+            "msg.delete_me",
             "msg.delete_others",
             "msg.edit",
+            "msg.forward",
+            "msg.forward_anon",
+            "msg.info",
             "msg.react",
             "msg.react_any",
             "msg.report",
+            "send.album",
             "send.audio",
             "send.file",
             "send.format",
+            "send.gif",
+            "send.hd",
             "send.mention",
             "send.photo",
             "send.preview",
             "send.quote",
             "send.reply",
+            "send.reply_chat",
+            "send.round",
+            "send.silent",
+            "send.spoiler",
             "send.sticker",
             "send.text",
             "send.video",
+            "send.view_once",
             "send.voice",
         ];
         assert_eq!(told, expected);
@@ -878,6 +921,7 @@ mod tests {
         for peer in &everybody {
             said.extend(look(peer, Some(&full), |l| l.chat_caps()));
         }
+        said.extend(look(&person(5), Some(&user(|u| u.can_pin_message = true)), |l| l.chat_caps()));
         assert!(said.iter().all(|name| is_one(name)), "{said:?}");
         assert!(BUILT.iter().all(|name| said.contains(name)));
         assert!(!said.iter().any(|name| name.starts_with("call.")));
