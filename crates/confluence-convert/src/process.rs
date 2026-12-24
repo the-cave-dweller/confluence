@@ -1,7 +1,8 @@
 //! Runs a helper program with pipes, a time limit and a bound on its output.
 
+use std::fmt;
 use std::io::{ErrorKind, Read, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,28 @@ impl Drop for Running {
         let _ = self.0.wait();
     }
 }
+
+/// The error of a program that ran and ended without success by itself, or
+/// was ended by somebody else.
+#[derive(Debug)]
+pub struct Failed {
+    name: String,
+    pub status: ExitStatus,
+    complaints: String,
+}
+
+impl fmt::Display for Failed {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let Self {
+            name,
+            status,
+            complaints,
+        } = self;
+        write!(f, "{name} failed ({status}): {complaints}")
+    }
+}
+
+impl std::error::Error for Failed {}
 
 /// Feeds `input` to the program and returns what it prints, up to
 /// `max_output` bytes; more than that is an error.
@@ -87,7 +110,13 @@ pub fn run(
             bail!("{name} took too long");
         };
         ensure!(printed.len() <= max_output, "{name} printed too much");
-        ensure!(status.success(), "{name} failed ({status}): {complaints}");
+        if !status.success() {
+            bail!(Failed {
+                name,
+                status,
+                complaints,
+            });
+        }
         Ok(printed)
     })
 }

@@ -17,6 +17,26 @@ WebM keeps transparency as a second VP9 stream. `src/webm.rs` takes the two
 streams apart and puts them together, so the programs only ever see plain VP9
 and the GStreamer elements of the "base" and "good" sets are enough.
 
+## The drawing program
+
+    confluence-lottie animated|still INPUT OUTPUT
+
+A second program of this crate that draws one `.tgs` to a WebP file and exits.
+A single frame of a strange file can take minutes, and only a process can be
+stopped in the middle of one. `src/helper.rs` starts it where it finds it, and
+kills it after 120 seconds, drawing and encoding together:
+
+1. the file that `CONFLUENCE_LOTTIE_HELPER` names;
+2. `confluence-lottie` next to the program that is running;
+3. `confluence-lottie` in `PATH`.
+
+Without it the library draws the same by itself and looks at the time only
+between frames. It does so too when the program fails for a reason that is not
+the animation: it does not start, it does not know its command line (exit
+status 2), it cannot read its input or write its output (3), or somebody else
+stops it (SIGHUP, SIGINT, SIGTERM). What it refuses (1), dies of or takes too
+long over is an error.
+
 ## Voice notes and audio files
 
 `src/voice.rs`. A voice note is one Ogg stream of mono Opus. `inspect()` tells
@@ -44,6 +64,9 @@ other sound, either of:
 
 `capabilities()` tells what was found for video, `voice::converter()` for sound.
 
+[The drawing program](#the-drawing-program) is optional too, but belongs in
+every package that has a program with this crate in it.
+
 ## Tests
 
     cargo test -p confluence-convert
@@ -51,10 +74,13 @@ other sound, either of:
 Those that need `ffmpeg` or GStreamer say "skipped" where the program is
 missing. With `CONFLUENCE_REQUIRE_TOOLS=1` they fail instead.
 
+The unit tests draw without the drawing program; `tests/lottie_helper.rs` is
+about it.
+
 `rasterlottie` 0.3.0 draws some animated properties with the keyframes of
 another one. `patches/rasterlottie-0.3.0-sample-cache.patch` corrects it and
-says how; it takes effect once the workspace builds with the corrected
-sources. Until then `siblings_keep_their_own_keyframes` is ignored.
+says how; the workspace builds with the corrected sources, which are in
+`third_party/rasterlottie`.
 
 ## Third-party code
 
@@ -63,7 +89,7 @@ No source is copied into this directory, apart from the lines of
 
 - libwebp, inside `libwebp-sys`: BSD-3-Clause, with a patent grant. The
   bindings are MIT.
-- `rasterlottie`: MIT or Apache-2.0.
+- `rasterlottie`, modified as said above: MIT or Apache-2.0.
 - `flate2`, `tempfile`, `serde_json`: MIT or Apache-2.0.
 
 ## Trying it

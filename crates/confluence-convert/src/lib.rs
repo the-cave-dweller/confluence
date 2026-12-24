@@ -5,12 +5,14 @@
 //!   VP9 with transparency).
 //! - WhatsApp and Matrix: animated WebP.
 //!
-//! [`voice`] does the same for voice notes and audio files.
+//! [`voice`] does the same for voice notes and audio files. [`helper`] draws
+//! Lottie in a process of its own, which can be stopped.
 //!
 //! Every function here blocks while it works, for seconds on a phone: call
 //! them from a blocking task, never from an async one.
 
 mod frames;
+pub mod helper;
 mod lottie;
 mod process;
 #[cfg(test)]
@@ -28,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 
+use helper::Picture;
 pub use vp9::{TELEGRAM_BYTES, TELEGRAM_FPS, TELEGRAM_MAX_DURATION_MS};
 pub use webp::{
     WHATSAPP_ANIMATED_BYTES, WHATSAPP_MAX_DURATION_MS, WHATSAPP_MIN_FRAME_MS, WHATSAPP_STILL_BYTES,
@@ -102,9 +105,27 @@ pub fn to_webp(file: &Path, kind: Animated) -> Result<Vec<u8>> {
     let bytes = read(file)?;
     let _turn = turn();
     let started = Instant::now();
+    if kind == Animated::Lottie
+        && let Some(drawn) = helper::draw(&bytes, Picture::Animated)
+    {
+        let webp = drawn?;
+        log::info!(
+            "[convert] {kind:?} to WebP with {}: {} bytes in {:?}",
+            helper::NAME,
+            webp.len(),
+            started.elapsed()
+        );
+        return Ok(webp);
+    }
+    animated_here(&bytes, kind)
+}
+
+/// [`to_webp`] without the drawing program.
+fn animated_here(bytes: &[u8], kind: Animated) -> Result<Vec<u8>> {
+    let started = Instant::now();
     let clip = match kind {
-        Animated::Lottie => lottie::render(&bytes, 30.0)?,
-        Animated::Webm => vp9::decode(&bytes, false, &vp9::tools().decode)?,
+        Animated::Lottie => lottie::render(bytes, 30.0)?,
+        Animated::Webm => vp9::decode(bytes, false, &vp9::tools().decode)?,
     };
     let webp = webp::animate(&clip)?;
     log::info!(
@@ -122,10 +143,20 @@ pub fn to_webp(file: &Path, kind: Animated) -> Result<Vec<u8>> {
 pub fn still(file: &Path, kind: Animated) -> Result<Vec<u8>> {
     let bytes = read(file)?;
     let _turn = turn();
+    if kind == Animated::Lottie
+        && let Some(drawn) = helper::draw(&bytes, Picture::Still)
+    {
+        return drawn;
+    }
+    still_here(&bytes, kind)
+}
+
+/// [`still`] without the drawing program.
+fn still_here(bytes: &[u8], kind: Animated) -> Result<Vec<u8>> {
     match kind {
-        Animated::Lottie => webp::still(&lottie::first_frame(&bytes)?),
+        Animated::Lottie => webp::still(&lottie::first_frame(bytes)?),
         Animated::Webm => {
-            let clip = vp9::decode(&bytes, true, &vp9::tools().decode)?;
+            let clip = vp9::decode(bytes, true, &vp9::tools().decode)?;
             webp::still(&clip.frames[clip.first_visible()])
         }
     }
