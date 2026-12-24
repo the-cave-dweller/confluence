@@ -2,7 +2,8 @@
 import QtQuick
 import Confluence
 
-// Something is being waited for. It turns only while it can be seen.
+// Something is being waited for. It turns only while it can be seen, and not
+// at all with motion off: its fading dots tell enough beside some words.
 Item {
     id: spinner
     implicitWidth: 40
@@ -20,5 +21,5 @@ Item {
             opacity: 0.2 + 0.1 * index
         }
     }
-    RotationAnimation on rotation { from: 0; to: 360; duration: 900; loops: Animation.Infinite; running: spinner.visible && App.visible }
+    RotationAnimation on rotation { from: 0; to: 360; duration: 900; loops: Animation.Infinite; running: Motion.on && spinner.visible && App.visible }
 }

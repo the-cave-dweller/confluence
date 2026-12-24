@@ -35,7 +35,7 @@ Base.Popup {
     height: Math.min(column.implicitHeight + 12, parent ? parent.height - 16 : 0)
     x: Math.max(8, Math.min(target.x + target.width - (target.x > (parent?.width ?? 0) / 2 ? width : target.width), (parent?.width ?? 0) - width - 8))
     y: target.y + target.height + height + 8 <= (parent?.height ?? 0) ? target.y + target.height : Math.max(8, target.y - height)
-    enter: Transition { NumberAnimation { property: "opacity"; from: 0; to: 1; duration: 90 } }
+    enter: Transition { NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Motion.quick } }
     background: Rectangle { color: Theme.card; radius: 12; border.width: 1; border.color: Theme.line }
     contentItem: Flickable {
         contentHeight: column.implicitHeight

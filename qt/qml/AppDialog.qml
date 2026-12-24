@@ -26,10 +26,10 @@ Base.Popup {
     x: parent ? Math.round((parent.width - width) / 2) : 0
     y: parent ? Math.round((parent.height - height) / 2) : 0
     enter: Transition {
-        NumberAnimation { property: "opacity"; from: 0; to: 1; duration: 140 }
+        NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Motion.normal }
     }
     exit: Transition {
-        NumberAnimation { property: "opacity"; from: 1; to: 0; duration: 100 }
+        NumberAnimation { property: "opacity"; from: 1; to: 0; duration: Motion.quick }
     }
     Base.Overlay.modal: Rectangle { color: "#80000000" }
     background: Rectangle {

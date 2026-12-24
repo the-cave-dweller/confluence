@@ -105,7 +105,7 @@ void VideoLink::readSocket()
     while (socket_.bytesAvailable() >= HEADER) {
         const QByteArray header = socket_.peek(HEADER);
         const quint32 length = qFromBigEndian<quint32>(header.constData() + 9);
-        if (quint8(header[0]) > Rotation || length > MAX_PAYLOAD) {
+        if (length > MAX_PAYLOAD) {
             qCWarning(LOG) << "[video] bad packet from the daemon";
             socket_.abort();
             return;
@@ -122,8 +122,11 @@ void VideoLink::readSocket()
         case Paused:
             Q_EMIT remotePicture({});
             break;
+        case Rotation:
+            turns_ = payload.isEmpty() ? 0 : payload[0] & 3;
+            break;
         case KeyRequest: // the encoder makes a key picture every two seconds
-        case Rotation: // not used by the GTK interface either
+        default: // from a later version of the daemon
             break;
         }
     }
@@ -167,7 +170,7 @@ void VideoLink::readDecoder()
     }
     decoded_.remove(0, at);
     if (!last.isNull())
-        Q_EMIT remotePicture(last);
+        Q_EMIT remotePicture(turns_ ? last.transformed(QTransform().rotate(90 * turns_)) : last);
 }
 
 void VideoLink::setCamera(bool on)

@@ -15,6 +15,12 @@ Used by tests/qt_shots.py. Words that make it do things, sent as a text:
                   away for two seconds; meanwhile the call ends and a message
                   arrives
     newer         the daemon goes away and comes back with another protocol
+    offline       the Matrix account loses its connection
+    online        and has it again
+
+Of Pablo's chat a picture and a document are known by files that are gone;
+asked for again, they come after a moment. Four seconds into a video call the
+contact turns the phone on its side.
 
 With FAKE_TROUBLE=1 a chat changes while the list is on its way, and in every
 chat the first text sent and the first request for older messages fail. In the
@@ -27,6 +33,7 @@ import json
 import math
 import os
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -123,6 +130,12 @@ class Fake:
             self.messages[("whatsapp-1", "marta")] = [
                 self.message(marta, f"old{i}", f"Mensaje número {i + 1}", marta["last_ts"] - (44 - i) * MINUTE, mine=i % 2 == 0, status="read")
                 for i in range(44)]
+        pablo = self.chats[3]
+        gone = lambda name: os.path.join(data, "emptied", name)
+        self.messages[("telegram-1", "pablo")] += [
+            self.message(pablo, "photo", {"type": "media", "kind": "image", "mime": "image/jpeg", "path": gone("photo.jpg"), "width": 640, "height": 420}, pablo["last_ts"] + MINUTE),
+            self.message(pablo, "paper", {"type": "media", "kind": "file", "mime": "", "path": gone("Recibo.pdf"), "size": 52_000, "file_name": "Recibo.pdf"}, pablo["last_ts"] + 2 * MINUTE),
+        ]
         packs = [("Caritas", ["whatsapp"]), ("Caritas", ["whatsapp", "telegram"]), ("Colores", ["telegram"]), ("Colores", ["telegram"]),
                  ("Colores", ["whatsapp"]), (None, []), (None, ["matrix"]), ("Un paquete de nombre largo", [])]
         words = [["😂", "risa"], ["❤️", "amor"], ["👍"], ["😢"], ["😡"], [], ["🎉"], ["😴"]]
@@ -266,6 +279,17 @@ class Fake:
         self.later(0.3, self.emit, "messages", account=chat["account"], chat=chat["id"], messages=[{**message, "status": "read"}])
         return {"reply": "sent", "message": {**message, "status": "pending"}}
 
+    def on_fetch_media(self, body):
+        if body["chat"] == "pablo":
+            self.later(1, self.fetched, body)
+
+    def fetched(self, body):
+        """The file is back where the message always said it was."""
+        message = next(m for m in self.messages[(body["account"], body["chat"])] if m["id"] == body["message"])
+        os.makedirs(os.path.dirname(message["content"]["path"]), exist_ok=True)
+        shutil.copy(os.path.join(self.data, "photo.jpg"), message["content"]["path"])
+        self.emit("messages", account=body["account"], chat=body["chat"], messages=[message])
+
     def on_send_text(self, body):
         word = body["body"]
         if self.fails(body):
@@ -279,6 +303,9 @@ class Fake:
         elif word == "newer":
             self.protocol = 2
             self.later(0.5, self.go_away)
+        elif word in ("offline", "online"):
+            self.accounts[2]["state"] = {"state": word}
+            self.later(0.1, self.emit, "account", account=self.accounts[2])
         return self.sent(body, body["body"], reply_to=body.get("reply_to"))
 
     def on_send_media(self, body):
@@ -335,8 +362,15 @@ class Fake:
         return {"reply": "sticker_sync", "status": self.sync}
 
     def on_undo_sticker_sync(self, _):
-        self.sync = {**self.sync, "enabled": False, "copied": 0}
+        # It takes a while, and says how it goes.
+        for seconds, copied in ((0, self.sync["copied"]), (1.5, 5), (3, 0)):
+            self.later(seconds, self.removing, copied)
+        self.sync = {**self.sync, "enabled": False, "running": True}
         return {"reply": "sticker_sync", "status": self.sync}
+
+    def removing(self, copied):
+        self.sync = {**self.sync, "copied": copied, "running": copied > 0, "pending": [{"network": "telegram", "count": 6}]}
+        self.emit("sticker_sync", status=self.sync)
 
     # Signing in.
 
@@ -424,6 +458,11 @@ class Fake:
                 for i in range(100_000):
                     if id_ not in self.calls:
                         break
+                    # Something of a later version, and the phone turned.
+                    if i == 20:
+                        client.sendall(struct.pack(">BQI", 99, 0, 3) + b"new")
+                    elif i == 60:
+                        client.sendall(struct.pack(">BQI", 4, 0, 1) + b"\1")
                     unit = units[i % len(units)]
                     key = b"\0\0\1\x65" in unit or b"\0\0\1\x25" in unit
                     client.sendall(struct.pack(">BQI", 1 if key else 0, i * 66, len(unit)) + unit)

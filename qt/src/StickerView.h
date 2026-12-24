@@ -12,7 +12,9 @@
 class StickerView : public QAbstractListModel
 {
     Q_OBJECT
-    // `all`, `own` (imported, no network holds them) or a protocol.
+    // `all`, `own` (imported, no network holds them) or a protocol. One that
+    // was never set is only where the panel opened, and gives way when there
+    // are others to tell apart.
     Q_PROPERTY(QString source READ source WRITE setSource NOTIFY refreshed)
     // [{id, icon, title}]; empty when there is nothing to tell apart.
     Q_PROPERTY(QVariantList sources READ sources NOTIFY refreshed)
@@ -78,5 +80,5 @@ private:
     QVariantList sources_, tabs_;
     QStringList packs_;
     QSet<QString> picked_;
-    bool managing_ = false;
+    bool managing_ = false, chosen_ = false;
 };

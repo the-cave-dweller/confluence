@@ -31,11 +31,11 @@ On Debian:
 ## How it is made
 
 `src/` holds bridges, QObjects that QML sees as singletons of the module
-`Confluence`: `App`, `T` (texts), `Theme`, `Accounts`, `Chats`, `Chat`,
-`Library`, `SignIn`, `Calls`, `Recorder` and `Player`. `Link` is the only one
-that talks to the daemon; it starts it if needed and connects again when it
-goes away. `Paging` is the arithmetic of older messages. `Activation` is the
-program on the session bus: one instance, `--gapplication-service`,
+`Confluence`: `App`, `T` (texts), `Theme`, `Motion`, `Accounts`, `Chats`,
+`Chat`, `Library`, `SignIn`, `Calls`, `Recorder` and `Player`. `Link` is the
+only one that talks to the daemon; it starts it if needed and connects again
+when it goes away. `Paging` is the arithmetic of older messages. `Activation`
+is the program on the session bus: one instance, `--gapplication-service`,
 `--chat ACCOUNT CHAT`. Without a bus it runs as a plain window.
 
 `qml/` holds the screens, drawn over `QtQuick.Templates` with the colours of
@@ -46,14 +46,23 @@ dialogs are the desktop's own where there are any.
   `tools/texts.py` during the build. What only this interface says is in
   `texts.json`; a text in both is taken from the first, with a warning. The
   build ends with an error when a text has no translation. One that is not
-  written where it is looked up is marked with `QT_TR_NOOP`.
+  written where it is looked up is marked with `QT_TR_NOOP`. Texts with a
+  number take one wording for one and another for the rest: `T.count` in QML,
+  `textCount` in C++. What the daemon says goes through `daemonText`.
 - **Icons** are the ones in `icons/` and `data/icons`, painted in the colour of
   the text.
 - **Appearance** is `~/.config/confluence/appearance.json`, shared with the GTK
   interface; a change made by one shows in the other at once. On Plasma the
   default accent is the highlight of the colour scheme.
+- **Motion** decides whether things move: the user's choice in Appearance or
+  else the system's (the settings portal, the speed of animations of Plasma
+  and, from Qt 6.12, its accessibility hints).
 - **Animated stickers** use the WebP plugin of Qt (`AnimatedImage`), and stop
-  while the window is not visible.
+  while the window is not visible. `Picture` plays them always, three times
+  after a tap, or never, as `Motion.media` says.
+- **Recordings** are in `~/.cache/confluence/media/ACCOUNT/outgoing`, which
+  only the user can read. One that is not sent waits in its conversation until
+  it is sent or thrown away, or until the program ends.
 
 ## Rules
 
@@ -61,6 +70,9 @@ dialogs are the desktop's own where there are any.
   keyboard.
 - One column under 700 px, two from there on. Text columns have a widest size.
 - No polling and no animation at rest.
+- How long a movement takes is `Motion.quick`, `Motion.normal` or
+  `Motion.slow`, never a number: they are zero with motion off. One without an
+  end runs only while `Motion.on`.
 - A field takes the focus only when the user asked to write.
 - Text that comes from outside is always plain text (`Txt`).
 - A property never starts with `on` and a capital: QML takes it for a handler.
@@ -78,14 +90,16 @@ Each file of `qt/tests/` is one test. To add one, write `qt/tests/NAME.cpp`
 with a class of Qt Test and end it with `CONFLUENCE_TEST(Class, "NAME")` and
 `#include "NAME.moc"`; `ctest` runs it after the next build. All the sources
 but `main.cpp` are at hand, and `Peer.h` is the other end of `Link` for what
-depends on the answers of the daemon. The program that holds them,
+depends on the answers of the daemon; `Programs.h` puts a script in the place
+of `gst-launch-1.0`. The program that holds them,
 `qt/build/confluence-qt-tests [NAME [FUNCTION]]`, is not installed.
 
 All of them run off screen in a throwaway home, without the session bus, a
 microphone, a camera or a sound card. The second drives the program with
 `tests/qt_tour.qml`, which the variable `CONFLUENCE_QT_TOUR` loads;
 `tests/qt_fake_daemon.py` stands in for the daemon where the demo account
-falls short. Variables of the program that tests set:
+falls short. With `--motion off` the pictures are of a program that does not
+move. Variables of the program that tests set:
 
 - `CONFLUENCE_MICROPHONE` and `CONFLUENCE_CAMERA`: the GStreamer element to
   record from.
@@ -94,6 +108,7 @@ falls short. Variables of the program that tests set:
 
 ## Not there yet
 
-- Deleting or editing a sent message: the daemon has no request for either.
+- Deleting or editing a sent message: the protocol has requests for both, and
+  this interface does not make them yet.
 - When the other side of a call asks for a key picture, none is made at once;
   there is one every two seconds.

@@ -8,7 +8,9 @@
 #include "Texts.h"
 
 #include <QElapsedTimer>
+#include <QImage>
 #include <QSignalSpy>
+#include <QTemporaryDir>
 
 // The conversation against a store kept here.
 class ConversationTest : public QObject
@@ -80,6 +82,11 @@ class ConversationTest : public QObject
         chat_->show(chat(id));
         QTRY_VERIFY(!chat_->loading());
     }
+    void write(const QString &text)
+    {
+        entry_ = text;
+        chat_->setDraft(text);
+    }
     // As the view does near the start of the messages: a page that did not
     // fill it is followed by a request for the next one.
     void follow()
@@ -103,10 +110,10 @@ private Q_SLOTS:
         chats_ = std::make_unique<ChatList>(link_.get(), accounts_.get());
         chat_ = std::make_unique<Conversation>(link_.get(), accounts_.get(), chats_.get());
         connect(chat_.get(), &Conversation::toast, this, [this](const QString &text) { toasts_.append(text); });
-        connect(chat_.get(), &Conversation::opened, this, [this] { entry_.clear(); });
-        connect(chat_.get(), &Conversation::closed, this, [this] { entry_.clear(); });
+        connect(chat_.get(), &Conversation::opened, this, [this] { write(chat_->draft()); });
+        connect(chat_.get(), &Conversation::closed, this, [this] { write(chat_->draft()); });
         connect(chat_.get(), &Conversation::returned, this, [this] {
-            entry_ = chat_->restored(entry_);
+            write(chat_->restored(entry_));
             ++returns_;
         });
         QSignalSpy greeted(link_.get(), &Link::greeted);
@@ -378,7 +385,7 @@ private Q_SLOTS:
             chat_->sendText(body);
         QTRY_COMPARE(peer_->asked("send_text").size(), 3);
         const qint64 first = peer_->idOf("send_text") - 2;
-        entry_ = "written since";
+        write("written since");
         for (const int which : refused)
             peer_->reply(first + which, error("not now"));
         if (refused.isEmpty())
@@ -398,12 +405,14 @@ private Q_SLOTS:
         peer_->reply(last - 1, error("not now"));
         QTRY_COMPARE(entry_, "one");
         // Nothing of it is lost, nor there twice.
-        entry_ = "one more";
+        write("one more");
         peer_->reply(last, error("not now"));
         QTRY_COMPARE(entry_, "two\none more");
 
         // Sent again, it is not in the entry any more.
-        chat_->sendText(std::exchange(entry_, {}));
+        const QString again = entry_;
+        write({});
+        chat_->sendText(again);
         QTRY_COMPARE(peer_->asked("send_text").size(), 3);
         peer_->reply(peer_->idOf("send_text"), error("not now"));
         QTRY_COMPARE(entry_, "two\none more");
@@ -451,12 +460,174 @@ private Q_SLOTS:
         open();
         QCOMPARE(entry_, "one\ntwo");
         QCOMPARE(chat_->reply()["id"], "m1");
-        // Only once.
+        // Only once: from here on it is what stands in the entry, and stays
+        // with its chat as such.
         open("other");
-        open();
-        QCOMPARE(returns_, 1);
         QCOMPARE(entry_, "");
         QVERIFY(chat_->reply().isEmpty());
+        open();
+        QCOMPARE(returns_, 1);
+        QCOMPARE(entry_, "one\ntwo");
+        QCOMPARE(chat_->reply()["id"], "m1");
+        write({});
+        open("other");
+        open();
+        QCOMPARE(entry_, "");
+        QVERIFY(chat_->reply().isEmpty());
+    }
+
+    void whatIsBeingWrittenStaysWithItsChat()
+    {
+        fill(3, [](int i) -> qint64 { return i * 1000; });
+        open();
+        write("for ana");
+        chat_->writing(true);
+        chat_->replyTo("m2");
+        open("bea");
+        QCOMPARE(entry_, "");
+        QVERIFY(chat_->reply().isEmpty());
+        // Nobody writes in a chat that was left.
+        QTRY_COMPARE(peer_->asked("typing").size(), 2);
+        QCOMPARE(peer_->asked("typing").last()["chat"], "ana");
+        QCOMPARE(peer_->asked("typing").last()["active"].toBool(), false);
+        write(" \n");
+        open();
+        QCOMPARE(entry_, "for ana");
+        QCOMPARE(chat_->reply()["id"], "m2");
+        // Blank lines are not worth keeping.
+        open("bea");
+        QCOMPARE(entry_, "");
+        // Closed, as when it is left on a narrow window, it is the same.
+        chat_->close();
+        QCOMPARE(entry_, "");
+        open();
+        QCOMPARE(entry_, "for ana");
+        // It goes with its chat.
+        chats_->replace({chat("ana")});
+        peer_->say({{"event", "chat_removed"}, {"account", "a"}, {"chat", "ana"}});
+        QTRY_VERIFY(!chat_->isOpen());
+        QCOMPARE(entry_, "");
+        open();
+        QCOMPARE(entry_, "");
+    }
+
+    // One is given back and stands in the entry when the chat is left, and the
+    // one before it only after that.
+    void whatCameBackKeepsItsOrderAroundALeave()
+    {
+        open();
+        instead_["send_text"] = {};
+        chat_->sendText("one");
+        chat_->sendText("two");
+        QTRY_COMPARE(peer_->asked("send_text").size(), 2);
+        const qint64 last = peer_->idOf("send_text");
+        peer_->reply(last, error("not now"));
+        QTRY_COMPARE(entry_, "two");
+        write("two\nand more");
+        open("other");
+        peer_->reply(last - 1, error("not now"));
+        QTRY_COMPARE(toasts_.size(), 2);
+        open();
+        QCOMPARE(entry_, "one\ntwo\nand more");
+    }
+
+    // The file dialog can be open for long.
+    void aFileGoesToTheChatItWasChosenIn()
+    {
+        open();
+        open("other");
+        QSignalSpy sent(chat_.get(), &Conversation::sent);
+        chat_->sendFile(QUrl::fromLocalFile("/tmp/photo.jpg"), "a", "ana");
+        QTRY_COMPARE(peer_->asked("send_media").size(), 1);
+        const QJsonObject request = peer_->asked("send_media").first();
+        QCOMPARE(request["chat"], "ana");
+        QCOMPARE(request["media"]["kind"], "image");
+        // What is on screen stays where it is.
+        QCOMPARE(sent.size(), 0);
+        chat_->sendFile(QUrl::fromLocalFile("/tmp/notes.txt"), "a", "other");
+        QCOMPARE(sent.size(), 1);
+        QTRY_COMPARE(peer_->asked("send_media").size(), 2);
+        const QJsonObject other = peer_->asked("send_media").last();
+        QCOMPARE(other["media"]["kind"], "file");
+    }
+
+    void aRecordingThatIsNotTakenComesBack()
+    {
+        open();
+        QSignalSpy refused(chat_.get(), &Conversation::recordingRefused);
+        const QJsonObject media{{"kind", "voice"}, {"path", "/tmp/voice.ogg"}};
+        chat_->sendRecording("a", "ana", media);
+        QTRY_COMPARE(peer_->asked("send_media").size(), 1);
+        QTest::qWait(30);
+        QCOMPARE(refused.size(), 0);
+        instead_["send_media"] = error("not now");
+        chat_->sendRecording("a", "bea", media);
+        QTRY_COMPARE(refused.size(), 1);
+        QCOMPARE(refused.first(), (QVariantList{"a", "bea", media}));
+        QCOMPARE(toasts_, QStringList{text("Could not send the file")});
+    }
+
+    // The path a file was once kept at says little: caches get emptied.
+    void aFileThatIsGoneIsOfferedAgain()
+    {
+        const QTemporaryDir cache;
+        const QString path = cache.filePath("photo.png"), preview = cache.filePath("preview.png");
+        QImage(8, 4, QImage::Format_RGB32).save(preview);
+        const auto media = [&](const char *id, const char *kind) {
+            QJsonObject out = message(id, 1000);
+            out["content"] = QJsonObject{{"type", "media"}, {"kind", kind}, {"path", path}, {"thumbnail", preview}};
+            return out;
+        };
+        store_ = {media("photo", "image"), media("clip", "video")};
+        instead_["fetch_media"] = {};
+        open();
+        const auto shows = [this](const QString &id, int role) {
+            for (int row = 0; row < chat_->rowCount(); ++row)
+                if (chat_->index(row).data(Conversation::IdRole).toString() == id)
+                    return chat_->index(row).data(role);
+            return QVariant();
+        };
+        // Offered, with its preview meanwhile; a picture is asked for at once.
+        for (const char *id : {"photo", "clip"}) {
+            QVERIFY(!shows(id, Conversation::FetchRole).toString().isEmpty());
+            QCOMPARE(shows(id, Conversation::PathRole).toString(), preview);
+            QCOMPARE(shows(id, Conversation::WidthRole).toInt(), 8);
+        }
+        QTRY_COMPARE(peer_->asked("fetch_media").size(), 1);
+        QCOMPARE(peer_->asked("fetch_media").first()["message"], "photo");
+
+        // The very same message comes back, now with its file.
+        QImage(16, 16, QImage::Format_RGB32).save(path);
+        QSignalSpy changes(chat_.get(), &Conversation::dataChanged);
+        peer_->say(reported({store_[0], store_[1]}));
+        QTRY_VERIFY(shows("photo", Conversation::FetchRole).toString().isEmpty());
+        QCOMPARE(shows("photo", Conversation::PathRole).toString(), path);
+        QCOMPARE(shows("photo", Conversation::WidthRole).toInt(), 16);
+        QTRY_VERIFY(shows("clip", Conversation::FetchRole).toString().isEmpty());
+        QVERIFY(changes.size() >= 2);
+        // Once more, and nothing changes.
+        changes.clear();
+        peer_->say(reported({store_[0]}));
+        QTest::qWait(30);
+        QCOMPARE(changes.size(), 0);
+        QCOMPARE(peer_->asked("fetch_media").size(), 1);
+    }
+
+    void callsAreOfferedInDirectChatsOnly()
+    {
+        const auto account = [](const char *id, bool calls) { return QJsonObject{{"id", id}, {"protocol", "whatsapp"}, {"calls", calls}}; };
+        accounts_->replace({account("a", true), account("b", false)});
+        const auto offers = [this](const char *account, const char *kind) {
+            chat_->show({{"account", account}, {"id", "x"}, {"name", "x"}, {"kind", kind}});
+            return chat_->calls();
+        };
+        QVERIFY(offers("a", "direct"));
+        QVERIFY(!offers("a", "group"));
+        QVERIFY(!offers("a", "channel"));
+        QVERIFY(!offers("b", "direct"));
+        QVERIFY(!offers("gone", "direct"));
+        chat_->close();
+        QVERIFY(!chat_->calls());
     }
 
     void aTextSentWithoutTheDaemonComesBackAtOnce()
@@ -468,10 +639,10 @@ private Q_SLOTS:
         QCOMPARE(entry_, "hello");
         QCOMPARE(toasts_.last(), text("not connected to the background service"));
         // Blank lines are not worth keeping; anything else is.
-        entry_ = "\n ";
+        write("\n ");
         chat_->sendText("again");
         QCOMPARE(entry_, "again");
-        entry_ = "\nand more";
+        write("\nand more");
         chat_->sendText("hello");
         QCOMPARE(entry_, "hello\n\nand more");
     }

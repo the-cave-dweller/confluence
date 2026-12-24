@@ -45,42 +45,16 @@ AppDialog {
             title: T.of("Theme")
             Item {
                 width: parent.width
-                height: 60
-                Rectangle {
-                    id: track
-                    anchors { fill: parent; margins: 8 }
-                    radius: 10
-                    color: Theme.press
-                    Row {
-                        anchors.fill: parent
-                        Repeater {
-                            model: [{ id: "system", title: T.of("Follow the system") }, { id: "light", title: T.of("Light") }, { id: "dark", title: T.of("Dark") }]
-                            Base.AbstractButton {
-                                id: way
-                                required property var modelData
-                                readonly property bool current: (Theme.look.scheme ?? "system") === modelData.id
-                                objectName: "scheme"
-                                width: track.width * [0.44, 0.28, 0.28][["system", "light", "dark"].indexOf(modelData.id)]
-                                height: track.height
-                                Accessible.name: modelData.title
-                                Accessible.role: Accessible.RadioButton
-                                Accessible.checked: current
-                                background: Item {
-                                    Rectangle { anchors { fill: parent; margins: 3 } radius: 8; color: way.current ? Theme.accent : way.pressed ? Theme.press : "transparent" }
-                                }
-                                contentItem: Txt {
-                                    text: way.modelData.title
-                                    color: way.current ? Theme.onAccent : Theme.text
-                                    font.weight: way.current ? Font.DemiBold : Font.Normal
-                                    horizontalAlignment: Text.AlignHCenter
-                                    verticalAlignment: Text.AlignVCenter
-                                    wrapMode: Text.NoWrap
-                                    elide: Text.ElideRight
-                                }
-                                onClicked: Theme.set("scheme", modelData.id)
-                            }
-                        }
-                    }
+                height: scheme.height + 16
+                Choices {
+                    id: scheme
+                    x: 8
+                    y: 8
+                    width: parent.width - 16
+                    name: "scheme"
+                    ways: [{ id: "system", title: T.of("Follow the system") }, { id: "light", title: T.of("Light") }, { id: "dark", title: T.of("Dark") }]
+                    current: Theme.look.scheme ?? "system"
+                    onChosen: id => Theme.set("scheme", id)
                 }
             }
         }
@@ -159,6 +133,25 @@ AppDialog {
                 title: T.of("Bubble corners")
                 last: true
                 Stepper { from: 0; to: 28; value: Theme.radius; onChosen: v => Theme.set("radius", v) }
+            }
+        }
+        Group {
+            title: T.of("Motion")
+            ChoiceRow {
+                title: T.of("Animations")
+                subtitle: Motion.choice === "system" && !Motion.on ? T.of("The system has them off") : ""
+                name: "motion"
+                ways: [{ id: "system", title: T.of("Follow the system") }, { id: "on", title: T.of("Always on") }, { id: "off", title: T.of("Off") }]
+                current: Motion.choice
+                onChosen: id => Theme.set("motion", id)
+            }
+            ChoiceRow {
+                title: T.of("Animated stickers")
+                last: true
+                name: "media-motion"
+                ways: [{ id: "always", title: T.of("Always play") }, { id: "tap", title: T.of("Play on tap") }, { id: "never", title: T.of("Never play") }]
+                current: Motion.media
+                onChosen: id => Theme.set("media_motion", id)
             }
         }
     }

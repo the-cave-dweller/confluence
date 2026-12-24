@@ -8,7 +8,8 @@ Rectangle {
     id: composer
     property int most: 760
     readonly property bool writing: entry.text.trim() !== ""
-    readonly property bool recording: Recorder.active
+    // Recording, or with a recording that waits to be sent or discarded.
+    readonly property bool recording: Recorder.active || Recorder.held
 
     color: Theme.window
     implicitHeight: column.height + 12
@@ -29,14 +30,14 @@ Rectangle {
         entry.cursorPosition = entry.length;
         filling = false;
     }
-    function leave() {
-        entry.clear();
+    function change() {
+        composer.fill(Chat.draft);
         panel.shown = false;
     }
     Connections {
         target: Chat
-        function onOpened() { composer.leave(); }
-        function onClosed() { composer.leave(); }
+        function onOpened() { composer.change(); }
+        function onClosed() { composer.change(); }
         function onReplying() { entry.forceActiveFocus(); }
         function onReturned() { composer.fill(Chat.restored(entry.text)); }
     }
@@ -82,7 +83,11 @@ Rectangle {
                 anchors.bottom: parent.bottom
                 name: "attach"
                 text: T.of("Attach a file")
-                onClicked: Ui.files("open", {}, files => Chat.sendFile(files[0]))
+                onClicked: {
+                    // Another chat may be on screen by the time one is chosen.
+                    const account = Chat.account, chat = Chat.chat;
+                    Ui.files("open", {}, files => Chat.sendFile(files[0], account, chat));
+                }
             }
             IconButton {
                 id: stickers
@@ -129,6 +134,7 @@ Rectangle {
                         selectByMouse: true
                         Accessible.name: T.of("Message")
                         onTextChanged: {
+                            Chat.draft = text;
                             const some = text.trim() !== "";
                             if (!some || !composer.filling)
                                 Chat.writing(some);
@@ -181,12 +187,14 @@ Rectangle {
                 objectName: "record-discard"
                 name: "trash"
                 text: T.of("Discard recording")
-                onClicked: Recorder.cancel()
+                onClicked: Recorder.discard()
             }
-            Rectangle { id: dot; anchors { left: discard.right; leftMargin: 6; verticalCenter: parent.verticalCenter } width: 12; height: 12; radius: 6; color: "#e01b24" }
+            // The dot tells of a microphone that is open.
+            Rectangle { id: dot; visible: Recorder.active; anchors { left: discard.right; leftMargin: 6; verticalCenter: parent.verticalCenter } width: 12; height: 12; radius: 6; color: "#e01b24" }
             Txt {
                 id: lasted
-                anchors { left: dot.right; leftMargin: 8; verticalCenter: parent.verticalCenter }
+                objectName: "record-time"
+                anchors { left: dot.visible ? dot.right : discard.right; leftMargin: 8; verticalCenter: parent.verticalCenter }
                 text: App.clock(Recorder.elapsed)
                 wrapMode: Text.NoWrap
             }
@@ -204,7 +212,7 @@ Rectangle {
                 filled: true
                 name: "send"
                 text: T.of("Send recording")
-                onClicked: Recorder.finish()
+                onClicked: Recorder.send()
             }
         }
 

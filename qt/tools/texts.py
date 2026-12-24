@@ -20,6 +20,8 @@ STRING = r'"((?:[^"\\]|\\.)*)"'
 PAIR = re.compile(r"\(\s*" + STRING + r"\s*,\s*" + STRING + r"\s*,?\s*\)", re.S)
 # What the lookups are called with, and what is marked to be looked up later.
 USED = re.compile(r"\b(?:T\.of|T\.fill|text|textWith|QT_TR_NOOP)\(\s*" + STRING)
+# A text that counts has two wordings.
+COUNTED = re.compile(r"\b(?:T\.count|textCount)\(\s*" + STRING + r"\s*,\s*" + STRING)
 
 
 def unescape(raw):
@@ -46,8 +48,9 @@ def used_in(folder):
     for name in sorted(os.listdir(folder)):
         if name.endswith((".qml", ".cpp", ".h")):
             with open(os.path.join(folder, name), encoding="utf-8") as f:
-                for raw in USED.findall(f.read()):
-                    yield name, unescape(raw)
+                source = f.read()
+            for raw in USED.findall(source) + [wording for both in COUNTED.findall(source) for wording in both]:
+                yield name, unescape(raw)
 
 
 def main():

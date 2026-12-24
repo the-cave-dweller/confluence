@@ -30,8 +30,8 @@ Base.Popup {
     x: Math.round(((parent?.width ?? 0) - width) / 2)
     y: Math.round(((parent?.height ?? 0) - height) / 2)
     enter: Transition {
-        NumberAnimation { property: "opacity"; from: 0; to: 1; duration: 110 }
-        NumberAnimation { property: "scale"; from: 0.92; to: 1; duration: 110 }
+        NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Motion.normal }
+        NumberAnimation { property: "scale"; from: 0.92; to: 1; duration: Motion.normal }
     }
     Base.Overlay.modal: Rectangle { color: "#80000000" }
     background: Rectangle { color: Theme.window; radius: 16; border.width: 1; border.color: Theme.line }
@@ -47,24 +47,12 @@ Base.Popup {
                 width: 220
                 height: 220
                 active: preview.visible && preview.about.path !== undefined
-                sourceComponent: preview.about.animated ? moving : still
-            }
-            Component {
-                id: still
-                Image {
-                    source: App.picture(preview.about.path, 0)
-                    sourceSize: Qt.size(220 * Screen.devicePixelRatio, 220 * Screen.devicePixelRatio)
-                    fillMode: Image.PreserveAspectFit
-                }
-            }
-            Component {
-                id: moving
-                AnimatedImage {
-                    source: App.fileUrl(preview.about.path)
-                    cache: false
-                    playing: App.visible
-                    fillMode: Image.PreserveAspectFit
-                    mipmap: true
+                sourceComponent: Picture {
+                    id: large
+                    path: preview.about.path
+                    animated: preview.about.animated
+                    opened: true
+                    TapHandler { onTapped: large.play() }
                 }
             }
             // What it stands for and the pack it is of.

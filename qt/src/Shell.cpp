@@ -32,7 +32,7 @@ Shell::Shell(Link *link, Accounts *accounts, ChatList *chats, Conversation *chat
     connect(link, &Link::event, this, [this](const QJsonObject &event) {
         if (event["event"].toString() != QLatin1String("open_chat"))
             return;
-        openChat(event["account"].toString(), event["chat"].toString());
+        bringChat(event["account"].toString(), event["chat"].toString());
         present();
     });
     connect(calls, &Calls::changed, this, [this, was = false]() mutable {
@@ -152,6 +152,12 @@ void Shell::openChat(const QString &account, const QString &chat)
     if (chat_->key() != key)
         chat_->show(chats_->find(key));
     Q_EMIT chatWanted();
+}
+
+void Shell::bringChat(const QString &account, const QString &chat)
+{
+    if (!calls_->isFor(account, chat))
+        openChat(account, chat);
 }
 
 void Shell::closeChat()

@@ -29,6 +29,9 @@ class Conversation : public QAbstractListModel
     Q_PROPERTY(bool more READ more NOTIFY loadingChanged)
     // {id, who, what} of the message being replied to, or empty.
     Q_PROPERTY(QVariantMap reply READ reply NOTIFY replyChanged)
+    // What stands in the entry. It stays with its conversation when another is
+    // opened: at `opened`, the entry shows the draft of the new one.
+    Q_PROPERTY(QString draft READ draft WRITE setDraft)
 
 public:
     enum Role {
@@ -53,6 +56,8 @@ public:
     bool loading() const { return loading_; }
     bool more() const { return paging_.more(); }
     QVariantMap reply() const { return reply_; }
+    QString draft() const { return draft_; }
+    void setDraft(const QString &draft) { draft_ = draft; }
 
     void show(const QJsonObject &chat);
     void close();
@@ -73,9 +78,11 @@ public:
     // All that came back stand first, in the order they were sent, and after
     // them what was written since.
     Q_INVOKABLE QString restored(const QString &written);
-    Q_INVOKABLE void sendFile(const QUrl &file);
+    // To the conversation it was chosen in, whichever is on screen by now.
+    Q_INVOKABLE void sendFile(const QUrl &file, const QString &account, const QString &chat);
     Q_INVOKABLE void sendSticker(const QString &sticker);
-    void sendMedia(const QJsonObject &media);
+    // One the daemon does not take comes back in `recordingRefused`.
+    void sendRecording(const QString &account, const QString &chat, const QJsonObject &media);
     Q_INVOKABLE void call(bool video);
     Q_INVOKABLE void fetch(const QString &message);
     Q_INVOKABLE void react(const QString &message, const QString &emoji);
@@ -103,6 +110,7 @@ Q_SIGNALS:
     void sent();
     // Texts that were not sent belong in the entry again: see `restored`.
     void returned();
+    void recordingRefused(const QString &account, const QString &chat, const QJsonObject &media);
     // Something arrived from the other side.
     void received();
     void toast(const QString &text);
@@ -114,6 +122,8 @@ private:
         qint64 time = 0;
         QSize size;
         bool animated = false;
+        // Whether its file is really there: the cache may have been emptied.
+        bool here = false;
     };
     struct Unsent {
         // Goes up with every text that is sent.
@@ -121,11 +131,17 @@ private:
         QString body;
         QVariantMap reply;
     };
+    struct Draft {
+        QString text;
+        QVariantMap reply;
+        QList<Unsent> returned;
+    };
     int find(const QString &id) const;
     QList<qint64> times() const;
     int put(const QJsonObject &message, const std::function<int(const QList<qint64> &)> &place);
     void apply(const QJsonObject &event);
     void clear();
+    void leave();
     void loadNewest(bool again);
     void take(const QString &id);
     void changedAt(int row, const QList<int> &roles = {});
@@ -135,6 +151,7 @@ private:
     void takeOver();
     void complain(const QString &error);
     void deliver(const QJsonObject &request, const std::function<void(const QString &error)> &refused);
+    void sendMedia(const ChatKey &to, const QJsonObject &media, const std::function<void()> &refused);
     void giveBack(const ChatKey &key, const QList<Unsent> &unsent);
     static void sort(QList<Unsent> &unsent);
     static QString textOf(const QList<Unsent> &unsent);
@@ -163,6 +180,9 @@ private:
     QHash<ChatKey, QList<Unsent>> unsent_;
     // Those of the one on screen: on their way to the entry, and in it.
     QList<Unsent> returning_, returned_;
+    QString draft_;
+    // Of the conversations that were left.
+    QHash<ChatKey, Draft> drafts_;
     int turn_ = 0;
     bool opening_ = false, loading_ = false, writing_ = false;
     // Goes up with every change of chat and with every time it is loaded

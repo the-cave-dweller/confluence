@@ -31,8 +31,8 @@ Base.Popup {
     height: label.height + 24
     x: Math.round(((parent?.width ?? 0) - width) / 2)
     y: (parent?.height ?? 0) - height - 84
-    enter: Transition { NumberAnimation { property: "opacity"; from: 0; to: 1; duration: 120 } }
-    exit: Transition { NumberAnimation { property: "opacity"; from: 1; to: 0; duration: 120 } }
+    enter: Transition { NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Motion.quick } }
+    exit: Transition { NumberAnimation { property: "opacity"; from: 1; to: 0; duration: Motion.quick } }
     onClosed: {
         if (waiting.length > 0)
             show(waiting.shift());

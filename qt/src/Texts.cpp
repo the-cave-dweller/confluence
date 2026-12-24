@@ -5,7 +5,8 @@
 #include <QHash>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QRegularExpression>
+#include <algorithm>
+#include <optional>
 
 namespace {
 
@@ -37,6 +38,83 @@ const QHash<QString, QString> &table()
     return all;
 }
 
+const QString hole = QStringLiteral("{}");
+
+QString filled(QString pattern, const QString &argument)
+{
+    const qsizetype at = pattern.indexOf(hole);
+    return at < 0 ? pattern : pattern.replace(at, hole.size(), argument);
+}
+
+// The entries with a place to fill in, the most telling one first: of two
+// that fit the same text, the one that says more of it.
+const QStringList &patterns()
+{
+    static const QStringList all = [] {
+        QStringList out;
+        for (auto it = table().keyBegin(); it != table().keyEnd(); ++it) {
+            if (it->contains(hole))
+                out.append(*it);
+        }
+        std::sort(out.begin(), out.end(), [](const QString &a, const QString &b) { return a.size() != b.size() ? a.size() > b.size() : a < b; });
+        return out;
+    }();
+    return all;
+}
+
+// The Spanish for a text the table holds: as it is, or with a name or a
+// number where the entry has its `{}`, as in "Poll: Lunch?".
+std::optional<QString> direct(const QString &english)
+{
+    if (const auto whole = table().constFind(english); whole != table().constEnd())
+        return *whole;
+    for (const QString &pattern : patterns()) {
+        const qsizetype at = pattern.indexOf(hole);
+        const QStringView before = QStringView(pattern).left(at), after = QStringView(pattern).mid(at + hole.size());
+        if (english.size() <= before.size() + after.size() || !english.startsWith(before) || !english.endsWith(after))
+            continue;
+        const QString inner = english.mid(before.size(), english.size() - before.size() - after.size());
+        if (!inner.contains(QLatin1Char('\n')))
+            return filled(table().value(pattern), inner);
+    }
+    return std::nullopt;
+}
+
+QString spanishOf(const QString &english)
+{
+    if (const std::optional<QString> known = direct(english))
+        return *known;
+    // What a message is, and under it the text that came with it.
+    if (const qsizetype at = english.indexOf(QLatin1Char('\n')); at >= 0)
+        return spanishOf(english.left(at)) + english.mid(at);
+    // A prompt may carry a hint of the user's own after it.
+    const QLatin1String hint(" (hint: ");
+    if (const qsizetype at = english.indexOf(hint); at >= 0) {
+        const QString head = english.left(at), said = spanishOf(head);
+        return said == head ? english : said + QStringLiteral(" (pista: ") + english.mid(at + hint.size());
+    }
+    // An error and its cause, as in "could not sign in: the server does not
+    // answer". The longest known beginning is the error.
+    const QLatin1String colon(": ");
+    for (qsizetype at = english.lastIndexOf(colon); at >= 0; at = at > 0 ? english.lastIndexOf(colon, at - 1) : -1) {
+        if (const std::optional<QString> error = direct(english.left(at)))
+            return *error + colon + spanishOf(english.mid(at + colon.size()));
+    }
+    // Several sentences in a row, as in "That code is not right. Enter the
+    // code…".
+    const QStringList parts = english.split(QStringLiteral(". "));
+    if (parts.size() < 2)
+        return english;
+    QStringList said;
+    bool changed = false;
+    for (qsizetype i = 0; i < parts.size(); ++i) {
+        const QString part = i + 1 < parts.size() ? parts[i] + QLatin1Char('.') : parts[i];
+        said.append(spanishOf(part));
+        changed = changed || said.last() != part;
+    }
+    return changed ? said.join(QLatin1Char(' ')) : english;
+}
+
 } // namespace
 
 QString text(const QString &english)
@@ -46,23 +124,15 @@ QString text(const QString &english)
 
 QString textWith(const QString &english, const QString &argument)
 {
-    QString out = text(english);
-    const qsizetype at = out.indexOf(QLatin1String("{}"));
-    return at < 0 ? out : out.replace(at, 2, argument);
+    return filled(text(english), argument);
+}
+
+QString textCount(const QString &one, const QString &many, qsizetype count)
+{
+    return textWith(count == 1 ? one : many, QString::number(count));
 }
 
 QString daemonText(const QString &english)
 {
-    if (!spanish() || table().contains(english))
-        return text(english);
-    // A prompt may carry a hint of the user's own after it.
-    const QString mark = QStringLiteral(" (hint: ");
-    if (const qsizetype at = english.indexOf(mark); at >= 0)
-        return daemonText(english.left(at)) + QStringLiteral(" (pista: ") + english.mid(at + mark.size());
-    // Several known sentences in a row.
-    static const QRegularExpression gap(QStringLiteral("(?<=\\.) "));
-    QStringList parts = english.split(gap);
-    for (QString &part : parts)
-        part = text(part);
-    return parts.join(QLatin1Char(' '));
+    return spanish() ? spanishOf(english) : english;
 }

@@ -57,6 +57,12 @@ QColor textOn(const QColor &c)
     return lightness(c) > 0.6 ? QColor(0, 0, 0, 222) : QColor(Qt::white);
 }
 
+// A card on a background of the user's own: a shade of it that stands out.
+QColor cardOn(const QColor &ground)
+{
+    return mix(ground, Qt::white, lightness(ground) > 0.6 ? 0.6 : 0.1);
+}
+
 QColor withAlpha(QColor c, qreal alpha)
 {
     c.setAlphaF(float(alpha));
@@ -129,7 +135,9 @@ void Theme::save()
         out["scheme"] = "system";
     if (!out.contains(QLatin1String("text_percent")))
         out["text_percent"] = 0;
-    for (const char *key : {"accent", "bubble_mine", "bubble_theirs", "background", "wallpaper", "radius"})
+    if (!out.contains(QLatin1String("motion")))
+        out["motion"] = "system";
+    for (const char *key : {"accent", "bubble_mine", "bubble_theirs", "background", "wallpaper", "radius", "media_motion"})
         if (!out.contains(QLatin1String(key)))
             out[QLatin1String(key)] = QJsonValue::Null;
     QDir().mkpath(paths::configDir());
@@ -182,18 +190,25 @@ void Theme::apply()
     onAccent_ = textOn(accent_);
     accentText_ = dark_ ? mix(accent_, Qt::white, 0.45) : mix(accent_, Qt::black, 0.2);
 
-    mine_ = chosen("bubble_mine");
-    onMine_ = mine_.isValid() ? textOn(mine_) : text_;
-    if (!mine_.isValid())
-        mine_ = mix(window_, accent_, 0.24);
-    theirs_ = chosen("bubble_theirs");
-    onTheirs_ = theirs_.isValid() ? textOn(theirs_) : text_;
-    if (!theirs_.isValid())
-        theirs_ = card_;
     background_ = chosen("background");
-    onBackground_ = background_.isValid() ? textOn(background_) : text_;
+    // Over a picture nothing is known of what is behind, and what stands on it
+    // has the colours of the window.
+    const bool tinted = background_.isValid() && wallpaper().isEmpty();
+    onBackground_ = tinted ? textOn(background_) : text_;
     if (!background_.isValid())
         background_ = window_;
+    plate_ = tinted ? cardOn(background_) : wallpaper().isEmpty() ? card_ : window_;
+    onPlate_ = tinted ? textOn(plate_) : text_;
+    // The bubbles that were not chosen go with the background, not with the
+    // theme's own.
+    mine_ = chosen("bubble_mine");
+    onMine_ = mine_.isValid() ? textOn(mine_) : onBackground_;
+    if (!mine_.isValid())
+        mine_ = mix(tinted ? background_ : window_, accent_, 0.24);
+    theirs_ = chosen("bubble_theirs");
+    onTheirs_ = theirs_.isValid() ? textOn(theirs_) : tinted ? onPlate_ : text_;
+    if (!theirs_.isValid())
+        theirs_ = tinted ? plate_ : card_;
     error_ = dark_ ? QColor(0xff, 0x7b, 0x72) : QColor(0xc0, 0x1c, 0x28);
     success_ = QColor(0x26, 0xa2, 0x69);
 

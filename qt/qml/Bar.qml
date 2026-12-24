@@ -15,6 +15,6 @@ Base.ScrollBar {
         radius: 3
         color: Theme.text
         opacity: bar.pressed ? 0.6 : bar.hovered ? 0.45 : bar.active ? 0.3 : 0
-        Behavior on opacity { NumberAnimation { duration: 200 } }
+        Behavior on opacity { NumberAnimation { duration: Motion.normal } }
     }
 }

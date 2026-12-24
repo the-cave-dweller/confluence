@@ -22,7 +22,13 @@ AppDialog {
     }
     function places(button, add) {
         Ui.menu(button, stickers.targets(add).map(place => ({
-            text: place.title, icon: place.icon, run: () => manager.apply(add ? "file_sticker" : "unfile_sticker", place.id),
+            text: place.title, icon: place.icon, run: () => {
+                if (!add)
+                    manager.apply("unfile_sticker", place.id);
+                // The selection stays, to try again once the network is connected.
+                else if (Library.addTo(stickers.picked, place.id))
+                    stickers.unpick();
+            },
         })));
     }
 
@@ -71,13 +77,15 @@ AppDialog {
         }
         ActionRow {
             id: undo
+            objectName: "sync-undo"
             visible: Library.syncCopies > 0
             tappable: true
             last: true
             name: "undo"
             title: T.of("Remove the copies")
             onClicked: Ui.ask(T.of("Remove the copies?"),
-                T.fill("The {} copies made by the sync will be removed from the networks. The stickers stay in the library.", Library.syncCopies),
+                T.count("The copy made by the sync will be removed from the networks. The stickers stay in the library.",
+                    "The {} copies made by the sync will be removed from the networks. The stickers stay in the library.", Library.syncCopies),
                 T.of("Remove the copies"), true, () => Library.undoSync())
         }
     }
@@ -220,7 +228,8 @@ AppDialog {
                 color: Theme.error
                 text: T.of("Delete from the library")
                 onClicked: Ui.ask(T.of("Delete the stickers?"),
-                    T.fill("{} stickers will be deleted from the library and from the networks where they can be removed.", stickers.picked.length),
+                    T.count("{} sticker will be deleted from the library and from the networks where it can be removed.",
+                        "{} stickers will be deleted from the library and from the networks where they can be removed.", stickers.picked.length),
                     T.of("Delete"), true, () => manager.apply("remove_sticker"))
             }
         }

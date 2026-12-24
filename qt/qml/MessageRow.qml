@@ -40,13 +40,14 @@ Item {
         width: words.width + 22
         height: words.height + 8
         radius: Math.min(12, height / 2)
-        color: Qt.alpha(Theme.card, 0.92)
+        color: Theme.plate
         border.width: 1
-        border.color: Theme.line
+        border.color: Qt.alpha(Theme.onPlate, 0.13)
         Txt {
             id: words
             anchors.centerIn: parent
             width: Math.min(implicitWidth, row.width - 60)
+            color: Theme.onPlate
             font.pixelSize: Theme.small
             horizontalAlignment: Text.AlignHCenter
         }

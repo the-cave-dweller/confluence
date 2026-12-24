@@ -66,7 +66,7 @@ Base.ApplicationWindow {
         onWanted: screen => window.show(screen)
         Behavior on x {
             enabled: window.narrow
-            NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
+            NumberAnimation { duration: Motion.normal; easing.type: Easing.OutCubic }
         }
     }
     Rectangle {
@@ -86,7 +86,7 @@ Base.ApplicationWindow {
         onBack: window.leaveChat()
         Behavior on x {
             enabled: window.narrow
-            NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
+            NumberAnimation { duration: Motion.normal; easing.type: Easing.OutCubic }
         }
     }
 

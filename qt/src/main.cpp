@@ -9,6 +9,7 @@
 #include "Library.h"
 #include "Link.h"
 #include "Log.h"
+#include "Motion.h"
 #include "Pictures.h"
 #include "Shell.h"
 #include "SignIn.h"
@@ -81,13 +82,14 @@ int main(int argc, char **argv)
     Link link;
     Texts texts;
     Theme theme;
+    Motion motion(&theme);
     Accounts accounts(&link);
     ChatList chats(&link, &accounts);
     Conversation chat(&link, &accounts, &chats);
     Library library(&link, &accounts);
     SignIn signIn(&link);
     Calls calls(&link);
-    Recorder recorder;
+    Recorder recorder(&chats, &chat, &calls);
     Player player;
     Shell shell(&link, &accounts, &chats, &chat, &calls);
 
@@ -98,18 +100,20 @@ int main(int argc, char **argv)
     QObject::connect(&signIn, &SignIn::toast, &shell, &Shell::toast);
     QObject::connect(&signIn, &SignIn::copy, &shell, &Shell::copy);
     QObject::connect(&signIn, &SignIn::openAddress, &shell, &Shell::openAddress);
-    QObject::connect(&recorder, &Recorder::recorded, &chat, &Conversation::sendMedia);
     QObject::connect(&recorder, &Recorder::failed, &shell, [&shell] { Q_EMIT shell.toast(text("Could not record audio")); });
     QObject::connect(&player, &Player::failed, &shell, [&shell] { Q_EMIT shell.toast(text("Could not play the audio")); });
-    // What is being recorded belongs to the chat it was started in.
-    QObject::connect(&chat, &Conversation::opened, &recorder, &Recorder::cancel);
-    QObject::connect(&chat, &Conversation::closed, &recorder, &Recorder::cancel);
+    // Nothing on screen would say that the microphone is open.
+    QObject::connect(&shell, &Shell::chatShownChanged, &recorder, [&shell, &recorder] {
+        if (!shell.chatShown())
+            recorder.keep();
+    });
 
     constexpr const char *uri = "Confluence";
     const auto bridge = [](const char *name, auto *object) { qmlRegisterSingletonInstance(uri, 1, 0, name, object); };
     bridge("App", &shell);
     bridge("T", &texts);
     bridge("Theme", &theme);
+    bridge("Motion", &motion);
     bridge("Accounts", &accounts);
     bridge("Chats", &chats);
     bridge("Chat", &chat);
@@ -141,7 +145,7 @@ int main(int argc, char **argv)
         shell.present();
     };
     QObject::connect(&activation, &Activation::activated, &shell, present);
-    QObject::connect(&activation, &Activation::chatRequested, &shell, &Shell::openChat);
+    QObject::connect(&activation, &Activation::chatRequested, &shell, &Shell::bringChat);
     QObject::connect(&activation, &Activation::actionRequested, &shell, &Shell::act);
     QObject::connect(&shell, &Shell::quitWanted, &app, &QApplication::quit, Qt::QueuedConnection);
 

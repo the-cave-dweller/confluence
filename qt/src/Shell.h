@@ -29,6 +29,7 @@ public:
     QString version() const { return QStringLiteral(CONFLUENCE_VERSION); }
     bool visible() const;
     void setWindow(QQuickWindow *window);
+    bool chatShown() const { return chatShown_; }
     void setChatShown(bool shown);
     // For tests: nothing is opened outside the program.
     void setSealed() { sealed_ = true; }
@@ -47,6 +48,10 @@ public:
     Q_INVOKABLE QString clock(qint64 ms) const;
 
 public Q_SLOTS:
+    // Shows a chat because the daemon or a notification says so. Nothing
+    // changes under the screen of a call with that chat: it is only to bring
+    // the window up, and the conversation below stays the one it was.
+    void bringChat(const QString &account, const QString &chat);
     // One of the entries of the main menu, by its name in the GTK interface.
     void act(const QString &name);
 

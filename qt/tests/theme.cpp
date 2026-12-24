@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
+#include "Theme.h"
+
+#include "Paths.h"
+#include "Tests.h"
+
+#include <cmath>
+
+// The colours that follow from the user's.
+class ThemeTest : public QObject
+{
+    Q_OBJECT
+    std::unique_ptr<Theme> theme_;
+
+    QColor color(const char *name) const { return theme_->property(name).value<QColor>(); }
+    // Of one colour on another, as the guidelines for readable text measure it.
+    static qreal contrast(const QColor &text, const QColor &on)
+    {
+        const auto over = [&](float a, float b) { return a * text.alphaF() + b * (1 - text.alphaF()); };
+        const auto light = [](qreal r, qreal g, qreal b) {
+            const auto part = [](qreal v) { return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4); };
+            return 0.2126 * part(r) + 0.7152 * part(g) + 0.0722 * part(b);
+        };
+        const qreal a = light(over(text.redF(), on.redF()), over(text.greenF(), on.greenF()), over(text.blueF(), on.blueF()));
+        const qreal b = light(on.redF(), on.greenF(), on.blueF());
+        return (std::max(a, b) + 0.05) / (std::min(a, b) + 0.05);
+    }
+
+private Q_SLOTS:
+    void init()
+    {
+        QDir(paths::configDir()).removeRecursively();
+        theme_ = std::make_unique<Theme>();
+    }
+    void cleanup() { theme_.reset(); }
+
+    void aBackgroundOfTheUsersOwnBringsItsTextAndItsBubbles()
+    {
+        // A light one under a dark interface.
+        theme_->set("scheme", "dark");
+        const QColor card = color("card");
+        theme_->set("background", "#fff5f8");
+        QCOMPARE(color("theirs").name(), "#fffbfc");
+        QCOMPARE(color("onTheirs"), QColor(0, 0, 0, 222));
+        QCOMPARE(color("onBackground"), QColor(0, 0, 0, 222));
+        QCOMPARE(color("plate").name(), "#fffbfc");
+        // A dark one under a light interface.
+        theme_->set("scheme", "light");
+        theme_->set("background", "#101a26");
+        QCOMPARE(color("theirs").name(), "#28313c");
+        QCOMPARE(color("onTheirs"), QColor(Qt::white));
+        QCOMPARE(color("onBackground"), QColor(Qt::white));
+        // The colours the user gave the bubbles win.
+        theme_->set("bubble_theirs", "#f0f0f0");
+        QCOMPARE(color("theirs").name(), "#f0f0f0");
+        QCOMPARE(color("onTheirs"), QColor(0, 0, 0, 222));
+        // The rest of the program keeps its own.
+        theme_->set("scheme", "dark");
+        QCOMPARE(color("card"), card);
+        theme_->applyPreset("System");
+        QCOMPARE(color("theirs"), card);
+        QCOMPARE(color("onTheirs"), color("text"));
+    }
+
+    // Whatever is behind it, a bubble is solid with a text that reads on it:
+    // in every ready-made theme, and on light and dark backgrounds.
+    void everythingReadsOnLightAndDark()
+    {
+        const auto reads = [this](const QByteArray &where) {
+            for (const auto &[text, on] : {std::pair("onMine", "mine"), std::pair("onTheirs", "theirs"), std::pair("onPlate", "plate")}) {
+                QVERIFY2(color(on).alpha() == 255, where.constData());
+                const qreal ratio = contrast(color(text), color(on));
+                QVERIFY2(ratio >= 4.5, (where + ": " + on + ' ' + QByteArray::number(ratio)).constData());
+            }
+        };
+        for (const char *scheme : {"light", "dark"}) {
+            theme_->set("scheme", scheme);
+            for (const char *wallpaper : {"", "/home/user/Pictures/sea.jpg"}) {
+                const QByteArray where = QByteArray(scheme) + ' ' + wallpaper + ' ';
+                for (const char *preset : {"System", "Ocean", "Forest", "Sunset", "Grape", "Rose", "Sand"}) {
+                    theme_->applyPreset(preset);
+                    theme_->set("wallpaper", *wallpaper ? QVariant(wallpaper) : QVariant());
+                    reads(where + preset);
+                }
+                theme_->applyPreset("System");
+                for (const char *background : {"#dbeafe", "#dcf8c6", "#ffffff", "#17171a", "#000000"}) {
+                    theme_->set("background", background);
+                    theme_->set("wallpaper", *wallpaper ? QVariant(wallpaper) : QVariant());
+                    reads(where + background);
+                }
+            }
+        }
+    }
+
+    // A background of a middling lightness gets white text, as in the other
+    // interface, which reads the same file. On some of them that is faint.
+    void aMiddlingBackgroundFollowsTheRuleOfBothInterfaces()
+    {
+        theme_->set("background", "#26a269");
+        QCOMPARE(color("theirs").name(), "#3cab78");
+        QCOMPARE(color("onTheirs"), QColor(Qt::white));
+        QCOMPARE(color("onBackground"), QColor(Qt::white));
+    }
+
+    // Nothing is known of what a picture has where: its colours are the ones
+    // of the window, whatever background was chosen before it.
+    void overAPictureTheColoursAreThoseOfTheWindow()
+    {
+        theme_->set("scheme", "dark");
+        const QColor mine = color("mine"), theirs = color("theirs");
+        theme_->set("background", "#fff5f8");
+        QVERIFY(color("mine") != mine);
+        theme_->set("wallpaper", "/home/user/Pictures/sea.jpg");
+        QCOMPARE(color("mine"), mine);
+        QCOMPARE(color("theirs"), theirs);
+        QCOMPARE(color("onTheirs"), color("text"));
+        QCOMPARE(color("plate"), color("window"));
+        QCOMPARE(color("onPlate"), color("text"));
+    }
+};
+
+CONFLUENCE_TEST(ThemeTest, "theme")
+#include "theme.moc"

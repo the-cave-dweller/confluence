@@ -117,8 +117,8 @@ Item {
         bottomMargin: 6
         reuseItems: true
         Base.ScrollBar.vertical: Bar {}
-        move: Transition { NumberAnimation { property: "y"; duration: 160 } }
-        displaced: Transition { NumberAnimation { property: "y"; duration: 160 } }
+        move: Transition { NumberAnimation { property: "y"; duration: Motion.normal } }
+        displaced: Transition { NumberAnimation { property: "y"; duration: Motion.normal } }
         delegate: ChatRow { width: view.width }
     }
 

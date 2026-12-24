@@ -42,5 +42,7 @@ private:
     int previewEnd_ = -1;
     QByteArray decoded_, encoded_, previewed_;
     QSize decodedSize_;
+    // Clockwise quarter turns the peer's pictures need.
+    int turns_ = 0;
     QElapsedTimer clock_;
 };

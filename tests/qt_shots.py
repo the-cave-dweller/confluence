@@ -7,13 +7,17 @@ there is no display, the bus address leads nowhere and HOME is a new folder.
 Nor does it reach a real camera, microphone or sound card: it fails if a
 program of the run holds one open.
 
-    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene demo|full|looks|trouble]...
-                              [--scheme dark|light] [--lang es_MX.UTF-8]
+    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene demo|full|leave|looks|trouble]...
+                              [--scheme dark|light] [--motion on|off] [--lang es_MX.UTF-8]
                               [--bin DIR] [--app BINARY] [--daemon BINARY] [--older-service]
 
 Scenes: `demo` uses the real daemon with its demo account; the others use
 tests/qt_fake_daemon.py, which has more networks and contacts nothing. In
-`trouble` that one fails, goes away and comes back.
+`leave` things are left half done and found again; in `trouble` that daemon
+fails, goes away and comes back.
+
+--motion starts the interface with that choice for the animations; without it
+they follow the system, which says nothing here. `looks` makes its own choices.
 
 --bin is a folder with `confluence-qt` and `confluenced`. Without it the
 interface is the one of qt/build, and the daemon the one beside the interface
@@ -40,7 +44,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 from daemon_smoke import Client, built, write_png  # noqa: E402
 
-SCENES = ["demo", "full", "looks", "trouble"]
+SCENES = ["demo", "full", "leave", "looks", "trouble"]
 
 
 # Plugins of GStreamer that look for cameras and sound cards as soon as they
@@ -148,7 +152,7 @@ def fill_library(socket_path, home):
 
 
 def run(options, scene, size):
-    out = os.path.join(os.path.abspath(options.out), f"{scene}-{size}-{options.scheme}")
+    out = os.path.join(os.path.abspath(options.out), f"{scene}-{size}-{options.scheme}" + (f"-motion-{options.motion}" if options.motion else ""))
     shutil.rmtree(out, ignore_errors=True)
     os.makedirs(out)
     width, height = size.split("x")
@@ -179,6 +183,9 @@ def run(options, scene, size):
         # As in Plasma: the accent of its colour scheme is the default one.
         os.makedirs(os.path.join(env["XDG_CONFIG_HOME"], "confluence"), exist_ok=True)
         look = os.path.join(env["XDG_CONFIG_HOME"], "confluence", "appearance.json")
+        if options.motion:
+            with open(look, "w") as f:
+                json.dump({"motion": options.motion}, f)
         if scene == "looks":
             env["XDG_CURRENT_DESKTOP"] = "KDE"
             with open(os.path.join(env["XDG_CONFIG_HOME"], "kdeglobals"), "w") as f:
@@ -193,6 +200,8 @@ def run(options, scene, size):
             "CONFLUENCE_QT_TOUR_HEIGHT": height,
             "CONFLUENCE_QT_TOUR_NARROW": "1" if int(width) < 700 else "0",
             "CONFLUENCE_QT_TOUR_LOOK": look,
+            "CONFLUENCE_QT_TOUR_MOTION": options.motion or "",
+            "CONFLUENCE_QT_TOUR_PLASMA": os.path.join(env["XDG_CONFIG_HOME"], "kdeglobals"),
             "CONFLUENCE_QT_TOUR_PHOTO": os.path.join(data, "photo.jpg"),
         }
         with open(os.path.join(out, "app.log"), "w") as log:
@@ -212,7 +221,7 @@ def run(options, scene, size):
         if scene == "looks":
             with open(look) as f:
                 saved = json.load(f)
-            wanted = {"scheme": "dark", "accent": "#123456", "text_percent": 130, "radius": 4, "bubble_mine": None, "other": "kept"}
+            wanted = {"scheme": "dark", "accent": "#123456", "text_percent": 130, "radius": 4, "bubble_mine": None, "motion": "system", "media_motion": None, "other": "kept"}
             if any(saved.get(key, "missing") != value for key, value in wanted.items()):
                 print("the appearance file is not as expected:", saved)
                 code = 1
@@ -241,6 +250,7 @@ def main():
     parser.add_argument("--size", action="append")
     parser.add_argument("--scene", action="append", choices=SCENES)
     parser.add_argument("--scheme", default="dark", choices=["dark", "light"])
+    parser.add_argument("--motion", choices=["on", "off"])
     parser.add_argument("--lang", default="es_MX.UTF-8")
     parser.add_argument("--bin")
     parser.add_argument("--app")

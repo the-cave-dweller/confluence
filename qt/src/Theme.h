@@ -30,6 +30,9 @@ class Theme : public QObject
     Q_PROPERTY(QColor background MEMBER background_ NOTIFY changed)
     // What is written straight on the background.
     Q_PROPERTY(QColor onBackground MEMBER onBackground_ NOTIFY changed)
+    // Under the lines that stand on it: the days, and what happened in a chat.
+    Q_PROPERTY(QColor plate MEMBER plate_ NOTIFY changed)
+    Q_PROPERTY(QColor onPlate MEMBER onPlate_ NOTIFY changed)
     Q_PROPERTY(QColor error MEMBER error_ NOTIFY changed)
     Q_PROPERTY(QColor success MEMBER success_ NOTIFY changed)
     Q_PROPERTY(QString wallpaper READ wallpaper NOTIFY changed)
@@ -76,6 +79,6 @@ private:
     QFileSystemWatcher watcher_;
     QJsonObject look_;
     bool dark_ = false, applying_ = false;
-    QColor window_, card_, text_, dim_, line_, hover_, press_, accent_, onAccent_, accentText_, mine_, onMine_, theirs_, onTheirs_, background_, onBackground_, error_, success_;
+    QColor window_, card_, text_, dim_, line_, hover_, press_, accent_, onAccent_, accentText_, mine_, onMine_, theirs_, onTheirs_, background_, onBackground_, plate_, onPlate_, error_, success_;
     int fontSize_ = 15, small_ = 13;
 };

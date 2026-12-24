@@ -332,6 +332,36 @@ private Q_SLOTS:
         QTRY_VERIFY(p_->chat.isOpen());
         QCOMPARE(p_->chat.chat(), "bea");
     }
+
+    // The daemon asks for the chat of who calls only to bring the window up.
+    void theChatUnderACallStaysTheOneItWas()
+    {
+        chats_ = {chat("ana"), chat("bea")};
+        p_->link.start();
+        QTRY_COMPARE(p_->chats.rowCount(), 2);
+        p_->shell.openChat("a", "bea");
+        peer_->say({{"event", "call"}, {"call", call("ringing")}});
+        QTRY_VERIFY(p_->calls.active());
+        QVERIFY(p_->calls.isFor("a", "ana"));
+        QVERIFY(!p_->calls.isFor("a", "bea"));
+        QVERIFY(!p_->calls.isFor("b", "ana"));
+        QSignalSpy events(&p_->link, &Link::event);
+        peer_->say({{"event", "open_chat"}, {"account", "a"}, {"chat", "ana"}});
+        QTRY_COMPARE(events.size(), 1);
+        QCOMPARE(p_->chat.chat(), "bea");
+        // A notification does the same, and the user is free to go there.
+        p_->shell.bringChat("a", "ana");
+        QCOMPARE(p_->chat.chat(), "bea");
+        p_->shell.openChat("a", "ana");
+        QCOMPARE(p_->chat.chat(), "ana");
+        // Of any other chat it is the usual thing, also during a call.
+        peer_->say({{"event", "open_chat"}, {"account", "a"}, {"chat", "bea"}});
+        QTRY_COMPARE(p_->chat.chat(), "bea");
+        peer_->say({{"event", "call"}, {"call", call("ended")}});
+        QTRY_VERIFY(!p_->calls.active());
+        peer_->say({{"event", "open_chat"}, {"account", "a"}, {"chat", "ana"}});
+        QTRY_COMPARE(p_->chat.chat(), "ana");
+    }
 };
 
 CONFLUENCE_TEST(ShellTest, "shell")

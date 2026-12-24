@@ -29,8 +29,7 @@ Library::Library(Link *link, Accounts *accounts, QObject *parent)
         if (kind == QLatin1String("stickers") && wanted_) {
             reload();
         } else if (kind == QLatin1String("sticker_sync")) {
-            sync_ = event["status"].toObject();
-            Q_EMIT syncChanged();
+            setStatus(event["status"].toObject());
         }
     });
     connect(link, &Link::upChanged, this, [this](bool up) {
@@ -86,21 +85,38 @@ void Library::readSync()
 void Library::sync(const QJsonObject &request)
 {
     link_->request(request, this, [this](const QJsonObject &reply, const QString &error) {
-        if (error.isEmpty())
-            sync_ = reply["status"].toObject();
-        else
+        if (!error.isEmpty())
             Q_EMIT toast(daemonText(error));
-        Q_EMIT syncChanged();
+        setStatus(error.isEmpty() ? reply["status"].toObject() : sync_);
     });
+}
+
+void Library::setStatus(const QJsonObject &status)
+{
+    sync_ = status;
+    if (!status["running"].toBool())
+        stopping_ = false;
+    Q_EMIT syncChanged();
+}
+
+// The sync works with the switch off in two cases: while it removes the
+// copies, also while that waits its turn, and while it ends the copy it was
+// making when the switch was turned off.
+bool Library::removing() const
+{
+    return sync_["running"].toBool() && !syncOn() && !stopping_;
 }
 
 void Library::setSync(bool on)
 {
+    if (!on && sync_["running"].toBool())
+        stopping_ = true;
     sync({{"method", "set_sticker_sync"}, {"enabled", on}});
 }
 
 void Library::undoSync()
 {
+    stopping_ = false;
     sync({{"method", "undo_sticker_sync"}});
 }
 
@@ -121,7 +137,10 @@ QString Library::syncText() const
         }
     }
     QString out;
-    if (sync_["running"].toBool())
+    if (removing())
+        // The copies still in place are the ones left to remove.
+        out = textWith("Removing the copies… {} left", QString::number(sync_["copied"].toInt()));
+    else if (sync_["running"].toBool())
         out = textWith("Copying… {} left", QString::number(left));
     else if (left == 0)
         out = syncOn() ? text("Up to date") : text("Every network already has every sticker");
@@ -202,6 +221,26 @@ void Library::exportTo(const QStringList &stickers, const QUrl &file)
         });
 }
 
+bool Library::addTo(const QStringList &stickers, const QString &network)
+{
+    // The daemon answers that it will copy and copies afterwards, without a
+    // word when that fails: a copy that cannot even start is told here.
+    const QJsonArray &accounts = accounts_->raw();
+    const bool reachable = std::any_of(accounts.begin(), accounts.end(), [&](const QJsonValue &a) {
+        return a["protocol"].toString() == network && a["state"]["state"].toString() == QLatin1String("online");
+    });
+    if (!reachable) {
+        Q_EMIT toast(textWith("{} is not connected: the stickers were not added", networks::nameFor(network, accounts)));
+        return false;
+    }
+    QStringList missing;
+    for (const Sticker &s : std::as_const(all_))
+        if (stickers.contains(s.id) && !s.networks.contains(network))
+            missing.append(s.id);
+    applyToAll(missing, QStringLiteral("file_sticker"), network);
+    return true;
+}
+
 void Library::applyToAll(const QStringList &stickers, const QString &method, const QString &network)
 {
     if (stickers.isEmpty())
@@ -225,7 +264,7 @@ void Library::applyToAll(const QStringList &stickers, const QString &method, con
             if (--tally->left > 0)
                 return;
             if (tally->failed > 0)
-                Q_EMIT toast(textWith("{} stickers could not be changed", QString::number(tally->failed)));
+                Q_EMIT toast(textCount("{} sticker could not be changed", "{} stickers could not be changed", tally->failed));
             reload();
             readSync();
         });

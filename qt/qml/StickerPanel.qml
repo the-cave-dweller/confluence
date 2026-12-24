@@ -13,7 +13,7 @@ Item {
     visible: height > 0
     height: shown ? 44 + 44 + 176 : 0
     clip: true
-    Behavior on height { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+    Behavior on height { NumberAnimation { duration: Motion.normal; easing.type: Easing.OutCubic } }
     onShownChanged: {
         if (shown)
             Library.ensureLoaded();

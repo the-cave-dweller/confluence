@@ -10,21 +10,13 @@ Rectangle {
 
     readonly property bool mine: message.outgoing
     readonly property bool media: ["image", "video", "audio", "voice", "sticker", "file"].indexOf(message.kind) >= 0
-    // A sticker stands on its own, without the background of a bubble.
-    readonly property bool bare: message.kind === "sticker" && message.path !== "" && message.fetchText === ""
-    readonly property color ink: bare ? (plated ? Theme.text : Theme.onBackground) : mine ? Theme.onMine : Theme.onTheirs
-    // Over a picture, what a bare sticker says needs something behind it.
-    readonly property bool plated: bare && Theme.wallpaper !== ""
+    // A sticker stands on its own, without the background of a bubble; not
+    // over a picture, where what it says needs something behind it.
+    readonly property bool bare: message.kind === "sticker" && message.path !== "" && message.fetchText === "" && Theme.wallpaper === ""
+    readonly property color ink: bare ? Theme.onBackground : mine ? Theme.onMine : Theme.onTheirs
     // Colours of the user's own: the accent might not be readable on them.
-    readonly property bool tinted: bare ? !plated && Theme.look.background !== undefined
-        : (mine ? Theme.look.bubble_mine : Theme.look.bubble_theirs) !== undefined
-    component Plate: Rectangle {
-        anchors { fill: parent; leftMargin: -7; rightMargin: -7; topMargin: -2; bottomMargin: -2 }
-        z: -1
-        radius: 9
-        visible: bubble.plated
-        color: Qt.alpha(Theme.card, 0.92)
-    }
+    readonly property bool tinted: (Theme.look.background !== undefined && Theme.wallpaper === "")
+        || (!bare && (mine ? Theme.look.bubble_mine : Theme.look.bubble_theirs) !== undefined)
     readonly property color dim: Qt.alpha(ink, 0.68)
     readonly property int inside: most - 2 * pad
     readonly property int pad: bare ? 4 : 12
@@ -78,7 +70,6 @@ Rectangle {
             font.weight: Font.Bold
             wrapMode: Text.NoWrap
             elide: Text.ElideRight
-            Plate {}
         }
         Loader {
             id: quote
@@ -137,12 +128,6 @@ Rectangle {
             id: foot
             width: Math.min(bubble.inside, marks.implicitWidth)
             height: marks.height
-            Item {
-                x: marks.x
-                width: marks.width
-                height: marks.height
-                Plate {}
-            }
             Flow {
                 id: marks
                 x: bubble.width - 2 * bubble.pad - width

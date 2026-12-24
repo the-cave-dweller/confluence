@@ -38,6 +38,8 @@ public:
     bool muted() const { return call_["muted"].toBool(); }
     bool cameraOn() const { return call_["camera_on"].toBool(); }
     bool seesRemote() const { return seesRemote_; }
+    // Whether the call on screen is with this chat.
+    bool isFor(const QString &account, const QString &chat) const { return active() && call_["account"] == account && call_["chat"] == chat; }
 
     // The calls the daemon has now, after it was out of reach. One it has
     // reported since the connection was made is newer than this list.

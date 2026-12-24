@@ -50,9 +50,13 @@ public:
     // Files, packs or folders of pictures.
     Q_INVOKABLE void importFrom(const QList<QUrl> &places);
     Q_INVOKABLE void exportTo(const QStringList &stickers, const QUrl &file);
-    // One request per sticker: `file_sticker`, `unfile_sticker` or
-    // `remove_sticker`.
+    // One request per sticker: `unfile_sticker` or `remove_sticker`.
     Q_INVOKABLE void applyToAll(const QStringList &stickers, const QString &method, const QString &network = {});
+    // Adds them to a network, except the ones it already holds: those are the
+    // user's own there, and asking again would make them copies of the sync,
+    // which `undoSync` takes off the network. False, with a word to the user,
+    // when no account of the network is connected.
+    Q_INVOKABLE bool addTo(const QStringList &stickers, const QString &network);
 
 Q_SIGNALS:
     void changed();
@@ -62,6 +66,9 @@ Q_SIGNALS:
 private:
     void reload();
     void sync(const QJsonObject &request);
+    void setStatus(const QJsonObject &status);
+    // Whether the sync is taking its copies back rather than making them.
+    bool removing() const;
     void importNext(QStringList paths, int total, bool failed);
 
     Link *link_;
@@ -69,4 +76,7 @@ private:
     QList<Sticker> all_;
     QJsonObject sync_;
     bool wanted_ = false, reloading_ = false, stale_ = false;
+    // The sync was switched off here while it was copying: what it still does
+    // is finish that copy.
+    bool stopping_ = false;
 };

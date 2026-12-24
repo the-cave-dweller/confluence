@@ -22,32 +22,19 @@ Column {
             readonly property real zoom: Math.min(1, limit / attachment.message.pictureWidth, limit / attachment.message.pictureHeight)
             width: Math.max(24, Math.round(attachment.message.pictureWidth * zoom))
             height: Math.max(24, Math.round(attachment.message.pictureHeight * zoom))
-            Loader {
+            Picture {
+                id: shown
                 anchors.fill: parent
-                sourceComponent: attachment.message.animated ? moving : still
-            }
-            Component {
-                id: still
-                Image {
-                    source: App.picture(attachment.message.path, attachment.message.kind === "sticker" ? 0 : Math.round(10 * Screen.devicePixelRatio))
-                    sourceSize: Qt.size(Math.ceil(width * Screen.devicePixelRatio), Math.ceil(height * Screen.devicePixelRatio))
-                    fillMode: Image.PreserveAspectFit
-                }
-            }
-            Component {
-                id: moving
-                AnimatedImage {
-                    source: App.fileUrl(attachment.message.path)
-                    cache: false
-                    playing: App.visible
-                    fillMode: Image.PreserveAspectFit
-                    smooth: true
-                    mipmap: true
-                }
+                path: attachment.message.path
+                animated: attachment.message.animated
+                radius: attachment.message.kind === "sticker" ? 0 : Math.round(10 * Screen.devicePixelRatio)
             }
             TapHandler {
                 enabled: attachment.here
-                onTapped: App.openFile(attachment.message.path)
+                onTapped: {
+                    if (!shown.play())
+                        App.openFile(attachment.message.path);
+                }
             }
         }
     }

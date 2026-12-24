@@ -161,7 +161,11 @@ void StickerView::refresh()
         sources_.append(QVariantMap{{"id", "own"}, {"icon", "pictures"}, {"title", text("My stickers")}});
     if (managing_ || sources_.size() > 1)
         sources_.prepend(QVariantMap{{"id", "all"}, {"icon", "networks"}, {"title", text("All networks")}});
-    if (std::none_of(sources_.cbegin(), sources_.cend(), [this](const QVariant &s) { return s.toMap()["id"].toString() == source_; }))
+    // The one the user chose stays while it is there. Otherwise the first: the
+    // only network at first, and all of them once stickers are imported, which
+    // would not show under that network.
+    chosen_ = chosen_ && std::any_of(sources_.cbegin(), sources_.cend(), [this](const QVariant &s) { return s.toMap()["id"].toString() == source_; });
+    if (!chosen_)
         source_ = sources_.isEmpty() ? QStringLiteral("all") : sources_.first().toMap()["id"].toString();
     if (sources_.size() < 2)
         sources_.clear();
@@ -244,6 +248,7 @@ void StickerView::setManaging(bool managing)
 
 void StickerView::setSource(const QString &source)
 {
+    chosen_ = true;
     if (source == source_)
         return;
     source_ = source;

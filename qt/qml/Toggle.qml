@@ -28,7 +28,7 @@ Base.AbstractButton {
                 height: 20
                 radius: 10
                 color: "#ffffff"
-                Behavior on x { NumberAnimation { duration: 120 } }
+                Behavior on x { NumberAnimation { duration: Motion.quick } }
             }
         }
     }

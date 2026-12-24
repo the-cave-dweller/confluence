@@ -30,6 +30,19 @@ Item {
             tour.finish(1);
         }, 10];
     }
+    // Scrolls the page to it.
+    function reveal(name) {
+        return [() => {
+            let page = tour.find(name);
+            const item = page;
+            while (page && page.contentY === undefined)
+                page = page.parent;
+            if (!page)
+                return false;
+            const y = item.mapToItem(page.contentItem, 0, 0).y;
+            page.contentY = Math.max(0, Math.min(y - page.height / 2, page.contentHeight - page.height));
+        }, 300];
+    }
     function count(name) { let n = 0; while (tour.find(name, n)) ++n; return n; }
     function scheme(name) { return [() => { Theme.set("scheme", name); }, 250]; }
     function leaveChat() { return narrow ? [tap("chat-back")] : []; }
@@ -96,8 +109,15 @@ Item {
             ...hold("sticker-cell"), shot("46-hold"), key(Qt.Key_Escape), tap("sticker-add"), shot("47-import"), key(Qt.Key_Escape), tap("stickers"),
             act("stickers"), shot("48-manager"), tap("pack-filter"), shot("49-packs"), key(Qt.Key_Escape),
             tap("pick-all"), shot("50-picked"), tap("add-to"), shot("51-add-to"), key(Qt.Key_Escape),
+            // A network without a connection takes none, and says so.
+            [() => { Chat.sendText("offline"); }, 500], tap("add-to"), tap("menu-entry", 2), shot("51b-not-connected"),
+            check("it says what is not connected", () => root.said[root.said.length - 1] === T.fill("{} is not connected: the stickers were not added", "Matrix")),
+            check("the selection stays to try again", () => tour.find("delete-picked") !== null), [() => { Chat.sendText("online"); }, 300],
             tap("delete-picked"), shot("52-delete"), tap("ask-cancel"),
-            tap("sync-toggle"), shot("53-sync"), tap("ask-accept"), wait(300), shot("54-synced"), closeDialog(),
+            tap("sync-toggle"), shot("53-sync"), tap("ask-accept"), wait(300), shot("54-synced"),
+            tap("sync-undo"), shot("54b-undo"), tap("ask-accept"), wait(200),
+            check("the copies are being removed", () => Library.syncText === T.fill("Removing the copies… {} left", 14)), shot("54c-removing"),
+            until(() => Library.syncText === T.fill("Missing: {}", "Telegram 6")), check("nothing is left to undo", () => Library.syncCopies === 0), closeDialog(),
             act("add-account"), tap("net-telegram"), wait(200), shot("55-telegram-api"), tap("tg-qr"), wait(700), shot("56-telegram-qr"),
             tap("dialog-back"), tap("dialog-back"), tap("net-whatsapp"), tap("wa-qr"), wait(700), shot("57-whatsapp-qr"),
             tap("dialog-back"), tap("wa-phone"), tap("wa-number"), type("34600000001"), shot("58-phone"), tap("wa-get"), wait(700), shot("59-code"),
@@ -108,8 +128,52 @@ Item {
             tap("attach"), wait(600), check("the file dialog opens", () => Ui.host.files.item !== null), [() => { Ui.host.files.item.close(); }, 400],
             act("accounts"), shot("63-accounts"), tap("remove-account", 0), shot("64-remove"), tap("ask-cancel"), closeDialog(),
             tap("entry"), type("video"), key(Qt.Key_Return), until(() => Calls.ringing), wait(300), shot("65-ringing"),
-            tap("call-accept"), wait(2500), shot("66-video"), tap("call-mute"), shot("67-muted"), tap("call-hangup"), wait(500),
+            tap("call-accept"), wait(2500), shot("66-video"), tap("call-mute"), shot("67-muted"),
+            wait(2500), shot("67b-turned"), tap("call-hangup"), wait(500),
             check("call over", () => !Calls.active),
+        ];
+    }
+
+    // Chats left in the middle of something.
+    function leave() {
+        const entry = () => tour.find("entry");
+        const go = (account, chat) => [() => { App.openChat(account, chat); }, 700];
+        const marta = go("whatsapp-1", "marta"), pablo = go("telegram-1", "pablo");
+        const last = () => tour.find("bubble", -1).message;
+        return [
+            until(() => count("chat-row") >= 6),
+            go("whatsapp-1", "team"), check("no calls to a group", () => count("call-voice") + count("call-video") === 0),
+            marta, check("but to a person", () => count("call-voice") === 1 && count("call-video") === 1),
+
+            // What is being written stays with its chat.
+            tap("entry"), type("Te cuento luego"),
+            pablo, check("the text did not come along", () => entry().text === ""), type("Otra cosa"),
+            marta, check("it is where it was written", () => entry().text === "Te cuento luego"), shot("90-text-kept"),
+            [() => { entry().clear(); }, 100],
+
+            // So does a recording, which ends when its chat is left.
+            tap("send"), wait(900), check("it records", () => Recorder.active && !Recorder.held),
+            pablo, check("not in another chat", () => !Recorder.active && !Recorder.held && entry().text === "Otra cosa"), shot("91-other-chat"),
+            [() => { entry().clear(); }, 100],
+            marta, check("it waits in its own", () => Recorder.held && !Recorder.active), shot("92-recording-kept"),
+            tap("record-send"), until(() => last().kind === "voice"), wait(400), check("and is sent from there", () => !Recorder.held), shot("93-recording-sent"),
+
+            // A call that rings ends it, too.
+            [() => { Chat.sendText("call"); }, 50], tap("send"), until(() => Calls.ringing), wait(300),
+            check("nothing records in a call", () => Recorder.held && !Recorder.active), shot("94-ringing"),
+            tap("call-hangup"), until(() => !Calls.active), wait(300), shot("95-after-the-call"),
+            // What was said about the call is over the last message for a while.
+            tap("record-discard"), check("thrown away", () => !Recorder.held), wait(3000),
+
+            // Files that are not there any more are offered again; a picture
+            // comes by itself.
+            pablo, until(() => last().message === "paper"), check("the document can be downloaded again", () => last().fetchText !== ""), shot("96-files-gone"),
+            until(() => !tour.find("file-button", 1)), tap("file-button"), until(() => last().fetchText === ""), wait(300), shot("97-files-back"),
+
+            // Its sticker is deleted elsewhere while it is seen large.
+            tap("stickers"), until(() => tour.find("sticker-cell")), wait(300), ...hold("sticker-cell"),
+            [() => { Library.applyToAll(["moving"], "remove_sticker"); }, 700], check("it is still there to look at", () => tour.find("preview-send") !== null),
+            shot("98-seen-while-deleted"), key(Qt.Key_Escape), wait(200), check("and closes", () => tour.find("preview-send") === null), shot("99-deleted"),
         ];
     }
 
@@ -204,6 +268,21 @@ Item {
             [() => { Theme.applyPreset("System"); Theme.set("wallpaper", tour.option("PHOTO")); Theme.set("text_percent", 130); Theme.set("radius", 4); }, 500], shot("75-wallpaper-large-text"),
             check("the accent of Plasma", () => String(Theme.accent) === "#c83c8c"),
             act("appearance"), tap("color-accent"), shot("76-colour"), tap("color-cancel"), closeDialog(),
+
+            // The animations, with the switch and as the system has them.
+            [() => { Theme.applyPreset("System"); Theme.set("wallpaper", undefined); Theme.set("text_percent", 100); Theme.set("radius", undefined); }, 300],
+            check("they move at first", () => Motion.on && Motion.normal === 180 && Motion.media === "always" && count("moving-picture") === 1),
+            act("appearance"), reveal("media-motion"), shot("77-motion"), tap("motion", 2),
+            check("off", () => !Motion.on && Motion.quick + Motion.normal + Motion.slow === 0 && Motion.media === "tap"), shot("77b-motion-off"), closeDialog(),
+            check("the sticker waits", () => count("moving-picture") === 0 && count("play-mark") === 1), shot("78-sticker-waits"),
+            tap("play-mark"), check("a tap plays it", () => count("moving-picture") === 1 && count("play-mark") === 0), shot("78b-sticker-plays"),
+            until(() => count("play-mark") === 1), check("three times", () => count("moving-picture") === 0),
+            act("appearance"), reveal("media-motion"), tap("media-motion", 2), closeDialog(),
+            check("never", () => Motion.media === "never" && count("moving-picture") + count("play-mark") === 0), shot("79-sticker-still"),
+            [() => { Theme.set("media_motion", undefined); Theme.set("motion", "system"); }, 300], check("on again", () => Motion.on),
+            [() => { tour.write(tour.option("PLASMA"), "[Colors:Selection]\nBackgroundNormal=200,60,140\n[KDE]\nAnimationDurationFactor=0\n"); }, 300],
+            until(() => !Motion.on), act("appearance"), reveal("media-motion"), check("it says that the system has them off", () => tour.find("choice-subtitle") !== null), shot("79b-system-off"),
+            tap("motion", 1), check("the user wins", () => Motion.on && Motion.quick === 120 && tour.find("choice-subtitle") === null), closeDialog(),
             // The other interface saves the file while this one is open.
             [() => { tour.write(tour.option("LOOK"), JSON.stringify({ scheme: "light", accent: "#123456", text_percent: 130, radius: 4, other: "kept" })); }, 500],
             check("a change from outside", () => !Theme.dark && String(Theme.accent) === "#123456"),
@@ -215,8 +294,9 @@ Item {
     Component.onCompleted: {
         tour.resize(parseInt(tour.option("WIDTH")), parseInt(tour.option("HEIGHT")));
         const scene = tour.option("SCENE");
-        run([scheme(tour.option("SCHEME") || "dark")]);
-        run(scene === "demo" ? demo() : scene === "looks" ? looks() : scene === "trouble" ? trouble() : full());
+        const motion = tour.option("MOTION");
+        run([check("the motion asked for", () => !motion || Motion.choice === motion && Motion.on === (motion === "on")), scheme(tour.option("SCHEME") || "dark")]);
+        run(scene === "demo" ? demo() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "trouble" ? trouble() : full());
         run([[() => { tour.finish(0); }, 100]]);
         next.start();
     }
