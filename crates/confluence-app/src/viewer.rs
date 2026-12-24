@@ -8,21 +8,22 @@ use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib, pango};
-use confluence_core::ipc::feature;
+use confluence_core::ipc::{Reply, Request, feature};
 use confluence_core::model::*;
 
 use crate::audio::Player;
-use crate::bubbles::{clock, day_label, duration, size_text};
+use crate::bubbles::{LOCAL, clock, day_label, duration, size_text};
 use crate::canvas::Canvas;
 use crate::client::Client;
 use crate::clip::{Clip, Trouble};
 use crate::i18n::tr;
 use crate::media_tile::PICTURE_SIDE;
+use crate::paging::{self, Back};
 use crate::ring::Ring;
 use crate::seek_line::{SeekLine, Shape, Touch};
 use crate::toasts::Toast;
 use crate::transfers::{self, Key, Transfers, View};
-use crate::{fit, motion, pictures, stage};
+use crate::{fit, motion, one_file, pictures, stage};
 
 /// The bars go away after this long without the user doing anything.
 const REST: Duration = Duration::from_secs(3);
@@ -41,6 +42,9 @@ const TURN_PART: f64 = 0.25;
 const TURN_LEAST: f64 = 40.0;
 /// Pixels in a second that make a quick one.
 const TURN_SPEED: f64 = 500.0;
+/// With fewer pages than this left before the one on show, older ones are
+/// asked for.
+const PAGES_LEFT: usize = 3;
 /// Movement below this is a tap that trembled.
 const SLOP: f64 = 8.0;
 
@@ -72,9 +76,13 @@ fn media_of(m: &Message) -> Option<&Media> {
 /// Takes what the daemon reported into the pages, which are in the order of
 /// time, and returns where the one on show is now.
 fn take_in(pages: &mut Vec<Message>, at: usize, messages: &[Message]) -> usize {
-    let shown = pages.get(at).map(|m| m.id.clone());
+    let mut shown = pages.get(at).map(|m| m.id.clone());
     for m in messages {
-        if let Some(known) = pages.iter_mut().find(|p| p.id == m.id) {
+        // One that was sent has another name now, and is the same page.
+        if shown.is_some() && shown == m.replaces {
+            shown = Some(m.id.clone());
+        }
+        if let Some(known) = pages.iter_mut().find(|p| p.id == m.id || m.replaces.as_ref() == Some(&p.id)) {
             // One whose media is gone from the message keeps what it had
             // for as long as it is on show.
             if is_page(m) || shown.as_ref() != Some(&m.id) {
@@ -89,9 +97,20 @@ fn take_in(pages: &mut Vec<Message>, at: usize, messages: &[Message]) -> usize {
     shown.and_then(|id| pages.iter().position(|p| p.id == id)).unwrap_or(0)
 }
 
+/// Puts a page of older messages, the newest first, before the ones that are
+/// here. Returns how many there are now before them.
+fn before_these(pages: &mut Vec<Message>, older: Vec<Message>) -> usize {
+    let new = |m: &Message| is_page(m) && !pages.iter().any(|p| p.id == m.id);
+    let older: Vec<Message> = older.into_iter().filter(new).rev().collect();
+    let added = older.len();
+    pages.splice(0..0, older);
+    added
+}
+
 /// The page on show.
 struct Page {
-    key: Key,
+    /// It changes when the message gets its name on the network.
+    key: RefCell<Key>,
     media: Media,
     canvas: Canvas,
     clip: RefCell<Option<Rc<Clip>>>,
@@ -105,6 +124,10 @@ struct Page {
 }
 
 impl Page {
+    fn key(&self) -> Key {
+        self.key.borrow().clone()
+    }
+
     fn is_video(&self) -> bool {
         self.media.kind == MediaKind::Video
     }
@@ -116,6 +139,7 @@ struct Bars {
     sender: gtk::Label,
     time: gtk::Label,
     close: gtk::Button,
+    more: gtk::MenuButton,
     full: gtk::Button,
     caption: gtk::Label,
     /// What works a video.
@@ -126,6 +150,14 @@ struct Bars {
     sound: gtk::Button,
     before: gtk::Button,
     after: gtk::Button,
+}
+
+/// What can be done with the file on show. One that cannot is not in the
+/// menu.
+struct Menu {
+    save: gio::SimpleAction,
+    open: gio::SimpleAction,
+    drop: gio::SimpleAction,
 }
 
 pub struct Viewer {
@@ -142,10 +174,15 @@ pub struct Viewer {
     trouble: gtk::Box,
     trouble_text: gtk::Label,
     bars: Bars,
+    menu: Menu,
     client: Client,
     player: Rc<Player>,
     transfers: Rc<Transfers>,
     toast: Toast,
+    /// Goes back through the pictures and videos of the conversation.
+    back: RefCell<Back>,
+    /// Counts the times it was opened, for answers that come late.
+    opened: Cell<u64>,
     pages: RefCell<Vec<Message>>,
     at: Cell<usize>,
     page: RefCell<Option<Rc<Page>>>,
@@ -203,8 +240,27 @@ impl Bars {
         let full = bar_button("view-fullscreen-symbolic", tr("Full screen"));
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         row.add_css_class("viewer-bar");
+        let menu = gio::Menu::new();
+        for (label, action) in [
+            (tr("Save a copy…"), "viewer.save"),
+            (tr("Open with another application"), "viewer.open"),
+            (tr("Delete from this device"), "viewer.drop"),
+        ] {
+            let item = gio::MenuItem::new(Some(label), Some(action));
+            item.set_attribute_value("hidden-when", Some(&"action-disabled".to_variant()));
+            menu.append_item(&item);
+        }
+        let more = gtk::MenuButton::new();
+        more.set_icon_name("view-more-symbolic");
+        more.set_tooltip_text(Some(tr("Menu")));
+        more.set_menu_model(Some(&menu));
+        more.set_valign(gtk::Align::Center);
+        more.add_css_class("flat");
+        more.add_css_class("circular");
+        more.add_css_class("viewer-menu");
         row.append(&close);
         row.append(&who);
+        row.append(&more);
         row.append(&full);
 
         let play = bar_button("media-playback-start-symbolic", tr("Play"));
@@ -247,6 +303,7 @@ impl Bars {
             sender,
             time,
             close,
+            more,
             full,
             caption,
             controls,
@@ -348,10 +405,17 @@ impl Viewer {
             trouble,
             trouble_text,
             bars,
+            menu: Menu {
+                save: gio::SimpleAction::new("save", None),
+                open: gio::SimpleAction::new("open", None),
+                drop: gio::SimpleAction::new("drop", None),
+            },
             client,
             player,
             transfers,
             toast,
+            back: RefCell::default(),
+            opened: Cell::new(0),
             pages: RefCell::new(Vec::new()),
             at: Cell::new(0),
             page: RefCell::new(None),
@@ -380,6 +444,31 @@ impl Viewer {
     }
 
     fn connect(&self, elsewhere: &gtk::Button) {
+        let actions = gio::SimpleActionGroup::new();
+        type Run = fn(&Viewer);
+        let runs: [(&gio::SimpleAction, Run); 3] = [
+            (&self.menu.save, |this| this.with_message(|m| one_file::save_copy(m, &this.root, &this.toast))),
+            (&self.menu.open, |this| this.with_message(|m| one_file::open_with(m, &this.root, &this.toast))),
+            (&self.menu.drop, Viewer::drop_file),
+        ];
+        for (action, run) in runs {
+            let weak = self.me.clone();
+            action.connect_activate(move |_, _| {
+                if let Some(this) = weak.upgrade() {
+                    run(&this);
+                }
+            });
+            actions.add_action(action);
+        }
+        self.over.insert_action_group("viewer", Some(&actions));
+        // The bars stay while the menu is there.
+        let (held, weak) = (self.held.clone(), self.me.clone());
+        self.bars.more.connect_active_notify(move |more| {
+            held.set(more.is_active());
+            if let Some(this) = weak.upgrade() {
+                this.stir();
+            }
+        });
         self.clicked(&self.bars.close, Viewer::close);
         self.clicked(&self.bars.full, Viewer::toggle_full_screen);
         self.clicked(&self.bars.before, |this| this.go(-1));
@@ -629,6 +718,8 @@ impl Viewer {
         let pages: Vec<Message> = messages.into_iter().filter(is_page).collect();
         let Some(at) = pages.iter().position(|m| m.id == id) else { return };
         let first = !self.is_open();
+        *self.back.borrow_mut() = Back::before(pages.first());
+        self.opened.set(self.opened.get() + 1);
         *self.pages.borrow_mut() = pages;
         self.at.set(at);
         if first {
@@ -731,7 +822,7 @@ impl Viewer {
             canvas.picture().set_paintable(Some(&small));
         }
         let page = Rc::new(Page {
-            key: transfers::key_of(&m),
+            key: RefCell::new(transfers::key_of(&m)),
             media,
             canvas,
             clip: RefCell::new(None),
@@ -749,7 +840,7 @@ impl Viewer {
         self.bars.time.set_text(&format!("{}, {}", day_label(m.ts), clock(m.ts)));
         self.dress(&page);
         let weak = self.me.clone();
-        self.transfers.listen(page.key.clone(), &page.canvas, move |canvas| {
+        self.transfers.listen(page.key(), &page.canvas, move |canvas| {
             if let Some(this) = weak.upgrade()
                 && this.canvas().as_ref() == Some(canvas)
             {
@@ -758,6 +849,7 @@ impl Viewer {
         });
         self.refresh();
         self.stir();
+        self.look_back();
     }
 
     fn dress_bars(&self) {
@@ -776,6 +868,82 @@ impl Viewer {
         self.bars.bottom.set_visible(caption.is_some());
         self.bars.before.set_sensitive(self.neighbour(-1).is_some());
         self.bars.after.set_sensitive(self.neighbour(1).is_some());
+        self.dress_menu(page);
+    }
+
+    /// The buttons to both sides, for the pages there are now.
+    fn dress_sides(&self) {
+        self.bars.before.set_sensitive(self.neighbour(-1).is_some());
+        self.bars.after.set_sensitive(self.neighbour(1).is_some());
+        self.bars.sides(self.bars.top.reveals_child());
+    }
+
+    /// What can be done with the file of a page: nothing until it is here.
+    fn dress_menu(&self, page: &Page) {
+        let message = self.pages.borrow().get(self.at.get()).cloned();
+        let here = page.open.get() || self.transfers.view(&page.key(), &page.media) == View::Here;
+        let leaves = here && message.is_some_and(|m| one_file::may_leave(&m));
+        let path = page.media.path.as_deref();
+        self.menu.save.set_enabled(leaves);
+        self.menu.open.set_enabled(leaves);
+        let ours = here && self.client.has(feature::STORAGE) && path.is_some_and(one_file::is_ours);
+        self.menu.drop.set_enabled(ours && !page.key().2.starts_with(LOCAL));
+        let any = [&self.menu.save, &self.menu.open, &self.menu.drop].iter().any(|action| action.is_enabled());
+        self.bars.more.set_visible(any);
+    }
+
+    /// Saves, opens or deletes the file on show.
+    fn with_message(&self, f: impl FnOnce(&Message)) {
+        let message = self.pages.borrow().get(self.at.get()).cloned();
+        if let Some(message) = message {
+            f(&message);
+        }
+    }
+
+    fn drop_file(&self) {
+        let Some(page) = self.page.borrow().clone() else { return };
+        let (client, toast, weak) = (self.client.clone(), self.toast.clone(), self.me.clone());
+        glib::spawn_future_local(async move {
+            if !one_file::drop_file(&client, page.key(), &toast).await {
+                return;
+            }
+            // Unless the user went on to another one meanwhile.
+            if let Some(this) = weak.upgrade()
+                && this.page.borrow().as_ref().is_some_and(|now| now.key() == page.key())
+            {
+                this.close();
+            }
+        });
+    }
+
+    /// Asks for pictures and videos from before the ones that are here, when
+    /// the user is about to run out of them.
+    fn look_back(&self) {
+        if self.at.get() >= PAGES_LEFT || !self.client.has(feature::SEARCH) {
+            return;
+        }
+        let Some((account, chat, _)) = self.page.borrow().as_ref().map(|page| page.key()) else { return };
+        let Some((before, before_id)) = self.back.borrow_mut().ask() else { return };
+        let kinds = vec![MediaKind::Image, MediaKind::Video];
+        let request = Request::ListMedia { account, chat, kinds, before, before_id, limit: paging::MEDIA };
+        let (client, weak, turn) = (self.client.clone(), self.me.clone(), self.opened.get());
+        glib::spawn_future_local(async move {
+            let reply = client.request(request).await;
+            let Some(this) = weak.upgrade().filter(|this| this.opened.get() == turn) else { return };
+            match reply {
+                Ok(Reply::Messages { messages, more }) => {
+                    this.back.borrow_mut().took(&messages, more);
+                    let added = before_these(&mut this.pages.borrow_mut(), messages);
+                    this.at.set(this.at.get() + added);
+                    this.dress_sides();
+                }
+                Ok(_) => this.back.borrow_mut().end(),
+                Err(e) => {
+                    log::warn!("[viewer] asking for older pictures: {e:#}");
+                    this.back.borrow_mut().failed();
+                }
+            }
+        });
     }
 
     /// Shows the page for what is known of its file.
@@ -784,13 +952,14 @@ impl Viewer {
         if page.open.get() {
             return self.follow_clip();
         }
-        let view = self.transfers.view(&page.key, &page.media);
+        let view = self.transfers.view(&page.key(), &page.media);
         self.trouble.set_visible(false);
+        self.dress_menu(&page);
         if view == View::Here {
             page.open.set(true);
             // Its age counts from when it is looked at.
             if self.client.has(feature::TRANSFERS) {
-                self.client.send(transfers::fetch(page.key.clone()));
+                self.client.send(transfers::fetch(page.key()));
             }
             self.centre.set_visible(false);
             if page.is_video() { self.open_clip(&page) } else { self.open_picture(&page) }
@@ -822,8 +991,8 @@ impl Viewer {
     }
 
     fn fetch(&self, page: &Page) {
-        let (client, weak, key) = (self.client.clone(), self.me.clone(), page.key.clone());
-        let request = transfers::fetch(key.clone());
+        let (client, weak) = (self.client.clone(), self.me.clone());
+        let request = transfers::fetch(page.key());
         glib::spawn_future_local(async move {
             let Err(e) = client.request(request).await else { return };
             log::info!("[viewer] the file did not come: {e:#}");
@@ -839,8 +1008,8 @@ impl Viewer {
         let Some(page) = self.page.borrow().clone() else { return };
         if page.open.get() {
             self.toggle_play();
-        } else if self.transfers.view(&page.key, &page.media).is_coming() {
-            self.transfers.cancel(page.key.clone());
+        } else if self.transfers.view(&page.key(), &page.media).is_coming() {
+            self.transfers.cancel(page.key());
         } else {
             self.fetch(&page);
         }
@@ -955,7 +1124,7 @@ impl Viewer {
     fn open_elsewhere(&self) {
         let path = self.page.borrow().as_ref().and_then(|page| page.media.path.clone());
         if let Some(path) = path {
-            launch(&path, &self.root, &self.toast);
+            launch(&path, false, &self.root, &self.toast);
         }
     }
 
@@ -993,14 +1162,16 @@ impl Viewer {
     /// Takes in what the daemon reported about messages.
     pub fn messages(&self, account: &str, chat: &str, messages: &[Message]) {
         let Some(page) = self.page.borrow().clone() else { return };
-        if page.key.0 != account || page.key.1 != chat {
+        let key = page.key();
+        if key.0 != account || key.1 != chat {
             return;
         }
         let at = take_in(&mut self.pages.borrow_mut(), self.at.get(), messages);
         self.at.set(at);
-        self.bars.before.set_sensitive(self.neighbour(-1).is_some());
-        self.bars.after.set_sensitive(self.neighbour(1).is_some());
-        self.bars.sides(self.bars.top.reveals_child());
+        if let Some(m) = messages.iter().find(|m| m.replaces.as_ref() == Some(&key.2)) {
+            page.key.borrow_mut().2 = m.id.clone();
+        }
+        self.dress_sides();
         if page.open.get() {
             return;
         }
@@ -1008,7 +1179,7 @@ impl Viewer {
         let now = self.pages.borrow().get(at).and_then(media_of).cloned();
         if let Some(media) = now.filter(|media| *media != page.media) {
             let fresh = Rc::new(Page {
-                key: page.key.clone(),
+                key: RefCell::new(page.key()),
                 media,
                 canvas: page.canvas.clone(),
                 clip: RefCell::new(None),
@@ -1024,23 +1195,25 @@ impl Viewer {
     /// A message was deleted. The one on show stays until the user goes on.
     pub fn forget(&self, account: &str, chat: &str, id: &str) {
         let Some(page) = self.page.borrow().clone() else { return };
-        if page.key.0 != account || page.key.1 != chat || page.key.2 == id {
+        let key = page.key();
+        if key.0 != account || key.1 != chat || key.2 == id {
             return;
         }
         self.pages.borrow_mut().retain(|m| m.id != id);
-        let at = self.pages.borrow().iter().position(|m| m.id == page.key.2).unwrap_or(0);
+        let at = self.pages.borrow().iter().position(|m| m.id == key.2).unwrap_or(0);
         self.at.set(at);
-        self.bars.before.set_sensitive(self.neighbour(-1).is_some());
-        self.bars.after.set_sensitive(self.neighbour(1).is_some());
-        self.bars.sides(self.bars.top.reveals_child());
+        self.dress_sides();
     }
 }
 
-/// Opens a file with the application the user has for its kind.
-pub fn launch(path: &str, over: &impl IsA<gtk::Widget>, toast: &Toast) {
+/// Opens a file with the application the user has for its kind, or with one
+/// they choose now if `ask`.
+pub fn launch(path: &str, ask: bool, over: &impl IsA<gtk::Widget>, toast: &Toast) {
     let window = over.root().and_downcast::<gtk::Window>();
     let toast = toast.clone();
-    gtk::FileLauncher::new(Some(&gio::File::for_path(path))).launch(window.as_ref(), gio::Cancellable::NONE, move |result| {
+    let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(path)));
+    launcher.set_always_ask(ask);
+    launcher.launch(window.as_ref(), gio::Cancellable::NONE, move |result| {
         let Err(e) = result else { return };
         // The user changed their mind in the list of applications.
         if !e.matches(gtk::DialogError::Dismissed) {

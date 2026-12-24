@@ -77,6 +77,28 @@ pub fn view_of(transfer: Option<&Transfer>, media: &Media, file_exists: bool) ->
     }
 }
 
+/// Whether a message has a file that is on its way out. One that waits for its
+/// turn shows its clock, and what it waits for.
+pub fn goes_up(m: &Message) -> bool {
+    let sending = |phase| matches!(phase, SendPhase::Queued | SendPhase::Uploading | SendPhase::Sending);
+    m.outgoing
+        && m.status == Delivery::Pending
+        && matches!(m.content, Content::Media(_))
+        && m.send.as_ref().is_none_or(|send| sending(send.phase))
+}
+
+/// What an interface shows of a file on its way out, and whether a tap may
+/// still stop it. `tells` is whether the account says how much has left. Once
+/// all of it has, the other side may have it already.
+pub fn upload_of(transfer: Option<&Transfer>, tells: bool) -> (View, bool) {
+    match transfer.filter(|t| t.upload && tells && t.state == TransferState::Running) {
+        Some(Transfer { done, total: Some(total), .. }) if done < total => {
+            (View::Downloading { done: *done, total: Some(*total) }, true)
+        }
+        _ => (View::Waiting, false),
+    }
+}
+
 type Update = Rc<dyn Fn()>;
 
 struct Listener {
@@ -106,6 +128,11 @@ impl Transfers {
     pub fn view(&self, key: &Key, media: &Media) -> View {
         let exists = media.path.as_deref().is_some_and(|path| std::path::Path::new(path).is_file());
         view_of(self.alive.borrow().get(key), media, exists)
+    }
+
+    /// The same of a file on its way out, as `upload_of` has it.
+    pub fn upload(&self, key: &Key, tells: bool) -> (View, bool) {
+        upload_of(self.alive.borrow().get(key), tells)
     }
 
     /// Calls `f` with the widget whenever the transfer of a message changes,
@@ -169,7 +196,7 @@ impl Transfers {
         }
     }
 
-    /// Stops the download of a message.
+    /// Stops the download of a message, or its upload.
     pub fn cancel(&self, (account, chat, message): Key) {
         self.client.send(Request::CancelTransfer { account, chat, message });
     }
@@ -253,6 +280,47 @@ mod tests {
         }
         let up = Transfer { upload: true, ..transfer(TransferState::Running) };
         assert_eq!(view_of(Some(&up), &here, true), View::Here);
+    }
+
+    #[test]
+    fn an_upload_can_be_stopped_until_all_of_it_has_left() {
+        let up = |state, done, total| Transfer { upload: true, done, total, ..transfer(state) };
+        let half = up(TransferState::Running, 45, Some(100));
+        assert_eq!(upload_of(Some(&half), true), (View::Downloading { done: 45, total: Some(100) }, true));
+        // The last byte left: it may have arrived.
+        assert_eq!(upload_of(Some(&up(TransferState::Running, 100, Some(100))), true), (View::Waiting, false));
+        // Nobody knows how far it is, or the account does not say so.
+        assert_eq!(upload_of(Some(&up(TransferState::Running, 45, None)), true), (View::Waiting, false));
+        assert_eq!(upload_of(Some(&half), false), (View::Waiting, false));
+        assert_eq!(upload_of(Some(&up(TransferState::Waiting, 0, Some(100))), true), (View::Waiting, false));
+        assert_eq!(upload_of(None, true), (View::Waiting, false));
+        // A download of the same message says nothing about it.
+        assert_eq!(upload_of(Some(&transfer(TransferState::Running)), true), (View::Waiting, false));
+    }
+
+    #[test]
+    fn only_a_file_of_ones_own_that_is_leaving_goes_up() {
+        let sent = Message {
+            outgoing: true,
+            status: Delivery::Pending,
+            content: Content::Media(media(Some("/x"), MediaState::Remote)),
+            ..Default::default()
+        };
+        assert!(goes_up(&sent));
+        let state = |phase| Some(SendState { phase, ..Default::default() });
+        for (phase, goes) in [
+            (SendPhase::Queued, true),
+            (SendPhase::Uploading, true),
+            (SendPhase::Sending, true),
+            (SendPhase::Waiting, false),
+            (SendPhase::Scheduled, false),
+            (SendPhase::Failed, false),
+        ] {
+            assert_eq!(goes_up(&Message { send: state(phase), ..sent.clone() }), goes, "{phase:?}");
+        }
+        assert!(!goes_up(&Message { status: Delivery::Sent, ..sent.clone() }));
+        assert!(!goes_up(&Message { status: Delivery::Failed, ..sent.clone() }));
+        assert!(!goes_up(&Message { content: Content::Text { body: "x".into() }, ..sent.clone() }));
     }
 
     #[test]

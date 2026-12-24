@@ -249,7 +249,7 @@ pub fn fade(widget: &impl IsA<gtk::Widget>) {
 
 /// A message pointed at, as when a quote is tapped.
 pub fn flash(widget: &impl IsA<gtk::Widget>) {
-    play(widget, "m-flash", 900);
+    play(widget, "m-flash", 1000);
 }
 
 /// Changes the icon of a button, turning the new one in.

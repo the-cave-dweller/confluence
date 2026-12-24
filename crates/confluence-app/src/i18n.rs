@@ -683,6 +683,19 @@ const ES: &[(&str, &str)] = &[
     ("The call failed", "La llamada falló"),
     ("Answered on another device", "Respondida en otro dispositivo"),
     ("Could not use the microphone or the speaker", "No se pudo usar el micrófono o el altavoz"),
+    ("Waiting for connection", "Esperando conexión"),
+    ("Sends in {}", "Se envía en {}"),
+    ("Sends at {}", "Se envía a las {}"),
+    ("Size", "Tamaño"),
+    ("Received", "Recibido"),
+    ("Details", "Detalles"),
+    ("Message not loaded", "Mensaje no cargado"),
+    ("Drop to send to {}", "Suelta para enviar a {}"),
+    ("Sending", "Enviando"),
+    ("Sent", "Enviado"),
+    ("Delivered", "Entregado"),
+    ("Read", "Leído"),
+    ("More reactions", "Más reacciones"),
 ];
 
 fn spanish() -> bool {

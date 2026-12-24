@@ -19,7 +19,18 @@ use confluence_core::paths;
 /// Names of `ipc::feature` whose replies and events this program reads. The
 /// daemon is told at every connection, and sends the others in a form that
 /// is understood without them.
-const UNDERSTANDS: &[&str] = &[feature::TRANSFERS, feature::SETTINGS, feature::STORAGE, feature::PLAYED];
+const UNDERSTANDS: &[&str] = &[
+    feature::TRANSFERS,
+    feature::SETTINGS,
+    feature::STORAGE,
+    feature::PLAYED,
+    feature::RESEND,
+    feature::EDIT,
+    feature::FORWARD,
+    feature::SEARCH,
+    feature::RECORDING,
+    feature::REPLACES,
+];
 
 /// Where the package puts the programs. Only from there is the systemd unit
 /// the one that goes with this program.

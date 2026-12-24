@@ -101,7 +101,7 @@ pub fn waveform(levels: &[u8]) -> Vec<u8> {
 /// the user alone. It lies inside the account's media, so the daemon
 /// deletes the recordings together with the account, and nothing else on
 /// the system can listen to them.
-fn outgoing_dir(cache: &Path, account: &str) -> Result<PathBuf> {
+pub fn outgoing_dir(cache: &Path, account: &str) -> Result<PathBuf> {
     let mut name = Path::new(account).components();
     if !matches!((name.next(), name.next()), (Some(Component::Normal(_)), None)) {
         return Err(anyhow!("{account:?} is not the name of an account"));
@@ -310,7 +310,7 @@ impl Queue {
         let id = &m.id;
         let track = Track::of(m).filter(|t| t.kind == MediaKind::Voice);
         let Some(track) = track else { return self.forget(id) };
-        if let Some(known) = self.0.iter_mut().find(|t| t.key.2 == *id) {
+        if let Some(known) = self.0.iter_mut().find(|t| is_of(&t.key, m)) {
             *known = track;
         } else if track.ts > current.ts && *id != current.key.2 && self.0.len() < QUEUE_LIMIT {
             let at = self.0.partition_point(|t| t.ts <= track.ts);
@@ -998,9 +998,15 @@ impl Player {
     }
 }
 
+/// Whether a message is the one with this key, which may have been its name
+/// until it was sent.
+fn is_of(key: &Key, m: &Message) -> bool {
+    key.2 == m.id || m.replaces.as_ref() == Some(&key.2)
+}
+
 /// Takes over what a message says about its own track.
 fn refresh(track: &mut Track, m: &Message) {
-    if m.id == track.key.2
+    if is_of(&track.key, m)
         && let Some(now) = Track::of(m)
     {
         // Whether it was listened to is decided when it starts.

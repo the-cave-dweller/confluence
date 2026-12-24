@@ -19,7 +19,7 @@ use crate::login::{self, LoginListener};
 use crate::toasts::{self, Toast};
 use crate::transfers::Transfers;
 use crate::viewer::Viewer;
-use crate::{fit, mpris, player_bar, settings, stage};
+use crate::{fit, forward, mpris, player_bar, settings, stage};
 
 type Key = (String, String);
 
@@ -324,6 +324,13 @@ impl MainWindow {
         });
         this.window.add_breakpoint(narrow);
         this.play_along(app, &content);
+        let weak = this.me.clone();
+        this.chat_view.on_forward(move |message| {
+            let Some(this) = weak.upgrade() else { return };
+            let chats = this.chats.borrow().values().cloned().collect();
+            let accounts = this.accounts.borrow();
+            forward::show(&this.window, this.client.clone(), &accounts, chats, message, this.toast.clone());
+        });
 
         // Pinned chats first, then the most recent.
         let chats = this.chats.clone();
@@ -771,6 +778,8 @@ impl MainWindow {
         if self.chat_view.key().as_ref() != Some(key) {
             let accounts = self.accounts.borrow();
             self.chat_view.open(chat, accounts.iter().find(|a| a.id == key.0));
+        } else {
+            self.chat_view.show_messages();
         }
         if let Some(row) = self.rows.borrow().get(key) {
             self.list.select_row(Some(&row.row));
@@ -870,6 +879,7 @@ impl MainWindow {
             Event::MediaRemoved { .. } => self.chat_view.media_removed(),
             Event::Settings { settings, .. } => self.player.settings(&settings.playback),
             Event::Typing { account, chat, users } => self.chat_view.typing(&account, &chat, users),
+            Event::Recording { account, chat, users } => self.chat_view.recording(&account, &chat, users),
             Event::Login { flow, step } => {
                 let listener = self.login_listener.borrow().clone();
                 if let Some(listener) = listener {

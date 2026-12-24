@@ -12,6 +12,7 @@ use crate::audio::{PlayState, speed_label};
 use crate::bubbles::{Action, Context, duration, size_text};
 use crate::fit::{Fit, Size};
 use crate::i18n::{decimal_mark, tr};
+use crate::media_tile::upload_icon;
 use crate::ring::Ring;
 use crate::seek_line::{SeekLine, Shape, Touch, pattern};
 use crate::transfers::{self, Key, View};
@@ -36,6 +37,10 @@ struct Voice {
     side: gtk::Stack,
     pill: gtk::Button,
     view: Cell<View>,
+    /// It is on its way out, and whether its account tells how far it is.
+    up: Option<bool>,
+    /// The button stops the upload.
+    stops: Cell<bool>,
     /// Whether it was the one loaded at the last look, and whether it could
     /// not be played.
     was: Cell<(bool, bool)>,
@@ -99,9 +104,19 @@ impl Voice {
         self.was.set((loaded, broken));
 
         let icon = icon(view, playing, broken && !open);
-        self.ring.show(icon, view);
+        let (icon, around, stops) = match self.up {
+            // One's own voice can be heard while it leaves.
+            Some(tells) => {
+                let (up, stops) = self.ctx.transfers.upload(&self.key, tells);
+                let stops = stops && !open;
+                (upload_icon(stops, icon), up, stops)
+            }
+            None => (icon, view, false),
+        };
+        self.stops.set(stops);
+        self.ring.show(icon, around);
         if self.icon.replace(icon) != icon || self.button.tooltip_text().is_none() {
-            self.button.set_tooltip_text(Some(hint(view, playing)));
+            self.button.set_tooltip_text(Some(if stops { tr("Cancel") } else { hint(view, playing) }));
         }
         let times = open.then_some((state.position_ms, state.duration_ms));
         self.caption.set_text(&caption(view, times, broken, &self.media));
@@ -124,7 +139,7 @@ impl Voice {
         let state = self.ctx.player.state();
         if state.is(&self.key) && !state.waiting {
             self.ctx.player.toggle();
-        } else if self.view.get().is_coming() {
+        } else if self.view.get().is_coming() || self.stops.get() {
             self.ctx.transfers.cancel(self.key.clone());
         } else {
             (self.ctx.on_action)(Action::Play { message: self.key.2.clone(), from: 0.0 });
@@ -244,6 +259,8 @@ pub fn build(ctx: &Rc<Context>, m: &Message, media: &Media, stamp: &gtk::Widget)
         side,
         pill,
         view: Cell::new(View::NotHere),
+        up: ctx.going_up(m),
+        stops: Cell::new(false),
         was: Cell::new((false, false)),
         icon: RefCell::new(""),
     });

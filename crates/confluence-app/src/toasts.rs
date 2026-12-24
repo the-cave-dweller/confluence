@@ -13,6 +13,8 @@ pub type Toast = Rc<dyn Fn(String)>;
 pub const USUAL: u32 = 5;
 /// For what the user already knows and only wants confirmed.
 pub const BRIEF: u32 = 2;
+/// Lines a text has at most.
+const LINES: i32 = 4;
 
 /// A toast that shows `text` as it is. Much of what toasts tell comes from
 /// the daemon and the networks, where `&` and `<` are ordinary characters
@@ -21,6 +23,28 @@ fn plain(text: &str, seconds: u32) -> adw::Toast {
     let toast = adw::Toast::new(text);
     toast.set_use_markup(false);
     toast.set_timeout(seconds);
+    // A phone has no room for most of them in one line, where the toast would
+    // cut them off.
+    let label = gtk::Label::new(Some(text));
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    label.set_natural_wrap_mode(gtk::NaturalWrapMode::None);
+    label.set_lines(LINES);
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    label.set_xalign(0.0);
+    label.add_css_class("heading");
+    // Its button takes no focus. When a dialog closes, the focus could end up
+    // there, and a toast that has it never leaves.
+    label.connect_map(|label| {
+        let mut widget = label.clone().upcast::<gtk::Widget>();
+        while let Some(above) = widget.parent() {
+            if above.is::<adw::ToastOverlay>() {
+                return widget.set_can_focus(false);
+            }
+            widget = above;
+        }
+    });
+    toast.set_custom_title(Some(&label));
     toast
 }
 

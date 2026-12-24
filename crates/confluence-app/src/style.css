@@ -203,6 +203,9 @@ button.viewer-side {
   color: white;
   background-color: rgba(0, 0, 0, 0.55);
 }
+.quote-picture {
+  border-radius: 6px;
+}
 .quote {
   padding: 3px 8px;
   border-left: 3px solid @accent_color;
@@ -230,10 +233,109 @@ button.viewer-side {
 .reaction.mine {
   background-color: alpha(@accent_bg_color, 0.4);
 }
-.reaction-pick {
+
+/* The menu of a message and what is attached: a sheet on a phone, a popover
+ * on a wide window. */
+.sheet-column {
+  padding: 2px;
+}
+.sheet .sheet-column {
+  padding: 6px 6px 12px 6px;
+}
+button.sheet-row {
+  min-height: 34px;
+  padding: 0 12px 0 10px;
+  font-weight: normal;
+}
+.sheet button.sheet-row {
+  min-height: 52px;
+  padding: 0 16px;
+}
+.sheet .attach button.sheet-row {
+  min-height: 56px;
+}
+.reaction-row {
+  margin-bottom: 4px;
+}
+button.reaction-pick {
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0;
+  border-radius: 9999px;
   font-size: 1.3em;
-  padding: 2px 6px;
-  min-width: 0;
+  font-weight: normal;
+}
+.sheet button.reaction-pick {
+  min-width: 48px;
+  min-height: 48px;
+  font-size: 1.5em;
+}
+button.reaction-pick.mine {
+  background-color: alpha(@accent_bg_color, 0.35);
+}
+
+/* The message a menu is about, and the one that was gone to. Their line goes
+ * around the bubble and leaves its size alone. */
+.message.chosen .bubble {
+  outline: 2px solid alpha(@accent_color, 0.6);
+  outline-offset: 1px;
+}
+.message.found .bubble {
+  outline: 2px solid @accent_color;
+  outline-offset: 1px;
+}
+
+/* What stands under a message that did not leave */
+.beneath {
+  margin-left: 40px;
+}
+button.retry {
+  min-height: 44px;
+  padding: 0 10px;
+}
+
+/* Over the messages: that one is looked for, and where to drop files */
+.hunting {
+  margin: 8px;
+  padding: 8px;
+  border-radius: 9999px;
+  color: @card_fg_color;
+  background-color: @popover_bg_color;
+  box-shadow: 0 1px 4px alpha(black, 0.25);
+}
+.drop-frame {
+  margin: 12px;
+  padding: 12px;
+  border: 2px dashed @accent_color;
+  border-radius: 16px;
+  background-color: alpha(@window_bg_color, 0.9);
+}
+
+/* A look before sending */
+.preview-bottom {
+  padding: 8px 12px;
+}
+.preview-tile {
+  color: @accent_color;
+  background-color: alpha(@accent_bg_color, 0.15);
+}
+
+/* The media of a conversation */
+button.media-cell {
+  padding: 0;
+  border-radius: 8px;
+}
+button.media-cell .media-tile {
+  border-radius: 8px;
+}
+.media-kinds {
+  margin: 0 6px 6px 6px;
+}
+.shared-list {
+  background: none;
+}
+.shared-card {
+  margin: 3px 0;
 }
 
 /* Day headers, membership changes, call log lines */

@@ -14,11 +14,12 @@ was built last, release or debug. `cargo test` builds neither: run
 --older-service is for a `confluenced` made before the interface next to it:
 the interface keeps it instead of replacing it with the one installed. Such a
 service has no samples and tells nothing of its downloads; what is tried then
-is that a file it lacks comes at a tap.
+is that a file it lacks comes at a tap, and that the menu of a message offers
+only what that service can do.
 CONFLUENCE_SHOTS_MOTION=off|on sets the animations; without it they follow the
 system.
 
-Needs Xvfb, xdotool and dbus-run-session.
+Needs Xvfb, xdotool, dbus-run-session and PyGObject with GTK 4.
 """
 
 import argparse
@@ -28,9 +29,11 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -78,8 +81,40 @@ DAY_ROW = 37
 # The middle of the sticker of the chat `family` while it is the last message:
 # from the left edge, at the same two sizes, and up from the bottom edge.
 STICKER = {"narrow": (77, 170), "wide": (425, 170)}
+# The quotes in two messages of the chat `ana` as it opens: the first one's
+# original is some pages up, the other's never comes.
+QUOTES = {
+    "narrow": {"I would go back there today": (210, 158), "And that evening we missed it": (120, 362)},
+    "wide": {"I would go back there today": (870, 118), "And that evening we missed it": (470, 320)},
+}
+# The last message when it is a line of the other side, and the line of ours
+# above it: from the left edge, and up from the bottom edge.
+THEIRS = {"narrow": (60, 124), "wide": (400, 120)}
+MINE = {"narrow": (360, 183), "wide": (990, 179)}
 MPRIS = "org.mpris.MediaPlayer2.confluence"
 
+
+# Another program where somebody copied a link, or, with the name of a file, a
+# picture of a web page: both come with their address, as a list of files and
+# as a text.
+COPIED = """
+import sys
+
+import gi
+
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gdk, GLib, GObject, Gtk
+
+Gtk.init()
+address = sys.argv[1].encode()
+parts = [Gdk.ContentProvider.new_for_value(GObject.Value(Gdk.Texture, Gdk.Texture.new_from_filename(name))) for name in sys.argv[2:]]
+for mime, data in (("text/uri-list", address + b"\\r\\n"), ("text/plain;charset=utf-8", address), ("text/plain", address)):
+    parts.append(Gdk.ContentProvider.new_for_bytes(mime, GLib.Bytes.new(data)))
+Gdk.Display.get_default().get_clipboard().set_content(Gdk.ContentProvider.new_union(parts))
+print("copied", flush=True)
+GLib.MainLoop().run()
+"""
 
 BUS_CONFIG = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
@@ -129,6 +164,55 @@ def real_devices(pid):
         except OSError:
             continue
     return [path for path in held if path.startswith(("/dev/video", "/dev/snd/"))]
+
+
+class Relay:
+    """Stands between the program and the service. What the program asks for is
+    kept, and it can be told something the service did not say."""
+
+    def __init__(self, service, own):
+        self.service, self.near = service, None
+        self.asked = []
+        self.telling = threading.Lock()
+        os.makedirs(os.path.dirname(own), mode=0o700)
+        self.server = socket.socket(socket.AF_UNIX)
+        self.server.bind(own)
+        self.server.listen()
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            self.near, _ = self.server.accept()
+            far = socket.socket(socket.AF_UNIX)
+            far.connect(self.service)
+            for work in (self.up, self.down):
+                threading.Thread(target=work, args=(self.near, far), daemon=True).start()
+
+    def up(self, near, far):
+        try:
+            for line in near.makefile("rb"):
+                self.asked.append(json.loads(line)["body"])
+                far.sendall(line)
+            far.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass  # one of the two has ended
+
+    def down(self, near, far):
+        try:
+            for line in far.makefile("rb"):
+                with self.telling:
+                    near.sendall(line)
+            near.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def tell(self, event, **about):
+        line = json.dumps({"t": "ev", "body": {"event": event, **about}}).encode() + b"\n"
+        with self.telling:
+            self.near.sendall(line)
+
+    def requests(self, method):
+        return [body for body in self.asked if body["method"] == method]
 
 
 class CloseMessage(ctypes.Structure):
@@ -240,6 +324,8 @@ def main():
         "GTK_USE_PORTAL": "0",
         "GDK_DEBUG": "no-portals",
         "ADW_DISABLE_PORTAL": "1",
+        # Nor is there anybody who keeps what the toolkit's file dialog saves.
+        "GSETTINGS_BACKEND": "memory",
         # What downloads by itself does not depend on this machine's network.
         "CONFLUENCE_METERED": "0",
         "CONFLUENCE_CLEAN_START": "0",
@@ -268,6 +354,12 @@ def main():
         xwd2png.main(os.path.join(fbdir, "Xvfb_screen0"), os.path.join(out, f"{name}-{size}.png"))
         held = [path for p in procs if p.poll() is None for path in real_devices(p.pid)]
         assert not held, f"a real device is open: {held}"
+
+    def glance(name):
+        """A picture of this very moment, of what does not last."""
+        subprocess.run(["xdotool", "mousemove_relative", "--", "1", "1"], env=env, check=True)
+        time.sleep(0.15)
+        xwd2png.main(os.path.join(fbdir, "Xvfb_screen0"), os.path.join(out, f"{name}-{size}.png"))
 
     def xdo(*args):
         subprocess.run(["xdotool", *args], env=env, check=True)
@@ -337,12 +429,14 @@ def main():
         with os.fdopen(read_end) as f:
             env["DISPLAY"] = ":" + f.readline().strip()
         procs.append(subprocess.Popen([daemon], env=env))
-        client = Client(os.path.join(env["XDG_RUNTIME_DIR"], "confluence", "daemon.sock"))
+        service = os.path.join(env["XDG_RUNTIME_DIR"], "confluence", "daemon.sock")
+        client = Client(service)
+        relay = Relay(service, os.path.join(home, "relay", "confluence", "daemon.sock"))
 
         with open(app_log, "w") as log:
             # It names what it asks of the service, and says how wide the
             # messages are.
-            told = {**env, "CONFLUENCE_LOG": "info,confluence=debug"}
+            told = {**env, "CONFLUENCE_LOG": "info,confluence=debug", "XDG_RUNTIME_DIR": os.path.join(home, "relay")}
             procs.append(subprocess.Popen([app], env=told, stderr=log))
         window = procs[-1]
         subprocess.run(
@@ -365,8 +459,42 @@ def main():
         def held_by(chat):
             return {m["id"]: m for m in client.call("get_messages", account=account, chat=chat, limit=100)["messages"]}
 
+        def day_of(message):
+            return time.localtime(message["ts"] / 1000)[:3]
+
+        def arrivals():
+            return len(logged("went to a message"))
+
+        def quotes():
+            """A touch on a quote goes to what it quotes, some pages up; when
+            that is too far back it says so and stays."""
+            for words, name, found in (
+                ("I would go back there today", "30-quote", True),
+                ("And that evening we missed it", "30b-quote-too-far", False),
+            ):
+                held = list(held_by("ana").values())
+                x, y = QUOTES["narrow" if narrow else "wide"][words]
+                if day_of(next(m for m in held if m["content"].get("body") == words)) != day_of(held[-1]):
+                    y -= DAY_ROW
+                went, pages = arrivals(), len(logged("looking for a message"))
+                click(x, y)
+                if found:
+                    until("the quoted message came", lambda: arrivals() > went)
+                    glance(name)
+                else:
+                    until("the pages ended", lambda: logged("the message is too far back"))
+                    shot(name)
+                    assert arrivals() == went, "it went to a message that is not there"
+                pages = len(logged("looking for a message")) - pages
+                print(f"ui shots: {pages} older pages for {words!r}", flush=True)
+                assert 1 <= pages <= 20, "it did not look in older pages"
+                open_chat("luis")
+                open_chat("ana")
+
         open_chat("ana")
         shot("03-chat")
+        if not args.older_service:
+            quotes()
 
         click(width - 200, height - 32)  # the message entry
         xdo("type", "--delay", "20", "Hola, probando")
@@ -485,9 +613,6 @@ def main():
             xdo("mousemove", str(middle), str(height // 2), "click", "--repeat", str(turns), "--delay", "15", button)
             time.sleep(1)
 
-        def day_of(message):
-            return time.localtime(message["ts"] / 1000)[:3]
-
         def tap(sample):
             """Goes to a sample and touches it. Tells where that was."""
             turns, x, y = PLACES["narrow" if narrow else "wide"][sample]
@@ -585,8 +710,192 @@ def main():
             assert not client.call("list_transfers")["transfers"]
             click(width - 28, 28)
             shot("27-keep-media")
-            xdo("key", "Escape")
+            click(width - 150, 80)  # the first entry
+            time.sleep(1)
+            shot("36-shared-media")
+            assert relay.requests("list_media"), "nobody asked for the media of the conversation"
+            click(pane + 24, 24)
+
+        def menu_of(place):
+            """Opens the menu of a message. Gives where that was."""
+            x, up = place["narrow" if narrow else "wide"]
+            xdo("mousemove", str(x), str(height - up), "click", "3")
+            time.sleep(0.8)
+            return x, height - up
+
+        def pick(at, from_end):
+            """Touches an entry of that menu, counted from the last one."""
+            if narrow:
+                click(120, height - 44 - 54 * from_end)
+            else:
+                click(at[0] + 40, at[1] - 40 - 36 * from_end)
+
+        def write(text):
+            click(width - 200, height - 32)
+            xdo("type", "--delay", "15", text)
+            time.sleep(0.3)
+
+        def newer(before, outgoing):
+            return [m for k, m in held_by("ana").items() if k not in before and m["outgoing"] == outgoing]
+
+        def say(text):
+            """Sends a text and waits for the answer. There is one bubble for
+            it the whole time, whatever the service tells first."""
+            holds = lambda: [int(n) for n in logged(r"the list holds (\d+) messages")]
+            write(text)
+            before, told, held = held_by("ana"), len(holds()), holds()[-1]
+            xdo("key", "Return")
+            until("the answer came", lambda: newer(before, False))
             time.sleep(0.5)
+            assert holds()[told:] == [held + 1, held + 2], f"from {held}, {text!r} made it {holds()[told:]}"
+            return newer(before, True)[0]
+
+        def talk():
+            """The menu of a message and what it does, a message that fails and
+            one that waits, a file looked at before it leaves, and the search."""
+            open_chat("ana")
+            say("Uno solo")
+            say("/echo-first")
+            at = menu_of(THEIRS)
+            shot("31-message-menu")
+            pick(at, 4)
+            shot("31b-reply")
+            answered = list(held_by("ana").values())[-1]["id"]
+            assert say("Claro")["reply_to"] == answered, "the reply lost what it answers"
+
+            at = menu_of(MINE)
+            shot("31c-own-message-menu")
+            pick(at, 2)
+            xdo("type", "--delay", "15", " que si")
+            shot("32-editing")
+            xdo("key", "Return")
+            until("it was edited", lambda: any(m["edited"] and m["content"]["body"] == "Claro que si" for m in held_by("ana").values()))
+
+            # One that is not sent, not at the second time either, and goes.
+            before = held_by("ana")
+            write("/fail")
+            xdo("key", "Return")
+            until("it failed", lambda: any(m["status"] == "failed" for m in newer(before, True)))
+            time.sleep(0.5)
+            shot("34-failed")
+            click(width - 120 if narrow else 940, height - 126)
+            assert relay.requests("resend"), "a touch did not try again"
+            until("it failed again", lambda: any(m["status"] == "failed" for m in newer(before, True)))
+            time.sleep(0.5)
+            # Low enough for the menu to open above, as the others do.
+            at = menu_of({"narrow": (360, 176), "wide": (990, 158)})
+            shot("34b-failed-menu")
+            pick(at, 0)
+            until("it is gone", lambda: not newer(before, True))
+
+            # What waits. The service of the demo sends at once: these rows
+            # are told to the program only.
+            open_chat("luis")
+            now = int(time.time() * 1000)
+            row = {
+                "account": account, "chat": "luis", "sender": "demo@localhost", "sender_name": "Demo",
+                "outgoing": True, "ts": now, "status": "pending",
+            }
+            waits = [
+                {**row, "id": f"local-waits-{i}", "content": {"type": "text", "body": body}, "send": {"phase": "waiting", **why}}
+                for i, (body, why) in enumerate((
+                    ("Sin red", {"code": "offline"}),
+                    ("Demasiado seguido", {"code": "rate", "at": now + 95_000}),
+                    ("Para luego", {"code": "scheduled", "at": now + 7_200_000}),
+                ))
+            ]
+            relay.tell("messages", account=account, chat="luis", messages=waits)
+            time.sleep(1)
+            shot("35-waiting")
+            menu_of({"narrow": (360, 140), "wide": (990, 140)})
+            shot("35b-waiting-menu")
+            xdo("key", "Escape")
+            time.sleep(0.6)
+            for m in waits:
+                relay.tell("message_removed", account=account, chat="luis", message=m["id"])
+
+            # One that is deleted elsewhere while it is being changed. What was
+            # written stays, and leaves as a message of its own.
+            told = {**row, "id": "told-1", "status": "sent", "content": {"type": "text", "body": "Casi"}}
+            relay.tell("messages", account=account, chat="luis", messages=[told])
+            time.sleep(1)
+            pick(menu_of({"narrow": (360, 124), "wide": (990, 120)}), 2)
+            xdo("type", "--delay", "15", " todo")
+            time.sleep(0.3)
+            relay.tell("messages", account=account, chat="luis", messages=[{**told, "content": {"type": "deleted"}}])
+            shot("32b-deleted-while-editing")
+            edits = len(relay.requests("edit_message"))
+            xdo("key", "Return")
+            until("it left as a message", lambda: relay.requests("send_text")[-1]["body"] == "Casi todo")
+            assert len(relay.requests("edit_message")) == edits, "it changed a message that is deleted"
+            relay.tell("message_removed", account=account, chat="luis", message="told-1")
+
+            # A look at a picture before it leaves.
+            folder = os.path.join(home, "pictures")
+            os.makedirs(folder)
+            write_png(os.path.join(folder, "sunset.png"), 640, 400, (220, 120, 60, 255))
+            click(pane + (24 if narrow else 91), height - 32)
+            click(*((120, height - 156) if narrow else (pane + 140, 559)))
+            time.sleep(1)
+            xdo("type", "--delay", "15", folder + "/")
+            time.sleep(0.5)
+            xdo("key", "Return")
+            time.sleep(1)
+            click(200, 93)
+            xdo("key", "Return")
+            time.sleep(1.5)
+            xdo("type", "--delay", "15", "Mira que cielo")
+            shot("37-send-preview")
+            assert not relay.requests("send_media"), "it left before anybody looked at it"
+            xdo("key", "Return")
+            sent = until("the picture left", lambda: relay.requests("send_media"))[0]["media"]
+            assert (sent["kind"], sent["caption"]) == ("image", "Mira que cielo"), sent
+
+            # What was copied in a browser: a link is a text, and a picture
+            # with its address is a picture.
+            link = "https://example.org/some/page"
+            for name, what in (("37b-pasted-link", [link]), ("37c-pasted-picture", [link, os.path.join(folder, "sunset.png")])):
+                browser = subprocess.Popen([sys.executable, "-c", COPIED, *what], env=env, stdout=subprocess.PIPE, text=True)
+                procs.append(browser)
+                assert browser.stdout.readline() == "copied\n"
+                texts, media = len(relay.requests("send_text")), len(relay.requests("send_media"))
+                write("Lee ")
+                xdo("key", "ctrl+v")
+                time.sleep(1)
+                shot(name)
+                xdo("key", "Return")
+                if len(what) == 1:
+                    until("the link left", lambda: relay.requests("send_text")[texts:])
+                    assert relay.requests("send_text")[-1]["body"] == "Lee " + link, relay.requests("send_text")[-1]
+                else:
+                    until("the pasted picture left", lambda: relay.requests("send_media")[media:])
+                    assert relay.requests("send_media")[-1]["media"]["kind"] == "image"
+                    assert len(relay.requests("send_text")) == texts, "the address left as well"
+                procs.remove(browser)
+                browser.terminate()
+                browser.wait()
+
+            # The search, and from what it finds to where it is.
+            open_chat("ana")
+            click(width - 28, 28)
+            click(width - 150, 112)
+            xdo("type", "--delay", "20", "window")
+            time.sleep(1)
+            shot("38-search")
+            went = arrivals()
+            click(middle, 90)
+            until("it went to what was found", lambda: arrivals() > went)
+            glance("38b-found")
+
+            open_chat("luis")
+            open_chat("ana")
+            at = menu_of(MINE)
+            pick(at, 3)
+            xdo("type", "--delay", "15", "no")
+            time.sleep(0.5)
+            shot("33-forward")
+            click(width // 2, (height - 560 if narrow else (height - 560) // 2) + 130)
+            until("it was forwarded", lambda: any(m["content"].get("body") == "Claro que si" for m in held_by("sg-noor").values()))
 
         def play_unseen():
             """Playing goes on with the window closed, and the system's controls
@@ -622,8 +931,15 @@ def main():
 
         if args.older_service:
             sticker_of_an_older_service()
+            open_chat("luis")
+            open_chat("ana")
+            menu_of({"narrow": (320, 170), "wide": (400, 120)})  # on the phone, a sticker of ours
+            shot("31-message-menu")
+            xdo("key", "Escape")
+            time.sleep(0.6)
         else:
             show_media()
+            talk()
 
         # Long words, on the narrowest phone. In a group, where the sender is
         # named.
@@ -644,6 +960,9 @@ def main():
             xdo("windowsize", windows()[0], str(NARROWEST), str(height))
         time.sleep(1.5)
         shot("28-long-words")
+        if not args.older_service:
+            open_chat("tg-stargazers")
+            shot("28b-wide-messages")
         if narrow:
             xdo("windowsize", windows()[0], str(width), str(height))
             time.sleep(1)

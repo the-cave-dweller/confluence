@@ -21,7 +21,7 @@
   30% { opacity: 0.45; }
 }
 .m-flash {
-  animation: m-flash 900ms ease-in-out;
+  animation: m-flash 1000ms ease-in-out;
 }
 
 /* Small things that appear or change */

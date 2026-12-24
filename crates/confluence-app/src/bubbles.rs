@@ -1,27 +1,36 @@
-//! Widgets for one message: bubble, quote, body, footer and menu. Its media
-//! are built in `media_tile` and `voice_widget`.
+//! Widgets for one message: bubble, quote, body, footer and what stands under
+//! it. Its media are built in `media_tile` and `voice_widget`, and its menu in
+//! `message_menu`.
 
 use std::rc::Rc;
 
 use gtk::prelude::*;
 use gtk::{gdk, glib, pango};
-use confluence_core::ipc::Request;
+use confluence_core::ipc::feature;
 use confluence_core::model::*;
 
 use crate::audio::Player;
 use crate::client::Client;
-use crate::fit::Wrap;
+use crate::fit::{Fit, Size, Wrap};
 use crate::i18n::{decimal_mark, tr, tr_dyn, trf};
-use crate::transfers::Transfers;
-use crate::{media_tile, network, pictures, voice_widget};
+use crate::message_menu;
+use crate::transfers::{self, Transfers};
+use crate::{media_tile, motion, pictures, voice_widget};
 
 /// Width in characters that a line of a bubble asks for at most.
 const LINE_CHARS: i32 = 36;
-const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+/// Side of the small picture in a quote.
+const QUOTE_SIDE: i32 = 36;
+/// What the id of a message begins with until its network gives it one.
+pub const LOCAL: &str = "local-";
 
 pub enum Action {
-    Reply(Message),
-    Toast(String),
+    /// What can be done with a message, at a point of its bubble.
+    Menu { message: String, x: f64, y: f64 },
+    /// Send again a message that did not leave.
+    Retry(String),
+    /// Go to the message with this id, which another one answers.
+    Quoted(String),
     /// Hear a message, from a part of its length.
     Play { message: String, from: f64 },
     /// See the media of a message, or have its file come first.
@@ -40,9 +49,22 @@ pub struct Context {
     pub avatar: Option<gdk::Texture>,
     /// Whether incoming bubbles name their sender.
     pub group: bool,
-    /// The linked accounts: they decide where a sticker can be kept.
+    /// The linked accounts, for what their networks can do.
     pub accounts: Vec<Account>,
     pub on_action: Rc<dyn Fn(Action)>,
+}
+
+impl Context {
+    /// What the network of an account can do.
+    pub fn features(&self, account: &str) -> Features {
+        self.accounts.iter().find(|a| a.id == account).map(|a| a.features).unwrap_or_default()
+    }
+
+    /// Of a message whose file is on its way out, whether its account tells
+    /// how much of it has left. `None` for any other message.
+    pub fn going_up(&self, m: &Message) -> Option<bool> {
+        transfers::goes_up(m).then(|| self.features(&m.account).upload_progress)
+    }
 }
 
 pub fn clock(ts: Timestamp) -> String {
@@ -105,7 +127,7 @@ pub(crate) fn size_text(bytes: u64) -> String {
     sized(bytes, decimal_mark())
 }
 
-fn kind_name(kind: MediaKind) -> &'static str {
+pub fn kind_name(kind: MediaKind) -> &'static str {
     match kind {
         MediaKind::Image => tr("Photo"),
         MediaKind::Video => tr("Video"),
@@ -126,6 +148,11 @@ pub fn summary(m: &Message) -> String {
         Content::Deleted => tr("Message deleted").to_string(),
         other => other.preview(),
     }
+}
+
+/// A text of many lines in one.
+pub fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn text_label(text: &str) -> gtk::Label {
@@ -217,22 +244,96 @@ fn stamp(m: &Message) -> gtk::Widget {
     row.upcast()
 }
 
-/// Why a message did not leave, as far as anybody knows.
-fn not_sent(m: &Message) -> gtk::Widget {
+/// A small line under a bubble of one's own.
+fn line_beneath(text: &str, class: &str) -> gtk::Label {
+    let label = text_label(text);
+    label.set_halign(gtk::Align::End);
+    label.set_justify(gtk::Justification::Right);
+    label.add_css_class("caption");
+    label.add_css_class(class);
+    label
+}
+
+/// That a message did not leave, and why, as far as anybody knows. A tap
+/// sends it again where that is possible.
+fn not_sent(ctx: &Context, m: &Message) -> gtk::Widget {
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let line = |text: &str, class: &str| {
-        let label = text_label(text);
-        label.set_halign(gtk::Align::End);
+    column.add_css_class("beneath");
+    if message_menu::can_retry(m, ctx.client.has(feature::RESEND)) {
+        let label = gtk::Label::new(Some(tr("Not sent. Tap to retry")));
+        label.set_wrap(true);
+        label.set_wrap_mode(pango::WrapMode::WordChar);
+        // In one line wherever there is room for it.
+        label.set_natural_wrap_mode(gtk::NaturalWrapMode::None);
         label.set_justify(gtk::Justification::Right);
-        label.add_css_class("caption");
-        label.add_css_class(class);
-        column.append(&label);
-    };
-    line(tr("Not sent"), "error");
+        let button = gtk::Button::new();
+        button.set_child(Some(&label));
+        button.set_halign(gtk::Align::End);
+        for class in ["flat", "error", "retry"] {
+            button.add_css_class(class);
+        }
+        let (on_action, id) = (ctx.on_action.clone(), m.id.clone());
+        button.connect_clicked(move |_| on_action(Action::Retry(id.clone())));
+        column.append(&button);
+    } else {
+        column.append(&line_beneath(tr("Not sent"), "error"));
+    }
     if let Some(reason) = m.error.as_deref().filter(|reason| !reason.is_empty()) {
-        line(&tr_dyn(reason), "dim-label");
+        column.append(&line_beneath(&tr_dyn(reason), "dim-label"));
     }
     column.upcast()
+}
+
+/// What a message that has not left waits for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Wait {
+    Connection,
+    /// It leaves after this many seconds.
+    Seconds(u64),
+    /// It leaves at this time.
+    Until(Timestamp),
+}
+
+/// What the message waits for at the time `now`, if it does.
+fn wait_of(send: Option<&SendState>, now: Timestamp) -> Option<Wait> {
+    let send = send.filter(|send| send.phase == SendPhase::Waiting)?;
+    let at = send.at.filter(|_| send.code != fail::OFFLINE);
+    Some(match (at, send.code.as_str()) {
+        (None, _) => Wait::Connection,
+        // The second that has begun is still to wait for.
+        (Some(at), fail::RATE | fail::SLOW_MODE) => Wait::Seconds((at.saturating_sub(now).max(0) as u64).div_ceil(1000)),
+        (Some(at), _) => Wait::Until(at),
+    })
+}
+
+fn wait_text(wait: Wait) -> String {
+    match wait {
+        Wait::Connection => tr("Waiting for connection").to_string(),
+        Wait::Seconds(left) => trf("Sends in {}", &duration(left * 1000)),
+        Wait::Until(at) => trf("Sends at {}", &clock(at)),
+    }
+}
+
+/// What a message waits for, in a line that counts down where there are
+/// seconds to count.
+fn waiting(m: &Message) -> Option<gtk::Widget> {
+    let now = || glib::real_time() / 1000;
+    let wait = wait_of(m.send.as_ref(), now())?;
+    let label = line_beneath(&wait_text(wait), "dim-label");
+    label.add_css_class("beneath");
+    if matches!(wait, Wait::Seconds(left) if left > 0) {
+        label.add_css_class("numeric");
+        let (weak, send) = (label.downgrade(), m.send.clone());
+        glib::timeout_add_seconds_local(1, move || {
+            // The service says when it has left; until then the line stays.
+            let (Some(label), Some(wait)) = (weak.upgrade(), wait_of(send.as_ref(), now())) else {
+                return glib::ControlFlow::Break;
+            };
+            label.set_text(&wait_text(wait));
+            if wait == Wait::Seconds(0) { glib::ControlFlow::Break } else { glib::ControlFlow::Continue }
+        });
+    }
+    Some(label.upcast())
 }
 
 fn status_mark(m: &Message) -> Option<gtk::Label> {
@@ -257,122 +358,137 @@ fn status_mark(m: &Message) -> Option<gtk::Label> {
     Some(label)
 }
 
-fn show_menu(bubble: &gtk::Box, ctx: &Context, m: &Message) {
-    let popover = gtk::Popover::new();
-    popover.set_parent(bubble);
-    let column = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    let reactions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-    for emoji in QUICK_REACTIONS {
-        let button = gtk::Button::with_label(emoji);
-        button.add_css_class("flat");
-        button.add_css_class("reaction-pick");
-        let mine = m.reactions.iter().any(|r| r.mine && r.emoji == emoji);
-        // The popover owns its buttons: holding it from them would keep both alive.
-        let (client, popover) = (ctx.client.clone(), popover.downgrade());
-        let request = Request::React {
-            account: m.account.clone(),
-            chat: m.chat.clone(),
-            message: m.id.clone(),
-            // Picking the reaction already given takes it back.
-            emoji: if mine { String::new() } else { emoji.to_string() },
+/// What a quote shows of the message that is answered.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Quote {
+    who: String,
+    what: String,
+    /// Files of a small picture of it, the best one first.
+    pictures: Vec<String>,
+    /// Whether a tap goes there: it is, or was, in this conversation.
+    leads: bool,
+}
+
+/// What to show of the message that `m` answers: `quoted` when it is loaded,
+/// or else what `m` itself knows of it.
+fn quote_of(m: &Message, quoted: Option<&Message>) -> Quote {
+    // Only a part of it may have been quoted.
+    let part = m.reply.as_ref().and_then(|reply| reply.quote.clone()).filter(|part| !part.is_empty());
+    if let Some(q) = quoted {
+        let who = if q.outgoing { tr("You").to_string() } else { q.sender_name.clone() };
+        let pictures = match &q.content {
+            Content::Media(media) => {
+                let drawn = matches!(media.kind, MediaKind::Image | MediaKind::Sticker);
+                let refused = media.path.as_deref().is_some_and(pictures::is_refused);
+                media.thumbnail.iter().chain(media.path.iter().filter(|_| drawn && !refused)).cloned().collect()
+            }
+            _ => Vec::new(),
         };
-        button.connect_clicked(move |_| {
-            client.send(request.clone());
-            if let Some(popover) = popover.upgrade() {
-                popover.popdown();
-            }
-        });
-        reactions.append(&button);
+        return Quote { who, what: part.unwrap_or_else(|| summary(q)), pictures, leads: true };
     }
-    column.append(&reactions);
-
-    let entry = |icon: &str, label: &str| {
-        let content = adw::ButtonContent::new();
-        content.set_icon_name(icon);
-        content.set_label(label);
-        content.set_halign(gtk::Align::Start);
-        let button = gtk::Button::new();
-        button.set_child(Some(&content));
-        button.add_css_class("flat");
-        button
-    };
-    let reply = entry("mail-reply-sender-symbolic", tr("Reply"));
-    let (on_action, message, pop) = (ctx.on_action.clone(), m.clone(), popover.downgrade());
-    reply.connect_clicked(move |_| {
-        if let Some(pop) = pop.upgrade() {
-            pop.popdown();
-        }
-        on_action(Action::Reply(message.clone()));
-    });
-    column.append(&reply);
-
-    let text = match &m.content {
-        Content::Text { body } => Some(body.clone()),
-        Content::Media(media) => media.caption.clone().filter(|c| !c.is_empty()),
-        _ => None,
-    };
-    if let Some(text) = text {
-        let copy = entry("edit-copy-symbolic", tr("Copy"));
-        let pop = popover.downgrade();
-        copy.connect_clicked(move |b| {
-            b.clipboard().set_text(&text);
-            if let Some(pop) = pop.upgrade() {
-                pop.popdown();
-            }
-        });
-        column.append(&copy);
-    }
-    // A sticker can be kept, and a picture turned into one. Stickers in a
-    // format that cannot be drawn here cannot be kept either.
-    let keepable = match &m.content {
-        Content::Media(media) => match media.kind {
-            MediaKind::Sticker => media.mime.is_empty() || media.mime.starts_with("image/"),
-            MediaKind::Image => true,
-            _ => false,
-        },
-        _ => false,
-    };
-    if keepable {
-        // One entry per linked network: the sticker is filed under it and
-        // kept on that network's account too. A single network needs no name.
-        let networks = network::linked(&ctx.accounts);
-        for protocol in &networks {
-            let label = if networks.len() == 1 {
-                tr("Save to stickers").to_string()
+    match &m.reply {
+        Some(reply) => {
+            let what = if reply.gone {
+                tr("Message deleted").to_string()
+            } else if let Some(said) = part.or_else(|| Some(reply.text.clone())).filter(|text| !text.is_empty()) {
+                said
             } else {
-                trf("Save in {}", network::name_for(*protocol, &ctx.accounts))
+                reply.kind.map_or(tr("Message not loaded"), kind_name).to_string()
             };
-            let icon = if networks.len() == 1 { "starred-symbolic" } else { network::icon(*protocol) };
-            let save = entry(icon, &label);
-            let (client, on_action, pop) = (ctx.client.clone(), ctx.on_action.clone(), popover.downgrade());
-            let request = Request::SaveSticker {
-                account: m.account.clone(),
-                chat: m.chat.clone(),
-                message: m.id.clone(),
-                network: Some(*protocol),
-            };
-            save.connect_clicked(move |_| {
-                if let Some(pop) = pop.upgrade() {
-                    pop.popdown();
-                }
-                let (client, on_action, request) = (client.clone(), on_action.clone(), request.clone());
-                glib::spawn_future_local(async move {
-                    match client.request(request).await {
-                        Ok(_) => on_action(Action::Toast(tr("Sticker saved").to_string())),
-                        Err(e) => {
-                            log::warn!("[ui] saving a sticker: {e:#}");
-                            on_action(Action::Toast(tr("Could not save the sticker").to_string()));
-                        }
-                    }
-                });
-            });
-            column.append(&save);
+            Quote {
+                who: reply.sender_name.clone(),
+                what,
+                pictures: reply.thumbnail.iter().cloned().collect(),
+                leads: !reply.gone && reply.chat.is_none(),
+            }
         }
+        None => Quote { who: String::new(), what: tr("Message not loaded").to_string(), pictures: Vec::new(), leads: true },
     }
-    popover.set_child(Some(&column));
-    // A popover parented by hand has to be detached by hand too.
-    popover.connect_closed(|p| p.unparent());
-    popover.popup();
+}
+
+/// A small square with the first of these pictures that is there.
+fn quote_picture(files: &[String]) -> Option<gtk::Widget> {
+    let file = files.iter().find(|file| std::path::Path::new(file).is_file())?.clone();
+    let picture = gtk::Picture::new();
+    picture.set_can_shrink(true);
+    picture.set_content_fit(gtk::ContentFit::Cover);
+    picture.set_overflow(gtk::Overflow::Hidden);
+    picture.add_css_class("quote-picture");
+    let side = QUOTE_SIDE as u32 * 3;
+    if let Some(kept) = pictures::kept(&file, side) {
+        picture.set_paintable(Some(&kept.texture));
+    } else {
+        let weak = picture.downgrade();
+        glib::spawn_future_local(async move {
+            let fitted = pictures::fitted(&file, side).await;
+            if let (Some(picture), Some(fitted)) = (weak.upgrade(), fitted) {
+                picture.set_paintable(Some(&fitted.texture));
+                motion::fade(&picture);
+            }
+        });
+    }
+    let size = Size::Line { least: QUOTE_SIDE, most: QUOTE_SIDE, height: QUOTE_SIDE };
+    let held = Fit::new(&picture, size);
+    held.set_valign(gtk::Align::Center);
+    Some(held.upcast())
+}
+
+/// The message that `m` answers, over its own text. A tap goes there.
+fn quote_box(ctx: &Context, m: &Message, id: &str, quoted: Option<&Message>) -> gtk::Widget {
+    let shown = quote_of(m, quoted);
+    let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    text.set_valign(gtk::Align::Center);
+    let line = |text: &str, class: &str| {
+        let label = gtk::Label::new(Some(text));
+        label.set_xalign(0.0);
+        label.set_ellipsize(pango::EllipsizeMode::End);
+        label.set_max_width_chars(30);
+        label.add_css_class(class);
+        label
+    };
+    if !shown.who.is_empty() {
+        text.append(&line(&shown.who, "caption-heading"));
+    }
+    // One line: what it answers may have many.
+    text.append(&line(&one_line(&shown.what), "caption"));
+    let quote = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    quote.add_css_class("quote");
+    if let Some(picture) = quote_picture(&shown.pictures) {
+        quote.append(&picture);
+    }
+    quote.append(&text);
+    if shown.leads {
+        quote.set_cursor_from_name(Some("pointer"));
+        let tap = gtk::GestureClick::new();
+        let (on_action, id) = (ctx.on_action.clone(), id.to_string());
+        tap.connect_released(move |_, _, _, _| on_action(Action::Quoted(id.clone())));
+        quote.add_controller(tap);
+    }
+    quote.upcast()
+}
+
+/// Has a long press and the other button of a mouse open the menu of a
+/// message.
+fn opens_menu(widget: &impl IsA<gtk::Widget>, ctx: &Context, m: &Message) {
+    let open = {
+        let (on_action, id) = (ctx.on_action.clone(), m.id.clone());
+        move |x, y| on_action(Action::Menu { message: id.clone(), x, y })
+    };
+    let long_press = gtk::GestureLongPress::new();
+    // Before the buttons in there, which take a finger at once and leave
+    // nothing for later.
+    long_press.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let open_long = open.clone();
+    long_press.connect_pressed(move |g, x, y| {
+        // Letting go afterwards must not press what lies under it.
+        g.set_state(gtk::EventSequenceState::Claimed);
+        open_long(x, y);
+    });
+    widget.add_controller(long_press);
+    let right_click = gtk::GestureClick::new();
+    right_click.set_button(gdk::BUTTON_SECONDARY);
+    right_click.connect_pressed(move |_, _, x, y| open(x, y));
+    widget.add_controller(right_click);
 }
 
 /// Builds the row for a message. `quoted` is the message it replies to, when
@@ -437,29 +553,8 @@ pub fn build(m: &Message, ctx: &Rc<Context>, quoted: Option<&Message>) -> gtk::W
         bubble.append(&name);
     }
 
-    if m.reply_to.is_some() {
-        let quote = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        quote.add_css_class("quote");
-        let (who, what) = match quoted {
-            Some(q) => (if q.outgoing { tr("You").to_string() } else { q.sender_name.clone() }, summary(q)),
-            None => (String::new(), "…".to_string()),
-        };
-        if !who.is_empty() {
-            let who = gtk::Label::new(Some(&who));
-            who.set_xalign(0.0);
-            who.set_ellipsize(pango::EllipsizeMode::End);
-            who.set_max_width_chars(30);
-            who.add_css_class("caption-heading");
-            quote.append(&who);
-        }
-        // One line: what it answers may have many.
-        let what = gtk::Label::new(Some(&what.split_whitespace().collect::<Vec<_>>().join(" ")));
-        what.set_xalign(0.0);
-        what.set_ellipsize(pango::EllipsizeMode::End);
-        what.set_max_width_chars(30);
-        what.add_css_class("caption");
-        quote.append(&what);
-        bubble.append(&quote);
+    if let Some(id) = &m.reply_to {
+        bubble.append(&quote_box(ctx, m, id, quoted));
     }
 
     let stamp = stamp(m);
@@ -498,41 +593,34 @@ pub fn build(m: &Message, ctx: &Rc<Context>, quoted: Option<&Message>) -> gtk::W
     if !body.stamped || !m.reactions.is_empty() {
         bubble.append(&footer);
     }
-    if m.outgoing && m.status == Delivery::Failed {
-        bubble.append(&not_sent(m));
+    let beneath = match m.status {
+        Delivery::Failed if m.outgoing => Some(not_sent(ctx, m)),
+        _ => waiting(m),
+    };
+    let whole: gtk::Widget = match beneath {
+        Some(beneath) => {
+            let column = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            column.append(&bubble);
+            column.append(&beneath);
+            column.upcast()
+        }
+        None => bubble.upcast(),
+    };
+    if !matches!(m.content, Content::Deleted) {
+        opens_menu(&whole, ctx, m);
     }
-
-    if !matches!(m.content, Content::Deleted) && !m.id.starts_with("local-") {
-        let open = {
-            let (weak, ctx, message) = (bubble.downgrade(), ctx.clone(), Rc::new(m.clone()));
-            move || {
-                if let Some(bubble) = weak.upgrade() {
-                    show_menu(&bubble, &ctx, &message);
-                }
-            }
-        };
-        let long_press = gtk::GestureLongPress::new();
-        // Before the buttons in there, which take a finger at once and leave
-        // nothing for later.
-        long_press.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let open_long = open.clone();
-        long_press.connect_pressed(move |g, _, _| {
-            // Letting go afterwards must not press what lies under it.
-            g.set_state(gtk::EventSequenceState::Claimed);
-            open_long();
-        });
-        bubble.add_controller(long_press);
-        let right_click = gtk::GestureClick::new();
-        right_click.set_button(gdk::BUTTON_SECONDARY);
-        right_click.connect_pressed(move |_, _, _, _| open());
-        bubble.add_controller(right_click);
-    }
-
-    bubble.upcast()
+    whole
 }
 
-pub fn typing_text(users: &[String], group: bool) -> String {
-    match users {
+/// Who is writing or recording a voice message. Somebody who records is not
+/// told of as writing too, and what is recorded goes first.
+pub fn activity_text(typing: &[String], recording: &[String], group: bool) -> String {
+    match recording {
+        [] => {}
+        [one] => return trf("{} is recording a voice message…", one),
+        many => return trf("{} are recording voice messages…", &many.join(", ")),
+    }
+    match typing {
         [] => String::new(),
         [one] if group => trf("{} is typing…", one),
         _ => tr("typing…").to_string(),
@@ -577,6 +665,84 @@ mod tests {
             replaces: None,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn what_a_message_waits_for() {
+        let says = |code: &str, at: Option<Timestamp>, now| {
+            let send = SendState { phase: SendPhase::Waiting, code: code.into(), at, ..Default::default() };
+            wait_of(Some(&send), now)
+        };
+        assert_eq!(says(fail::OFFLINE, None, 0), Some(Wait::Connection));
+        // Offline has no time that means anything.
+        assert_eq!(says(fail::OFFLINE, Some(9000), 0), Some(Wait::Connection));
+        for code in [fail::RATE, fail::SLOW_MODE] {
+            assert_eq!(says(code, Some(9000), 0), Some(Wait::Seconds(9)));
+            assert_eq!(says(code, Some(9000), 8001), Some(Wait::Seconds(1)));
+            assert_eq!(says(code, Some(9000), 9000), Some(Wait::Seconds(0)));
+            assert_eq!(says(code, Some(9000), 20_000), Some(Wait::Seconds(0)));
+            assert_eq!(says(code, None, 0), Some(Wait::Connection));
+        }
+        assert_eq!(says(fail::UPLOAD, Some(9000), 0), Some(Wait::Until(9000)));
+        assert_eq!(says("something new", None, 0), Some(Wait::Connection));
+        // Nothing is said of any other message.
+        assert_eq!(wait_of(None, 0), None);
+        for phase in [SendPhase::Queued, SendPhase::Uploading, SendPhase::Sending, SendPhase::Scheduled, SendPhase::Failed] {
+            assert_eq!(wait_of(Some(&SendState { phase, at: Some(9000), ..Default::default() }), 0), None);
+        }
+        assert_eq!(wait_text(Wait::Seconds(75)), trf("Sends in {}", "1:15"));
+    }
+
+    #[test]
+    fn a_quote_shows_the_original_or_what_is_known_of_it() {
+        let original = |outgoing| Message {
+            outgoing,
+            sender_name: "Ana".into(),
+            content: Content::Text { body: "See you at 8".into() },
+            ..Default::default()
+        };
+        let known = ReplyPreview { sender_name: "Ana".into(), text: "See you".into(), ..Default::default() };
+        let answers = |reply: Option<ReplyPreview>| Message { reply_to: Some("q".into()), reply, ..Default::default() };
+
+        let quote = quote_of(&answers(Some(known.clone())), Some(&original(false)));
+        assert_eq!((quote.who.as_str(), quote.what.as_str(), quote.leads), ("Ana", "See you at 8", true));
+        assert_eq!(quote_of(&answers(None), Some(&original(true))).who, tr("You"));
+        // Not loaded: what the message says itself.
+        let quote = quote_of(&answers(Some(known.clone())), None);
+        assert_eq!((quote.who.as_str(), quote.what.as_str(), quote.leads), ("Ana", "See you", true));
+        // Nothing is known.
+        let quote = quote_of(&answers(None), None);
+        assert_eq!((quote.who.as_str(), quote.what.as_str(), quote.leads), ("", tr("Message not loaded"), true));
+        // A picture without words, with its small picture.
+        let picture = ReplyPreview {
+            text: String::new(),
+            kind: Some(MediaKind::Image),
+            thumbnail: Some("/t".into()),
+            ..known.clone()
+        };
+        let quote = quote_of(&answers(Some(picture)), None);
+        assert_eq!((quote.what.as_str(), quote.pictures), (tr("Photo"), vec!["/t".to_string()]));
+        // Only a part of it was quoted, whether the rest is here or not.
+        let part = ReplyPreview { quote: Some("at 8".into()), ..known.clone() };
+        assert_eq!(quote_of(&answers(Some(part.clone())), None).what, "at 8");
+        assert_eq!(quote_of(&answers(Some(part)), Some(&original(false))).what, "at 8");
+        // Deleted, or in another chat: there is nowhere to go here.
+        let gone = quote_of(&answers(Some(ReplyPreview { gone: true, text: String::new(), ..known.clone() })), None);
+        assert_eq!((gone.what.as_str(), gone.leads), (tr("Message deleted"), false));
+        assert!(!quote_of(&answers(Some(ReplyPreview { chat: Some("d".into()), ..known })), None).leads);
+    }
+
+    #[test]
+    fn recording_goes_before_writing() {
+        let name = |name: &str| vec![name.to_string()];
+        let ana = trf("{} is recording a voice message…", "Ana");
+        assert_eq!(activity_text(&name("Ana"), &name("Ana"), false), ana);
+        assert_eq!(activity_text(&name("Luis"), &name("Ana"), true), ana);
+        let both = ["Ana".to_string(), "Luis".to_string()];
+        assert_eq!(activity_text(&[], &both, true), trf("{} are recording voice messages…", "Ana, Luis"));
+        assert_eq!(activity_text(&name("Ana"), &[], true), trf("{} is typing…", "Ana"));
+        assert_eq!(activity_text(&name("Ana"), &[], false), tr("typing…"));
+        assert_eq!(activity_text(&[], &[], true), "");
     }
 
     #[test]

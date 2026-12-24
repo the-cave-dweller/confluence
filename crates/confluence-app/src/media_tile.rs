@@ -61,11 +61,21 @@ fn hint(view: View, here: &'static str) -> &'static str {
     }
 }
 
+/// The sign on a file that is on its way out: it stops as long as it can be
+/// stopped.
+pub fn upload_icon(stops: bool, otherwise: &'static str) -> &'static str {
+    if stops { "media-playback-stop-symbolic" } else { otherwise }
+}
+
 /// A picture, or a video behind its preview.
 struct Tile {
     ctx: Rc<Context>,
     key: Key,
     media: Media,
+    /// It is on its way out, and whether its account tells how far it is.
+    up: Option<bool>,
+    /// The button stops the upload.
+    stops: Cell<bool>,
     frame: glib::WeakRef<Fit>,
     picture: gtk::Picture,
     /// The button in the middle and the text under it.
@@ -83,13 +93,26 @@ impl Tile {
         let view = self.ctx.transfers.view(&self.key, &self.media);
         self.view.set(view);
         let video = self.media.kind == MediaKind::Video;
-        self.ring.show(tile_icon(view), view);
-        self.button.set_tooltip_text(Some(hint(view, tr("Play"))));
-        let note = note(view, &self.media);
+        let note = match self.up {
+            Some(tells) => {
+                let (up, stops) = self.ctx.transfers.upload(&self.key, tells);
+                self.stops.set(stops);
+                self.ring.show(upload_icon(stops, "mail-send-symbolic"), up);
+                self.button.set_tooltip_text(stops.then(|| tr("Cancel")));
+                // Without anything to stop, a tap is one on the picture.
+                self.button.set_can_target(stops);
+                percent_text(up).unwrap_or_default()
+            }
+            None => {
+                self.ring.show(tile_icon(view), view);
+                self.button.set_tooltip_text(Some(hint(view, tr("Play"))));
+                note(view, &self.media)
+            }
+        };
         self.note.set_visible(!note.is_empty());
         self.note.set_text(&note);
         // A picture that is here needs nothing over it.
-        self.centre.set_visible(video || view != View::Here);
+        self.centre.set_visible(video || view != View::Here || self.up.is_some());
         if view == View::Here
             && !video
             && let Some(path) = &self.media.path
@@ -131,6 +154,11 @@ impl Tile {
                 add_play_mark(&over, &self.picture);
             }
         }
+    }
+
+    /// The button in the middle.
+    fn pressed(&self) {
+        if self.stops.get() { self.ctx.transfers.cancel(self.key.clone()) } else { self.tapped() }
     }
 
     fn tapped(&self) {
@@ -213,6 +241,8 @@ pub fn picture(ctx: &Rc<Context>, m: &Message, media: &Media, stamp: Option<&gtk
         ctx: ctx.clone(),
         key: transfers::key_of(m),
         media: media.clone(),
+        up: ctx.going_up(m),
+        stops: Cell::new(false),
         frame: frame.downgrade(),
         picture,
         centre,
@@ -225,7 +255,7 @@ pub fn picture(ctx: &Rc<Context>, m: &Message, media: &Media, stamp: Option<&gtk
     let weak = Rc::downgrade(&tile);
     tile.button.connect_clicked(move |_| {
         if let Some(tile) = weak.upgrade() {
-            tile.tapped();
+            tile.pressed();
         }
     });
     let click = gtk::GestureClick::new();
@@ -250,7 +280,7 @@ pub fn picture(ctx: &Rc<Context>, m: &Message, media: &Media, stamp: Option<&gtk
 }
 
 /// The icon for a kind of file.
-fn file_icon(mime: &str) -> &'static str {
+pub fn file_icon(mime: &str) -> &'static str {
     let has = |words: &[&str]| words.iter().any(|word| mime.contains(word));
     match mime.split('/').next().unwrap_or_default() {
         "image" => "image-x-generic-symbolic",
@@ -350,15 +380,26 @@ pub fn file(ctx: &Rc<Context>, m: &Message, media: &Media, fallback: &str, stamp
 
     let (key, media) = (transfers::key_of(m), media.clone());
     let refresh = {
-        let (transfers, key, weak) = (ctx.transfers.clone(), key.clone(), row.downgrade());
+        let (transfers, key, weak, up) = (ctx.transfers.clone(), key.clone(), row.downgrade(), ctx.going_up(m));
+        // What the row shows, and whether a tap on it stops what comes or
+        // goes.
         move || {
+            if let Some(tells) = up {
+                let (view, stops) = transfers.upload(&key, tells);
+                ring.show(upload_icon(stops, file_icon(&media.mime)), view);
+                line.set_text(&if stops { file_line(view, &media) } else { tr("Sending").to_string() });
+                if let Some(row) = weak.upgrade() {
+                    row.set_tooltip_text(Some(tr(if stops { "Cancel" } else { "Open with another application" })));
+                }
+                return stops;
+            }
             let view = transfers.view(&key, &media);
             ring.show(file_tile_icon(view, &media.mime), view);
             line.set_text(&file_line(view, &media));
             if let Some(row) = weak.upgrade() {
                 row.set_tooltip_text(Some(hint(view, tr("Open with another application"))));
             }
-            view
+            view.is_coming()
         }
     };
     let refresh = Rc::new(refresh);
@@ -371,7 +412,7 @@ pub fn file(ctx: &Rc<Context>, m: &Message, media: &Media, fallback: &str, stamp
     });
     let (transfers, on_action) = (ctx.transfers.clone(), ctx.on_action.clone());
     row.connect_clicked(move |_| {
-        if refresh().is_coming() {
+        if refresh() {
             transfers.cancel(key.clone());
         } else {
             on_action(Action::Open(key.2.clone()));
