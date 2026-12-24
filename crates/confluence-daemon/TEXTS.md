@@ -5,3 +5,13 @@ What the service itself says to a user, in English as it is sent, a tab, and in 
 Could not save the settings	No se pudieron guardar los ajustes
 This is not a valid setting	Este ajuste no es válido
 The request ended without an answer	La petición terminó sin respuesta
+The account is not connected	La cuenta no está conectada
+The download stopped responding	La descarga dejó de responder
+Not enough free space	No hay espacio libre suficiente
+Cancelled	Cancelado
+The file is no longer on the server	El archivo ya no está en el servidor
+The message has no file	El mensaje no tiene ningún archivo
+This file cannot be deleted from here	Este archivo no se puede borrar desde aquí
+no such message	Ese mensaje no existe
+no such chat	Esa conversación no existe
+the sticker could not be downloaded	No se pudo descargar el sticker

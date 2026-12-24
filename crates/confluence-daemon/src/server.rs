@@ -79,6 +79,7 @@ fn in_order(request: &Request) -> bool {
             | Request::SetStickerSync { .. }
             | Request::UndoStickerSync
             | Request::NetworkHint { .. }
+            | Request::SetChatKeepMedia { .. }
     )
 }
 
@@ -105,10 +106,12 @@ fn about_bad_frame(line: &str, error: &serde_json::Error) -> String {
 }
 
 /// An answer as it leaves. Requests are answered side by side with the events,
-/// so one with the settings may have waited while a newer event went out.
+/// so one with the settings, or with the transfers, may have waited while a
+/// newer event went out.
 fn up_to_date(hub: &Hub, frame: Frame) -> Frame {
     match frame {
         Frame::Res { id, body: Reply::Settings { .. } } => Frame::Res { id, body: hub.settings_reply() },
+        Frame::Res { id, body: Reply::Transfers { .. } } => Frame::Res { id, body: hub.transfers_reply() },
         frame => frame,
     }
 }
@@ -189,7 +192,7 @@ pub(crate) async fn client(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
 #[cfg(test)]
 #[allow(clippy::await_holding_lock)]
 mod tests {
-    use confluence_core::model::Protocol;
+    use confluence_core::model::{Protocol, Transfer, TransferState};
 
     use super::*;
     use crate::hub::lock;
@@ -217,6 +220,25 @@ mod tests {
             assert!(!said.contains("hunter") && !said.contains("482913"), "{said}");
         }
         assert_eq!(about("hunter-two"), "id 0, method unknown: Syntax error at line 1 column 1");
+    }
+
+    #[tokio::test]
+    async fn transfers_leave_as_they_are_when_they_leave() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("late-transfers");
+        // One that ended while the answer waited for its turn.
+        let ended = Transfer {
+            account: "demo-1".into(),
+            chat: "ana".into(),
+            message: "m1".into(),
+            upload: false,
+            state: TransferState::Running,
+            done: 0,
+            total: None,
+            error: None,
+        };
+        let left = up_to_date(&hub, Frame::Res { id: 7, body: Reply::Transfers { transfers: vec![ended] } });
+        assert!(matches!(left, Frame::Res { id: 7, body: Reply::Transfers { transfers } } if transfers.is_empty()));
     }
 
     #[tokio::test]

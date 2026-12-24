@@ -1,7 +1,7 @@
 //! The daemon's core: owns the accounts and their backends, stores what they
 //! report, answers client requests and fans events out to clients.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -20,7 +20,9 @@ use crate::network::Network;
 use crate::notify::Note;
 use crate::settings::{self, SettingsFile};
 use crate::stickers;
+use crate::storage::{self, Order, Removed, Roots};
 use crate::store::Store;
+use crate::transfers::{NO_MESSAGE, Transfers};
 
 /// Messages of one chat sent to clients in a single event. Clients page the
 /// rest from the store.
@@ -44,10 +46,14 @@ const COPY_TRIES: u32 = 3;
 const COPIES_OWED: &str = "sticker-copies-owed";
 /// Longest a message being sent keeps the next ones of its chat waiting.
 const SEND_TURN: Duration = Duration::from_secs(300);
+/// When the files of this device are looked through for the first time after
+/// the start, and how often from then on.
+const FIRST_CLEANING: Duration = Duration::from_secs(120);
+const CLEANING: Duration = Duration::from_secs(6 * 3600);
 
 /// What this service can do (`ipc::feature`), for the answer to `Hello`. A
 /// name is here once all of its requests work.
-pub const FEATURES: &[&str] = &[feature::SETTINGS];
+pub const FEATURES: &[&str] = &[feature::SETTINGS, feature::TRANSFERS, feature::STORAGE, feature::PLAYED];
 /// The capabilities of a network (`model::cap`) whose requests this service
 /// answers. One it does not is not announced, whatever the backend says.
 pub const CAPS: &[&str] = &[];
@@ -119,7 +125,7 @@ struct Flow {
 
 pub struct Hub {
     me: Weak<Hub>,
-    store: Mutex<Store>,
+    pub(crate) store: Mutex<Store>,
     events: broadcast::Sender<Event>,
     accounts: Mutex<Vec<Entry>>,
     flows: Mutex<HashMap<u64, Flow>>,
@@ -132,7 +138,10 @@ pub struct Hub {
     settings_file: SettingsFile,
     /// One change of the settings at a time.
     settings_turn: Mutex<()>,
-    network: Network,
+    pub(crate) network: Network,
+    pub(crate) transfers: Transfers,
+    /// The files of this device are looked through by one at a time.
+    cleaning: Mutex<()>,
     /// What interfaces were last told about the machine, if any asked. Held
     /// while they are told, so that the last event they hear is what holds.
     /// Answers do not come in that order by themselves: see `settings_reply`.
@@ -168,6 +177,40 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Makes a message the last one of its chat, for the list.
+fn set_last(chat: &mut Chat, message: &Message) {
+    chat.last_ts = message.ts;
+    chat.preview = preview_of(message, chat.kind);
+    chat.last_outgoing = message.outgoing;
+    chat.last_status = if message.outgoing { message.status } else { Delivery::Sent };
+}
+
+/// Puts into a chat that comes from its network what only this device knows
+/// of it.
+fn keep_own_of_chat(chat: &mut Chat, stored: &Chat) {
+    chat.keep_media = stored.keep_media;
+    chat.last_outgoing = stored.last_outgoing;
+    chat.last_status = stored.last_status;
+    if stored.muted_here {
+        (chat.muted_here, chat.muted, chat.muted_until) = (true, stored.muted, stored.muted_until);
+    }
+}
+
+/// The same for a message: that it was listened to, and how the download of
+/// its file ended. A file that takes the place of another starts anew.
+fn keep_own_of_message(store: &Store, message: &mut Message) {
+    let Content::Media(media) = &mut message.content else { return };
+    let Ok(Some(stored)) = store.message(&message.account, &message.chat, &message.id) else { return };
+    message.played |= stored.played;
+    if let Content::Media(old) = &stored.content
+        && media.path.is_none()
+        && old.state != MediaState::Remote
+        && (media.kind, media.size) == (old.kind, old.size)
+    {
+        media.state = old.state;
+    }
+}
+
 /// Chat-list line for a message: group messages name their sender.
 fn preview_of(message: &Message, kind: ChatKind) -> String {
     let text = message.content.preview();
@@ -180,7 +223,13 @@ fn preview_of(message: &Message, kind: ChatKind) -> String {
 }
 
 impl Hub {
-    pub fn new(store: Store, notes: mpsc::UnboundedSender<Note>, settings_file: SettingsFile, network: Network) -> Arc<Hub> {
+    pub fn new(
+        store: Store,
+        notes: mpsc::UnboundedSender<Note>,
+        settings_file: SettingsFile,
+        network: Network,
+        transfers: Transfers,
+    ) -> Arc<Hub> {
         let (events, _) = broadcast::channel(1024);
         let (settings, sticker_sync) = settings_file.load();
         Arc::new_cyclic(|me| Hub {
@@ -198,6 +247,8 @@ impl Hub {
             settings_file,
             settings_turn: Mutex::new(()),
             network,
+            transfers,
+            cleaning: Mutex::new(()),
             told: Mutex::new(None),
             sending: Mutex::new(HashMap::new()),
             sticker_sync: AtomicBool::new(sticker_sync),
@@ -211,7 +262,7 @@ impl Hub {
         })
     }
 
-    fn arc(&self) -> Arc<Hub> {
+    pub(crate) fn arc(&self) -> Arc<Hub> {
         self.me.upgrade().expect("hub is alive while its methods run")
     }
 
@@ -232,7 +283,7 @@ impl Hub {
         let _ = self.notes.send(note);
     }
 
-    fn is_provisional(&self, account: &str) -> bool {
+    pub(crate) fn is_provisional(&self, account: &str) -> bool {
         lock(&self.accounts).iter().any(|e| e.account.id == account && e.provisional)
     }
 
@@ -242,6 +293,38 @@ impl Hub {
             .find(|e| e.account.id == account)
             .and_then(|e| e.backend.clone())
             .ok_or_else(|| anyhow!("account {account} is not connected"))
+    }
+
+    /// The backends of the accounts that are connected.
+    pub(crate) fn online_backends(&self) -> HashMap<String, BackendRef> {
+        lock(&self.accounts)
+            .iter()
+            .filter(|e| !e.provisional && e.account.state == AccountState::Online)
+            .filter_map(|e| Some((e.account.id.clone(), e.backend.clone()?)))
+            .collect()
+    }
+
+    /// Changes a stored message and sends it to clients again. Returns it as it
+    /// is now, or nothing when it is unknown or stays as it was.
+    pub(crate) fn amend_message(&self, account: &str, chat: &str, id: &str, change: impl FnOnce(&mut Message)) -> Option<Message> {
+        let changed = {
+            let store = lock(&self.store);
+            let stored = store.message(account, chat, id).ok().flatten()?;
+            let mut changed = stored.clone();
+            change(&mut changed);
+            if changed == stored {
+                return None;
+            }
+            if let Err(e) = store.save_message(&changed) {
+                log::error!("[hub] saving message: {e:#}");
+                return None;
+            }
+            changed
+        };
+        if !self.is_provisional(account) {
+            self.emit(Event::Messages { account: account.into(), chat: chat.into(), messages: vec![changed.clone()] });
+        }
+        Some(changed)
     }
 
     /// Applies a change to an account and tells clients, unless it is still
@@ -287,18 +370,22 @@ impl Hub {
 
     /// Puts new settings in place and tells the interfaces. Without any, they
     /// are only told when the machine is not as they were last told.
-    fn tell(&self, settings: Option<Settings>) -> ServiceStatus {
-        let mut told = lock(&self.told);
-        let status = self.status();
-        let differs = |t: &ServiceStatus| (t.metered, &t.voice_converter) != (status.metered, &status.voice_converter);
-        let news = settings.is_some() || told.as_ref().is_some_and(differs);
-        if let Some(settings) = settings {
-            *lock(&self.settings) = settings;
-        }
-        if news {
-            self.emit(Event::Settings { settings: self.settings(), status: status.clone() });
-        }
-        *told = Some(status.clone());
+    pub(crate) fn tell(&self, settings: Option<Settings>) -> ServiceStatus {
+        let status = {
+            let mut told = lock(&self.told);
+            let status = self.status();
+            let differs = |t: &ServiceStatus| (t.metered, &t.voice_converter) != (status.metered, &status.voice_converter);
+            let news = settings.is_some() || told.as_ref().is_some_and(differs);
+            if let Some(settings) = settings {
+                *lock(&self.settings) = settings;
+            }
+            if news {
+                self.emit(Event::Settings { settings: self.settings(), status: status.clone() });
+            }
+            *told = Some(status.clone());
+            status
+        };
+        self.recheck_transfers();
         status
     }
 
@@ -324,7 +411,13 @@ impl Hub {
             log::error!("[hub] saving the settings: {e}");
             bail!(NOT_SAVED);
         }
-        Ok(self.apply_settings(new))
+        let cleaned_otherwise = new.storage != old.storage;
+        let reply = self.apply_settings(new);
+        if cleaned_otherwise {
+            let hub = self.arc();
+            tokio::spawn(async move { hub.clean().await });
+        }
+        Ok(reply)
     }
 
     /// The settings as they are now, for an answer that is about to leave. The
@@ -703,13 +796,9 @@ impl Hub {
     /// Loads the stored accounts and connects each in the background.
     pub fn start(&self) {
         tokio::spawn(self.arc().sync_worker());
-        // Whatever the last run was still sending when it ended is not on
-        // its way any more, and must not look as if it were.
-        match lock(&self.store).fail_pending() {
-            Ok(0) => {}
-            Ok(n) => log::info!("[hub] {n} messages were left unsent by the last run"),
-            Err(e) => log::error!("[hub] reading unsent messages: {e:#}"),
-        }
+        let at_start = std::env::var("CONFLUENCE_CLEAN_START").ok().as_deref() != Some("0");
+        tokio::spawn(self.arc().clean_from_time_to_time(at_start));
+        self.give_up_unsent();
         let stored = match lock(&self.store).accounts() {
             Ok(s) => s,
             Err(e) => {
@@ -730,6 +819,23 @@ impl Hub {
                     }
                 }
             });
+        }
+    }
+
+    /// Whatever the last run was still sending when it ended is not on its way
+    /// any more, and must not look as if it were, in the list of chats either.
+    fn give_up_unsent(&self) {
+        let unsent = lock(&self.store).fail_pending().unwrap_or_else(|e| {
+            log::error!("[hub] reading unsent messages: {e:#}");
+            Vec::new()
+        });
+        if unsent.is_empty() {
+            return;
+        }
+        log::info!("[hub] {} messages were left unsent by the last run", unsent.len());
+        let chats: HashSet<_> = unsent.iter().map(|m| (&m.account, &m.chat)).collect();
+        for (account, chat) in chats {
+            self.refresh_preview(account, chat);
         }
     }
 
@@ -890,6 +996,8 @@ impl Hub {
             let last = !accounts.iter().any(|e| !e.provisional && e.account.protocol == removed.account.protocol);
             (removed, last)
         };
+        // What is still being downloaded would come back after its data went.
+        self.drop_transfers_of_account(account).await;
         if let Some(b) = &removed.backend {
             self.sign_out(account, b).await;
         }
@@ -1049,7 +1157,7 @@ impl Hub {
     }
 
     /// Runs file and picture work off the async threads.
-    async fn blocking<T: Send + 'static>(&self, work: impl FnOnce(&Hub) -> Result<T> + Send + 'static) -> Result<T> {
+    pub(crate) async fn blocking<T: Send + 'static>(&self, work: impl FnOnce(&Hub) -> Result<T> + Send + 'static) -> Result<T> {
         let hub = self.arc();
         tokio::task::spawn_blocking(move || work(&hub)).await?
     }
@@ -1057,15 +1165,83 @@ impl Hub {
     /// The local file of a received sticker or picture, downloading it first
     /// when it is not here yet.
     async fn sticker_source(&self, account: &str, chat: &str, message: &str) -> Result<PathBuf> {
-        let stored = self.get_message(account, chat, message).ok_or_else(|| anyhow!("no such message"))?;
-        let Content::Media(media) = &stored.content else { bail!("that message is not a sticker") };
-        if !matches!(media.kind, MediaKind::Sticker | MediaKind::Image) {
-            bail!("that message is not a sticker");
+        let file = || {
+            let stored = self.get_message(account, chat, message).ok_or_else(|| anyhow!(NO_MESSAGE))?;
+            match stored.content {
+                Content::Media(media) if matches!(media.kind, MediaKind::Sticker | MediaKind::Image) => {
+                    Ok(media.path.map(PathBuf::from).filter(|path| path.is_file()))
+                }
+                _ => bail!("that message is not a sticker"),
+            }
+        };
+        if let Some(path) = file()? {
+            return Ok(path);
         }
-        match &media.path {
-            Some(path) if std::path::Path::new(path).is_file() => Ok(PathBuf::from(path)),
-            _ => Ok(PathBuf::from(self.backend(account)?.fetch_media(chat, message).await?)),
+        self.fetch(account, chat, message).await?;
+        file()?.ok_or_else(|| anyhow!("the sticker could not be downloaded"))
+    }
+
+    /// Marks a voice message or an audio file as listened to, and tells its
+    /// network when the user lets it.
+    async fn mark_played(&self, account: &str, chat: &str, message: &str) -> Result<()> {
+        let stored = self.get_message(account, chat, message).ok_or_else(|| anyhow!(NO_MESSAGE))?;
+        let Content::Media(media) = &stored.content else { return Ok(()) };
+        // On one's own it says that the others have listened.
+        if stored.outgoing || !matches!(media.kind, MediaKind::Voice | MediaKind::Audio) {
+            return Ok(());
         }
+        let news = self.amend_message(account, chat, message, |m| m.played = true).is_some();
+        if let Some(path) = &media.path {
+            storage::touch(&Roots::of_this_user(), std::path::Path::new(path));
+        }
+        if news
+            && self.settings().privacy.played
+            && let Ok(backend) = self.backend(account)
+            && let Err(e) = backend.mark_played(chat, message).await
+        {
+            log::warn!("[hub] telling {account} that a message was listened to: {e:#}");
+        }
+        Ok(())
+    }
+
+    /// Deletes files and tells the interfaces, which then look at those of the
+    /// messages they show.
+    async fn delete_files(&self, work: impl FnOnce(&Hub, &Roots) -> Result<Removed> + Send + 'static) -> Result<Removed> {
+        self.blocking(move |hub| {
+            let _turn = lock(&hub.cleaning);
+            let removed = work(hub, &Roots::of_this_user())?;
+            if removed.files > 0 {
+                hub.emit(Event::MediaRemoved { freed: removed.freed, files: removed.files });
+            }
+            Ok(removed)
+        })
+        .await
+    }
+
+    /// Deletes what the settings want deleted by itself.
+    async fn clean(&self) {
+        match self.delete_files(|hub, roots| storage::pass(&hub.store, roots, &hub.settings().storage)).await {
+            Ok(Removed { files: 0, .. }) => {}
+            Ok(Removed { files, freed }) => log::info!("[storage] cleaning deleted {files} files, {freed} bytes"),
+            Err(e) => log::error!("[storage] cleaning: {e:#}"),
+        }
+    }
+
+    async fn clean_from_time_to_time(self: Arc<Self>, at_start: bool) {
+        if at_start {
+            tokio::time::sleep(FIRST_CLEANING).await;
+            self.clean().await;
+        }
+        loop {
+            tokio::time::sleep(CLEANING).await;
+            self.clean().await;
+        }
+    }
+
+    /// The answer about the files of this device, after `freed` bytes went.
+    async fn storage_reply(&self, freed: u64) -> Result<Reply> {
+        let usage = self.blocking(|hub| storage::usage(&hub.store, &Roots::of_this_user())).await?;
+        Ok(Reply::Storage { usage, freed })
     }
 
     /// Tells the accounts of the given networks, which may keep favourites
@@ -1148,10 +1324,13 @@ impl Hub {
             }
             Request::GetMessages { account, chat, before, limit } => {
                 let (messages, more) = lock(&self.store).messages(&account, &chat, before, limit.clamp(1, 500))?;
+                self.fetch_by_itself(&messages, true);
                 Reply::Messages { messages, more }
             }
             Request::LoadOlder { account, chat } => {
-                let more = self.backend(&account)?.load_older(&chat, 50).await?;
+                let backend = self.backend(&account)?;
+                let _asking = self.asking_older(&account, &chat);
+                let more = backend.load_older(&chat, 50).await?;
                 Reply::Messages { messages: Vec::new(), more }
             }
             Request::SendText { account, chat, body, reply_to } => {
@@ -1191,8 +1370,48 @@ impl Hub {
                 self.backend(&account)?.set_typing(&chat, active).await?;
                 Reply::Ok
             }
-            Request::FetchMedia { account, chat, message, .. } => {
-                self.backend(&account)?.fetch_media(&chat, &message).await?;
+            Request::FetchMedia { account, chat, message, part: MediaPart::Main } => {
+                self.fetch(&account, &chat, &message).await?;
+                Reply::Ok
+            }
+            Request::ListTransfers => self.transfers_reply(),
+            Request::CancelTransfer { account, chat, message } => {
+                self.cancel_transfer(&account, &chat, &message).await;
+                Reply::Ok
+            }
+            Request::MarkPlayed { account, chat, message } => {
+                self.mark_played(&account, &chat, &message).await?;
+                Reply::Ok
+            }
+            Request::StorageUsage => self.storage_reply(0).await?,
+            Request::ClearStorage { classes, older_than_days, account } => {
+                let order = Order { classes, older_than_days, account };
+                let removed = self
+                    .delete_files(move |hub, roots| storage::clear(&hub.store, roots, &order, |account| hub.is_downloading(account)))
+                    .await?;
+                self.storage_reply(removed.freed).await?
+            }
+            Request::DropMedia { account, chat, message } => {
+                // One that is on its way would bring the file back.
+                self.cancel_transfer(&account, &chat, &message).await;
+                let of = (account.clone(), chat.clone(), message.clone());
+                self.delete_files(move |hub, roots| storage::drop_media(&hub.store, roots, &of.0, &of.1, &of.2)).await?;
+                self.amend_message(&account, &chat, &message, |m| {
+                    if let Content::Media(media) = &mut m.content {
+                        (media.path, media.state) = (None, MediaState::Declined);
+                    }
+                });
+                Reply::Ok
+            }
+            Request::SetChatKeepMedia { account, chat, keep } => {
+                let changed = {
+                    let store = lock(&self.store);
+                    let mut stored = store.chat(&account, &chat)?.ok_or_else(|| anyhow!("no such chat"))?;
+                    stored.keep_media = keep;
+                    store.save_chat(&stored)?;
+                    stored
+                };
+                self.emit(Event::Chat { chat: changed });
                 Reply::Ok
             }
             Request::Focus { chat } => {
@@ -1439,15 +1658,14 @@ impl Hub {
         let updated = {
             let store = lock(&self.store);
             let Ok(Some(mut c)) = store.chat(account, chat) else { return };
-            let (ts, preview) = match store.newest_message(account, chat) {
-                Ok(Some(m)) => (m.ts, preview_of(&m, c.kind)),
-                _ => (c.last_ts, String::new()),
-            };
-            if c.last_ts == ts && c.preview == preview {
+            let before = c.clone();
+            match store.newest_message(account, chat) {
+                Ok(Some(m)) => set_last(&mut c, &m),
+                _ => (c.preview, c.last_outgoing, c.last_status) = (String::new(), false, Delivery::Sent),
+            }
+            if c == before {
                 return;
             }
-            c.last_ts = ts;
-            c.preview = preview;
             let _ = store.save_chat(&c);
             c
         };
@@ -1488,7 +1706,11 @@ async fn restore(host: HostRef, protocol: Protocol, account: &str) -> Result<Bac
 impl Host for Hub {
     fn account_state(&self, account: &str, state: AccountState) {
         let online = state == AccountState::Online;
+        let was_online = self.is_online(account);
         self.update_able(account, |a| a.state = state);
+        if online != was_online {
+            self.account_moved(account, online);
+        }
         if online {
             // A network just became reachable for the sticker sync.
             self.sync_kick.notify_one();
@@ -1523,6 +1745,7 @@ impl Host for Hub {
             let store = lock(&self.store);
             let old = store.chat(&chat.account, &chat.id).ok().flatten();
             if let Some(old) = &old {
+                keep_own_of_chat(&mut chat, old);
                 if chat.last_ts < old.last_ts {
                     chat.last_ts = old.last_ts;
                     chat.preview = old.preview.clone();
@@ -1553,6 +1776,7 @@ impl Host for Hub {
     }
 
     fn remove_chat(&self, account: &str, chat: &str) {
+        self.drop_transfers_of_chat(account, chat);
         if let Err(e) = lock(&self.store).delete_chat(account, chat) {
             log::error!("[hub] deleting chat: {e:#}");
         }
@@ -1560,9 +1784,10 @@ impl Host for Hub {
         self.emit(Event::ChatRemoved { account: account.to_string(), chat: chat.to_string() });
     }
 
-    fn upsert_message(&self, message: Message, notify: bool) {
+    fn upsert_message(&self, mut message: Message, notify: bool) {
         let chat = {
             let store = lock(&self.store);
+            keep_own_of_message(&store, &mut message);
             if let Err(e) = store.save_message(&message) {
                 log::error!("[hub] saving message: {e:#}");
                 return;
@@ -1574,9 +1799,7 @@ impl Host for Hub {
                 // Several messages may share the newest time, and this may be
                 // a change to an earlier one of them: the store knows the last.
                 let last = store.newest_message(&message.account, &message.chat).ok().flatten();
-                let last = last.as_ref().unwrap_or(&message);
-                chat.last_ts = last.ts;
-                chat.preview = preview_of(last, chat.kind);
+                set_last(&mut chat, last.as_ref().unwrap_or(&message));
             }
             if newest || !known {
                 let _ = store.save_chat(&chat);
@@ -1613,16 +1836,24 @@ impl Host for Hub {
                 });
             }
         }
-        self.emit(Event::Messages { account: message.account.clone(), chat: message.chat.clone(), messages: vec![message] });
+        let (account, chat, messages) = (message.account.clone(), message.chat.clone(), vec![message]);
+        self.emit(Event::Messages { account, chat, messages: messages.clone() });
+        self.fetch_by_itself(&messages, false);
     }
 
-    fn upsert_messages(&self, messages: Vec<Message>) {
+    fn upsert_messages(&self, mut messages: Vec<Message>) {
         if messages.is_empty() {
             return;
         }
-        if let Err(e) = lock(&self.store).save_messages(&messages) {
-            log::error!("[hub] saving history: {e:#}");
-            return;
+        {
+            let mut store = lock(&self.store);
+            for m in &mut messages {
+                keep_own_of_message(&store, m);
+            }
+            if let Err(e) = store.save_messages(&messages) {
+                log::error!("[hub] saving history: {e:#}");
+                return;
+            }
         }
         let mut by_chat: HashMap<(String, String), Vec<Message>> = HashMap::new();
         for m in messages {
@@ -1646,7 +1877,13 @@ impl Host for Hub {
             while skip > 0 && batch[skip - 1].ts == batch[skip].ts {
                 skip -= 1;
             }
-            self.emit(Event::Messages { account, chat, messages: batch.split_off(skip) });
+            let messages = batch.split_off(skip);
+            let on_screen = lock(&self.focus).as_ref().is_some_and(|(a, c)| *a == account && *c == chat);
+            let shown = (on_screen || self.older_is_asked_for(&account, &chat)).then(|| messages.clone());
+            self.emit(Event::Messages { account, chat, messages });
+            if let Some(shown) = shown {
+                self.fetch_by_itself(&shown, true);
+            }
         }
     }
 
@@ -1655,11 +1892,20 @@ impl Host for Hub {
     }
 
     fn remove_message(&self, account: &str, chat: &str, id: &str) {
+        self.drop_transfer(account, chat, id);
         if let Err(e) = lock(&self.store).delete_message(account, chat, id) {
             log::error!("[hub] deleting message: {e:#}");
         }
         self.emit(Event::MessageRemoved { account: account.to_string(), chat: chat.to_string(), message: id.to_string() });
         self.refresh_preview(account, chat);
+    }
+
+    fn transfer_progress(&self, account: &str, chat: &str, message: &str, done: u64, total: Option<u64>) {
+        self.note_progress(account, chat, message, done, total);
+    }
+
+    fn transfer_is_manual(&self, account: &str, chat: &str, message: &str) -> bool {
+        self.asked_by_user(account, chat, message)
     }
 
     fn typing(&self, account: &str, chat: &str, users: Vec<String>) {
@@ -1779,6 +2025,9 @@ pub(crate) mod tests {
     use crate::network::tests::network;
     use crate::stickers::tests::{ENV, Folder, png, scratch};
 
+    /// A download that was asked for: of which message, and where its end goes.
+    type Download = (String, oneshot::Sender<Result<String>>);
+
     /// A network account that only writes down what it is asked to do.
     #[derive(Default)]
     pub(crate) struct Fake {
@@ -1794,6 +2043,11 @@ pub(crate) mod tests {
         caps: Mutex<Vec<String>>,
         /// Panics when it is asked for older messages.
         breaks: bool,
+        /// The downloads it was asked for, by message, that wait for the test
+        /// to say how they end. None: there is nothing to download.
+        pub(crate) downloads: Option<Mutex<Vec<Download>>>,
+        /// How long the answer about older messages takes.
+        pub(crate) older: Duration,
     }
 
     impl Fake {
@@ -1801,11 +2055,15 @@ pub(crate) mod tests {
             Fake { breaks: true, ..Fake::default() }
         }
 
+        pub(crate) fn with_downloads() -> Self {
+            Fake { downloads: Some(Mutex::default()), ..Fake::default() }
+        }
+
         fn note(&self, what: &str) {
             lock(&self.asked).push(what.to_string());
         }
 
-        fn asked(&self) -> Vec<String> {
+        pub(crate) fn asked(&self) -> Vec<String> {
             lock(&self.asked).clone()
         }
     }
@@ -1843,6 +2101,7 @@ pub(crate) mod tests {
 
         async fn load_older(&self, _chat: &str, _limit: u32) -> Result<bool> {
             assert!(!self.breaks, "the fake account was asked to break");
+            tokio::time::sleep(self.older).await;
             Ok(false)
         }
 
@@ -1858,8 +2117,17 @@ pub(crate) mod tests {
             self.note(&format!("speed {}", settings.playback.speed));
         }
 
-        async fn fetch_media(&self, _chat: &str, _message: &str) -> Result<String> {
-            bail!("nothing to download")
+        async fn fetch_media(&self, _chat: &str, message: &str) -> Result<String> {
+            let Some(downloads) = &self.downloads else { bail!("nothing to download") };
+            let (answer, answered) = oneshot::channel();
+            lock(downloads).push((message.to_string(), answer));
+            self.note(&format!("fetch {message}"));
+            answered.await?
+        }
+
+        async fn mark_played(&self, _chat: &str, message: &str) -> Result<()> {
+            self.note(&format!("played {message}"));
+            bail!("the fake account cannot tell")
         }
 
         async fn sticker_favorite(&self, _file: &std::path::Path, favorite: bool) -> Result<()> {
@@ -1894,10 +2162,17 @@ pub(crate) mod tests {
         (hub, dir)
     }
 
+    /// The same with a queue of the test's own.
+    pub(crate) fn hub_with(name: &str, transfers: Transfers) -> (Arc<Hub>, Folder) {
+        let dir = scratch(name);
+        let (notes, _) = mpsc::unbounded_channel();
+        (Hub::new(Store::in_memory(), notes, settings_in(&dir), network(None), transfers), dir)
+    }
+
     fn hub_and_notes(name: &str) -> (Arc<Hub>, mpsc::UnboundedReceiver<Note>, Folder) {
         let dir = scratch(name);
         let (notes, raised) = mpsc::unbounded_channel();
-        (Hub::new(Store::in_memory(), notes, settings_in(&dir), network(None)), raised, dir)
+        (Hub::new(Store::in_memory(), notes, settings_in(&dir), network(None), Transfers::new()), raised, dir)
     }
 
     fn settings_in(dir: &Folder) -> SettingsFile {
@@ -1908,7 +2183,7 @@ pub(crate) mod tests {
         dir.join("config").join("confluence").join("daemon.json")
     }
 
-    async fn set(hub: &Hub, changes: serde_json::Value) -> Result<Settings> {
+    pub(crate) async fn set(hub: &Hub, changes: serde_json::Value) -> Result<Settings> {
         match hub.handle(Request::SetSettings { changes }).await {
             Reply::Settings { settings, .. } => Ok(settings),
             Reply::Error { message } => bail!(message),
@@ -1917,7 +2192,7 @@ pub(crate) mod tests {
     }
 
     /// The events so far, but for those of other kinds than `wanted` picks.
-    fn told<T>(events: &mut broadcast::Receiver<Event>, wanted: impl Fn(Event) -> Option<T>) -> Vec<T> {
+    pub(crate) fn told<T>(events: &mut broadcast::Receiver<Event>, wanted: impl Fn(Event) -> Option<T>) -> Vec<T> {
         std::iter::from_fn(|| events.try_recv().ok()).filter_map(wanted).collect()
     }
 
@@ -1959,7 +2234,7 @@ pub(crate) mod tests {
         lock(&hub.store).sticker(&sticker.id).unwrap().unwrap()
     }
 
-    fn message(id: &str, ts: Timestamp, content: Content) -> Message {
+    pub(crate) fn message(id: &str, ts: Timestamp, content: Content) -> Message {
         Message {
             account: "demo-1".into(),
             chat: "c".into(),
@@ -1987,7 +2262,7 @@ pub(crate) mod tests {
     }
 
     /// Waits for something that is done in the background.
-    async fn until(what: &str, done: impl Fn() -> bool) {
+    pub(crate) async fn until(what: &str, done: impl Fn() -> bool) {
         for _ in 0..1000 {
             if done() {
                 return;
@@ -2111,7 +2386,7 @@ pub(crate) mod tests {
         // What the system says is found out in the background.
         let dir = scratch("system");
         let (notes, _) = mpsc::unbounded_channel();
-        let hub = Hub::new(Store::in_memory(), notes, settings_in(&dir), network(Some(true)));
+        let hub = Hub::new(Store::in_memory(), notes, settings_in(&dir), network(Some(true)), Transfers::new());
         let mut events = hub.subscribe();
         set(&hub, json!({"playback": {"speed": 150}})).await.unwrap();
         until("the connection to be known", || hub.status().metered).await;
@@ -2223,7 +2498,7 @@ pub(crate) mod tests {
         let _guard = lock(&ENV);
         let dir = scratch("copy-account");
         let (notes, _) = mpsc::unbounded_channel();
-        let hub = Hub::new(Store::open(&dir.join("test.db")).unwrap(), notes, settings_in(&dir), network(None));
+        let hub = Hub::new(Store::open(&dir.join("test.db")).unwrap(), notes, settings_in(&dir), network(None), Transfers::new());
         link(&hub, "demo-1", Protocol::Demo, None);
         let copy = dir.join("test.db.before-networks");
         std::fs::write(&copy, "").unwrap();
@@ -2260,8 +2535,8 @@ pub(crate) mod tests {
         assert!(matches!(raised.try_recv(), Ok(Note::IncomingCall { .. })));
     }
 
-    #[test]
-    fn a_batch_is_told_in_the_order_of_its_network() {
+    #[tokio::test]
+    async fn a_batch_is_told_in_the_order_of_its_network() {
         let _guard = lock(&ENV);
         let (hub, _dir) = hub("batch-order");
         let mut events = hub.subscribe();
@@ -2275,8 +2550,8 @@ pub(crate) mod tests {
         assert_eq!(hub.get_chat("demo-1", "c").unwrap().preview, "m13");
     }
 
-    #[test]
-    fn the_list_line_stays_with_the_last_message_of_one_time() {
+    #[tokio::test]
+    async fn the_list_line_stays_with_the_last_message_of_one_time() {
         let _guard = lock(&ENV);
         let (hub, _dir) = hub("preview");
         hub.upsert_message(message("m1", 1000, text("See you at 8")), false);
@@ -2293,8 +2568,241 @@ pub(crate) mod tests {
         assert_eq!(hub.get_chat("demo-1", "c").unwrap().preview, "bring red wine");
     }
 
-    #[test]
-    fn a_batch_of_history_is_not_cut_within_one_time() {
+    fn told_chats(events: &mut broadcast::Receiver<Event>) -> Vec<Chat> {
+        told(events, |e| match e {
+            Event::Chat { chat } => Some(chat),
+            _ => None,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_chat_keeps_what_only_this_device_knows() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("own-of-chat");
+        let theirs = || Chat { account: "demo-1".into(), id: "c".into(), name: "Ana".into(), ..Default::default() };
+        hub.upsert_chat(theirs());
+        hub.upsert_message(Message { outgoing: true, status: Delivery::Read, ..message("m1", 1000, text("x")) }, false);
+        let keep = Request::SetChatKeepMedia { account: "demo-1".into(), chat: "c".into(), keep: true };
+        assert!(matches!(hub.handle(keep).await, Reply::Ok));
+        // As a backend sends it again and again, with nothing new to say.
+        let mut events = hub.subscribe();
+        hub.upsert_chat(Chat { last_ts: 1000, ..theirs() });
+        assert!(told_chats(&mut events).is_empty());
+        let stored = hub.get_chat("demo-1", "c").unwrap();
+        assert!(stored.keep_media && stored.last_outgoing && stored.last_status == Delivery::Read);
+        // Its own news goes through, and takes nothing along.
+        hub.upsert_chat(Chat { name: "Ana B".into(), muted: true, ..theirs() });
+        let told = told_chats(&mut events);
+        assert!(told.len() == 1 && told[0].name == "Ana B" && told[0].keep_media && told[0].last_outgoing && told[0].muted);
+        // A mute of this device is not the network's to change.
+        let mut muted = hub.get_chat("demo-1", "c").unwrap();
+        (muted.muted_here, muted.muted_until) = (true, Some(5000));
+        lock(&hub.store).save_chat(&muted).unwrap();
+        hub.upsert_chat(Chat { name: "Ana B".into(), ..theirs() });
+        assert!(told_chats(&mut events).is_empty());
+        assert_eq!(hub.get_chat("demo-1", "c").unwrap(), muted);
+
+        let unknown = Request::SetChatKeepMedia { account: "demo-1".into(), chat: "nobody".into(), keep: true };
+        assert!(matches!(hub.handle(unknown).await, Reply::Error { .. }));
+    }
+
+    #[tokio::test]
+    async fn the_list_knows_how_the_last_message_went() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("last");
+        let last = || {
+            let chat = hub.get_chat("demo-1", "c").unwrap();
+            (chat.preview, chat.last_outgoing, chat.last_status)
+        };
+        let mine = |id: &str, ts, status| Message { outgoing: true, status, ..message(id, ts, text(id)) };
+        hub.upsert_message(mine("m1", 1000, Delivery::Pending), false);
+        assert_eq!(last(), ("m1".into(), true, Delivery::Pending));
+        hub.upsert_message(mine("m1", 1000, Delivery::Delivered), false);
+        assert_eq!(last(), ("m1".into(), true, Delivery::Delivered));
+        // Of somebody else's there is nothing to say.
+        hub.upsert_message(Message { status: Delivery::Read, ..message("m2", 2000, text("m2")) }, false);
+        assert_eq!(last(), ("m2".into(), false, Delivery::Sent));
+        // What becomes of an earlier one does not show.
+        hub.upsert_message(mine("m1", 1000, Delivery::Read), false);
+        assert_eq!(last(), ("m2".into(), false, Delivery::Sent));
+        hub.remove_message("demo-1", "c", "m2");
+        assert_eq!(last(), ("m1".into(), true, Delivery::Read));
+        let mut events = hub.subscribe();
+        hub.upsert_messages(vec![mine("m3", 3000, Delivery::Failed)]);
+        assert_eq!(last(), ("m3".into(), true, Delivery::Failed));
+        // The same text, another fate: told all the same.
+        hub.upsert_messages(vec![mine("m3", 3000, Delivery::Sent)]);
+        assert_eq!(told_chats(&mut events).iter().map(|c| c.last_status).collect::<Vec<_>>(), [Delivery::Failed, Delivery::Sent]);
+        hub.remove_message("demo-1", "c", "m3");
+        hub.remove_message("demo-1", "c", "m1");
+        assert_eq!(last(), (String::new(), false, Delivery::Sent));
+        // The service ended while it was sending.
+        for ts in [4000, 5000] {
+            hub.upsert_message(mine(&format!("local-{ts}-1"), ts, Delivery::Pending), false);
+        }
+        assert_eq!(last(), ("local-5000-1".into(), true, Delivery::Pending));
+        hub.give_up_unsent();
+        assert_eq!(last(), ("local-5000-1".into(), true, Delivery::Failed));
+    }
+
+    /// A file in the media folder of the account, last used a year ago.
+    fn old_file(hub: &Hub, name: &str) -> PathBuf {
+        let path = hub.media_dir("demo-1").join(name);
+        std::fs::write(&path, "file").unwrap();
+        let year_ago = SystemTime::now() - Duration::from_secs(365 * 86_400);
+        std::fs::File::open(&path).unwrap().set_modified(year_ago).unwrap();
+        path
+    }
+
+    fn with_file(id: &str, kind: MediaKind, path: Option<&std::path::Path>) -> Message {
+        let path = path.map(|path| path.to_string_lossy().into_owned());
+        message(id, 1000, Content::Media(Media { kind, path, ..Default::default() }))
+    }
+
+    fn media_of(hub: &Hub, id: &str) -> Media {
+        match hub.get_message("demo-1", "c", id).unwrap().content {
+            Content::Media(media) => media,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn listened_to_stays_listened_to() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("played");
+        let fake = Arc::new(Fake::default());
+        link(&hub, "demo-1", Protocol::Demo, Some(fake.clone()));
+        let played = async |id: &str| {
+            let request = Request::MarkPlayed { account: "demo-1".into(), chat: "c".into(), message: id.into() };
+            hub.handle(request).await
+        };
+        let is_played = |id: &str| hub.get_message("demo-1", "c", id).unwrap().played;
+        let path = old_file(&hub, "note.ogg");
+        hub.upsert_message(with_file("note", MediaKind::Voice, Some(&path)), false);
+        let mut events = hub.subscribe();
+        // That the network cannot be told is not the user's problem.
+        assert!(matches!(played("note").await, Reply::Ok));
+        let sent = |events: &mut broadcast::Receiver<Event>| {
+            told(events, |e| match e {
+                Event::Messages { messages, .. } => Some(messages.iter().map(|m| m.played).collect::<Vec<_>>()),
+                _ => None,
+            })
+        };
+        assert_eq!(sent(&mut events), [[true]]);
+        assert_eq!(fake.asked(), ["played note"]);
+        assert!(std::fs::metadata(&path).unwrap().modified().unwrap().elapsed().unwrap() < Duration::from_secs(60));
+        // Once is enough.
+        assert!(matches!(played("note").await, Reply::Ok));
+        assert!(sent(&mut events).is_empty() && fake.asked().len() == 1);
+        // The backend does not know of it, alone or in a batch.
+        hub.upsert_message(with_file("note", MediaKind::Voice, Some(&path)), false);
+        assert!(is_played("note"));
+        hub.upsert_messages(vec![with_file("note", MediaKind::Voice, Some(&path)), with_file("new", MediaKind::Audio, None)]);
+        assert!(is_played("note") && !is_played("new"));
+
+        // Kept here when the user does not want it told.
+        set(&hub, json!({"privacy": {"played": false}})).await.unwrap();
+        assert!(matches!(played("new").await, Reply::Ok));
+        assert!(is_played("new") && !fake.asked().contains(&"played new".to_string()));
+        // On one's own message it is for the others to say.
+        hub.upsert_message(Message { outgoing: true, ..with_file("mine", MediaKind::Voice, None) }, false);
+        hub.upsert_message(with_file("photo", MediaKind::Image, None), false);
+        assert!(matches!(played("mine").await, Reply::Ok) && matches!(played("photo").await, Reply::Ok));
+        assert!(!is_played("mine") && !is_played("photo"));
+        hub.message_played("demo-1", "c", "mine");
+        assert!(is_played("mine"));
+        assert!(matches!(played("nobody").await, Reply::Error { .. }));
+    }
+
+    fn told_removed(events: &mut broadcast::Receiver<Event>) -> Vec<(u64, u32)> {
+        told(events, |e| match e {
+            Event::MediaRemoved { freed, files } => Some((freed, files)),
+            _ => None,
+        })
+    }
+
+    #[tokio::test]
+    async fn drop_media_declines_the_message() {
+        let _guard = lock(&ENV);
+        let (hub, dir) = hub("drop-media");
+        let path = old_file(&hub, "photo.jpg");
+        hub.upsert_message(with_file("photo", MediaKind::Image, Some(&path)), false);
+        let mine = dir.join("mine.jpg");
+        std::fs::write(&mine, "mine").unwrap();
+        hub.upsert_message(Message { outgoing: true, ..with_file("mine", MediaKind::Image, Some(&mine)) }, false);
+        let mut events = hub.subscribe();
+        let drop = async |id: &str| {
+            hub.handle(Request::DropMedia { account: "demo-1".into(), chat: "c".into(), message: id.into() }).await
+        };
+        assert!(matches!(drop("photo").await, Reply::Ok));
+        assert!(!path.exists());
+        assert_eq!((media_of(&hub, "photo").path, media_of(&hub, "photo").state), (None, MediaState::Declined));
+        let sent = told(&mut events, |e| match e {
+            Event::Messages { messages, .. } => Some(messages[0].id.clone()),
+            _ => None,
+        });
+        assert_eq!(sent, ["photo"]);
+        let refused = drop("mine").await;
+        assert!(matches!(refused, Reply::Error { message } if message == "This file cannot be deleted from here"));
+        assert!(mine.exists() && media_of(&hub, "mine").state == MediaState::Remote);
+    }
+
+    #[tokio::test]
+    async fn what_is_cleared_is_told_once() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("clear-storage");
+        let fake = Arc::new(Fake::with_downloads());
+        link(&hub, "demo-1", Protocol::Demo, Some(fake.clone()));
+        for id in ["a.jpg", "b.jpg"] {
+            let path = old_file(&hub, id);
+            hub.upsert_message(with_file(id, MediaKind::Image, Some(&path)), false);
+        }
+        // Being written: a download runs, and it may be its own.
+        let part = old_file(&hub, "c.jpg.1.part");
+        hub.upsert_message(Message { ts: now_ms(), ..with_file("c", MediaKind::Image, None) }, false);
+        until("the download", || fake.asked() == ["fetch c"]).await;
+        let mut events = hub.subscribe();
+        let clear = async |classes: Vec<StorageClass>| {
+            match hub.handle(Request::ClearStorage { classes, older_than_days: 0, account: None }).await {
+                Reply::Storage { usage, freed } => (usage, freed),
+                other => panic!("{other:?}"),
+            }
+        };
+        let (usage, freed) = clear(vec![StorageClass::Images, StorageClass::Other]).await;
+        assert_eq!((freed, usage.items[0].files, usage.items[5].files, usage.chats.len()), (8, 0, 1, 0));
+        assert_eq!(told_removed(&mut events), [(8, 2)]);
+        assert!(part.exists() && media_of(&hub, "a.jpg").path.is_none());
+        // Nothing went: nothing to say.
+        assert_eq!(clear(vec![StorageClass::Images]).await.1, 0);
+        assert!(told_removed(&mut events).is_empty());
+        let Reply::Storage { usage, freed: 0 } = hub.handle(Request::StorageUsage).await else { panic!() };
+        assert_eq!(usage.items.len(), 9);
+    }
+
+    #[tokio::test]
+    async fn new_rules_for_the_files_apply_at_once() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("clean-now");
+        let path = old_file(&hub, "a.jpg");
+        hub.upsert_message(with_file("a", MediaKind::Image, Some(&path)), false);
+        let mut events = hub.subscribe();
+        set(&hub, json!({"playback": {"speed": 150}})).await.unwrap();
+        set(&hub, json!({"storage": {"videos_days": 7}})).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(path.exists() && told_removed(&mut events).is_empty());
+        set(&hub, json!({"storage": {"images_days": 7}})).await.unwrap();
+        until("cleaning", || media_of(&hub, "a").path.is_none()).await;
+        let telling = async {
+            while told_removed(&mut events) != [(4, 1)] {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), telling).await.unwrap();
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_history_is_not_cut_within_one_time() {
         let _guard = lock(&ENV);
         let (hub, _dir) = hub("batch");
         let mut events = hub.subscribe();

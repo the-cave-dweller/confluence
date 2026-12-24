@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
-use confluence_core::backend::{Backend, BackendRef, HostRef, LoginContext};
+use confluence_core::backend::{Backend, BackendRef, HostRef, LoginContext, Refused};
 use confluence_core::model::*;
 
 use crate::hub::now_ms;
@@ -200,7 +200,8 @@ impl Backend for Demo {
         let Some(mut stored) = self.host.get_message(&self.account, chat, message) else { bail!("no such message") };
         let Content::Media(media) = &mut stored.content else { bail!("nothing to download") };
         if media.kind != MediaKind::Sticker {
-            bail!("the demo account has no media to download");
+            // Not a failure of the moment: it is not to be tried again.
+            return Err(Refused("the demo account has no media to download".into()).into());
         }
         // The only download the demo has: its one sticker, drawn here.
         let path = self.host.media_dir(&self.account).join("sticker.webp");

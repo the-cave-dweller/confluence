@@ -33,7 +33,7 @@ type Step = fn(&Transaction) -> Result<()>;
 /// is here stays as it is: databases that went through it do not do so again.
 /// Each may meet a database that already has what it adds, and none deletes
 /// anything a user would miss.
-const STEPS: &[Step] = &[order_within_one_time];
+const STEPS: &[Step] = &[order_within_one_time, listened_to_before, own_last_messages];
 
 /// Facts kept in `meta`. When the copy of the database was made, in
 /// milliseconds.
@@ -54,6 +54,37 @@ fn order_within_one_time(tx: &Transaction) -> Result<()> {
              CREATE INDEX messages_by_time ON messages(account, chat, ts, ord);",
         )?;
     }
+    Ok(())
+}
+
+/// Voice and audio messages received so far count as listened to: nobody kept
+/// track of it, and otherwise every one of them would look new.
+fn listened_to_before(tx: &Transaction) -> Result<()> {
+    tx.execute_batch(
+        "UPDATE messages SET data = json_set(data, '$.played', json('true'))
+         WHERE CASE WHEN json_valid(data) THEN
+             json_extract(data, '$.outgoing') = 0
+             AND json_extract(data, '$.content.type') = 'media'
+             AND json_extract(data, '$.content.kind') IN ('voice', 'audio')
+         END",
+    )?;
+    Ok(())
+}
+
+/// Chats whose last message is the account's own say so, and how far it got,
+/// as they do from now on with every message. The others need nothing.
+fn own_last_messages(tx: &Transaction) -> Result<()> {
+    tx.execute_batch(
+        "UPDATE chats SET data = json_set(chats.data,
+             '$.last_outgoing', json('true'),
+             '$.last_status', COALESCE(json_extract(last.data, '$.status'), 'sent'))
+         FROM messages AS last
+         WHERE last.rowid = (
+                 SELECT m.rowid FROM messages AS m
+                 WHERE m.account = chats.account AND m.chat = chats.id AND json_valid(m.data)
+                 ORDER BY m.ts DESC, m.ord DESC, m.rowid DESC LIMIT 1)
+             AND CASE WHEN json_valid(chats.data) THEN json_extract(last.data, '$.outgoing') = 1 END",
+    )?;
     Ok(())
 }
 
@@ -344,10 +375,92 @@ mod tests {
         let mut db = Connection::open(&path).unwrap();
         let not_again: Step = |_| bail!("this step was done");
         let later: Step = |tx| set_meta(tx, "later", "1");
-        climb(&mut db, Some(&path), &[not_again, later]).unwrap();
-        assert_eq!((version(&db).unwrap(), meta(&db, "later").unwrap().as_deref()), (2, Some("1")));
+        let mut steps = vec![not_again; STEPS.len()];
+        steps.push(later);
+        climb(&mut db, Some(&path), &steps).unwrap();
+        assert_eq!((version(&db).unwrap(), meta(&db, "later").unwrap().as_deref()), (STEPS.len() + 1, Some("1")));
         // The copy is of what 0.1.0 left, not of what came later.
         assert!(!copy_of(&path).exists());
+    }
+
+    #[test]
+    fn migration_marks_old_incoming_voice_as_played_once() {
+        let dir = folder("listened");
+        let path = old_database(&dir);
+        let db = Connection::open(&path).unwrap();
+        let add = |id: &str, kind: &str, outgoing: bool| {
+            let data = format!(
+                r#"{{"account":"demo-1","chat":"luis","id":"{id}","sender":"luis","sender_name":"Luis","outgoing":{outgoing},
+                    "ts":30,"content":{{"type":"media","kind":"{kind}","mime":"x/y","caption":"¿Qué tal? 🙂","size":12345678901}}}}"#
+            );
+            db.execute("INSERT INTO messages(account, chat, id, ts, data) VALUES('demo-1', 'luis', ?1, 30, ?2)", params![id, data]).unwrap();
+        };
+        for (id, kind, outgoing) in
+            [("voice", "voice", false), ("song", "audio", false), ("mine", "voice", true), ("photo", "image", false)]
+        {
+            add(id, kind, outgoing);
+        }
+        // Something that is not a message does not stop it.
+        db.execute("INSERT INTO messages(account, chat, id, ts, data) VALUES('demo-1', 'luis', 'broken', 31, '{')", []).unwrap();
+        let played = |store: &Store, id: &str| store.message("demo-1", "luis", id).unwrap().unwrap().played;
+        let store = Store::open(&path).unwrap();
+        assert_eq!(["voice", "song", "mine", "photo"].map(|id| played(&store, id)), [true, true, false, false]);
+        assert!(!store.message("demo-1", "ana", "m1").unwrap().unwrap().played);
+        // Nothing else of the message changed.
+        let confluence_core::model::Content::Media(media) = store.message("demo-1", "luis", "voice").unwrap().unwrap().content else { panic!() };
+        assert_eq!((media.caption.as_deref(), media.size), (Some("¿Qué tal? 🙂"), Some(12_345_678_901)));
+        drop(store);
+        // What arrives from then on is new until it is listened to.
+        add("later", "voice", false);
+        assert!(!played(&Store::open(&path).unwrap(), "later"));
+    }
+
+    #[test]
+    fn chats_of_an_old_database_know_how_their_last_message_went() {
+        use confluence_core::model::{Chat, Delivery};
+
+        let dir = folder("last-of-old");
+        let path = old_database(&dir);
+        let db = Connection::open(&path).unwrap();
+        let add = |chat: &str, id: &str, ts: i64, outgoing: bool, status: &str| {
+            let data = format!(
+                r#"{{"account":"demo-1","chat":"{chat}","id":"{id}","sender":"x","sender_name":"X","outgoing":{outgoing},
+                    "ts":{ts},"content":{{"type":"text","body":"{id}"}},"status":"{status}"}}"#
+            );
+            db.execute("INSERT INTO messages(account, chat, id, ts, data) VALUES('demo-1', ?1, ?2, ?3, ?4)", params![chat, id, ts, data]).unwrap();
+        };
+        let chat = |id: &str, data: &str| {
+            db.execute("INSERT INTO chats VALUES('demo-1', ?1, 1, ?2)", params![id, data]).unwrap();
+        };
+        // The user spoke last, though not at the end of the table.
+        add("luis", "mine", 5, true, "read");
+        add("luis", "hers", 4, false, "sent");
+        db.execute("INSERT INTO messages(account, chat, id, ts, data) VALUES('demo-1', 'luis', 'broken', 6, '{')", []).unwrap();
+        // Of two of one time the one stored last counts.
+        chat("eva", r#"{"account":"demo-1","id":"eva","name":"Eva","kind":"direct","last_ts":9,"unread":2,"preview":"Two — 🙂"}"#);
+        add("eva", "one", 9, false, "sent");
+        add("eva", "two", 9, true, "delivered");
+        chat("max", r#"{"account":"demo-1","id":"max","name":"Max","kind":"direct","last_ts":9}"#);
+        add("max", "one", 9, true, "read");
+        add("max", "two", 9, false, "sent");
+        chat("empty", r#"{"account":"demo-1","id":"empty","name":"Empty","kind":"direct","last_ts":0}"#);
+        chat("broken", "{");
+        add("broken", "m", 9, true, "read");
+
+        let store = Store::open(&path).unwrap();
+        let find = |id: &str| store.chat("demo-1", id).unwrap().unwrap();
+        let last = |id: &str| (find(id).last_outgoing, find(id).last_status);
+        assert_eq!(last("luis"), (true, Delivery::Read));
+        assert_eq!(last("eva"), (true, Delivery::Delivered));
+        for id in ["ana", "max", "empty"] {
+            assert_eq!(last(id), (false, Delivery::Sent), "{id}");
+        }
+        // Nothing else of the chat changed.
+        let before: Chat = serde_json::from_str(
+            r#"{"account":"demo-1","id":"eva","name":"Eva","kind":"direct","last_ts":9,"unread":2,"preview":"Two — 🙂"}"#,
+        )
+        .unwrap();
+        assert_eq!(find("eva"), Chat { last_outgoing: true, last_status: Delivery::Delivered, ..before });
     }
 
     #[test]

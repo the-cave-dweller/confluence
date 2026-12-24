@@ -4,7 +4,7 @@
 Starts the daemon in a throwaway HOME, links the demo account, reads chats and
 history, sends a message, waits for the echo, restarts the daemon to check
 that everything was stored, and removes the account. Then it links it again and
-goes through the settings.
+goes through the settings, and once more for the downloads and the storage.
 
     python3 tests/daemon_smoke.py [path/to/confluenced]
 
@@ -158,6 +158,133 @@ def arrives(client, chat, match):
 
     client.wait_event(carries)
     return found[0]
+
+
+def link_demo(client):
+    """Links the demo account and returns its id."""
+    flow = client.call("login", start={"kind": "demo"})["flow"]
+    done = client.wait_event(lambda e: e["event"] == "login" and e["flow"] == flow and e["step"]["step"] in ("done", "failed"))
+    assert done["step"]["step"] == "done", done
+    return done["step"]["account"]
+
+
+def files_below(directory):
+    """Every file of a folder with its size, those of the database left out:
+    it is written to at any time."""
+    found = {}
+    for folder, _, names in os.walk(directory):
+        for name in names:
+            if not name.startswith("confluence.db"):
+                path = os.path.join(folder, name)
+                found[path] = os.path.getsize(path)
+    return found
+
+
+def downloads_and_storage(c, env):
+    """What comes by itself, what is asked for, what was listened to, and how
+    the files are counted and deleted. `c`: a service without accounts."""
+    features = c.call("hello")["features"]
+    assert {"transfers", "storage", "played"} <= set(features), features
+    account = link_demo(c)
+    media = os.path.join(env["XDG_CACHE_HOME"], "confluence", "media", account)
+
+    def message(chat, match):
+        page = c.call("get_messages", account=account, chat=chat, before=None, limit=100)
+        return next(m for m in page["messages"] if match(m))
+
+    def sticker():
+        return message("family", lambda m: m["id"] == "demo-sticker")["content"]
+
+    def transfer(state):
+        return c.wait_event(lambda e: e["event"] == "transfer" and e["transfer"]["message"] == "demo-sticker"
+                            and e["transfer"]["state"] == state)["transfer"]
+
+    # A sticker comes by itself once its chat is shown.
+    c.events.clear()
+    assert sticker().get("path") is None
+    assert transfer("done")["upload"] is False
+    path = sticker()["path"]
+    assert os.path.dirname(path) == media and os.path.isfile(path), path
+    assert c.call("list_transfers")["transfers"] == []
+    # One that is here is not fetched again: asking for it says that it is used.
+    year_ago = time.time() - 365 * 86400
+    os.utime(path, (year_ago, year_ago))
+    c.events.clear()
+    c.call("fetch_media", account=account, chat="family", message="demo-sticker")
+    assert os.path.getmtime(path) > time.time() - 3600
+    assert not any(e["event"] == "transfer" for e in c.events), c.events
+    # Cancelling what does not run is no error.
+    c.call("cancel_transfer", account=account, chat="family", message="demo-sticker")
+    assert os.path.isfile(sticker()["path"])
+
+    # The demo has nothing to give for its voice message: an error, not a wait.
+    def voice():
+        return message("ana", lambda m: m["content"].get("kind") == "voice")
+
+    note = voice()
+    assert note.get("played", False) is False, note
+    try:
+        c.call("fetch_media", account=account, chat="ana", message=note["id"])
+        raise AssertionError("the demo has no file for its voice message")
+    except RuntimeError:
+        pass
+    assert voice()["content"]["state"] == "failed", voice()
+    c.events.clear()
+    c.call("mark_played", account=account, chat="ana", message=note["id"])
+    assert arrives(c, "ana", lambda m: m["id"] == note["id"])["played"] is True
+    assert voice()["played"] is True
+
+    # What the files take, by kind and by conversation.
+    size = os.path.getsize(path)
+    usage = c.call("storage_usage")["usage"]
+    items = {item["class"]: item for item in usage["items"]}
+    assert len(items) == len(usage["items"]) == 9, usage
+    assert items["stickers"]["bytes"] == size and items["stickers"]["files"] == 1, usage
+    assert not any(items[kind]["clearable"] for kind in ("previews", "library", "history")), usage
+    assert all(items[kind]["clearable"] for kind in ("images", "videos", "voice", "files", "stickers", "other")), usage
+    assert items["history"]["bytes"] > 0, usage
+    assert usage["chats"] == [{"account": account, "chat": "family", "bytes": size, "files": 1}], usage
+
+    # Deleting them leaves alone what a network keeps next to them, however old.
+    kept = [os.path.join(media, name) for name in ("sticker-zz.webp", "pack-zz.zip", "avatar-zz.jpg")]
+    for name in kept:
+        with open(name, "w") as f:
+            f.write("kept")
+        os.utime(name, (year_ago, year_ago))
+    data = os.path.join(env["XDG_DATA_HOME"], "confluence")
+    before = files_below(data)
+    c.events.clear()
+    assert c.call("clear_storage", classes=["voice"], older_than_days=0, account=None)["freed"] == 0
+    cleared = c.call("clear_storage", classes=list(items), older_than_days=0, account=None)
+    assert cleared["freed"] == size and cleared["usage"]["chats"] == [], cleared
+    told = c.wait_event(lambda e: e["event"] == "media_removed")
+    assert told["freed"] == size and told["files"] == 1, told
+    assert not os.path.exists(path) and all(os.path.isfile(name) for name in kept), os.listdir(media)
+    assert files_below(data) == before, before
+
+    # It is no failure that it is not here: it comes back when it is shown.
+    c.events.clear()
+    content = sticker()
+    assert content.get("path") is None and content["state"] == "remote", content
+    transfer("done")
+    assert os.path.isfile(sticker()["path"])
+
+    # One the user deleted does not, until the user asks for it.
+    c.events.clear()
+    c.call("drop_media", account=account, chat="family", message="demo-sticker")
+    dropped = arrives(c, "family", lambda m: m["id"] == "demo-sticker")["content"]
+    assert dropped.get("path") is None and dropped["state"] == "declined" and not os.path.exists(path), dropped
+    sticker()
+    time.sleep(1)
+    assert sticker()["state"] == "declined" and not any(e["event"] == "transfer" for e in c.events), c.events
+    c.call("fetch_media", account=account, chat="family", message="demo-sticker")
+    assert sticker()["state"] == "remote" and os.path.isfile(sticker()["path"])
+
+    # A conversation whose files are not deleted by themselves.
+    c.events.clear()
+    c.call("set_chat_keep_media", account=account, chat="family", keep=True)
+    c.wait_event(lambda e: e["event"] == "chat" and e["chat"]["id"] == "family" and e["chat"]["keep_media"])
+    return account, note["id"]
 
 
 def main():
@@ -419,6 +546,21 @@ def main():
         told = c.wait_event(lambda e: e["event"] == "settings" and e["settings"]["notifications"]["accounts"] == {})
         assert told["settings"] == expected, told
         assert stored_file()["settings"] == expected, stored_file()
+
+        # From here on, the downloads and the storage, on the settings of the start.
+        stop(proc)
+        os.remove(os.path.join(env["XDG_CONFIG_HOME"], "confluence", "daemon.json"))
+        proc = start(daemon, env)
+        c = Client(sock)
+        account, note = downloads_and_storage(c, env)
+        # What was listened to and what is kept is known after a restart.
+        stop(proc)
+        proc = start(daemon, env)
+        c = Client(sock)
+        messages = c.call("get_messages", account=account, chat="ana", before=None, limit=100)["messages"]
+        assert next(m for m in messages if m["id"] == note)["played"] is True, messages
+        chats = c.call("list_chats", account=account)["chats"]
+        assert [ch["id"] for ch in chats if ch.get("keep_media")] == ["family"], chats
         print("daemon smoke test: ok")
     finally:
         try:

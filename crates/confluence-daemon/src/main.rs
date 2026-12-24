@@ -9,7 +9,9 @@ mod schema;
 mod server;
 mod settings;
 mod stickers;
+mod storage;
 mod store;
+mod transfers;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -70,7 +72,7 @@ async fn run() -> Result<()> {
 
     let (notes_tx, notes_rx) = tokio::sync::mpsc::unbounded_channel();
     let settings = settings::SettingsFile::new(&paths::config_dir());
-    let hub = hub::Hub::new(store, notes_tx, settings, network::Network::of_this_device());
+    let hub = hub::Hub::new(store, notes_tx, settings, network::Network::of_this_device(), transfers::Transfers::new());
     tokio::spawn(notify::run(hub.clone(), notes_rx));
     hub.start();
     tokio::spawn(server::serve(hub.clone(), listener));

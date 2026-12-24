@@ -25,6 +25,20 @@ pub struct StoredAccount {
     pub display_name: Option<String>,
 }
 
+/// A message that has a file on this device, or had it: it is not looked for
+/// here.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct MediaFile {
+    pub account: String,
+    pub chat: String,
+    pub id: String,
+    pub ts: Timestamp,
+    pub kind: MediaKind,
+    pub outgoing: bool,
+    pub status: Delivery,
+    pub path: String,
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let mut db = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
@@ -232,10 +246,56 @@ impl Store {
         Ok((out, more))
     }
 
+    /// The messages that have a file.
+    pub fn media_files(&self) -> Result<Vec<MediaFile>> {
+        let mut st = self.db.prepare(
+            "SELECT data FROM messages
+             WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.content.path') IS NOT NULL END",
+        )?;
+        let mut out = Vec::new();
+        for row in st.query_map([], |r| r.get::<_, String>(0))? {
+            if let Ok(m) = serde_json::from_str::<Message>(&row?)
+                && let Content::Media(Media { kind, path: Some(path), .. }) = m.content
+            {
+                let Message { account, chat, id, ts, outgoing, status, .. } = m;
+                out.push(MediaFile { account, chat, id, ts, kind, outgoing, status, path });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The small pictures the interfaces show: those that stand for a file
+    /// that is not here, and those of the chats.
+    pub fn pictures(&self) -> Result<Vec<String>> {
+        let mut st = self.db.prepare(
+            "SELECT json_extract(data, '$.content.thumbnail') FROM messages
+             WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.content.thumbnail') IS NOT NULL END
+             UNION SELECT json_extract(data, '$.avatar') FROM chats
+             WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.avatar') IS NOT NULL END",
+        )?;
+        Ok(st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Takes the paths of deleted files off their messages, which can then
+    /// have them again. One that got another file meanwhile keeps it.
+    pub fn clear_paths(&mut self, files: &[MediaFile]) -> Result<()> {
+        let mut changed = Vec::new();
+        for file in files {
+            if let Some(mut m) = self.message(&file.account, &file.chat, &file.id)?
+                && let Content::Media(media) = &mut m.content
+                && media.path.as_ref() == Some(&file.path)
+            {
+                (media.path, media.state) = (None, MediaState::Remote);
+                changed.push(m);
+            }
+        }
+        self.save_messages(&changed)
+    }
+
     /// Marks as failed the outgoing messages a previous run of the daemon
     /// was still sending when it ended: nothing is sending them any more.
-    /// Returns how many there were.
-    pub fn fail_pending(&mut self) -> Result<usize> {
+    /// Returns them.
+    pub fn fail_pending(&mut self) -> Result<Vec<Message>> {
         let mut unsent = Vec::new();
         {
             // Messages on their way carry an id made here until the network gives them one.
@@ -249,7 +309,7 @@ impl Store {
             }
         }
         self.save_messages(&unsent)?;
-        Ok(unsent.len())
+        Ok(unsent)
     }
 
     /// The newest message of a chat, for its list preview.
@@ -437,12 +497,40 @@ mod tests {
         s.save_message(&Message { status: Delivery::Failed, ..pending("local-1700000000000-5") }).unwrap();
         s.save_message(&msg("m1", 20)).unwrap();
 
-        assert_eq!(s.fail_pending().unwrap(), 1);
+        assert_eq!(s.fail_pending().unwrap().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["local-1700000000000-4"]);
         let unsent = s.message("a", "c", "local-1700000000000-4").unwrap().unwrap();
         assert_eq!(unsent.status, Delivery::Failed);
         assert_eq!(unsent.content, Content::Text { body: "body local-1700000000000-4".into() });
         assert_eq!(s.message("a", "c", "m1").unwrap().unwrap().status, Delivery::Sent);
-        assert_eq!(s.fail_pending().unwrap(), 0);
+        assert!(s.fail_pending().unwrap().is_empty());
+    }
+
+    #[test]
+    fn finds_media_paths_with_json_extract() {
+        let s = Store::in_memory();
+        let with = |id: &str, media: Media| Message { content: Content::Media(media), ..msg(id, 10) };
+        let kind = MediaKind::Video;
+        s.save_message(&with("here", Media { kind, path: Some("/a.mp4".into()), thumbnail: Some("/a.jpg".into()), ..Default::default() })).unwrap();
+        s.save_message(&with("not-here", Media { kind, thumbnail: Some("/b.jpg".into()), ..Default::default() })).unwrap();
+        // What a message says is not taken for what it has.
+        s.save_message(&Message { content: Content::Text { body: r#""path":"/c.mp4""#.into() }, ..msg("text", 10) }).unwrap();
+        s.db.execute("INSERT INTO messages(account, chat, id, ts, data) VALUES('a', 'c', 'broken', 1, '{')", []).unwrap();
+        s.save_chat(&Chat { account: "a".into(), id: "c".into(), avatar: Some("/face.jpg".into()), ..Default::default() }).unwrap();
+        s.save_chat(&Chat { account: "a".into(), id: "d".into(), ..Default::default() }).unwrap();
+        let found = s.media_files().unwrap();
+        assert_eq!(found.len(), 1);
+        let expected = MediaFile {
+            account: "a".into(),
+            chat: "c".into(),
+            id: "here".into(),
+            ts: 10,
+            kind,
+            outgoing: false,
+            status: Delivery::Sent,
+            path: "/a.mp4".into(),
+        };
+        assert_eq!(found[0], expected);
+        assert_eq!(s.pictures().unwrap(), ["/a.jpg", "/b.jpg", "/face.jpg"]);
     }
 
     #[test]
