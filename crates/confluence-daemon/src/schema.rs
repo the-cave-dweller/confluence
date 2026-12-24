@@ -1,0 +1,395 @@
+//! The shape of the database, and how one made by an earlier version gets the
+//! shape of this one.
+//!
+//! The version of a database is how many of the `STEPS` it has been through.
+
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+
+/// What 0.1.0 made, which had no versions.
+const FIRST: &str = "
+    CREATE TABLE IF NOT EXISTS accounts(
+        id TEXT PRIMARY KEY, protocol TEXT NOT NULL, label TEXT NOT NULL, display_name TEXT);
+    CREATE TABLE IF NOT EXISTS chats(
+        account TEXT NOT NULL, id TEXT NOT NULL, last_ts INTEGER NOT NULL, data TEXT NOT NULL,
+        PRIMARY KEY(account, id));
+    CREATE TABLE IF NOT EXISTS messages(
+        account TEXT NOT NULL, chat TEXT NOT NULL, id TEXT NOT NULL, ts INTEGER NOT NULL,
+        data TEXT NOT NULL, PRIMARY KEY(account, chat, id));
+    CREATE INDEX IF NOT EXISTS messages_by_time ON messages(account, chat, ts);
+    CREATE TABLE IF NOT EXISTS secrets(
+        account TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+        PRIMARY KEY(account, key));
+    CREATE TABLE IF NOT EXISTS stickers(
+        id TEXT PRIMARY KEY, last_used INTEGER NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS removed_stickers(id TEXT PRIMARY KEY);";
+
+type Step = fn(&Transaction) -> Result<()>;
+
+/// The changes since then, in order. A new one goes at the end, and one that
+/// is here stays as it is: databases that went through it do not do so again.
+/// Each may meet a database that already has what it adds, and none deletes
+/// anything a user would miss.
+const STEPS: &[Step] = &[order_within_one_time];
+
+/// Facts kept in `meta`. When the copy of the database was made, in
+/// milliseconds.
+const COPY_MADE: &str = "before_networks";
+/// That the rows written by earlier versions were put right.
+const REPAIRED: &str = "repair_v1";
+/// How long the copy is kept.
+const COPY_AGE: i64 = 7 * 86_400_000;
+
+/// Facts about the database, and a place where the order of messages of one
+/// time is kept (`Message::order`). Those stored before have none.
+fn order_within_one_time(tx: &Transaction) -> Result<()> {
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")?;
+    if !has_column(tx, "messages", "ord")? {
+        tx.execute_batch(
+            "ALTER TABLE messages ADD COLUMN ord INTEGER NOT NULL DEFAULT 0;
+             DROP INDEX IF EXISTS messages_by_time;
+             CREATE INDEX messages_by_time ON messages(account, chat, ts, ord);",
+        )?;
+    }
+    Ok(())
+}
+
+pub fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut found = false;
+    db.pragma(None, "table_info", table, |row| {
+        found |= row.get::<_, String>(1)? == column;
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+fn version(db: &Connection) -> Result<usize> {
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    Ok(usize::try_from(version)?)
+}
+
+/// Gives a database that was just opened the shape of this version. `path` is
+/// its file, or nothing for one in memory.
+pub fn prepare(db: &mut Connection, path: Option<&Path>) -> Result<()> {
+    climb(db, path, STEPS)
+}
+
+fn climb(db: &mut Connection, path: Option<&Path>, steps: &[Step]) -> Result<()> {
+    let from = version(db)?;
+    if from > steps.len() {
+        bail!("this database was written by a newer version of the service");
+    }
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    db.pragma_update(None, "synchronous", "NORMAL")?;
+    // Left by a start that ended while it was being written.
+    if let Some(path) = path {
+        remove(&part_of(path));
+    }
+    if from == steps.len() {
+        return Ok(());
+    }
+    let is_new = db.query_row("SELECT 1 FROM sqlite_master WHERE name = 'messages'", [], |_| Ok(())).optional()?.is_none();
+    if from == 0
+        && !is_new
+        && let Some(path) = path
+        && let Err(e) = keep_copy(db, path)
+    {
+        // The steps delete nothing: they go on without it.
+        log::warn!("[store] no copy of the database was made: {e:#}");
+        remove(&part_of(path));
+    }
+    let upgrade = |db: &mut Connection| -> Result<()> {
+        let tx = db.transaction()?;
+        tx.execute_batch(FIRST)?;
+        for step in &steps[from..] {
+            step(&tx)?;
+        }
+        if let Some(made) = path.and_then(|path| made(&copy_of(path)))
+            && meta(&tx, COPY_MADE)?.is_none()
+        {
+            set_meta(&tx, COPY_MADE, &made.to_string())?;
+        }
+        tx.pragma_update(None, "user_version", steps.len() as i64)?;
+        tx.commit()?;
+        Ok(())
+    };
+    upgrade(db).context("upgrading the database")?;
+    if !is_new {
+        log::info!("[store] the database went from version {from} to {}", steps.len());
+    }
+    Ok(())
+}
+
+/// Where the database is kept as the earlier version left it.
+fn copy_of(path: &Path) -> PathBuf {
+    path.with_added_extension("before-networks")
+}
+
+/// The same while it is being written.
+fn part_of(path: &Path) -> PathBuf {
+    copy_of(path).with_added_extension("part")
+}
+
+fn remove(path: &Path) -> bool {
+    match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            log::warn!("[store] removing {}: {e}", path.display());
+            false
+        }
+    }
+}
+
+/// When a file was written, in milliseconds.
+fn made(path: &Path) -> Option<i64> {
+    let written = std::fs::metadata(path).ok()?.modified().ok()?;
+    let since = written.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(since.as_millis()).ok()
+}
+
+/// Keeps the database as the earlier version left it, for whoever goes back
+/// to that version. Not its secrets: a session kept twice is one too many.
+fn keep_copy(db: &Connection, path: &Path) -> Result<()> {
+    let copy = copy_of(path);
+    if copy.exists() {
+        return Ok(());
+    }
+    let part = part_of(path);
+    // Nobody else can read it, from its first byte on. SQLite takes an empty
+    // file for a new one.
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&part)?;
+    let name = part.to_str().context("the folder's name is not text")?;
+    // Not a copy of the file, which would lack what is still in the log.
+    db.execute("VACUUM INTO ?1", [name])?;
+    let poorer = Connection::open(&part)?;
+    // No journal: it would hold the secrets, and a copy that is cut short
+    // is thrown away.
+    poorer.pragma_update(None, "journal_mode", "OFF")?;
+    poorer.execute_batch("DELETE FROM secrets; VACUUM;")?;
+    poorer.close().map_err(|(_, e)| e)?;
+    std::fs::rename(&part, &copy)?;
+    log::info!(
+        "[store] the database is kept as it was in {}, without its sessions: an earlier version started with it asks to sign in again",
+        copy.display()
+    );
+    Ok(())
+}
+
+/// Removes the copy of the database the upgrade kept.
+pub fn drop_copy(db: &Connection, path: &Path) -> Result<()> {
+    if remove(&copy_of(path)) {
+        log::info!("[store] the copy of the database from before the upgrade is gone");
+    }
+    db.execute("DELETE FROM meta WHERE key = ?1", params![COPY_MADE])?;
+    Ok(())
+}
+
+/// Removes that copy once it has served its time: a week after it was made,
+/// and not before what earlier versions stored was put right.
+pub fn drop_old_copy(db: &Connection, path: &Path, now: i64) -> Result<()> {
+    let Some(made) = meta(db, COPY_MADE)? else { return Ok(()) };
+    if meta(db, REPAIRED)?.is_some() && made.parse::<i64>().is_ok_and(|made| now - made >= COPY_AGE) {
+        drop_copy(db, path)?;
+    }
+    Ok(())
+}
+
+pub fn meta(db: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(db.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get(0)).optional()?)
+}
+
+pub fn set_meta(db: &Connection, key: &str, value: &str) -> Result<()> {
+    db.execute("INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2", params![key, value])?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+    use crate::store::Store;
+    use crate::stickers::tests::{Folder, folder};
+
+    const SECRET: &str = "a-session-key-nobody-else-may-have";
+
+    /// A database as 0.1.0 made it, with an account, two chats, messages, a
+    /// sticker and a secret.
+    fn old_database(folder: &Folder) -> PathBuf {
+        let path = folder.join("confluence.db");
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "journal_mode", "WAL").unwrap();
+        db.execute_batch(FIRST).unwrap();
+        db.execute_batch(&format!(
+            r#"INSERT INTO accounts VALUES('demo-1', 'demo', 'demo@localhost', 'Demo');
+            INSERT INTO chats VALUES('demo-1', 'ana', 20,
+                '{{"account":"demo-1","id":"ana","name":"Ana","kind":"direct","last_ts":20,"preview":"m3"}}');
+            INSERT INTO chats VALUES('demo-1', 'luis', 5,
+                '{{"account":"demo-1","id":"luis","name":"Luis","kind":"direct","last_ts":5}}');
+            INSERT INTO stickers VALUES('s1', 0, '{{"id":"s1","path":"/s1.webp"}}');
+            INSERT INTO secrets VALUES('demo-1', 'session', '{SECRET}');"#
+        ))
+        .unwrap();
+        for (id, ts) in [("m1", 10), ("m2", 20), ("m3", 20)] {
+            let data = format!(
+                r#"{{"account":"demo-1","chat":"ana","id":"{id}","sender":"ana","sender_name":"Ana","outgoing":false,
+                    "ts":{ts},"content":{{"type":"text","body":"{id}"}}}}"#
+            );
+            db.execute("INSERT INTO messages VALUES('demo-1', 'ana', ?1, ?2, ?3)", params![id, ts, data]).unwrap();
+        }
+        path
+    }
+
+    fn holds(file: &Path, text: &str) -> bool {
+        std::fs::read(file).unwrap().windows(text.len()).any(|w| w == text.as_bytes())
+    }
+
+    fn check_rows(store: &Store) {
+        assert_eq!(store.accounts().unwrap()[0].label, "demo@localhost");
+        assert_eq!(store.chats(None).unwrap().iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["ana", "luis"]);
+        let (page, more) = store.messages("demo-1", "ana", None, 1).unwrap();
+        assert_eq!(page.iter().map(|m| (m.id.as_str(), m.order)).collect::<Vec<_>>(), [("m2", 0), ("m3", 0)]);
+        assert!(more);
+        assert_eq!(store.stickers().unwrap().len(), 1);
+        assert_eq!(store.secret("demo-1", "session").unwrap().as_deref(), Some(SECRET));
+    }
+
+    #[test]
+    fn a_database_of_0_1_0_opens_and_keeps_its_rows() {
+        let dir = folder("old-database");
+        let path = old_database(&dir);
+        let store = Store::open(&path).unwrap();
+        check_rows(&store);
+        drop(store);
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(version(&db).unwrap(), STEPS.len());
+        assert!(has_column(&db, "messages", "ord").unwrap());
+        assert!(copy_of(&path).is_file());
+        assert!(meta(&db, COPY_MADE).unwrap().unwrap().parse::<i64>().unwrap() > 1_700_000_000_000);
+    }
+
+    #[test]
+    fn opening_twice_changes_nothing() {
+        let dir = folder("open-twice");
+        let path = old_database(&dir);
+        drop(Store::open(&path).unwrap());
+        let shape = |path: &Path| -> Vec<String> {
+            let db = Connection::open(path).unwrap();
+            let mut st = db.prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL UNION ALL SELECT key || value FROM meta").unwrap();
+            st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        let before = (shape(&path), std::fs::metadata(copy_of(&path)).unwrap().modified().unwrap());
+        // What a start that was cut short left behind goes away.
+        std::fs::write(part_of(&path), "half").unwrap();
+        check_rows(&Store::open(&path).unwrap());
+        assert_eq!((shape(&path), std::fs::metadata(copy_of(&path)).unwrap().modified().unwrap()), before);
+        assert!(!part_of(&path).exists());
+    }
+
+    #[test]
+    fn a_new_database_needs_no_copy() {
+        let dir = folder("new-database");
+        let path = dir.join("confluence.db");
+        let store = Store::open(&path).unwrap();
+        assert!(store.accounts().unwrap().is_empty() && !copy_of(&path).exists());
+    }
+
+    #[test]
+    fn a_newer_database_is_refused() {
+        let dir = folder("newer-database");
+        let path = old_database(&dir);
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "user_version", STEPS.len() as i64 + 1).unwrap();
+        let error = Store::open(&path).err().unwrap();
+        assert_eq!(format!("{error:#}"), "this database was written by a newer version of the service");
+        // Nothing was touched.
+        assert!(!has_column(&db, "messages", "ord").unwrap() && !copy_of(&path).exists());
+    }
+
+    #[test]
+    fn a_failed_step_leaves_version_0() {
+        let dir = folder("failed-step");
+        let path = old_database(&dir);
+        let mut db = Connection::open(&path).unwrap();
+        let fails: Step = |tx| {
+            tx.execute("DELETE FROM messages", [])?;
+            bail!("no")
+        };
+        let error = climb(&mut db, Some(&path), &[order_within_one_time, fails]).unwrap_err();
+        assert_eq!(format!("{error:#}"), "upgrading the database: no");
+        assert_eq!(version(&db).unwrap(), 0);
+        assert!(!has_column(&db, "messages", "ord").unwrap());
+        drop(db);
+        // The next start goes through all of it.
+        check_rows(&Store::open(&path).unwrap());
+        // A table of another shape under a new name stops it as well.
+        let dir = folder("other-table");
+        let path = old_database(&dir);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE meta(other TEXT)").unwrap();
+        assert!(Store::open(&path).is_err());
+        assert!(version(&db).unwrap() == 0 && !has_column(&db, "messages", "ord").unwrap());
+    }
+
+    #[test]
+    fn a_step_added_later_runs_alone() {
+        let dir = folder("later-step");
+        let path = old_database(&dir);
+        drop(Store::open(&path).unwrap());
+        drop_copy(&Connection::open(&path).unwrap(), &path).unwrap();
+        let mut db = Connection::open(&path).unwrap();
+        let not_again: Step = |_| bail!("this step was done");
+        let later: Step = |tx| set_meta(tx, "later", "1");
+        climb(&mut db, Some(&path), &[not_again, later]).unwrap();
+        assert_eq!((version(&db).unwrap(), meta(&db, "later").unwrap().as_deref()), (2, Some("1")));
+        // The copy is of what 0.1.0 left, not of what came later.
+        assert!(!copy_of(&path).exists());
+    }
+
+    #[test]
+    fn the_copy_has_no_secrets() {
+        let dir = folder("copy");
+        let path = old_database(&dir);
+        assert!(holds(&path, SECRET));
+        drop(Store::open(&path).unwrap());
+        let copy = copy_of(&path);
+        assert!(!holds(&copy, SECRET));
+        assert_eq!(std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777, 0o600);
+        // It is alone, and a database of the earlier version otherwise.
+        let files = std::fs::read_dir(&*dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+        assert_eq!(files.filter(|name| name.contains("before-networks")).collect::<Vec<_>>(), ["confluence.db.before-networks"]);
+        let db = Connection::open(&copy).unwrap();
+        assert_eq!(version(&db).unwrap(), 0);
+        let count = |table: &str| db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(["accounts", "chats", "messages", "stickers", "secrets"].map(count), [1, 2, 3, 1, 0]);
+    }
+
+    #[test]
+    fn the_copy_goes_after_a_week() {
+        let dir = folder("copy-age");
+        let path = old_database(&dir);
+        drop(Store::open(&path).unwrap());
+        let db = Connection::open(&path).unwrap();
+        let made: i64 = meta(&db, COPY_MADE).unwrap().unwrap().parse().unwrap();
+        let there = |now: i64| {
+            drop_old_copy(&db, &path, now).unwrap();
+            copy_of(&path).exists()
+        };
+        // Not while there is something left to put right.
+        assert!(there(made + COPY_AGE));
+        set_meta(&db, REPAIRED, "1").unwrap();
+        assert!(there(made + COPY_AGE - 1));
+        assert!(!there(made + COPY_AGE));
+        assert!(meta(&db, COPY_MADE).unwrap().is_none());
+        // Each start looks.
+        std::fs::write(copy_of(&path), "").unwrap();
+        set_meta(&db, COPY_MADE, "1000").unwrap();
+        drop(db);
+        drop(Store::open(&path).unwrap());
+        assert!(!copy_of(&path).exists());
+    }
+}

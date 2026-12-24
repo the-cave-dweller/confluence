@@ -3,14 +3,18 @@
 //! Chats and messages are kept as JSON next to the few columns queries need,
 //! so the model can grow without migrations.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use confluence_core::model::*;
 
+use crate::schema;
+
 pub struct Store {
     db: Connection,
+    /// Its file; none for one in memory.
+    path: Option<PathBuf>,
 }
 
 /// An account as stored: the live state is not persisted.
@@ -23,36 +27,40 @@ pub struct StoredAccount {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        let db = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-        db.pragma_update(None, "journal_mode", "WAL")?;
-        db.pragma_update(None, "synchronous", "NORMAL")?;
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS accounts(
-                 id TEXT PRIMARY KEY, protocol TEXT NOT NULL, label TEXT NOT NULL, display_name TEXT);
-             CREATE TABLE IF NOT EXISTS chats(
-                 account TEXT NOT NULL, id TEXT NOT NULL, last_ts INTEGER NOT NULL, data TEXT NOT NULL,
-                 PRIMARY KEY(account, id));
-             CREATE TABLE IF NOT EXISTS messages(
-                 account TEXT NOT NULL, chat TEXT NOT NULL, id TEXT NOT NULL, ts INTEGER NOT NULL,
-                 data TEXT NOT NULL, PRIMARY KEY(account, chat, id));
-             CREATE INDEX IF NOT EXISTS messages_by_time ON messages(account, chat, ts);
-             CREATE TABLE IF NOT EXISTS secrets(
-                 account TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
-                 PRIMARY KEY(account, key));
-             CREATE TABLE IF NOT EXISTS stickers(
-                 id TEXT PRIMARY KEY, last_used INTEGER NOT NULL, data TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS removed_stickers(id TEXT PRIMARY KEY);",
-        )?;
-        Ok(Store { db })
+        let mut db = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        schema::prepare(&mut db, Some(path))?;
+        if let Err(e) = schema::drop_old_copy(&db, path, crate::hub::now_ms()) {
+            log::warn!("[store] removing the copy of the database: {e:#}");
+        }
+        Ok(Store { db, path: Some(path.to_path_buf()) })
     }
 
     #[cfg(test)]
     pub fn in_memory() -> Self {
-        let dir = std::env::temp_dir().join(format!("confluence-store-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(format!("{:?}.db", std::thread::current().id()));
-        let _ = std::fs::remove_file(&path);
-        Store::open(&path).unwrap()
+        let mut db = Connection::open_in_memory().unwrap();
+        schema::prepare(&mut db, None).unwrap();
+        Store { db, path: None }
+    }
+
+    /// A fact about the database that is kept in it: how far a job that goes
+    /// through it has come, or that it is done.
+    #[allow(dead_code)]
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        schema::meta(&self.db, key)
+    }
+
+    #[allow(dead_code)]
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        schema::set_meta(&self.db, key, value)
+    }
+
+    /// Removes the copy of the database that was kept when it was upgraded.
+    /// It holds the messages of every account of that time.
+    pub fn drop_copy(&self) -> Result<()> {
+        match &self.path {
+            Some(path) => schema::drop_copy(&self.db, path),
+            None => Ok(()),
+        }
     }
 
     pub fn accounts(&self) -> Result<Vec<StoredAccount>> {
@@ -149,9 +157,9 @@ impl Store {
 
     pub fn save_message(&self, m: &Message) -> Result<()> {
         self.db.execute(
-            "INSERT INTO messages(account, chat, id, ts, data) VALUES(?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(account, chat, id) DO UPDATE SET ts = ?4, data = ?5",
-            params![m.account, m.chat, m.id, m.ts, serde_json::to_string(m)?],
+            "INSERT INTO messages(account, chat, id, ts, ord, data) VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(account, chat, id) DO UPDATE SET ts = ?4, ord = ?5, data = ?6",
+            params![m.account, m.chat, m.id, m.ts, m.order, serde_json::to_string(m)?],
         )?;
         Ok(())
     }
@@ -160,11 +168,11 @@ impl Store {
         let tx = self.db.transaction()?;
         {
             let mut st = tx.prepare(
-                "INSERT INTO messages(account, chat, id, ts, data) VALUES(?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(account, chat, id) DO UPDATE SET ts = ?4, data = ?5",
+                "INSERT INTO messages(account, chat, id, ts, ord, data) VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(account, chat, id) DO UPDATE SET ts = ?4, ord = ?5, data = ?6",
             )?;
             for m in messages {
-                st.execute(params![m.account, m.chat, m.id, m.ts, serde_json::to_string(m)?])?;
+                st.execute(params![m.account, m.chat, m.id, m.ts, m.order, serde_json::to_string(m)?])?;
             }
         }
         tx.commit()?;
@@ -180,7 +188,8 @@ impl Store {
     }
 
     /// Up to `limit` messages older than `before`, oldest first, and whether
-    /// the store holds more before them.
+    /// the store holds more before them. Among those of one time their
+    /// `order` counts, and then which was stored first.
     ///
     /// A time is all a client has to ask for the next page with, and several
     /// messages may share one (some networks count in whole seconds). Those
@@ -192,7 +201,7 @@ impl Store {
         let row = |r: &rusqlite::Row| Ok((r.get::<_, String>(0)?, r.get::<_, Timestamp>(1)?));
         let mut st = self.db.prepare(
             "SELECT data, ts FROM messages WHERE account = ?1 AND chat = ?2 AND ts < ?3
-             ORDER BY ts DESC, rowid DESC LIMIT ?4",
+             ORDER BY ts DESC, ord DESC, rowid DESC LIMIT ?4",
         )?;
         // One extra row tells whether there is more.
         let mut rows =
@@ -204,7 +213,7 @@ impl Store {
                 // The page would end among messages of one time: all of them go in.
                 rows.retain(|(_, ts)| *ts > oldest);
                 let mut st = self.db.prepare(
-                    "SELECT data, ts FROM messages WHERE account = ?1 AND chat = ?2 AND ts = ?3 ORDER BY rowid DESC",
+                    "SELECT data, ts FROM messages WHERE account = ?1 AND chat = ?2 AND ts = ?3 ORDER BY ord DESC, rowid DESC",
                 )?;
                 for same in st.query_map(params![account, chat, oldest], row)? {
                     rows.push(same?);
@@ -398,6 +407,29 @@ mod tests {
     }
 
     #[test]
+    fn batches_of_one_second_keep_the_order_of_their_network() {
+        let mut s = Store::in_memory();
+        let batch = |orders: &[i64]| orders.iter().map(|n| Message { order: *n, ..msg(&format!("m{n}"), 10) }).collect::<Vec<_>>();
+        // A page of history cut within one second: its newer half comes first.
+        s.save_messages(&batch(&[13, 14, 15])).unwrap();
+        s.save_messages(&batch(&[11, 12])).unwrap();
+        s.save_message(&msg("later", 20)).unwrap();
+        s.save_message(&msg("earlier", 5)).unwrap();
+        let ids = |before, limit| s.messages("a", "c", before, limit).unwrap().0.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(None, 10), ["earlier", "m11", "m12", "m13", "m14", "m15", "later"]);
+        // Also where a page would end among them, which it does not.
+        assert_eq!(ids(None, 3), ["m11", "m12", "m13", "m14", "m15", "later"]);
+        assert_eq!(ids(Some(10), 3), ["earlier"]);
+        s.delete_message("a", "c", "later").unwrap();
+        assert_eq!(s.newest_message("a", "c").unwrap().unwrap().id, "m15");
+        // A message that comes again, now with its number, takes its place.
+        s.save_message(&msg("m0", 10)).unwrap();
+        assert_eq!(ids(None, 1)[0], "m0");
+        s.save_message(&Message { order: 16, ..msg("m0", 10) }).unwrap();
+        assert_eq!(ids(None, 1).last().unwrap(), "m0");
+    }
+
+    #[test]
     fn messages_left_unsent_are_marked_failed() {
         let mut s = Store::in_memory();
         let pending = |id: &str| Message { outgoing: true, status: Delivery::Pending, ..msg(id, 10) };
@@ -425,11 +457,14 @@ mod tests {
 
         s.save_secret("a", "k", "v").unwrap();
         assert_eq!(s.secret("a", "k").unwrap().as_deref(), Some("v"));
+        s.set_meta("job", "5").unwrap();
+        s.set_meta("job", "6").unwrap();
         s.save_secret("a", "gone", "v").unwrap();
         s.delete_secret("a", "gone").unwrap();
         assert!(s.secret("a", "gone").unwrap().is_none());
         s.delete_account("a").unwrap();
         assert!(s.secret("a", "k").unwrap().is_none());
+        assert_eq!((s.meta("job").unwrap().as_deref(), s.meta("none").unwrap()), (Some("6"), None));
         assert!(s.messages("a", "c", None, 10).unwrap().0.is_empty());
     }
 }

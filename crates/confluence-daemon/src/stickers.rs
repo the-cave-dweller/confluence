@@ -476,17 +476,40 @@ pub(crate) mod tests {
         out.into_inner()
     }
 
-    /// Points the library, and the daemon's settings and cache, at a scratch
-    /// directory for the test.
-    pub(crate) fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("confluence-stickers-{}-{name}", std::process::id()));
+    /// A directory of a test's own, gone with all it holds when the test
+    /// lets go of it: `let _ = …` does so at once.
+    pub(crate) struct Folder(PathBuf);
+
+    impl std::ops::Deref for Folder {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub(crate) fn folder(name: &str) -> Folder {
+        let dir = std::env::temp_dir().join(format!("confluence-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        Folder(dir)
+    }
+
+    /// Points the library, and the daemon's settings and cache, at a scratch
+    /// directory for the test.
+    pub(crate) fn scratch(name: &str) -> Folder {
+        let dir = folder(name);
         // SAFETY: the tests that use these run in one process, one at a time,
         // and each sets the same variables to a directory of its own before
         // touching the library.
         unsafe {
-            std::env::set_var("XDG_DATA_HOME", &dir);
+            std::env::set_var("XDG_DATA_HOME", &*dir);
             std::env::set_var("XDG_CONFIG_HOME", dir.join("config"));
             std::env::set_var("XDG_CACHE_HOME", dir.join("cache"));
         }
@@ -507,7 +530,7 @@ pub(crate) mod tests {
     #[test]
     fn converts_to_a_square_and_deduplicates() {
         let _guard = lock(&ENV);
-        scratch("convert");
+        let _dir = scratch("convert");
         let store = Mutex::new(Store::in_memory());
         let (first, added) = add_bytes(&store, &png([0, 255, 0, 255], 100, 50), false, 0, None).unwrap();
         assert!(added);

@@ -3,8 +3,11 @@
 
 mod demo;
 mod hub;
+mod network;
 mod notify;
+mod schema;
 mod server;
+mod settings;
 mod stickers;
 mod store;
 
@@ -66,7 +69,8 @@ async fn run() -> Result<()> {
     std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).context("protecting the database")?;
 
     let (notes_tx, notes_rx) = tokio::sync::mpsc::unbounded_channel();
-    let hub = hub::Hub::new(store, notes_tx);
+    let settings = settings::SettingsFile::new(&paths::config_dir());
+    let hub = hub::Hub::new(store, notes_tx, settings, network::Network::of_this_device());
     tokio::spawn(notify::run(hub.clone(), notes_rx));
     hub.start();
     tokio::spawn(server::serve(hub.clone(), listener));

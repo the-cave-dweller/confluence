@@ -21,7 +21,7 @@ pub enum Note {
     Message { account: String, chat: String, title: String, body: String, icon: Option<String> },
     /// The chat was read: withdraw its notification.
     Clear { account: String, chat: String },
-    IncomingCall { call: CallInfo },
+    IncomingCall { call: Box<CallInfo> },
     ClearCall { call: String },
 }
 

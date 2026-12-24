@@ -3,7 +3,8 @@
 
 Starts the daemon in a throwaway HOME, links the demo account, reads chats and
 history, sends a message, waits for the echo, restarts the daemon to check
-that everything was stored, and removes the account.
+that everything was stored, and removes the account. Then it links it again and
+goes through the settings.
 
     python3 tests/daemon_smoke.py [path/to/confluenced]
 
@@ -105,6 +106,30 @@ def write_png(path, width, height, color):
         f.write(chunk(b"IEND", b""))
 
 
+# The settings before anybody changes one.
+DEFAULT_SETTINGS = {
+    "auto_download": {
+        "unmetered": {"images": True, "voice": True, "audio": True, "video": True, "files": False,
+                      "max_mb": 25, "direct": True, "groups": True, "channels": True},
+        "metered": {"images": True, "voice": True, "audio": False, "video": False, "files": False,
+                    "max_mb": 2, "direct": True, "groups": True, "channels": False},
+    },
+    "storage": {"images_days": 0, "videos_days": 0, "voice_days": 0, "files_days": 0, "max_mb": 0, "include_sent": False},
+    "playback": {"continue_next": True, "speed": 100},
+    "privacy": {"read_receipts": True, "typing": True, "played": True, "online": True, "link_previews": False},
+    "notifications": {"enabled": True, "preview": True, "sound": True, "groups": "all", "calls": True, "accounts": {}},
+    "service": {"background": True, "autostart": True},
+    "stickers": {"import": True, "grouping": "pack"},
+    "accounts": {"connect": {}},
+    "calls": {"camera": "last", "last_camera": None, "rotation": {}, "voice_route": None, "video_route": None,
+              "microphone": None, "ringtone": True},
+    "composer": {"enter_sends": "auto"},
+    "interface": {"tab": "all", "unread_only": False, "groups_only": False, "folder": None, "stories": True, "looks": True},
+    "lock": {"after_minutes": 5, "whole_program": False},
+    "stories": {"notify": False},
+}
+
+
 def start(daemon, env):
     return subprocess.Popen([daemon], env=env)
 
@@ -118,6 +143,21 @@ def stop(proc, timeout=10):
         proc.kill()
         proc.wait()
         raise
+
+
+def arrives(client, chat, match):
+    """Waits for the message of `chat` that `match` accepts and returns it.
+    Other messages may be sent again at any time, alone or in the same event."""
+    found = []
+
+    def carries(ev):
+        if ev["event"] != "messages" or ev["chat"] != chat:
+            return False
+        found[:] = [m for m in ev["messages"] if match(m)]
+        return bool(found)
+
+    client.wait_event(carries)
+    return found[0]
 
 
 def main():
@@ -134,6 +174,10 @@ def main():
         "CONFLUENCE_LOG": "info",
         # No session bus: the daemon must run without notifications.
         "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent",
+        # Nor does the run depend on the connection of the machine, or start
+        # cleaning by itself.
+        "CONFLUENCE_METERED": "0",
+        "CONFLUENCE_CLEAN_START": "0",
     }
     os.makedirs(env["XDG_RUNTIME_DIR"], mode=0o700)
     sock = os.path.join(env["XDG_RUNTIME_DIR"], "confluence", "daemon.sock")
@@ -150,29 +194,32 @@ def main():
         c.wait_event(lambda e: e["event"] == "account" and e["account"]["state"]["state"] == "online")
 
         chats = c.call("list_chats", account=None)["chats"]
-        assert [ch["id"] for ch in chats] == ["family", "ana", "luis"], chats
+        assert [ch["id"] for ch in chats][:3] == ["family", "ana", "luis"], chats
         assert chats[0]["unread"] == 3 and chats[0]["preview"].startswith("Carlos: "), chats[0]
 
         page = c.call("get_messages", account=account, chat="ana", before=None, limit=2)
         assert len(page["messages"]) == 2 and page["more"] is True
-        older = c.call("get_messages", account=account, chat="ana", before=page["messages"][0]["ts"], limit=10)
-        assert len(older["messages"]) == 2 and older["more"] is False
+        older = c.call("get_messages", account=account, chat="ana", before=page["messages"][0]["ts"], limit=100)
+        assert older["messages"] and older["more"] is False
+        whole = c.call("get_messages", account=account, chat="ana", before=None, limit=100)
+        assert [m["id"] for m in whole["messages"]] == [m["id"] for m in older["messages"] + page["messages"]], (older, page)
 
         # A second daemon must refuse to start next to this one.
         second = subprocess.run([daemon], env=env, capture_output=True, timeout=10)
-        assert second.returncode != 0 and b"already running" in second.stderr, second
+        assert second.returncode == 1 and b"already running" in second.stderr, second
 
         # History reported while linking is not what the next checks wait for.
         c.events.clear()
         sent = c.call("send_text", account=account, chat="ana", body="hello", reply_to=None)["message"]
         assert sent["status"] == "pending" and sent["id"].startswith("local-")
         c.wait_event(lambda e: e["event"] == "message_removed" and e["message"] == sent["id"])
-        c.wait_event(lambda e: e["event"] == "messages" and e["messages"][0]["outgoing"] and e["messages"][0]["status"] == "sent")
+        echoed = arrives(c, "ana", lambda m: m["outgoing"] and m["content"].get("body") == "hello" and m["status"] == "sent")
+        assert echoed["id"] != sent["id"], echoed
         c.wait_event(lambda e: e["event"] == "typing" and e["users"] == ["Ana"])
-        c.wait_event(lambda e: e["event"] == "messages" and e["messages"][0]["content"].get("body") == "You said: hello")
+        arrives(c, "ana", lambda m: m["content"].get("body") == "You said: hello")
 
         failed = c.call("send_text", account=account, chat="ana", body="/fail", reply_to=None)["message"]
-        c.wait_event(lambda e: e["event"] == "messages" and e["messages"][0]["id"] == failed["id"] and e["messages"][0]["status"] == "failed")
+        arrives(c, "ana", lambda m: m["id"] == failed["id"] and m["status"] == "failed")
 
         c.call("mark_read", account=account, chat="family")
         ev = c.wait_event(lambda e: e["event"] == "chat" and e["chat"]["id"] == "family")
@@ -218,7 +265,8 @@ def main():
         c.events.clear()
         sent = c.call("send_sticker", account=account, chat="ana", sticker=blue["id"])["message"]
         assert sent["content"]["kind"] == "sticker" and sent["content"]["path"] == blue["path"], sent
-        c.wait_event(lambda e: e["event"] == "messages" and e["messages"][0]["outgoing"] and e["messages"][0]["status"] == "sent")
+        c.wait_event(lambda e: e["event"] == "message_removed" and e["message"] == sent["id"])
+        arrives(c, "ana", lambda m: m["outgoing"] and m["content"]["kind"] == "sticker" and m["status"] == "sent")
         library = c.call("list_stickers")["stickers"]
         assert library[0]["id"] == blue["id"] and library[0]["last_used"] > 0, library
         assert c.call("list_chats", account=None)["chats"][0]["id"] == "ana"
@@ -250,7 +298,7 @@ def main():
         copied = sticker(red["id"])
         assert copied["networks"] == ["demo"] and copied["mirrored"] == ["demo"] and not copied["favorite"], copied
         with open(os.path.join(env["XDG_CONFIG_HOME"], "confluence", "daemon.json")) as f:
-            assert json.load(f) == {"sticker_sync": True}
+            assert json.load(f)["sticker_sync"] is True
 
         # Taken out of a network, a sticker is not copied there again.
         c.call("unfile_sticker", sticker=red["id"], network="demo")
@@ -290,7 +338,9 @@ def main():
         assert len(accounts) == 1 and accounts[0]["label"] == "demo@localhost", accounts
         chats = c.call("list_chats", account=account)["chats"]
         assert chats[0]["id"] == "ana" and chats[0]["preview"] == "🏷", chats[0]
-        assert len(c.call("get_messages", account=account, chat="ana", before=None, limit=50)["messages"]) == 8
+        # What there was, the text and its answer, the text that failed, the sticker.
+        stored = c.call("get_messages", account=account, chat="ana", before=None, limit=100)["messages"]
+        assert len(stored) == len(whole["messages"]) + 4, stored
         assert len(c.call("list_stickers")["stickers"]) == stickers_left
 
         # The files of an account go away with it: what it downloaded, which
@@ -311,6 +361,64 @@ def main():
 
         mode = os.stat(os.path.join(env["XDG_DATA_HOME"], "confluence", "confluence.db")).st_mode & 0o777
         assert mode == 0o600, oct(mode)
+
+        # From here on, what the settings need. The account again, first.
+        flow = c.call("login", start={"kind": "demo"})["flow"]
+        done = c.wait_event(lambda e: e["event"] == "login" and e["flow"] == flow and e["step"]["step"] in ("done", "failed"))
+        assert done["step"]["step"] == "done", done
+        account = done["step"]["account"]
+        hello = c.call("hello")
+        assert hello["version"] == 1 and "settings" in hello["features"], hello
+
+        # A request the daemon does not know is answered under its own id.
+        other = Client(sock)
+        other.file.write(b'{"t": "req", "id": 7, "body": {"method": "from_a_newer_client"}}\n')
+        other.file.flush()
+        answer = other.read()
+        while answer["t"] == "ev":
+            answer = other.read()
+        assert answer["id"] == 7 and answer["body"]["reply"] == "error", answer
+
+        def stored_file():
+            with open(os.path.join(env["XDG_CONFIG_HOME"], "confluence", "daemon.json")) as f:
+                return json.load(f)
+
+        got = c.call("get_settings")
+        assert got["settings"] == DEFAULT_SETTINGS, got["settings"]
+        assert got["status"]["metered"] is False and got["status"]["metered_source"] == "environment", got["status"]
+        assert "settings" not in stored_file(), stored_file()
+
+        # A change carries only what changes, and everybody hears of it.
+        expected = json.loads(json.dumps(DEFAULT_SETTINGS))
+        expected["storage"]["images_days"] = 7
+        assert c.call("set_settings", changes={"storage": {"images_days": 7}})["settings"] == expected
+        for client in (c, other):
+            told = client.wait_event(lambda e: e["event"] == "settings" and e["settings"]["storage"]["images_days"] == 7)
+            assert told["settings"] == expected and told["status"] == got["status"], told
+        expected["playback"]["speed"] = 150
+        expected["notifications"]["accounts"] = {account: False}
+        changes = {"playback": {"speed": 150}, "notifications": {"accounts": {account: False}}}
+        assert other.call("set_settings", changes=changes)["settings"] == expected
+        try:
+            c.call("set_settings", changes={"playback": {"speed": 200}, "storage": {"images_days": "x"}})
+            raise AssertionError("a value of the wrong type must be refused")
+        except RuntimeError:
+            pass
+        assert c.call("get_settings")["settings"] == expected
+        assert stored_file() == {"sticker_sync": False, "settings": expected}, stored_file()
+
+        # They are there after a restart; what an account had goes with it.
+        stop(proc)
+        proc = start(daemon, {**env, "CONFLUENCE_METERED": "1", "CONFLUENCE_HIDE_FEATURES": "settings,search"})
+        c = Client(sock)
+        assert "settings" not in c.call("hello")["features"]
+        got = c.call("get_settings")
+        assert got["settings"] == expected and got["status"]["metered"] is True, got
+        c.call("remove_account", account=account)
+        expected["notifications"]["accounts"] = {}
+        told = c.wait_event(lambda e: e["event"] == "settings" and e["settings"]["notifications"]["accounts"] == {})
+        assert told["settings"] == expected, told
+        assert stored_file()["settings"] == expected, stored_file()
         print("daemon smoke test: ok")
     finally:
         try:

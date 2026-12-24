@@ -1,6 +1,6 @@
 //! The control socket: newline-delimited JSON frames, see `confluence_core::ipc`.
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,6 +18,16 @@ static CLIENTS: AtomicUsize = AtomicUsize::new(0);
 
 /// Binds the socket, refusing to start next to a running daemon.
 pub async fn bind(path: &Path) -> Result<UnixListener> {
+    // Two daemons that start together must not take each other's socket for
+    // one left behind: from the look to the binding, each has its turn.
+    let turn = path.with_extension("lock");
+    let _turn = tokio::task::spawn_blocking(move || {
+        let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(&turn)?;
+        file.lock()?;
+        std::io::Result::Ok(file)
+    })
+    .await?
+    .context("waiting for another daemon to start")?;
     if path.exists() {
         if UnixStream::connect(path).await.is_ok() {
             bail!("another daemon is already running on {}", path.display());
@@ -54,7 +64,8 @@ pub async fn serve(hub: Arc<Hub>, listener: UnixListener) {
 }
 
 /// Requests that take effect in the order the client made them: what it
-/// sends to a chat, which chat it shows, what the user typed for a login.
+/// sends to a chat, which chat it shows, what the user typed for a login,
+/// which switch was turned.
 /// The daemon answers all of them without waiting for a network.
 fn in_order(request: &Request) -> bool {
     matches!(
@@ -64,6 +75,10 @@ fn in_order(request: &Request) -> bool {
             | Request::SendSticker { .. }
             | Request::Focus { .. }
             | Request::LoginInput { .. }
+            | Request::SetSettings { .. }
+            | Request::SetStickerSync { .. }
+            | Request::UndoStickerSync
+            | Request::NetworkHint { .. }
     )
 }
 
@@ -73,7 +88,42 @@ fn request_id(line: &str) -> Option<u64> {
     frame.get("id")?.as_u64()
 }
 
-async fn client(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
+/// What the log says about such a frame. The error itself stays out of it: it
+/// quotes the value that did not fit, which may be a password.
+fn about_bad_frame(line: &str, error: &serde_json::Error) -> String {
+    let frame = serde_json::from_str::<serde_json::Value>(line).unwrap_or_default();
+    // A name is letters and underscores; anything else is not repeated.
+    let method = frame["body"]["method"].as_str().filter(|m| m.len() <= 40 && m.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+    format!(
+        "id {}, method {}: {:?} error at line {} column {}",
+        frame["id"].as_u64().unwrap_or(0),
+        method.unwrap_or("unknown"),
+        error.classify(),
+        error.line(),
+        error.column()
+    )
+}
+
+/// An answer as it leaves. Requests are answered side by side with the events,
+/// so one with the settings may have waited while a newer event went out.
+fn up_to_date(hub: &Hub, frame: Frame) -> Frame {
+    match frame {
+        Frame::Res { id, body: Reply::Settings { .. } } => Frame::Res { id, body: hub.settings_reply() },
+        frame => frame,
+    }
+}
+
+/// Does what a request asks and answers it, also when the work ends without
+/// an answer: the client waits for one, for as long as it takes.
+async fn answer(hub: Arc<Hub>, id: u64, body: Request) -> Frame {
+    let body = tokio::spawn(async move { hub.handle(body).await }).await.unwrap_or_else(|e| {
+        log::error!("[server] request {id} ended without an answer: {e}");
+        Reply::Error { message: "The request ended without an answer".into() }
+    });
+    Frame::Res { id, body }
+}
+
+pub(crate) async fn client(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
     let (read, mut write) = stream.into_split();
     let mut lines = BufReader::new(read).lines();
     let mut events = hub.subscribe();
@@ -91,8 +141,7 @@ async fn client(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
                     Ok(Frame::Req { id, body }) if in_order(&body) => {
                         // Answered before the next frame is read: these wait
                         // for nothing, and their order is the client's.
-                        let body = hub.handle(body).await;
-                        let _ = reply_tx.send(Frame::Res { id, body });
+                        let _ = reply_tx.send(answer(hub.clone(), id, body).await);
                     }
                     Ok(Frame::Req { id, body }) => {
                         let quit = matches!(body, Request::Quit);
@@ -100,8 +149,7 @@ async fn client(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
                         let tx = reply_tx.clone();
                         // Slow requests (history, media) must not hold up the others.
                         let task = tokio::spawn(async move {
-                            let body = hub.handle(body).await;
-                            let _ = tx.send(Frame::Res { id, body });
+                            let _ = tx.send(answer(hub, id, body).await);
                         });
                         if quit {
                             let _ = task.await;
@@ -109,7 +157,7 @@ async fn client(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
                     }
                     Ok(_) => log::debug!("[server] ignoring a frame only the daemon sends"),
                     Err(e) => {
-                        log::warn!("[server] bad frame: {e}");
+                        log::warn!("[server] bad frame: {}", about_bad_frame(&line, &e));
                         // A request this daemon does not know, from a newer
                         // client, still has an id: whoever waits for the
                         // answer gets the error. Without one there is
@@ -120,7 +168,7 @@ async fn client(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
                 }
                 continue;
             }
-            Some(frame) = reply_rx.recv() => frame,
+            Some(frame) = reply_rx.recv() => up_to_date(&hub, frame),
             event = events.recv() => match event {
                 Ok(body) => Frame::Ev { body },
                 Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -141,10 +189,12 @@ async fn client(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
 #[cfg(test)]
 #[allow(clippy::await_holding_lock)]
 mod tests {
+    use confluence_core::model::Protocol;
+
     use super::*;
     use crate::hub::lock;
-    use crate::stickers::tests::{ENV, scratch};
-    use crate::store::Store;
+    use crate::hub::tests::{Fake, hub, link};
+    use crate::stickers::tests::{ENV, folder};
 
     #[test]
     fn the_id_of_a_request_is_read_from_a_frame_not_understood() {
@@ -153,12 +203,40 @@ mod tests {
         assert_eq!(request_id("not a frame"), None);
     }
 
+    #[test]
+    fn the_log_does_not_repeat_what_a_bad_frame_holds() {
+        let about = |line: &str| about_bad_frame(line, &serde_json::from_str::<Frame>(line).unwrap_err());
+        for (line, method) in [
+            (r#"{"t":"req","id":7,"body":{"method":"login_input","flow":"hunter-two","text":"x"}}"#, "login_input"),
+            (r#"{"t":"req","id":7,"body":{"method":"unlock","code":482913}}"#, "unlock"),
+            (r#"{"t":"req","id":7,"body":{"method":"482913 hunter-two"}}"#, "unknown"),
+            (r#"{"t":"req","id":7,"body":{"method":["hunter-two"]}}"#, "unknown"),
+        ] {
+            let said = about(line);
+            assert!(said.starts_with(&format!("id 7, method {method}: Data error")), "{said}");
+            assert!(!said.contains("hunter") && !said.contains("482913"), "{said}");
+        }
+        assert_eq!(about("hunter-two"), "id 0, method unknown: Syntax error at line 1 column 1");
+    }
+
+    #[tokio::test]
+    async fn settings_leave_as_they_are_when_they_leave() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("late");
+        let waiting = hub.handle(Request::GetSettings).await;
+        // Changed for everybody while that answer waits for its turn.
+        let changes = serde_json::json!({"playback": {"speed": 150}});
+        assert!(matches!(hub.handle(Request::SetSettings { changes }).await, Reply::Settings { .. }));
+        let left = up_to_date(&hub, Frame::Res { id: 7, body: waiting });
+        assert!(matches!(left, Frame::Res { id: 7, body: Reply::Settings { settings, .. } } if settings.playback.speed == 150));
+        // Any other frame is left alone.
+        assert!(matches!(up_to_date(&hub, Frame::Res { id: 8, body: Reply::Ok }), Frame::Res { id: 8, body: Reply::Ok }));
+    }
+
     #[tokio::test]
     async fn an_unknown_request_is_answered_under_its_id() {
         let _guard = lock(&ENV);
-        scratch("server");
-        let (notes, _) = mpsc::unbounded_channel();
-        let hub = Hub::new(Store::in_memory(), notes);
+        let (hub, _dir) = hub("server");
         let (ours, theirs) = UnixStream::pair().unwrap();
         tokio::spawn(client(hub, theirs));
         let (read, mut write) = ours.into_split();
@@ -174,5 +252,47 @@ mod tests {
         let mut next = async || serde_json::from_str::<Frame>(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert!(matches!(next().await, Frame::Res { id: 7, body: Reply::Error { .. } }));
         assert!(matches!(next().await, Frame::Res { id: 8, body: Reply::Ok }));
+    }
+
+    #[tokio::test]
+    async fn a_request_that_breaks_is_answered_too() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("breaks");
+        link(&hub, "demo-1", Protocol::Demo, Some(Arc::new(Fake::that_breaks())));
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        tokio::spawn(client(hub, theirs));
+        let (read, mut write) = ours.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let mut ask = async |frame: &str| {
+            write.write_all(format!("{frame}\n").as_bytes()).await.unwrap();
+            serde_json::from_str::<Frame>(&lines.next_line().await.unwrap().unwrap()).unwrap()
+        };
+
+        let reply = ask(r#"{"t":"req","id":7,"body":{"method":"load_older","account":"demo-1","chat":"ana"}}"#).await;
+        let Frame::Res { id: 7, body: Reply::Error { message } } = reply else { panic!("{reply:?}") };
+        assert_eq!(message, "The request ended without an answer");
+        // The connection goes on.
+        assert!(matches!(ask(r#"{"t":"req","id":8,"body":{"method":"focus","chat":null}}"#).await, Frame::Res { id: 8, body: Reply::Ok }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn only_one_of_two_daemons_that_start_together_stays() {
+        let dir = folder("bind");
+        for round in 0..20 {
+            let path = dir.join(format!("{round}.sock"));
+            // Left behind by a daemon that was killed.
+            drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+            let start = || {
+                let path = path.clone();
+                tokio::spawn(async move { bind(&path).await })
+            };
+            let (one, other) = (start(), start());
+            let started: Vec<_> = [one.await.unwrap(), other.await.unwrap()].into_iter().collect();
+            assert_eq!(started.iter().filter(|s| s.is_ok()).count(), 1, "{started:?}");
+            let refused = started.iter().find_map(|s| s.as_ref().err()).unwrap();
+            assert!(refused.to_string().contains("already running"), "{refused:#}");
+            // The one that stayed is the one clients reach.
+            assert!(UnixStream::connect(&path).await.is_ok());
+        }
     }
 }

@@ -9,14 +9,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow, bail};
 use confluence_core::backend::{BackendRef, Host, HostRef, LoginContext};
-use confluence_core::ipc::{Event, PROTOCOL_VERSION, Reply, Request};
+use confluence_core::ipc::{Event, PROTOCOL_VERSION, Reply, Request, feature};
 use confluence_core::model::*;
 use confluence_core::paths;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use tokio::task::AbortHandle;
 
 use crate::demo;
+use crate::network::Network;
 use crate::notify::Note;
+use crate::settings::{self, SettingsFile};
 use crate::stickers;
 use crate::store::Store;
 
@@ -43,26 +45,58 @@ const COPIES_OWED: &str = "sticker-copies-owed";
 /// Longest a message being sent keeps the next ones of its chat waiting.
 const SEND_TURN: Duration = Duration::from_secs(300);
 
-fn settings_file() -> PathBuf {
-    paths::config_dir().join("daemon.json")
+/// What this service can do (`ipc::feature`), for the answer to `Hello`. A
+/// name is here once all of its requests work.
+pub const FEATURES: &[&str] = &[feature::SETTINGS];
+/// The capabilities of a network (`model::cap`) whose requests this service
+/// answers. One it does not is not announced, whatever the backend says.
+pub const CAPS: &[&str] = &[];
+
+const NOT_SAVED: &str = "Could not save the settings";
+
+/// `FEATURES`, without those named in `hidden`, separated by commas: for
+/// trying an interface as it looks next to an older service.
+fn features_but(hidden: Option<&str>) -> Vec<String> {
+    let hidden: Vec<&str> = hidden.unwrap_or_default().split(',').map(str::trim).collect();
+    FEATURES.iter().filter(|name| !hidden.contains(name)).map(|name| name.to_string()).collect()
 }
 
-fn load_sticker_sync() -> bool {
-    std::fs::read_to_string(settings_file())
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|json| json.get("sticker_sync").and_then(|v| v.as_bool()))
-        .unwrap_or(false)
-}
-
-fn save_sticker_sync(enabled: bool) {
-    let file = settings_file();
-    if let Some(dir) = file.parent() {
-        crate::private_dir(dir);
+/// An account of which nothing is known yet.
+fn new_account(id: &str, protocol: Protocol) -> Account {
+    Account {
+        id: id.to_string(),
+        protocol,
+        label: String::new(),
+        display_name: None,
+        state: AccountState::Connecting,
+        needs_verification: false,
+        calls: !matches!(protocol, Protocol::Matrix | Protocol::Telegram),
+        features: Features::default(),
+        bridges: Vec::new(),
+        caps: Vec::new(),
+        limits: Default::default(),
+        send_wait: None,
+        saved_chat: None,
+        proxy: false,
+        sync: None,
     }
-    let text = serde_json::json!({ "sticker_sync": enabled }).to_string();
-    if let Err(e) = std::fs::write(&file, text) {
-        log::warn!("[hub] saving {}: {e}", file.display());
+}
+
+/// The names in `caps` that are in `known`, sorted, each once.
+fn caps_among(known: &[&str], mut caps: Vec<String>) -> Vec<String> {
+    caps.retain(|name| known.contains(&name.as_str()));
+    caps.sort();
+    caps.dedup();
+    caps
+}
+
+/// Writes down in an account what its backend can do now. The backend is
+/// asked before the accounts are locked: it may ask the hub back.
+fn able(backend: &BackendRef) -> impl FnOnce(&mut Account) + use<> {
+    let (features, caps) = (backend.features(), caps_among(CAPS, backend.caps()));
+    move |account| {
+        account.features = features;
+        account.caps = caps;
     }
 }
 
@@ -94,6 +128,15 @@ pub struct Hub {
     focus: Mutex<Option<(String, String)>>,
     calls: Mutex<HashMap<String, CallInfo>>,
     notes: mpsc::UnboundedSender<Note>,
+    settings: Mutex<Settings>,
+    settings_file: SettingsFile,
+    /// One change of the settings at a time.
+    settings_turn: Mutex<()>,
+    network: Network,
+    /// What interfaces were last told about the machine, if any asked. Held
+    /// while they are told, so that the last event they hear is what holds.
+    /// Answers do not come in that order by themselves: see `settings_reply`.
+    told: Mutex<Option<ServiceStatus>>,
     /// Where the line of messages being sent to each chat ends, by account
     /// and chat.
     sending: Mutex<HashMap<(String, String), Turn>>,
@@ -137,8 +180,9 @@ fn preview_of(message: &Message, kind: ChatKind) -> String {
 }
 
 impl Hub {
-    pub fn new(store: Store, notes: mpsc::UnboundedSender<Note>) -> Arc<Hub> {
+    pub fn new(store: Store, notes: mpsc::UnboundedSender<Note>, settings_file: SettingsFile, network: Network) -> Arc<Hub> {
         let (events, _) = broadcast::channel(1024);
+        let (settings, sticker_sync) = settings_file.load();
         Arc::new_cyclic(|me| Hub {
             me: me.clone(),
             store: Mutex::new(store),
@@ -150,8 +194,13 @@ impl Hub {
             focus: Mutex::new(None),
             calls: Mutex::new(HashMap::new()),
             notes,
+            settings: Mutex::new(settings),
+            settings_file,
+            settings_turn: Mutex::new(()),
+            network,
+            told: Mutex::new(None),
             sending: Mutex::new(HashMap::new()),
-            sticker_sync: AtomicBool::new(load_sticker_sync()),
+            sticker_sync: AtomicBool::new(sticker_sync),
             sync_undo: AtomicBool::new(false),
             sync_kick: Notify::new(),
             sync_running: AtomicBool::new(false),
@@ -212,6 +261,122 @@ impl Hub {
             log::error!("[hub] saving account {account}: {e:#}");
         }
         self.emit(Event::Account { account: updated });
+    }
+
+    /// Asks the account's backend again what it can do, together with
+    /// another change of the account.
+    fn update_able(&self, account: &str, change: impl FnOnce(&mut Account)) {
+        let able = self.backend(account).ok().map(|backend| able(&backend));
+        self.update_account(
+            account,
+            |a| {
+                change(a);
+                if let Some(able) = able {
+                    able(a);
+                }
+            },
+            false,
+        );
+    }
+
+    /// What the service found out about the machine, as far as it knows now.
+    fn status(&self) -> ServiceStatus {
+        let (metered, source) = self.network.known();
+        ServiceStatus { metered, metered_source: source.into(), ..Default::default() }
+    }
+
+    /// Puts new settings in place and tells the interfaces. Without any, they
+    /// are only told when the machine is not as they were last told.
+    fn tell(&self, settings: Option<Settings>) -> ServiceStatus {
+        let mut told = lock(&self.told);
+        let status = self.status();
+        let differs = |t: &ServiceStatus| (t.metered, &t.voice_converter) != (status.metered, &status.voice_converter);
+        let news = settings.is_some() || told.as_ref().is_some_and(differs);
+        if let Some(settings) = settings {
+            *lock(&self.settings) = settings;
+        }
+        if news {
+            self.emit(Event::Settings { settings: self.settings(), status: status.clone() });
+        }
+        *told = Some(status.clone());
+        status
+    }
+
+    /// Looks at the connection again when that was a while ago, without
+    /// keeping anybody waiting.
+    fn look_at_network(&self) {
+        if self.network.is_stale() {
+            let hub = self.arc();
+            tokio::spawn(async move {
+                hub.network.metered().await;
+                hub.tell(None);
+            });
+        }
+    }
+
+    /// Changes the settings, stores them and tells everybody. What could not
+    /// be stored does not count: the old ones stay.
+    fn change_settings(&self, change: impl FnOnce(&Settings) -> Result<Settings>) -> Result<Reply> {
+        let _turn = lock(&self.settings_turn);
+        let old = self.settings();
+        let new = change(&old)?;
+        if let Err(e) = self.settings_file.save_settings(&old, &new) {
+            log::error!("[hub] saving the settings: {e}");
+            bail!(NOT_SAVED);
+        }
+        Ok(self.apply_settings(new))
+    }
+
+    /// The settings as they are now, for an answer that is about to leave. The
+    /// one its request was given may be older than an event sent since.
+    /// Nothing is looked up here: this runs between two frames of a client.
+    pub fn settings_reply(&self) -> Reply {
+        Reply::Settings { settings: self.settings(), status: self.status() }
+    }
+
+    fn apply_settings(&self, settings: Settings) -> Reply {
+        let status = self.tell(Some(settings.clone()));
+        let backends: Vec<BackendRef> = lock(&self.accounts).iter().filter_map(|e| e.backend.clone()).collect();
+        for backend in backends {
+            backend.settings_changed(&settings);
+        }
+        Reply::Settings { settings, status }
+    }
+
+    /// Forgets the switches of an account: its id may be given to another.
+    async fn forget_switches(&self, account: &str) {
+        let id = account.to_string();
+        let forgotten = self.blocking(move |hub| {
+            let _turn = lock(&hub.settings_turn);
+            // The file is asked too when the settings have nothing of the
+            // account: it may, if it could not be written the last time. And
+            // the account goes whether or not it can be written now.
+            let written = hub.settings_file.forget_account(&id);
+            let mut settings = hub.settings();
+            let notified = settings.notifications.accounts.remove(&id).is_some();
+            let connected = settings.accounts.connect.remove(&id).is_some();
+            if notified || connected {
+                hub.apply_settings(settings);
+            }
+            Ok(written?)
+        });
+        if let Err(e) = forgotten.await {
+            log::error!("[hub] saving the settings without {account}: {e:#}");
+        }
+    }
+
+    async fn save_sticker_sync(&self, enabled: bool) -> Result<()> {
+        self.blocking(move |hub| {
+            // Two changes at once leave the same in the file and here.
+            let _turn = lock(&hub.settings_turn);
+            hub.settings_file.save_sticker_sync(enabled).map_err(|e| {
+                log::error!("[hub] saving the sticker sync: {e}");
+                anyhow!(NOT_SAVED)
+            })?;
+            hub.sticker_sync.store(enabled, Ordering::Relaxed);
+            Ok(())
+        })
+        .await
     }
 
     /// The networks the sticker sync can copy to right now: those with an
@@ -553,23 +718,7 @@ impl Hub {
             }
         };
         for s in stored {
-            let account = Account {
-                id: s.id.clone(),
-                protocol: s.protocol,
-                label: s.label,
-                display_name: s.display_name,
-                state: AccountState::Connecting,
-                needs_verification: false,
-                calls: !matches!(s.protocol, Protocol::Matrix | Protocol::Telegram),
-                features: Features::default(),
-                bridges: Vec::new(),
-                caps: Vec::new(),
-                limits: Default::default(),
-                send_wait: None,
-                saved_chat: None,
-                proxy: false,
-                sync: None,
-            };
+            let account = Account { label: s.label, display_name: s.display_name, ..new_account(&s.id, s.protocol) };
             lock(&self.accounts).push(Entry { account, backend: None, provisional: false });
             let hub = self.arc();
             tokio::spawn(async move {
@@ -587,14 +736,15 @@ impl Hub {
     /// Takes over the backend of a stored account, once its session is
     /// open, and connects it.
     async fn restored(&self, account: &str, backend: BackendRef) {
-        let known = match lock(&self.accounts).iter_mut().find(|e| e.account.id == account) {
-            Some(e) => {
-                e.backend = Some(backend.clone());
-                true
-            }
-            None => false,
-        };
-        if !known {
+        let able = able(&backend);
+        let known = lock(&self.accounts).iter_mut().find(|e| e.account.id == account).map(|e| {
+            e.backend = Some(backend.clone());
+            able(&mut e.account);
+            e.account.clone()
+        });
+        if let Some(account) = known {
+            self.emit(Event::Account { account });
+        } else {
             // Removed while its session was being opened: it must not come
             // back to life, and nothing has signed it out yet.
             log::info!("[hub] {account} was removed while it was starting");
@@ -665,41 +815,25 @@ impl Hub {
         let protocol = start.protocol();
         let flow = self.next_flow.fetch_add(1, Ordering::Relaxed);
         let account = self.new_account_id(protocol);
-        lock(&self.accounts).push(Entry {
-            account: Account {
-                id: account.clone(),
-                protocol,
-                label: String::new(),
-                display_name: None,
-                state: AccountState::Connecting,
-                needs_verification: false,
-                calls: !matches!(protocol, Protocol::Matrix | Protocol::Telegram),
-                features: Features::default(),
-                bridges: Vec::new(),
-                caps: Vec::new(),
-                limits: Default::default(),
-                send_wait: None,
-                saved_chat: None,
-                proxy: false,
-                sync: None,
-            },
-            backend: None,
-            provisional: true,
-        });
+        lock(&self.accounts).push(Entry { account: new_account(&account, protocol), backend: None, provisional: true });
         let (tx, rx) = async_channel::unbounded();
         lock(&self.flows).insert(flow, Flow { account: account.clone(), input: tx, task: None });
 
         let hub = self.arc();
         let ctx = LoginContext { host: self.host(), account: account.clone(), flow, input: rx };
         let task = tokio::spawn(async move {
+            // Whoever had this id before, its switches are not for this account.
+            hub.forget_switches(&account).await;
             let result = login(ctx, start).await;
             lock(&hub.flows).remove(&flow);
             match result {
                 Ok(backend) => {
+                    let able = able(&backend);
                     let linked = {
                         let mut accounts = lock(&hub.accounts);
                         accounts.iter_mut().find(|e| e.account.id == account).map(|e| {
                             e.backend = Some(backend.clone());
+                            able(&mut e.account);
                             e.provisional = false;
                             if e.account.label.is_empty() {
                                 e.account.label = account.clone();
@@ -759,7 +893,12 @@ impl Hub {
         if let Some(b) = &removed.backend {
             self.sign_out(account, b).await;
         }
+        // Before its id is free again, which it is without its data.
+        self.forget_switches(account).await;
         self.drop_account_data(account);
+        if let Err(e) = lock(&self.store).drop_copy() {
+            log::error!("[hub] deleting the copy of the database: {e:#}");
+        }
         if last {
             // No account of the network holds the stickers any more: one
             // linked later starts without them.
@@ -953,7 +1092,33 @@ impl Hub {
     async fn dispatch(&self, request: Request) -> Result<Reply> {
         Ok(match request {
             Request::Hello { .. } => {
-                Reply::Hello { version: PROTOCOL_VERSION, daemon: env!("CARGO_PKG_VERSION").into(), features: Vec::new() }
+                let features = features_but(std::env::var("CONFLUENCE_HIDE_FEATURES").ok().as_deref());
+                Reply::Hello { version: PROTOCOL_VERSION, daemon: env!("CARGO_PKG_VERSION").into(), features }
+            }
+            Request::GetSettings => {
+                self.network.metered().await;
+                let status = self.tell(None);
+                Reply::Settings { settings: self.settings(), status }
+            }
+            Request::SetSettings { changes } => {
+                let reply = self
+                    .blocking(move |hub| {
+                        hub.change_settings(|current| {
+                            settings::merged(current, &changes).map_err(|e| {
+                                log::warn!("[hub] a change of the settings was refused: {e:#}");
+                                anyhow!("This is not a valid setting")
+                            })
+                        })
+                    })
+                    .await?;
+                self.look_at_network();
+                reply
+            }
+            Request::NetworkHint { metered } => {
+                self.network.hint(metered);
+                self.tell(None);
+                self.look_at_network();
+                Reply::Ok
             }
             Request::ListAccounts => Reply::Accounts {
                 accounts: lock(&self.accounts).iter().filter(|e| !e.provisional).map(|e| e.account.clone()).collect(),
@@ -1128,8 +1293,7 @@ impl Hub {
             }
             Request::StickerSyncStatus => Reply::StickerSync { status: self.sync_status() },
             Request::SetStickerSync { enabled } => {
-                self.sticker_sync.store(enabled, Ordering::Relaxed);
-                save_sticker_sync(enabled);
+                self.save_sticker_sync(enabled).await?;
                 if enabled {
                     // A new start gives refused copies another chance.
                     lock(&self.sync_failed).clear();
@@ -1141,8 +1305,7 @@ impl Hub {
                 Reply::StickerSync { status }
             }
             Request::UndoStickerSync => {
-                self.sticker_sync.store(false, Ordering::Relaxed);
-                save_sticker_sync(false);
+                self.save_sticker_sync(false).await?;
                 // The worker that copies also removes: after the copy it may
                 // be making, never next to it.
                 self.sync_undo.store(true, Ordering::Relaxed);
@@ -1325,7 +1488,7 @@ async fn restore(host: HostRef, protocol: Protocol, account: &str) -> Result<Bac
 impl Host for Hub {
     fn account_state(&self, account: &str, state: AccountState) {
         let online = state == AccountState::Online;
-        self.update_account(account, |a| a.state = state, false);
+        self.update_able(account, |a| a.state = state);
         if online {
             // A network just became reachable for the sticker sync.
             self.sync_kick.notify_one();
@@ -1345,6 +1508,14 @@ impl Host for Hub {
 
     fn account_needs_verification(&self, account: &str, needed: bool) {
         self.update_account(account, |a| a.needs_verification = needed, false);
+    }
+
+    fn account_bridges(&self, account: &str, bridges: Vec<BridgeState>) {
+        self.update_able(account, |a| a.bridges = bridges);
+    }
+
+    fn settings(&self) -> Settings {
+        lock(&self.settings).clone()
     }
 
     fn upsert_chat(&self, mut chat: Chat) {
@@ -1419,12 +1590,17 @@ impl Host for Hub {
         if chat_changed {
             self.emit(Event::Chat { chat: chat.clone() });
         }
-        if notify && !message.outgoing && !chat.muted {
+        let (allowed, preview) = {
+            let settings = lock(&self.settings);
+            (settings.notifications.enabled, settings.notifications.preview)
+        };
+        if notify && allowed && !message.outgoing && !chat.muted {
             let on_screen = lock(&self.focus)
                 .as_ref()
                 .is_some_and(|(a, c)| *a == message.account && *c == message.chat);
             if !on_screen {
                 let body = match chat.kind {
+                    _ if !preview => String::new(),
                     ChatKind::Direct => message.content.preview(),
                     _ => format!("{}: {}", message.sender_name, message.content.preview()),
                 };
@@ -1463,7 +1639,7 @@ impl Host for Hub {
             if self.is_provisional(&account) {
                 continue;
             }
-            batch.sort_by_key(|m| m.ts);
+            batch.sort_by_key(|m| (m.ts, m.order));
             let mut skip = batch.len().saturating_sub(EVENT_BATCH);
             // Clients page the rest by the time of the oldest message they
             // have: messages of one time go together.
@@ -1504,7 +1680,7 @@ impl Host for Hub {
         if ended || call.state != CallState::Ringing {
             self.note(Note::ClearCall { call: call.id.clone() });
         } else if is_new {
-            self.note(Note::IncomingCall { call: call.clone() });
+            self.note(Note::IncomingCall { call: Box::new(call.clone()) });
         }
         self.emit(Event::Call { call });
     }
@@ -1594,16 +1770,18 @@ impl Host for Hub {
 // throughout keeps the tests apart, not the tasks of one.
 #[cfg(test)]
 #[allow(clippy::await_holding_lock)]
-mod tests {
+pub(crate) mod tests {
     use async_trait::async_trait;
     use confluence_core::backend::Backend;
+    use serde_json::json;
 
     use super::*;
-    use crate::stickers::tests::{ENV, png, scratch};
+    use crate::network::tests::network;
+    use crate::stickers::tests::{ENV, Folder, png, scratch};
 
     /// A network account that only writes down what it is asked to do.
     #[derive(Default)]
-    struct Fake {
+    pub(crate) struct Fake {
         asked: Mutex<Vec<String>>,
         /// Keeps the copies of the sticker sync apart from the favourites,
         /// as Telegram does; otherwise among them, as the trait has it.
@@ -1612,9 +1790,17 @@ mod tests {
         refuses: bool,
         /// How long a copy or an upload takes.
         slow: Duration,
+        features: Mutex<Features>,
+        caps: Mutex<Vec<String>>,
+        /// Panics when it is asked for older messages.
+        breaks: bool,
     }
 
     impl Fake {
+        pub(crate) fn that_breaks() -> Self {
+            Fake { breaks: true, ..Fake::default() }
+        }
+
         fn note(&self, what: &str) {
             lock(&self.asked).push(what.to_string());
         }
@@ -1656,7 +1842,20 @@ mod tests {
         }
 
         async fn load_older(&self, _chat: &str, _limit: u32) -> Result<bool> {
+            assert!(!self.breaks, "the fake account was asked to break");
             Ok(false)
+        }
+
+        fn features(&self) -> Features {
+            *lock(&self.features)
+        }
+
+        fn caps(&self) -> Vec<String> {
+            lock(&self.caps).clone()
+        }
+
+        fn settings_changed(&self, settings: &Settings) {
+            self.note(&format!("speed {}", settings.playback.speed));
         }
 
         async fn fetch_media(&self, _chat: &str, _message: &str) -> Result<String> {
@@ -1690,31 +1889,55 @@ mod tests {
     }
 
     /// A hub of its own, with everything it keeps in a scratch directory.
-    fn hub(name: &str) -> (Arc<Hub>, PathBuf) {
-        let dir = scratch(name);
-        let (notes, _) = mpsc::unbounded_channel();
-        (Hub::new(Store::in_memory(), notes), dir)
+    pub(crate) fn hub(name: &str) -> (Arc<Hub>, Folder) {
+        let (hub, _, dir) = hub_and_notes(name);
+        (hub, dir)
     }
 
-    fn link(hub: &Hub, id: &str, protocol: Protocol, backend: Option<Arc<Fake>>) {
+    fn hub_and_notes(name: &str) -> (Arc<Hub>, mpsc::UnboundedReceiver<Note>, Folder) {
+        let dir = scratch(name);
+        let (notes, raised) = mpsc::unbounded_channel();
+        (Hub::new(Store::in_memory(), notes, settings_in(&dir), network(None)), raised, dir)
+    }
+
+    fn settings_in(dir: &Folder) -> SettingsFile {
+        SettingsFile::new(&dir.join("config").join("confluence"))
+    }
+
+    fn settings_file(dir: &Folder) -> PathBuf {
+        dir.join("config").join("confluence").join("daemon.json")
+    }
+
+    async fn set(hub: &Hub, changes: serde_json::Value) -> Result<Settings> {
+        match hub.handle(Request::SetSettings { changes }).await {
+            Reply::Settings { settings, .. } => Ok(settings),
+            Reply::Error { message } => bail!(message),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The events so far, but for those of other kinds than `wanted` picks.
+    fn told<T>(events: &mut broadcast::Receiver<Event>, wanted: impl Fn(Event) -> Option<T>) -> Vec<T> {
+        std::iter::from_fn(|| events.try_recv().ok()).filter_map(wanted).collect()
+    }
+
+    fn told_settings(events: &mut broadcast::Receiver<Event>) -> Vec<(Settings, ServiceStatus)> {
+        told(events, |e| match e {
+            Event::Settings { settings, status } => Some((settings, status)),
+            _ => None,
+        })
+    }
+
+    fn told_accounts(events: &mut broadcast::Receiver<Event>) -> Vec<Account> {
+        told(events, |e| match e {
+            Event::Account { account } => Some(account),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn link(hub: &Hub, id: &str, protocol: Protocol, backend: Option<Arc<Fake>>) {
         lock(&hub.accounts).push(Entry {
-            account: Account {
-                id: id.to_string(),
-                protocol,
-                label: id.to_string(),
-                display_name: None,
-                state: AccountState::Online,
-                needs_verification: false,
-                calls: false,
-                features: Features::default(),
-                bridges: Vec::new(),
-                caps: Vec::new(),
-                limits: Default::default(),
-                send_wait: None,
-                saved_chat: None,
-                proxy: false,
-                sync: None,
-            },
+            account: Account { label: id.to_string(), state: AccountState::Online, calls: false, ..new_account(id, protocol) },
             backend: backend.map(|b| b as BackendRef),
             provisional: false,
         });
@@ -1774,10 +1997,288 @@ mod tests {
         panic!("{what} did not happen");
     }
 
+    #[tokio::test]
+    async fn what_an_older_service_lacks_can_be_hidden() {
+        assert_eq!(features_but(None), FEATURES);
+        assert_eq!(features_but(Some("nothing, of this")), FEATURES);
+        assert!(!features_but(Some("search, settings")).contains(&"settings".to_string()));
+
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("hello");
+        let Reply::Hello { features, .. } = hub.handle(Request::Hello { understands: Vec::new() }).await else { panic!() };
+        assert_eq!(features, FEATURES);
+    }
+
+    #[tokio::test]
+    async fn changes_merge_into_the_current_settings() {
+        let _guard = lock(&ENV);
+        let (hub, dir) = hub("merge");
+        let fake = Arc::new(Fake::default());
+        link(&hub, "demo-1", Protocol::Demo, Some(fake.clone()));
+        let mut events = hub.subscribe();
+        let Reply::Settings { settings, status } = hub.handle(Request::GetSettings).await else { panic!() };
+        assert_eq!(settings, Settings::default());
+        assert_eq!((status.metered, status.metered_source.as_str()), (false, "unknown"));
+        // Asking changes nothing, in the file either.
+        assert!(told_settings(&mut events).is_empty() && !settings_file(&dir).exists());
+
+        set(&hub, json!({"storage": {"images_days": 7}, "unknown": {"x": 1}})).await.unwrap();
+        let after = set(&hub, json!({"playback": {"speed": 140}, "notifications": {"accounts": {"demo-1": false}}})).await.unwrap();
+        // In range, and with what the first change set.
+        let mut expected = Settings::default();
+        expected.storage.images_days = 7;
+        expected.playback.speed = 150;
+        expected.notifications.accounts.insert("demo-1".into(), false);
+        assert_eq!(after, expected);
+        assert_eq!(hub.settings(), expected);
+        assert_eq!(settings_in(&dir).load(), (expected.clone(), false));
+        let told = told_settings(&mut events);
+        assert!(told.len() == 2 && told[1].0 == expected, "{told:?}");
+        assert_eq!(fake.asked(), ["speed 100", "speed 150"]);
+
+        // Null: the default, or no entry.
+        let after = set(&hub, json!({"playback": {"speed": null}, "storage": null, "notifications": {"accounts": {"demo-1": null}}})).await;
+        assert_eq!(after.unwrap(), Settings::default());
+        assert_eq!(settings_in(&dir).load().0, Settings::default());
+    }
+
+    #[tokio::test]
+    async fn a_change_of_the_wrong_type_is_refused() {
+        let _guard = lock(&ENV);
+        let (hub, dir) = hub("refused");
+        set(&hub, json!({"playback": {"speed": 200}})).await.unwrap();
+        let (before, file) = (hub.settings(), std::fs::read(settings_file(&dir)).unwrap());
+        let mut events = hub.subscribe();
+        for wrong in [
+            json!({"playback": {"speed": 100}, "storage": {"images_days": "x"}}),
+            json!({"storage": {"images_days": -1}}),
+            json!({"storage": []}),
+            json!({"storage": 7}),
+            json!({"notifications": {"accounts": {"demo-1": "no"}}}),
+            json!({"notifications": {"groups": "some"}}),
+            json!({"calls": {"rotation": {"back": 300}}}),
+            json!([1]),
+            json!(null),
+        ] {
+            let error = set(&hub, wrong.clone()).await.expect_err(&wrong.to_string());
+            assert_eq!(error.to_string(), "This is not a valid setting");
+        }
+        assert_eq!(hub.settings(), before);
+        assert_eq!(std::fs::read(settings_file(&dir)).unwrap(), file);
+        assert!(told_settings(&mut events).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unwritable_file_is_an_error_and_keeps_the_old_values() {
+        let _guard = lock(&ENV);
+        let (hub, dir) = hub("unwritable");
+        let fake = Arc::new(Fake::default());
+        link(&hub, "demo-1", Protocol::Demo, Some(fake.clone()));
+        set(&hub, json!({"playback": {"speed": 200}})).await.unwrap();
+        let file = std::fs::read(settings_file(&dir)).unwrap();
+        // Something is in the way of the new file.
+        std::fs::create_dir_all(settings_file(&dir).with_extension("json.tmp").join("x")).unwrap();
+        let mut events = hub.subscribe();
+        let error = set(&hub, json!({"playback": {"speed": 150}})).await.unwrap_err();
+        assert_eq!(error.to_string(), "Could not save the settings");
+        assert_eq!(hub.settings().playback.speed, 200);
+        let reply = hub.handle(Request::SetStickerSync { enabled: true }).await;
+        assert!(matches!(reply, Reply::Error { message } if message == "Could not save the settings"));
+        assert!(!hub.sync_status().enabled);
+        assert_eq!(std::fs::read(settings_file(&dir)).unwrap(), file);
+        assert!(told_settings(&mut events).is_empty());
+        assert_eq!(fake.asked(), ["speed 200"]);
+    }
+
+    #[tokio::test]
+    async fn a_change_of_the_connection_is_told() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("hint");
+        let mut events = hub.subscribe();
+        // Whoever asks gets the answer; the others have nothing to unlearn.
+        hub.network.hint(true);
+        let Reply::Settings { status, .. } = hub.handle(Request::GetSettings).await else { panic!() };
+        assert!(status.metered && told_settings(&mut events).is_empty());
+        let mut metered = async |metered: bool| {
+            assert!(matches!(hub.handle(Request::NetworkHint { metered }).await, Reply::Ok));
+            told_settings(&mut events).into_iter().map(|(_, status)| (status.metered, status.metered_source)).collect::<Vec<_>>()
+        };
+        assert!(metered(true).await.is_empty());
+        assert_eq!(metered(false).await, [(false, "interface".to_string())]);
+        assert!(metered(false).await.is_empty());
+        assert_eq!(metered(true).await, [(true, "interface".to_string())]);
+
+        // What the system says is found out in the background.
+        let dir = scratch("system");
+        let (notes, _) = mpsc::unbounded_channel();
+        let hub = Hub::new(Store::in_memory(), notes, settings_in(&dir), network(Some(true)));
+        let mut events = hub.subscribe();
+        set(&hub, json!({"playback": {"speed": 150}})).await.unwrap();
+        until("the connection to be known", || hub.status().metered).await;
+        until("everybody to be told", || lock(&hub.told).as_ref().is_some_and(|t| t.metered)).await;
+        let told = told_settings(&mut events);
+        assert_eq!(told.iter().map(|(s, status)| (s.playback.speed, status.metered)).collect::<Vec<_>>(), [(150, false), (150, true)]);
+    }
+
+    #[tokio::test]
+    async fn an_account_tells_what_its_network_can_do() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("features");
+        let fake = Arc::new(Fake::default());
+        *lock(&fake.features) = Features { edit: true, ..Features::default() };
+        *lock(&fake.caps) = vec!["never.heard.of".into()];
+        link(&hub, "demo-1", Protocol::Demo, None);
+        let mut events = hub.subscribe();
+        hub.restored("demo-1", fake.clone()).await;
+        let told = told_accounts(&mut events);
+        // A capability this service does not answer is not announced.
+        assert!(told.len() == 1 && told[0].features.edit && told[0].caps.is_empty(), "{told:?}");
+
+        // Asked again with each change of its state, in the same event.
+        *lock(&fake.features) = Features { edit: true, delete: true, ..Features::default() };
+        hub.account_state("demo-1", AccountState::Connecting);
+        let told = told_accounts(&mut events);
+        assert!(told.len() == 1 && told[0].features.delete && told[0].state == AccountState::Connecting, "{told:?}");
+        hub.account_state("demo-1", AccountState::Connecting);
+        assert!(told_accounts(&mut events).is_empty());
+
+        let bridges = vec![BridgeState { network: "signal".into(), connected: true, ..Default::default() }];
+        hub.account_bridges("demo-1", bridges.clone());
+        hub.account_bridges("demo-1", bridges.clone());
+        let told = told_accounts(&mut events);
+        assert!(told.len() == 1 && told[0].bridges == bridges, "{told:?}");
+        let Reply::Accounts { accounts } = hub.handle(Request::ListAccounts).await else { panic!() };
+        assert!(accounts[0].bridges == bridges && accounts[0].features.delete);
+
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(caps_among(&["packs", "folders"], names(&["packs", "other", "folders", "packs"])), names(&["folders", "packs"]));
+    }
+
+    async fn login(hub: &Hub) -> String {
+        let mut events = hub.subscribe();
+        hub.handle(Request::Login { start: LoginStart::Demo }).await;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), events.recv()).await.unwrap().unwrap() {
+                Event::Login { step: LoginStep::Done { account }, .. } => return account,
+                Event::Login { step: LoginStep::Failed { message }, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_account_linked_again_starts_with_the_defaults() {
+        let _guard = lock(&ENV);
+        let (hub, dir) = hub("switches");
+        let account = login(&hub).await;
+        let switches = json!({
+            "notifications": {"accounts": {&account: false, "other": false}},
+            "accounts": {"connect": {&account: false}},
+        });
+        set(&hub, switches).await.unwrap();
+        assert!(!hub.settings().notifies(&account) && !hub.settings().connects(&account));
+
+        let mut events = hub.subscribe();
+        hub.remove_account(&account).await.unwrap();
+        let mut expected = Settings::default();
+        expected.notifications.accounts.insert("other".into(), false);
+        assert_eq!(told_settings(&mut events).iter().map(|(s, _)| s).collect::<Vec<_>>(), [&expected]);
+        assert_eq!(settings_in(&dir).load().0, expected);
+
+        assert_eq!(login(&hub).await, account);
+        assert!(hub.settings().notifies(&account) && hub.settings().connects(&account));
+        // One without switches of its own leaves in silence.
+        events = hub.subscribe();
+        hub.remove_account(&account).await.unwrap();
+        assert!(told_settings(&mut events).is_empty());
+
+        // Left behind by a service that could not write its file.
+        set(&hub, json!({"accounts": {"connect": {&account: false}}})).await.unwrap();
+        assert_eq!(login(&hub).await, account);
+        assert!(hub.settings().connects(&account));
+
+        // And by this one: the file has them although the settings do not.
+        let of_the_account = || {
+            let settings = settings_in(&dir).load().0;
+            (settings.notifies(&account), settings.connects(&account))
+        };
+        set(&hub, json!({"notifications": {"accounts": {&account: false}}, "accounts": {"connect": {&account: false}}})).await.unwrap();
+        let in_the_way = settings_file(&dir).with_extension("json.tmp");
+        std::fs::create_dir_all(in_the_way.join("x")).unwrap();
+        hub.remove_account(&account).await.unwrap();
+        assert!(hub.settings().notifies(&account) && hub.settings().connects(&account));
+        assert_eq!(of_the_account(), (false, false));
+        std::fs::remove_dir_all(&in_the_way).unwrap();
+        events = hub.subscribe();
+        assert_eq!(login(&hub).await, account);
+        assert_eq!(of_the_account(), (true, true));
+        // The interfaces knew already.
+        assert!(told_settings(&mut events).is_empty());
+        set(&hub, json!({"playback": {"speed": 200}})).await.unwrap();
+        assert_eq!(settings_in(&dir).load().0, hub.settings());
+    }
+
+    #[tokio::test]
+    async fn the_copy_goes_with_an_account() {
+        let _guard = lock(&ENV);
+        let dir = scratch("copy-account");
+        let (notes, _) = mpsc::unbounded_channel();
+        let hub = Hub::new(Store::open(&dir.join("test.db")).unwrap(), notes, settings_in(&dir), network(None));
+        link(&hub, "demo-1", Protocol::Demo, None);
+        let copy = dir.join("test.db.before-networks");
+        std::fs::write(&copy, "").unwrap();
+        hub.remove_account("demo-1").await.unwrap();
+        assert!(!copy.exists());
+    }
+
+    #[tokio::test]
+    async fn the_switches_of_notifications_are_honoured() {
+        let _guard = lock(&ENV);
+        let (hub, mut raised, _dir) = hub_and_notes("notes");
+        let mut next = 0;
+        let mut arrives = || {
+            next += 1;
+            hub.upsert_message(message(&format!("m{next}"), next * 1000, text("hello")), true);
+            std::iter::from_fn(|| raised.try_recv().ok())
+                .filter_map(|note| match note {
+                    Note::Message { title, body, .. } => Some((title, body)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let note = |body: &str| vec![("S".to_string(), body.to_string())];
+        assert_eq!(arrives(), note("hello"));
+        set(&hub, json!({"notifications": {"preview": false}})).await.unwrap();
+        assert_eq!(arrives(), note(""));
+        set(&hub, json!({"notifications": {"enabled": false}})).await.unwrap();
+        assert!(arrives().is_empty());
+        set(&hub, json!({"notifications": null})).await.unwrap();
+        assert_eq!(arrives(), note("hello"));
+        // A call has a switch of its own.
+        set(&hub, json!({"notifications": {"enabled": false}})).await.unwrap();
+        hub.call(CallInfo { id: "call".into(), state: CallState::Ringing, ..Default::default() });
+        assert!(matches!(raised.try_recv(), Ok(Note::IncomingCall { .. })));
+    }
+
+    #[test]
+    fn a_batch_is_told_in_the_order_of_its_network() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("batch-order");
+        let mut events = hub.subscribe();
+        let batch = [(12, "m12"), (11, "m11"), (13, "m13")];
+        hub.upsert_messages(batch.map(|(order, id)| Message { order, ..message(id, 1000, text(id)) }).into());
+        let sent = told(&mut events, |e| match e {
+            Event::Messages { messages, .. } => Some(messages.into_iter().map(|m| m.id).collect::<Vec<_>>()),
+            _ => None,
+        });
+        assert_eq!(sent, [["m11", "m12", "m13"]]);
+        assert_eq!(hub.get_chat("demo-1", "c").unwrap().preview, "m13");
+    }
+
     #[test]
     fn the_list_line_stays_with_the_last_message_of_one_time() {
         let _guard = lock(&ENV);
-        let (hub, _) = hub("preview");
+        let (hub, _dir) = hub("preview");
         hub.upsert_message(message("m1", 1000, text("See you at 8")), false);
         hub.upsert_message(message("m2", 1000, text("bring wine")), false);
         assert_eq!(hub.get_chat("demo-1", "c").unwrap().preview, "bring wine");
@@ -1795,7 +2296,7 @@ mod tests {
     #[test]
     fn a_batch_of_history_is_not_cut_within_one_time() {
         let _guard = lock(&ENV);
-        let (hub, _) = hub("batch");
+        let (hub, _dir) = hub("batch");
         let mut events = hub.subscribe();
         // The cut after the newest EVENT_BATCH would fall between two
         // messages of the same second.
@@ -1814,7 +2315,7 @@ mod tests {
     #[tokio::test]
     async fn messages_leave_for_a_chat_in_the_order_they_were_sent() {
         let _guard = lock(&ENV);
-        let (hub, _) = hub("order");
+        let (hub, _dir) = hub("order");
         let fake = Arc::new(Fake { slow: Duration::from_millis(150), ..Fake::default() });
         link(&hub, "demo-1", Protocol::Demo, Some(fake.clone()));
         let photo = OutgoingMedia {
@@ -1840,7 +2341,7 @@ mod tests {
     #[tokio::test]
     async fn taking_a_favourite_back_leaves_the_copy_of_the_sync() {
         let _guard = lock(&ENV);
-        let (hub, _) = hub("unstar");
+        let (hub, _dir) = hub("unstar");
         let whatsapp = Arc::new(Fake::default());
         let telegram = Arc::new(Fake { own_sets: true, ..Fake::default() });
         link(&hub, "whatsapp-1", Protocol::Whatsapp, Some(whatsapp.clone()));
@@ -1877,7 +2378,7 @@ mod tests {
     #[tokio::test]
     async fn a_removed_sticker_leaves_the_networks_too() {
         let _guard = lock(&ENV);
-        let (hub, _) = hub("remove");
+        let (hub, _dir) = hub("remove");
         let whatsapp = Arc::new(Fake::default());
         let telegram = Arc::new(Fake { own_sets: true, ..Fake::default() });
         link(&hub, "whatsapp-1", Protocol::Whatsapp, Some(whatsapp.clone()));
@@ -1916,7 +2417,7 @@ mod tests {
     #[tokio::test]
     async fn taking_a_sticker_out_of_telegram_takes_its_favourite_too() {
         let _guard = lock(&ENV);
-        let (hub, _) = hub("unfile");
+        let (hub, _dir) = hub("unfile");
         let telegram = Arc::new(Fake { own_sets: true, ..Fake::default() });
         link(&hub, "telegram-1", Protocol::Telegram, Some(telegram.clone()));
         let starred = sticker(&hub, 1, |s| {
@@ -1931,7 +2432,7 @@ mod tests {
     #[tokio::test]
     async fn an_undo_asked_for_during_a_copy_is_not_lost() {
         let _guard = lock(&ENV);
-        let (hub, _) = hub("undo");
+        let (hub, _dir) = hub("undo");
         let demo = Arc::new(Fake { slow: Duration::from_millis(100), ..Fake::default() });
         link(&hub, "demo-1", Protocol::Demo, Some(demo.clone()));
         tokio::spawn(hub.clone().sync_worker());
@@ -1967,7 +2468,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_copy_holds_its_network_back_and_is_tried_again() {
         let _guard = lock(&ENV);
-        let (hub, _) = hub("backoff");
+        let (hub, _dir) = hub("backoff");
         let demo = Arc::new(Fake { refuses: true, ..Fake::default() });
         link(&hub, "demo-1", Protocol::Demo, Some(demo));
         tokio::spawn(hub.clone().sync_worker());
@@ -2039,7 +2540,7 @@ mod tests {
     #[tokio::test]
     async fn stickers_follow_the_accounts_of_their_network() {
         let _guard = lock(&ENV);
-        let (hub, _) = hub("accounts");
+        let (hub, _dir) = hub("accounts");
         let first = Arc::new(Fake::default());
         let second = Arc::new(Fake::default());
         link(&hub, "demo-1", Protocol::Demo, Some(first.clone()));
@@ -2079,7 +2580,7 @@ mod tests {
     #[tokio::test]
     async fn an_account_gets_the_copies_made_without_it() {
         let _guard = lock(&ENV);
-        let (hub, _) = hub("owed");
+        let (hub, _dir) = hub("owed");
         let first = Arc::new(Fake::default());
         let second = Arc::new(Fake::default());
         link(&hub, "demo-1", Protocol::Demo, Some(first.clone()));
@@ -2106,15 +2607,7 @@ mod tests {
         assert_eq!(stored(&hub, &copied).mirrored, [Protocol::Demo]);
 
         // An account linked now is owed the copies as well.
-        let mut events = hub.subscribe();
-        hub.handle(Request::Login { start: LoginStart::Demo }).await;
-        let linked = loop {
-            match tokio::time::timeout(Duration::from_secs(10), events.recv()).await.unwrap().unwrap() {
-                Event::Login { step: LoginStep::Done { account }, .. } => break account,
-                Event::Login { step: LoginStep::Failed { message }, .. } => panic!("{message}"),
-                _ => {}
-            }
-        };
+        let linked = login(&hub).await;
         // The demo account takes its copy without a trace; that it was
         // offered one shows in the note being gone.
         until("the new account to be Online", || hub.is_online(&linked)).await;
@@ -2124,7 +2617,7 @@ mod tests {
     #[tokio::test]
     async fn an_account_removed_while_it_starts_is_signed_out_not_connected() {
         let _guard = lock(&ENV);
-        let (hub, _) = hub("restore");
+        let (hub, _dir) = hub("restore");
         let gone = Arc::new(Fake::default());
         hub.restored("demo-1", gone.clone()).await;
         assert_eq!(gone.asked(), ["logout", "disconnect"]);
