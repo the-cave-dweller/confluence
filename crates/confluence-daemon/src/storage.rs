@@ -393,6 +393,28 @@ pub fn drop_media(store: &Mutex<Store>, roots: &Roots, account: &str, chat: &str
     remove(store, vec![Found { account: account.into(), bytes: about.len(), used, role: Role::Media(messages), path }])
 }
 
+/// Deletes a file that was made to be sent when its message, `of`, goes, unless
+/// another message has it. It may be one the user recorded. Any other file is
+/// left alone.
+pub fn drop_sent(store: &Mutex<Store>, roots: &Roots, path: &str, of: (&str, &str, &str)) -> Result<Removed> {
+    let made = |file: &PathBuf| {
+        let media = roots.media.canonicalize().ok()?;
+        // Below the folder of an account.
+        (file.is_file() && file.strip_prefix(media).ok()?.components().nth(1)?.as_os_str() == OUTGOING).then_some(())
+    };
+    let Some(path) = inside(&roots.media, Path::new(path)).filter(|file| made(file).is_some()) else { return Ok(Removed::default()) };
+    let mut messages = lock(store).media_files()?;
+    messages.retain(|m| {
+        let other = Path::new(&m.path);
+        other.file_name() == path.file_name() && inside(&roots.media, other).is_some_and(|other| other == path)
+    });
+    if messages.iter().any(|m| (m.account.as_str(), m.chat.as_str(), m.id.as_str()) != of) {
+        return Ok(Removed::default());
+    }
+    let about = path.metadata()?;
+    remove(store, vec![Found { account: of.0.into(), bytes: about.len(), used: about.modified()?, role: Role::Media(messages), path }])
+}
+
 /// Deletes files and takes their paths off the messages.
 fn remove(store: &Mutex<Store>, files: Vec<Found>) -> Result<Removed> {
     let mut removed = Removed::default();

@@ -128,6 +128,49 @@ pub fn follow(outgoing: &mut OutgoingMedia, media: &Media) {
     outgoing.waveform = media.waveform.clone();
 }
 
+/// What a backend is given of a file: that of a message, as it is shown.
+pub fn file_of(message: &Message) -> Option<OutgoingMedia> {
+    let Content::Media(media) = &message.content else { return None };
+    Some(OutgoingMedia {
+        kind: media.kind,
+        path: media.path.clone().unwrap_or_default(),
+        mime: Some(media.mime.clone()).filter(|mime| !mime.is_empty()),
+        caption: media.caption.clone(),
+        duration_ms: media.duration_ms,
+        waveform: media.waveform.clone(),
+        reply_to: message.reply_to.clone(),
+        local_id: Some(message.id.clone()),
+        entities: message.entities.clone(),
+        motion_path: media.motion_path.clone(),
+        quality: media.quality,
+        gif: media.gif,
+        round: media.round,
+        view_once: media.view_once,
+        spoiler: media.spoiler,
+    })
+}
+
+/// Why a message was not sent, in the words of the program (`model::fail`), and
+/// whether trying again can help.
+pub fn failure(error: &anyhow::Error) -> SendState {
+    let code = if let Some(failed) = error.downcast_ref::<SendFailed>() {
+        failed.code
+    } else if error.is::<RetryAfter>() {
+        fail::RATE
+    } else if error.is::<Refused>() {
+        fail::NOT_ALLOWED
+    } else {
+        fail::UNCONFIRMED
+    };
+    failed_with(code)
+}
+
+/// The same for a reason that is known.
+pub fn failed_with(code: &str) -> SendState {
+    let retry = !matches!(code, fail::CHAT_GONE | fail::ACCOUNT | fail::NEEDS_PLAN);
+    SendState { phase: SendPhase::Failed, code: code.into(), retry, ..Default::default() }
+}
+
 /// Why a message was not sent, in a sentence for the user.
 pub fn reason(error: &anyhow::Error) -> String {
     if let Some(SendFailed { detail: Some(detail), .. }) = error.downcast_ref() {

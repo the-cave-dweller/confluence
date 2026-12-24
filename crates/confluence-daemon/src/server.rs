@@ -74,6 +74,8 @@ fn in_order(request: &Request) -> bool {
         Request::SendText { .. }
             | Request::SendMedia { .. }
             | Request::SendSticker { .. }
+            | Request::Resend { .. }
+            | Request::RetrySend { .. }
             | Request::Focus { .. }
             | Request::LoginInput { .. }
             | Request::SetSettings { .. }

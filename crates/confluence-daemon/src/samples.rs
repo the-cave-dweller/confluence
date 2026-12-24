@@ -60,10 +60,21 @@ Some words are answered in a way of their own here:
 
     /voice     the other side records a voice message and sends it
     /played    the other side listens to the last voice message you sent
-    /fail      the message is not sent (in every conversation)
 
-What you send comes back as a line that says what arrived: whether a voice
-message is one, and in which format a sound left.
+And these in every conversation:
+
+    /fail               the message is not sent (also as the caption of a file)
+    /fail-delivered     it seems not to be sent, but it was
+    /echo-first         it arrives before the program hears that it was sent
+    /call               the other side calls back (/videocall: with video)
+    /call busy          a call that ends in some way: busy, declined, missed,
+                        lost, failed, elsewhere or noaudio
+    /call reconnecting  a call whose sound stops arriving for a while
+    /call connecting    a call that is never established
+
+What you send here comes back as a line that says what arrived: whether a
+voice message is one, and in which format a sound left. In a video call the
+other side shows what your own camera sees.
 ";
 
 /// Size of the report, most of which is blank space.

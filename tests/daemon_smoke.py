@@ -6,10 +6,13 @@ history, sends a message, waits for the echo, restarts the daemon to check
 that everything was stored, and removes the account. Then it links it again and
 goes through the settings, and once more for the downloads and the storage and
 for the conversation that has a file of each kind: what arrives, what is sent,
-and with and without a program that converts audio.
+what is changed, deleted, forwarded and found again, and with and without a
+program that converts audio. Last come the conversations of several networks,
+a second account and the calls.
 
     python3 tests/daemon_smoke.py [path/to/confluenced]
 
+With `CONFLUENCE_NO_CONVERTER=1` the whole run is without such a program.
 Without a path it runs the daemon that was built last, release or debug, and
 says which one. `cargo test` builds neither: run `cargo build` first.
 """
@@ -19,6 +22,7 @@ import os
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -93,7 +97,6 @@ class Client:
 
 def write_png(path, width, height, color):
     """Writes a plain RGBA picture; no imaging library is needed for this."""
-    import struct
     import zlib
 
     def chunk(kind, data):
@@ -162,12 +165,38 @@ def arrives(client, chat, match):
     return found[0]
 
 
+def settles(client, sent):
+    """Waits until a message that was sent has its final id, and returns it as
+    it is then. There is one of it at every moment: the event that brings the
+    final one names the one it takes the place of, which goes right after."""
+    chat, local = sent["chat"], sent["id"]
+    told = client.wait_event(lambda e: e["event"] == "messages" and e["chat"] == chat
+                             and any(m.get("replaces") == local for m in e["messages"]))
+    message = next(m for m in told["messages"] if m.get("replaces") == local)
+    client.wait_event(lambda e: e["event"] == "message_removed" and e["chat"] == chat and e["message"] == local)
+    assert message["id"] != local and message["outgoing"] and message["status"] == "sent", message
+    assert message["error"] is None and message["send"] is None, message
+    return message
+
+
+def refused(client, why, method, **params):
+    """Asks for something that must be refused, for this reason."""
+    try:
+        client.call(method, **params)
+    except RuntimeError as e:
+        assert str(e) == f"{method}: {why}", e
+        return
+    raise AssertionError(f"{method} must be refused: {why}")
+
+
 def link_demo(client):
-    """Links the demo account and returns its id."""
+    """Links a demo account, waits until it is connected and returns its id."""
     flow = client.call("login", start={"kind": "demo"})["flow"]
     done = client.wait_event(lambda e: e["event"] == "login" and e["flow"] == flow and e["step"]["step"] in ("done", "failed"))
     assert done["step"]["step"] == "done", done
-    return done["step"]["account"]
+    account = done["step"]["account"]
+    client.wait_event(lambda e: e["event"] == "account" and e["account"]["id"] == account and e["account"]["state"]["state"] == "online")
+    return account
 
 
 def files_below(directory):
@@ -337,7 +366,7 @@ class Samples:
         Returns the message as it is then."""
         upload = self.ends(message["id"], "done")
         assert upload["upload"] is True and upload["done"] == upload["total"], upload
-        got = arrives(self.client, "media", lambda m: m["outgoing"] and m["status"] == "sent" and m["ts"] == message["ts"])
+        got = settles(self.client, message)
         said = arrives(self.client, "media", lambda m: m["content"]["type"] == "notice")["content"]["body"]
         assert said == answer, said
         return got["content"]
@@ -369,7 +398,7 @@ def samples_arrive(s, other):
     connection to the service."""
     c = s.client
     chats = c.call("list_chats", account=s.account)["chats"]
-    assert chats[-1]["id"] == "media" and chats[-1]["network"] == "whatsapp", chats
+    assert next(chat for chat in chats if chat["id"] == "media")["network"] == "whatsapp", chats
     c.events.clear()
     messages = s.messages()
     assert all(messages[name]["content"].get("path") is None for name in COMES + WAITS + ("m-gone",)), messages
@@ -443,7 +472,15 @@ def samples_leave(s, own, converter):
     else:
         left = s.not_sent(message, NO_CONVERTER)
         assert left["content"]["kind"] == "voice" and left["content"]["path"] == wav, left
+        assert left["send"]["phase"] == "failed" and left["send"]["code"] == "bad_media", left
         assert s.ends(message["id"], "failed")["error"] == NO_CONVERTER
+        # As a file it can leave: it is another message then.
+        c.events.clear()
+        again = c.call("resend", **s.of(message["id"]), as_file=True)["message"]
+        assert again["id"] != message["id"] and again["content"]["kind"] == "audio" and again["status"] == "pending", again
+        c.wait_event(lambda e: e["event"] == "message_removed" and e["message"] == message["id"])
+        got = s.sent(again, "File received: Tone.wav")
+        assert (got["kind"], got["path"]) == ("file", wav) and message["id"] not in s.messages(), got
 
     # This conversation is one of WhatsApp, which does not play every format.
     c.events.clear()
@@ -462,8 +499,225 @@ def samples_leave(s, own, converter):
     assert {path: os.path.getsize(path) for path in before} == before
 
 
+def samples_change(s, own):
+    """Answers, changes, deletions, copies, and what is found again."""
+    c = s.client
+    everybody = {"account": s.account, "chat": "media"}
+
+    # A file can answer a message, as a text can.
+    c.events.clear()
+    media = {"kind": "voice", "path": os.path.join(own, "voice.ogg"), "mime": "audio/ogg", "reply_to": "m-photo"}
+    sent = c.call("send_media", **everybody, media=media)["message"]
+    answer = settles(c, sent)
+    assert sent["reply_to"] == answer["reply_to"] == "m-photo", answer
+
+    # One's own text can be changed, and nobody else's.
+    sent = settles(c, s.text("Helo"))
+    c.call("edit_message", **s.of(sent["id"]), body="Hello")
+    edited = arrives(c, "media", lambda m: m["id"] == sent["id"] and m.get("edited"))
+    assert edited["content"]["body"] == "Hello", edited
+    refused(c, "Only your own text messages can be edited", "edit_message", **s.of("m-photo"), body="Hello")
+
+    # It can be deleted for everybody, and here alone.
+    c.call("delete_message", **s.of(sent["id"]), for_everyone=True)
+    assert s.messages()[sent["id"]]["content"]["type"] == "deleted", s.messages()[sent["id"]]
+    c.call("delete_message", **s.of(sent["id"]), for_everyone=False)
+    c.wait_event(lambda e: e["event"] == "message_removed" and e["message"] == sent["id"])
+    assert sent["id"] not in s.messages()
+    refused(c, "no such message", "delete_message", **s.of(sent["id"]), for_everyone=False)
+    # A recording goes with its message, and a file of the user does not.
+    made = os.path.join(s.folder, "outgoing")
+    for message in s.messages().values():
+        if message["outgoing"] and message["content"].get("kind") == "voice":
+            path = message["content"]["path"]
+            c.call("delete_message", **s.of(message["id"]), for_everyone=False)
+            assert os.path.exists(path) is not path.startswith(made), path
+    settles(c, c.call("send_media", **everybody, media=media)["message"])
+
+    # The text, without a difference between capitals and small letters.
+    def found(**params):
+        page = c.call("search_messages", account=s.account, **params)
+        return [m["id"] for m in page["messages"]], page["more"]
+
+    assert found(chat=None, query="sunset", limit=10) == (["m-photo"], False)
+    assert found(chat="media", query="SUNSET from", limit=10) == (["m-photo"], False)
+    assert found(chat="ana", query="sunset", limit=10) == found(chat=None, query="caption", limit=10) == ([], False)
+
+    # A copy stays a picture with its caption.
+    copy = c.call("forward", **s.of("m-photo"), to_account=s.account, to_chat="media")["message"]
+    copy = settles(c, copy)
+    photos = [m for m in s.messages().values() if m["content"].get("caption") == "Sunset from the roof"]
+    assert [m["id"] for m in photos] == ["m-photo", copy["id"]] and photos[0]["content"]["path"] == photos[1]["content"]["path"], photos
+    assert found(chat=None, query="sunset", limit=1) == ([copy["id"]], True)
+    assert found(chat=None, query="sunset", limit=1, before=copy["ts"], before_id=copy["id"]) == (["m-photo"], False)
+    refused(c, "Could not forward: the file is no longer available", "forward", **s.of("m-gone"),
+            to_account=s.account, to_chat="media")
+    c.call("delete_message", **s.of(copy["id"]), for_everyone=False)
+    assert os.path.isfile(copy["content"]["path"]), copy
+
+    # Every voice message once, the newest first.
+    notes, last = [], {}
+    while True:
+        page = c.call("list_media", **everybody, kinds=["voice"], limit=1, **last)
+        notes += page["messages"]
+        if not page["more"]:
+            break
+        last = {"before": notes[-1]["ts"], "before_id": notes[-1]["id"]}
+    voices = [m["id"] for m in s.messages().values() if m["content"].get("kind") == "voice"]
+    assert [m["id"] for m in notes] == voices[::-1] and {"m-voice-1", "m-voice-2"} < set(voices), (notes, voices)
+
+    # One that fails stays the same message however often it is tried, and says
+    # why it failed.
+    c.events.clear()
+    first = s.text("/fail")
+    for _ in range(2):
+        left = s.not_sent(first, "the demo was asked to fail")
+        assert left["send"]["phase"] == "failed" and left["send"]["code"] == "unconfirmed" and left["send"]["retry"], left
+        again = c.call("resend", **s.of(first["id"]))["message"]
+        assert again["id"] == first["id"] and again["status"] == "pending" and again["send"] is None, again
+    s.not_sent(first, "the demo was asked to fail")
+    c.call("delete_message", **s.of(first["id"]), for_everyone=True)
+    assert first["id"] not in s.messages()
+
+    # The network may tell of a message before it answers, or without.
+    for body in ("/echo-first", "/fail-delivered"):
+        c.events.clear()
+        sent = s.text(body)
+        final = settles(c, sent)
+        time.sleep(1)
+        same = [m for m in s.messages().values() if m["outgoing"] and m["content"].get("body") == body]
+        assert [m["id"] for m in same] == [final["id"]] and same[0]["replaces"] is None, same
+
+
+def photos_have_their_time(s, env):
+    """The files of a kind go when the user gives them so many days."""
+    c = s.client
+    path = s.messages()["m-photo"]["content"]["path"]
+    voices = {m["content"]["path"] for m in s.messages().values() if m["content"].get("kind") == "voice"}
+    before = c.call("get_settings")["settings"]
+    old = time.time() - 10 * 86400
+    os.utime(path, (old, old))
+    c.events.clear()
+    after = c.call("set_settings", changes={"storage": {"images_days": 7}})["settings"]
+    assert after == {**before, "storage": {**before["storage"], "images_days": 7}}, after
+    assert c.wait_event(lambda e: e["event"] == "media_removed")["files"] == 1
+    assert not os.path.exists(path)
+    assert all(os.path.isfile(voice) for voice in voices), voices
+    with open(os.path.join(env["XDG_CONFIG_HOME"], "confluence", "daemon.json")) as f:
+        stored = json.load(f)
+    assert stored["settings"]["storage"]["images_days"] == 7, stored
+    # Its message says so, and it comes back when it is shown.
+    c.events.clear()
+    gone = s.messages()["m-photo"]["content"]
+    assert gone["path"] is None and gone["state"] == "remote", gone
+    s.ends("m-photo", "done")
+    c.call("set_settings", changes={"storage": {"images_days": 0}})
+
+
+def networks_and_accounts(c, account):
+    """The conversations of the networks behind the demo account, those of a
+    second one, and messages that answer others of long ago."""
+    assert {"replaces", "resend", "edit", "forward", "search", "recording"} <= set(c.call("hello")["features"])
+    chats = {chat["id"]: chat for chat in c.call("list_chats", account=account)["chats"]}
+    networks = {name: chat.get("network") for name, chat in chats.items()}
+    assert networks == {"ana": None, "family": None, "luis": None, "media": "whatsapp", "wa-marta": "whatsapp",
+                        "wa-neighbours": "whatsapp", "tg-stargazers": "telegram", "tg-old-flat": "telegram",
+                        "sg-noor": "signal"}, networks
+    assert chats["wa-neighbours"]["unread"] == 4 and chats["wa-neighbours"]["kind"] == "group", chats["wa-neighbours"]
+    for state, name in (("pinned", "wa-marta"), ("muted", "tg-stargazers"), ("archived", "tg-old-flat")):
+        assert [chat["id"] for chat in chats.values() if chat.get(state)] == [name], (state, chats)
+    bridges = c.call("list_accounts")["accounts"][0]["bridges"]
+    assert [(b["network"], b["connected"]) for b in bridges] == [("whatsapp", True), ("telegram", True), ("signal", False)], bridges
+    assert bridges[2]["detail"], bridges
+
+    second = link_demo(c)
+    others = c.call("list_chats", account=second)["chats"]
+    assert second != account and len(others) == 5 and not {chat["id"] for chat in others} & set(chats), others
+    c.call("remove_account", account=second)
+    assert {chat["id"] for chat in c.call("list_chats", account=None)["chats"]} == set(chats)
+
+    def of_ana():
+        page = c.call("get_messages", account=account, chat="ana", before=None, limit=200)
+        return {m["id"]: m for m in page["messages"]}
+
+    answers = [m["reply_to"] for m in of_ana().values() if m.get("reply_to")]
+    assert answers == ["demo-old", "demo-old", "demo-lost"], answers
+    # Each conversation has its own pages.
+    assert c.call("load_older", account=account, chat="luis")["more"] is True
+    assert c.call("load_older", account=account, chat="ana")["more"] is True
+    assert "demo-old" not in of_ana()
+    assert c.call("load_older", account=account, chat="ana")["more"] is True
+    old = of_ana()["demo-old"]
+    assert old["content"]["kind"] == "image" and old["ts"] < min(m["ts"] for m in of_ana().values() if m.get("reply_to")), old
+
+
+# What ends a call of the demo account, by the word it is asked for with.
+ENDINGS = {"busy": "busy", "declined": "declined", "missed": "missed", "lost": "connection_lost", "failed": "failed",
+           "elsewhere": "elsewhere", "noaudio": "no_audio"}
+
+
+def calls_go_as_told(c, account):
+    """Every call that a text can ask for, and the pictures of one."""
+    def say(body):
+        c.call("send_text", account=account, chat="ana", body=body, reply_to=None)
+
+    def act(action, call):
+        c.call("call", account=account, action={"action": action, "call": call})
+
+    def call(match):
+        return c.wait_event(lambda e: e["event"] == "call" and match(e["call"]))["call"]
+
+    def state(name, call_id=None):
+        return lambda one: one["state"]["state"] == name and call_id in (None, one["id"])
+
+    c.events.clear()
+    for word in ENDINGS:
+        say(f"/call {word}")
+    placed = [call(state("dialing"))["id"] for _ in ENDINGS]
+    for call_id, reason in zip(placed, ENDINGS.values()):
+        ended = call(state("ended", call_id))
+        assert ended["ended"] == ended["state"]["reason"] == reason and ended["chat"] == "ana", ended
+
+    say("/call connecting")
+    stuck = call(state("connecting"))["id"]
+    act("hangup", stuck)
+    assert call(state("ended", stuck))["ended"] == "hangup"
+    say("/call reconnecting")
+    falters = call(state("active"))["id"]
+    call(lambda one: state("active", falters)(one) and one["reconnecting"])
+    call(lambda one: state("active", falters)(one) and not one["reconnecting"])
+    act("hangup", falters)
+    assert call(state("ended", falters))["ended"] == "hangup"
+
+    # The other side calls, and shows what the camera here sees.
+    say("/videocall")
+    ringing = call(state("ringing"))
+    assert ringing["outgoing"] is False and ringing["video"] is True and not ringing.get("video_socket"), ringing
+    act("accept", ringing["id"])
+    path = call(state("active", ringing["id"]))["video_socket"]
+    assert os.stat(path).st_mode & 0o777 == 0o600, path
+    with socket.socket(socket.AF_UNIX) as camera:
+        camera.settimeout(10)
+        camera.connect(path)
+        stream = camera.makefile("rb")
+
+        def packet():
+            kind, when, length = struct.unpack(">BQI", stream.read(13))
+            return kind, when, stream.read(length)
+
+        key, delta, key_wanted = 1, 0, 2
+        assert packet() == (key_wanted, 0, b"")
+        for sent in ((key, 40, b"\0\0\0\1\x67" * 100), (delta, 80, b"\0\0\0\1\x41")):
+            camera.sendall(struct.pack(">BQI", sent[0], sent[1], len(sent[2])) + sent[2])
+            assert packet() == sent
+    act("hangup", ringing["id"])
+    assert call(state("ended", ringing["id"]))["ended"] == "hangup"
+    assert c.call("list_calls")["calls"] == [] and not os.path.exists(path)
+
+
 def upload_is_stopped(s, own):
-    """A large file is watched on its way out, and stopped."""
+    """A large file is watched on its way out, and stopped. What waits behind
+    it leaves then, but for a text that was deleted meanwhile."""
     c = s.client
     large = os.path.join(own, "large.bin")
     with open(large, "wb") as f:
@@ -475,11 +729,15 @@ def upload_is_stopped(s, own):
     assert seen[0]["done"] < seen[1]["done"] < seen[2]["done"] < seen[2]["total"] == 3 << 20, seen
     running = c.call("list_transfers")["transfers"]
     assert [(t["message"], t["state"], t["upload"]) for t in running] == [(message["id"], "running", True)], running
+    regretted, kept = s.text("Regretted"), s.text("Kept")
+    c.call("delete_message", **s.of(regretted["id"]), for_everyone=True)
     c.call("cancel_transfer", **s.of(message["id"]))
     s.not_sent(message, "Cancelled")
     s.ends(message["id"], "cancelled")
-    time.sleep(0.6)
-    c.call("list_transfers")
+    settles(c, kept)
+    said = arrives(c, "media", lambda m: (m["content"].get("body") or "").startswith("You said: "))
+    assert said["content"]["body"] == "You said: Kept", said
+    assert not any(m["content"].get("body") == "Regretted" for m in s.messages().values())
     assert not any(e["event"] == "messages" and any(m["content"]["type"] == "notice" for m in e["messages"]) for e in c.events), c.events
     assert os.path.isfile(large)
     return large
@@ -525,6 +783,9 @@ def main():
         "CONFLUENCE_METERED": "0",
         "CONFLUENCE_CLEAN_START": "0",
     }
+    # As if the machine had no program that converts audio.
+    if os.environ.get("CONFLUENCE_NO_CONVERTER"):
+        env["CONFLUENCE_NO_CONVERTER"] = os.environ["CONFLUENCE_NO_CONVERTER"]
     os.makedirs(env["XDG_RUNTIME_DIR"], mode=0o700)
     sock = os.path.join(env["XDG_RUNTIME_DIR"], "confluence", "daemon.sock")
     proc = start(daemon, env)
@@ -558,9 +819,7 @@ def main():
         c.events.clear()
         sent = c.call("send_text", account=account, chat="ana", body="hello", reply_to=None)["message"]
         assert sent["status"] == "pending" and sent["id"].startswith("local-")
-        c.wait_event(lambda e: e["event"] == "message_removed" and e["message"] == sent["id"])
-        echoed = arrives(c, "ana", lambda m: m["outgoing"] and m["content"].get("body") == "hello" and m["status"] == "sent")
-        assert echoed["id"] != sent["id"], echoed
+        assert settles(c, sent)["content"]["body"] == "hello"
         c.wait_event(lambda e: e["event"] == "typing" and e["users"] == ["Ana"])
         arrives(c, "ana", lambda m: m["content"].get("body") == "You said: hello")
 
@@ -611,8 +870,7 @@ def main():
         c.events.clear()
         sent = c.call("send_sticker", account=account, chat="ana", sticker=blue["id"])["message"]
         assert sent["content"]["kind"] == "sticker" and sent["content"]["path"] == blue["path"], sent
-        c.wait_event(lambda e: e["event"] == "message_removed" and e["message"] == sent["id"])
-        arrives(c, "ana", lambda m: m["outgoing"] and m["content"]["kind"] == "sticker" and m["status"] == "sent")
+        assert settles(c, sent)["content"]["kind"] == "sticker"
         library = c.call("list_stickers")["stickers"]
         assert library[0]["id"] == blue["id"] and library[0]["last_used"] > 0, library
         assert c.call("list_chats", account=None)["chats"][0]["id"] == "ana"
@@ -804,6 +1062,8 @@ def main():
         # and listens to the last one it was sent.
         c.events.clear()
         s.text("/voice")
+        c.wait_event(lambda e: e["event"] == "recording" and e["chat"] == "media" and e["users"] == ["Media samples"])
+        c.wait_event(lambda e: e["event"] == "recording" and e["chat"] == "media" and e["users"] == [])
         note = arrives(c, "media", lambda m: m["id"].startswith("demo-voice-"))
         assert note["content"]["kind"] == "voice" and not note.get("played"), note
         s.ends(note["id"], "done")
@@ -812,6 +1072,11 @@ def main():
         assert not any(m.get("played") for m in voices), voices
         s.text("/played")
         assert arrives(c, "media", lambda m: m["outgoing"] and m.get("played"))["id"] == voices[-1]["id"], voices
+
+        samples_change(s, own)
+        photos_have_their_time(s, env)
+        networks_and_accounts(c, account)
+        calls_go_as_told(c, account)
 
         # The service ends while it is sending.
         message = s.send(large, "file", None)
@@ -862,7 +1127,8 @@ def main():
         stop(proc)
         tools = os.path.join(home, "tools")
         slow_converter(tools)
-        proc = start(daemon, {**env, "PATH": tools + os.pathsep + env["PATH"]})
+        with_tools = {name: value for name, value in env.items() if name != "CONFLUENCE_NO_CONVERTER"}
+        proc = start(daemon, {**with_tools, "PATH": tools + os.pathsep + env["PATH"]})
         c = Client(sock)
         s = Samples(c, account, env)
         message = s.send(os.path.join(own, "Tone.wav"), "voice", "audio/x-wav")

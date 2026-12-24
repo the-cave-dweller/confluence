@@ -21,3 +21,15 @@ Could not convert the audio	No se pudo convertir el audio
 The service stopped before this was sent	El servicio se detuvo antes de enviar esto
 Too late to cancel	Ya es tarde para cancelar
 Connection lost	Se perdió la conexión
+The file is no longer available	El archivo ya no está disponible
+Could not forward: the file is no longer available	No se pudo reenviar: el archivo ya no está disponible
+The sender does not allow forwarding this	Quien lo envió no permite reenviarlo
+Nothing here can be forwarded	Nada de esto se puede reenviar
+Only a message that was not sent can be sent again	Solo se puede volver a enviar un mensaje que no se envió
+Only your own text messages can be edited	Solo se pueden editar tus propios mensajes de texto
+This network cannot edit messages	Esta red no permite editar mensajes
+This network cannot delete messages for everyone	Esta red no permite borrar mensajes para todos
+It is being sent right now	Se está enviando ahora mismo
+the demo was asked to fail	Se le pidió a la demostración que fallara
+the demo lost the answer of its network	La demostración perdió la respuesta de su red
+Not supported by this service	Este servicio no lo admite

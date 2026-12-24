@@ -1081,6 +1081,16 @@ impl Hub {
         }
     }
 
+    /// The network has the message of an upload, whatever its backend still
+    /// waits for.
+    pub(crate) fn upload_is_through(&self, account: &str, chat: &str, message: &str) {
+        let key = Key::new(account, chat, message);
+        let number = lock(&self.transfers.queue).uploads.get(&key).map(|upload| upload.number);
+        if let Some(number) = number {
+            self.end_upload(&key, number, UploadEnd::Done);
+        }
+    }
+
     /// Stops an upload at the user's request, and leaves its message as one
     /// that was not sent. Only while the network cannot have all of it yet,
     /// and once it was handed over, only if the backend says so: the network

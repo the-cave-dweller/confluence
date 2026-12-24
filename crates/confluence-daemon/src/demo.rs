@@ -14,6 +14,7 @@ use confluence_convert::voice::{self, Inspection};
 use confluence_core::backend::{Backend, BackendRef, HostRef, LoginContext, MediaGone};
 use confluence_core::model::*;
 
+use crate::demo_calls::{self, Calls, Plot};
 use crate::hub::now_ms;
 use crate::samples::{self, Sample};
 
@@ -24,6 +25,17 @@ const MEDIA: &str = "media";
 const RECORDED: &str = "demo-voice-";
 /// Where the id of the last voice note sent to `MEDIA` is kept.
 const LAST_NOTE: &str = "demo-last-voice-note";
+/// Where the time is kept at which the account got its conversations.
+const START: &str = "demo-start";
+const DAY: i64 = 86_400_000;
+const MINUTE: i64 = 60_000;
+/// Pages of older messages in each conversation: they end, so that "no more"
+/// is seen too.
+const PAGES: i64 = 3;
+/// A photo that comes with the second page of older messages of `ana`, where
+/// two messages answer it, and one that never comes, which a third answers.
+const OLD: &str = "demo-old";
+const LOST: &str = "demo-lost";
 
 struct Demo {
     host: HostRef,
@@ -31,6 +43,10 @@ struct Demo {
     next: AtomicU64,
     /// The report has failed to arrive once.
     failed: AtomicBool,
+    calls: Arc<Calls>,
+    /// The small pictures of an account that is being linked. They are made
+    /// before it is, so that it has its conversations from the first moment.
+    pictures: Option<(PathBuf, PathBuf)>,
 }
 
 /// A file that is being written, under a name that says so. Unless it is
@@ -62,7 +78,7 @@ impl Drop for Part {
 
 /// Every wait of the demo goes through here, in milliseconds. Tests have
 /// shorter ones.
-fn ms(count: u64) -> Duration {
+pub(crate) fn ms(count: u64) -> Duration {
     Duration::from_millis(if cfg!(test) { count / 10 } else { count })
 }
 
@@ -80,15 +96,172 @@ fn seconds(duration_ms: u64) -> u64 {
 pub async fn login(ctx: LoginContext) -> Result<BackendRef> {
     ctx.working("Preparing the demo account");
     tokio::time::sleep(ms(300)).await;
-    ctx.host.account_profile(&ctx.account, "demo@localhost", Some("Demo"));
-    restore(ctx.host.clone(), &ctx.account).await
+    if is_first(&ctx.account) {
+        ctx.host.account_profile(&ctx.account, "demo@localhost", Some("Demo"));
+    } else {
+        ctx.host.account_profile(&ctx.account, "second@localhost", Some("Second demo"));
+    }
+    let mut demo = Demo::new(ctx.host.clone(), &ctx.account);
+    demo.pictures = Some(demo.small_pictures().await?);
+    Ok(Arc::new(demo))
 }
 
 pub async fn restore(host: HostRef, account: &str) -> Result<BackendRef> {
-    Ok(Arc::new(Demo { host, account: account.to_string(), next: AtomicU64::new(1), failed: AtomicBool::new(false) }))
+    Ok(Arc::new(Demo::new(host, account)))
+}
+
+/// Any other demo account has conversations of its own.
+fn is_first(account: &str) -> bool {
+    account == "demo-1"
+}
+
+fn text(body: &str) -> Content {
+    Content::Text { body: body.into() }
+}
+
+/// A conversation and what was said in it, with who said it: `""` for oneself.
+struct Talk {
+    chat: Chat,
+    lines: Vec<(&'static str, Message)>,
+}
+
+fn talk(id: &str, name: &str, network: Option<&str>, kind: ChatKind, lines: &[(&'static str, &str)]) -> Talk {
+    Talk {
+        chat: Chat { id: id.into(), name: name.into(), network: network.map(str::to_string), kind, ..Default::default() },
+        lines: lines.iter().map(|(who, body)| (*who, Message { content: text(body), ..Default::default() })).collect(),
+    }
+}
+
+/// The conversations of the networks behind the first account. Together with
+/// the others there is one of every kind that a list of them has to show.
+fn of_the_networks() -> Vec<Talk> {
+    use ChatKind::*;
+    let mut marta = talk(
+        "wa-marta",
+        "Marta",
+        Some("whatsapp"),
+        Direct,
+        &[("Marta", "Did you find the keys?"), ("", "Yes, they were in the car"), ("Marta", "Good! See you tomorrow then")],
+    );
+    marta.chat.pinned = true;
+    let mut neighbours = talk(
+        "wa-neighbours",
+        "Neighbours",
+        Some("whatsapp"),
+        Group,
+        &[
+            ("Olga", "The lift is being repaired today"),
+            ("Pavel", "Until when?"),
+            ("Olga", "They say until four"),
+            ("Ingrid", "Thank you for telling us"),
+        ],
+    );
+    neighbours.chat.unread = 4;
+    let mut stars = talk("tg-stargazers", "Stargazers", Some("telegram"), Group, &[("Bruno", "Clear skies tonight")]);
+    (stars.chat.muted, stars.chat.unread) = (true, 5);
+    stars.lines.extend(wide());
+    let mut noor = talk(
+        "sg-noor",
+        "Noor",
+        Some("signal"),
+        Direct,
+        &[("Noor", "The tickets are booked"), ("", "Perfect, thank you"), ("Noor", "Platform six, do not be late")],
+    );
+    noor.chat.unread = 1;
+    let mut flat = talk(
+        "tg-old-flat",
+        "Old flat",
+        Some("telegram"),
+        Group,
+        &[("Petra", "Who still has a key?"), ("", "I gave mine back in May"), ("Petra", "Then that was the last one")],
+    );
+    flat.chat.archived = true;
+    vec![marta, neighbours, stars, noor, flat]
+}
+
+/// Messages that ask for more room than a phone has: whoever draws them must
+/// break or shorten them.
+fn wide() -> Vec<(&'static str, Message)> {
+    const LONG_NAME: &str = "🔭 Nebula Fox 🔭 - Telescopes, Comets, & Night Photos - STARGAZERS";
+    let apk = Media {
+        kind: MediaKind::File,
+        mime: "application/vnd.android.package-archive".into(),
+        file_name: Some("TelescopeTracker-2.14.0-Experimental-arm64.apk".into()),
+        size: Some(26_109_542),
+        ..Default::default()
+    };
+    let address = "https://downloads.observatory.example/archive/stargazers/long-exposure-pictures/ATTRIBUTION_AND_DATA_LICENSE.txt";
+    let quoted = ReplyPreview {
+        sender_name: LONG_NAME.into(),
+        text: "Bring a red lamp, a warm coat, something hot to drink and the tripod that does not shake in the wind".into(),
+        ..Default::default()
+    };
+    let said = |id: &str, content| Message { id: id.into(), content, ..Default::default() };
+    vec![
+        ("Bruno", said("demo-wide-file", Content::Media(apk))),
+        (LONG_NAME, said("demo-wide-name", text(&quoted.text))),
+        ("Bruno", said("demo-wide-address", text(&format!("The licence of the pictures is at {address}")))),
+        ("", Message { reply_to: Some("demo-wide-name".into()), reply: Some(quoted), ..said("demo-wide-quote", text("I have two lamps")) }),
+    ]
+}
+
+/// The conversations of any other demo account.
+fn of_another_account() -> Vec<Talk> {
+    use ChatKind::*;
+    let mut office = talk(
+        "office",
+        "Office",
+        None,
+        Group,
+        &[("Julia", "The meeting moves to ten"), ("Tomas", "Same room?"), ("Julia", "Same room")],
+    );
+    office.chat.unread = 2;
+    let julia = talk("julia", "Julia", None, Direct, &[("Julia", "Could you look at the second page?"), ("", "On it")]);
+    let climbing = talk(
+        "wa-climbing",
+        "Climbing",
+        Some("whatsapp"),
+        Group,
+        &[("Nico", "Who comes on Thursday?"), ("", "Me"), ("Vera", "Me too, a little later")],
+    );
+    let recipes = talk("tg-recipes", "Recipes", Some("telegram"), Channel, &[("Recipes", "Lentil soup with lemon, in half an hour")]);
+    let tomas = talk("sg-tomas", "Tomas", Some("signal"), Direct, &[("", "Happy birthday!"), ("Tomas", "Thank you 🎉")]);
+    vec![office, julia, climbing, recipes, tomas]
+}
+
+/// The networks behind the account, as an account that has some tells of them.
+fn bridges() -> Vec<BridgeState> {
+    let bridge = |network: &str, name: &str| BridgeState {
+        network: network.into(),
+        connected: true,
+        login: Some(format!("demo-{network}")),
+        name: Some(name.into()),
+        ..Default::default()
+    };
+    let detail = Some("The phone has been offline for 14 days".into());
+    vec![
+        bridge("whatsapp", "+1 555 0100"),
+        bridge("telegram", "@demo"),
+        BridgeState { connected: false, detail, ..bridge("signal", "+1 555 0100") },
+    ]
 }
 
 impl Demo {
+    fn new(host: HostRef, account: &str) -> Self {
+        let calls = Calls::new(host.clone());
+        let (next, failed) = (AtomicU64::new(1), AtomicBool::new(false));
+        Demo { host, account: account.to_string(), next, failed, calls, pictures: None }
+    }
+
+    /// The small pictures of the photo and of the film.
+    async fn small_pictures(&self) -> Result<(PathBuf, PathBuf)> {
+        if let Some(pictures) = &self.pictures {
+            return Ok(pictures.clone());
+        }
+        let dir = self.host.media_dir(&self.account);
+        tokio::task::spawn_blocking(move || samples::thumbnails(&dir)).await?
+    }
+
     fn id(&self) -> String {
         format!("demo-{}-{}", now_ms(), self.next.fetch_add(1, Ordering::Relaxed))
     }
@@ -116,10 +289,25 @@ impl Demo {
         }
     }
 
-    fn seed(&self) {
+    async fn seed(&self) -> Result<()> {
         let now = now_ms();
-        let minute = 60_000;
-        let text = |body: &str| Content::Text { body: body.to_string() };
+        self.host.save_secret(&self.account, START, &now.to_string());
+        let minute = MINUTE;
+        let (photo, _) = self.small_pictures().await?;
+        // Two answers to one message of long ago, and one to a message that
+        // will never be here.
+        let quoted = |sender: &str, text: &str| ReplyPreview { sender_name: sender.into(), text: text.into(), ..Default::default() };
+        let picture = ReplyPreview {
+            kind: Some(MediaKind::Image),
+            thumbnail: Some(photo.to_string_lossy().into_owned()),
+            ..quoted("Ana", VIEW)
+        };
+        let answer = |id: &str, to: &str, quoted, message| Message {
+            id: id.into(),
+            reply_to: Some(to.into()),
+            reply: Some(quoted),
+            ..message
+        };
         let chats = [
             ("ana", "Ana", ChatKind::Direct, 0),
             ("family", "Family", ChatKind::Group, 3),
@@ -138,6 +326,24 @@ impl Demo {
         let voice = Content::Media(Sample::VoiceA.described());
         let sticker = Content::Media(Sample::Sticker.described());
         self.host.upsert_messages(vec![
+            answer(
+                "demo-quote-text",
+                OLD,
+                quoted("Ana", VIEW),
+                self.message("ana", "Ana", true, now - 64 * minute, text("I would go back there today")),
+            ),
+            answer(
+                "demo-quote-picture",
+                OLD,
+                picture,
+                self.message("ana", "Ana", false, now - 62 * minute, text("You took this one, do you remember?")),
+            ),
+            answer(
+                "demo-quote-lost",
+                LOST,
+                quoted("Demo", "The last train leaves at eleven"),
+                self.message("ana", "Ana", false, now - 60 * minute, text("And that evening we missed it")),
+            ),
             self.message("ana", "Ana", false, now - 50 * minute, text("Are you coming on Saturday?")),
             self.message("ana", "Ana", true, now - 48 * minute, text("Yes! What should I bring?")),
             self.message("ana", "Ana", false, now - 47 * minute, voice),
@@ -150,6 +356,26 @@ impl Demo {
             self.message("luis", "Luis", true, now - 300 * minute, text("Sent you the file")),
             self.message("luis", "Luis", false, now - 290 * minute, Content::Call { video: true, missed: true, duration_ms: None, result: None }),
         ]);
+        Ok(())
+    }
+
+    /// Makes conversations that are not there, below those that are: each is
+    /// older than all of them.
+    fn add(&self, talks: Vec<Talk>, others: &[&str]) {
+        let others = others.iter().filter_map(|chat| self.host.get_chat(&self.account, chat));
+        let mut end = others.map(|chat| chat.last_ts).filter(|ts| *ts > 0).min().unwrap_or_else(now_ms) - 60 * MINUTE;
+        for Talk { chat, lines } in talks {
+            let start = end - lines.len() as i64 * MINUTE;
+            let id = chat.id.clone();
+            self.host.upsert_chat(Chat { account: self.account.clone(), ..chat });
+            let lines = lines.into_iter().zip(1..).map(|((who, line), n)| {
+                let made = self.message(&id, who, who.is_empty(), start + n * MINUTE, line.content);
+                let id = if line.id.is_empty() { made.id } else { line.id };
+                Message { id, reply_to: line.reply_to, reply: line.reply, ..made }
+            });
+            self.host.upsert_messages(lines.collect());
+            end = start - 20 * MINUTE;
+        }
     }
 
     /// Makes the conversation with the files. It is older than the others, and
@@ -158,8 +384,7 @@ impl Demo {
         let name = "Media samples";
         let others = ["ana", "family", "luis"].into_iter().filter_map(|chat| self.host.get_chat(&self.account, chat));
         let start = others.map(|chat| chat.last_ts).filter(|ts| *ts > 0).min().unwrap_or_else(now_ms) - 3_600_000;
-        let dir = self.host.media_dir(&self.account);
-        let (photo, clip) = tokio::task::spawn_blocking(move || samples::thumbnails(&dir)).await??;
+        let (photo, clip) = self.small_pictures().await?;
         let shown_by = |thumbnail: &Path, media| Media { thumbnail: Some(thumbnail.to_string_lossy().into_owned()), ..media };
         let caption = Some("Sunset from the roof".into());
         let gone = Media {
@@ -211,6 +436,7 @@ impl Demo {
             (MEDIA, "m-flaky") => Some(Sample::Report),
             (MEDIA, "m-big") => Some(Sample::Film),
             (MEDIA, id) => id.starts_with(RECORDED).then_some(Sample::VoiceB),
+            (_, OLD) => Some(Sample::Photo),
             _ => match media.kind {
                 MediaKind::Voice => Some(Sample::VoiceA),
                 MediaKind::Sticker => Some(Sample::Sticker),
@@ -270,7 +496,74 @@ impl Demo {
     fn name_of(&self, chat: &str) -> String {
         self.host.get_chat(&self.account, chat).map(|c| c.name).unwrap_or_else(|| chat.to_string())
     }
+
+    /// A call with a conversation, before anything is known of how it goes.
+    fn call_with(&self, chat: &str, video: bool) -> CallInfo {
+        let (account, chat, peer_name) = (self.account.clone(), chat.to_string(), self.name_of(chat));
+        CallInfo { id: self.id(), account, chat, peer_name, video, ..Default::default() }
+    }
+
+    /// Does what a text asks for that is a command, or answers as a contact
+    /// would: typing first, then the same words.
+    fn answer(&self, chat: &str, body: &str) {
+        match body.trim() {
+            "/voice" if chat == MEDIA => return self.answer_with_voice(),
+            "/played" if chat == MEDIA => {
+                if let Some(note) = self.host.load_secret(&self.account, LAST_NOTE) {
+                    let account = self.account.clone();
+                    self.later(300, move |host| host.message_played(&account, MEDIA, &note));
+                }
+                return;
+            }
+            body => match demo_calls::asked_for(body) {
+                Some((video, Plot::Rings)) => return self.calls.ring_back(self.call_with(chat, video)),
+                Some((video, plot)) => return self.calls.begin(self.call_with(chat, video), plot),
+                None => {}
+            },
+        }
+        let (host, account, chat_id) = (self.host.clone(), self.account.clone(), chat.to_string());
+        let name = self.name_of(chat);
+        let reply = self.message(chat, &name, false, 0, text(&format!("You said: {body}")));
+        tokio::spawn(async move {
+            tokio::time::sleep(ms(700)).await;
+            host.typing(&account, &chat_id, vec![name]);
+            tokio::time::sleep(ms(1500)).await;
+            host.typing(&account, &chat_id, Vec::new());
+            host.upsert_message(Message { ts: now_ms(), ..reply }, true);
+        });
+    }
+
+    /// Takes a file step by step.
+    async fn upload(&self, chat: &str, media: &OutgoingMedia) {
+        let total = std::fs::metadata(&media.path).map(|about| about.len()).unwrap_or(0);
+        let (steps, pause) = pace(total);
+        for step in 0..=steps {
+            if step > 0 {
+                tokio::time::sleep(pause).await;
+            }
+            if let Some(message) = &media.local_id {
+                let done = total * step as u64 / steps as u64;
+                self.host.transfer_progress(&self.account, chat, message, done, Some(total));
+            }
+        }
+        // It has all of it, and now it says so.
+        tokio::time::sleep(ms(100)).await;
+    }
+
+    /// Looks at a file that was sent as `id`, and says what it is.
+    async fn look_at(&self, media: &OutgoingMedia, id: &str) {
+        if media.kind == MediaKind::Voice {
+            self.host.save_secret(&self.account, LAST_NOTE, id);
+        }
+        if let Some(body) = seen(media).await {
+            let notice = self.message(MEDIA, &self.name_of(MEDIA), false, 0, Content::Notice { body });
+            self.later(300, move |host| host.upsert_message(Message { ts: now_ms(), ..notice }, false));
+        }
+    }
 }
+
+/// What is told of the photo that comes with the older messages.
+const VIEW: &str = "The view from our window, on the first morning";
 
 /// What the other side says of a file it was sent, after looking at what
 /// really arrived.
@@ -301,86 +594,121 @@ impl Backend for Demo {
     async fn connect(&self) -> Result<()> {
         // Before it is said to be connected: whoever waits for that finds
         // the chats in place.
-        if self.host.get_chat(&self.account, "ana").is_none() {
-            self.seed();
+        let missing = |chat: &str| self.host.get_chat(&self.account, chat).is_none();
+        if is_first(&self.account) {
+            if missing("ana") {
+                self.seed().await?;
+            }
+            if missing(MEDIA) {
+                self.seed_media().await?;
+            }
+            let talks = of_the_networks().into_iter().filter(|talk| missing(&talk.chat.id)).collect();
+            self.add(talks, &["ana", "family", "luis", MEDIA]);
+        } else {
+            if self.host.load_secret(&self.account, START).is_none() {
+                self.host.save_secret(&self.account, START, &now_ms().to_string());
+            }
+            self.add(of_another_account().into_iter().filter(|talk| missing(&talk.chat.id)).collect(), &[]);
         }
-        if self.host.get_chat(&self.account, MEDIA).is_none() {
-            self.seed_media().await?;
-        }
+        self.host.account_bridges(&self.account, bridges());
         self.host.account_state(&self.account, AccountState::Online);
         Ok(())
     }
 
     async fn disconnect(&self) {
+        self.calls.end_all("connection_lost");
         self.host.account_state(&self.account, AccountState::Offline);
     }
 
     async fn logout(&self) -> Result<()> {
+        self.calls.end_all("hangup");
         Ok(())
     }
 
-    async fn send_text(&self, chat: &str, body: &str, _reply_to: Option<&str>) -> Result<String> {
-        tokio::time::sleep(ms(250)).await;
-        if body.contains("/fail") {
-            bail!("the demo was asked to fail");
-        }
-        match body.trim() {
-            "/voice" if chat == MEDIA => {
-                self.answer_with_voice();
-                return Ok(self.id());
-            }
-            "/played" if chat == MEDIA => {
-                if let Some(note) = self.host.load_secret(&self.account, LAST_NOTE) {
-                    let account = self.account.clone();
-                    self.later(300, move |host| host.message_played(&account, MEDIA, &note));
-                }
-                return Ok(self.id());
-            }
-            _ => {}
-        }
-        // Answer like a contact would: typing first, then an echo.
-        let (host, account, chat_id) = (self.host.clone(), self.account.clone(), chat.to_string());
-        let name = self.name_of(chat);
-        let reply = self.message(chat, &name, false, 0, Content::Text { body: format!("You said: {body}") });
-        tokio::spawn(async move {
-            tokio::time::sleep(ms(700)).await;
-            host.typing(&account, &chat_id, vec![name]);
-            tokio::time::sleep(ms(1500)).await;
-            host.typing(&account, &chat_id, Vec::new());
-            host.upsert_message(Message { ts: now_ms(), ..reply }, true);
-        });
-        Ok(self.id())
+    async fn send_text(&self, chat: &str, body: &str, reply_to: Option<&str>) -> Result<String> {
+        let item = Outgoing::Text { body: body.into(), entities: Vec::new() };
+        self.send(chat, &item, &SendOptions { reply_to: reply_to.map(str::to_string), ..Default::default() }).await
     }
 
     async fn send_media(&self, chat: &str, media: OutgoingMedia) -> Result<String> {
-        let total = std::fs::metadata(&media.path).map(|about| about.len()).unwrap_or(0);
-        let (steps, pause) = pace(total);
-        for step in 0..=steps {
-            if step > 0 {
-                tokio::time::sleep(pause).await;
+        self.send(chat, &Outgoing::Media(media), &SendOptions::default()).await
+    }
+
+    async fn send(&self, chat: &str, item: &Outgoing, options: &SendOptions) -> Result<String> {
+        let words = match item {
+            Outgoing::Text { body, .. } => {
+                tokio::time::sleep(ms(250)).await;
+                body.trim()
             }
-            if let Some(message) = &media.local_id {
-                let done = total * step as u64 / steps as u64;
-                self.host.transfer_progress(&self.account, chat, message, done, Some(total));
+            Outgoing::Media(media) => {
+                self.upload(chat, media).await;
+                media.caption.as_deref().unwrap_or_default().trim()
             }
-        }
-        // It has all of it, and now it says so.
-        tokio::time::sleep(ms(100)).await;
+            _ => bail!("Not supported by this service"),
+        };
+        // The network tells of the message by itself, as it does to the other
+        // devices of an account, and names the one that was sent.
         let id = self.id();
-        if chat == MEDIA {
-            if media.kind == MediaKind::Voice {
-                self.host.save_secret(&self.account, LAST_NOTE, &id);
+        let local = options.local_id.as_ref().and_then(|local| self.host.get_message(&self.account, chat, local));
+        let told = local.map(|ours| Message {
+            id: id.clone(),
+            replaces: Some(ours.id.clone()),
+            ts: now_ms(),
+            reply_to: options.reply_to.clone(),
+            status: Delivery::Sent,
+            ..ours
+        });
+        match (words, told) {
+            ("/echo-first", Some(told)) => {
+                self.host.upsert_message(told, false);
+                tokio::time::sleep(ms(400)).await;
             }
-            if let Some(body) = seen(&media).await {
-                let notice = self.message(MEDIA, &self.name_of(MEDIA), false, 0, Content::Notice { body });
-                self.later(300, move |host| host.upsert_message(Message { ts: now_ms(), ..notice }, false));
+            ("/fail-delivered", Some(told)) => {
+                self.later(1000, move |host| host.upsert_message(told, false));
+                bail!("the demo lost the answer of its network");
             }
+            _ if words.contains("/fail") => bail!("the demo was asked to fail"),
+            _ => {}
+        }
+        match item {
+            Outgoing::Text { body, .. } => self.answer(chat, body),
+            Outgoing::Media(media) if chat == MEDIA => self.look_at(media, &id).await,
+            _ => {}
         }
         Ok(id)
     }
 
+    async fn edit_text(&self, chat: &str, message: &str, body: &str) -> Result<()> {
+        self.edit_message(chat, message, body, None).await
+    }
+
+    async fn edit_message(&self, chat: &str, message: &str, body: &str, entities: Option<&[TextEntity]>) -> Result<()> {
+        tokio::time::sleep(ms(250)).await;
+        let Some(stored) = self.host.get_message(&self.account, chat, message) else { bail!("no such message") };
+        let entities = entities.unwrap_or_default().to_vec();
+        self.host.upsert_message(Message { content: text(body), entities, edited: true, ..stored }, false);
+        Ok(())
+    }
+
+    async fn delete_message(&self, chat: &str, message: &str) -> Result<()> {
+        tokio::time::sleep(ms(250)).await;
+        let Some(stored) = self.host.get_message(&self.account, chat, message) else { bail!("no such message") };
+        let bare = Message { content: Content::Deleted, reply_to: None, reply: None, entities: Vec::new(), reactions: Vec::new(), ..stored };
+        self.host.upsert_message(bare, false);
+        Ok(())
+    }
+
     fn features(&self) -> Features {
-        Features { played: true, download_progress: true, upload_progress: true, ..Features::default() }
+        Features {
+            played: true,
+            reply_media: true,
+            edit: true,
+            delete: true,
+            recording: true,
+            download_progress: true,
+            upload_progress: true,
+            ..Features::default()
+        }
     }
 
     async fn mark_played(&self, _chat: &str, _message: &str) -> Result<()> {
@@ -402,19 +730,30 @@ impl Backend for Demo {
     }
 
     async fn load_older(&self, chat: &str, limit: u32) -> Result<bool> {
-        // History ends after a few pages so the UI's "no more" path runs too.
-        static PAGES: AtomicU64 = AtomicU64::new(0);
-        if PAGES.fetch_add(1, Ordering::Relaxed) >= 3 {
+        // Each conversation has its own pages, and what is stored of them says
+        // which is next.
+        let id = |page: i64, i: i64| format!("demo-older-{page}-{i}");
+        let Some(page) = (1..=PAGES).find(|page| self.host.get_message(&self.account, chat, &id(*page, 0)).is_none()) else {
             return Ok(false);
-        }
-        let name = self.host.get_chat(&self.account, chat).map(|c| c.name).unwrap_or_default();
-        let base = now_ms() - 86_400_000 * (PAGES.load(Ordering::Relaxed) as i64);
-        let batch = (0..limit.min(20) as i64)
+        };
+        let name = self.name_of(chat);
+        let start = self.host.load_secret(&self.account, START).and_then(|start| start.parse().ok()).unwrap_or_else(now_ms);
+        let base = start - DAY * page;
+        let count = limit.clamp(1, 20) as i64;
+        let mut batch: Vec<_> = (0..count)
             .map(|i| {
-                let body = format!("Older message {}", i + 1);
-                self.message(chat, &name, i % 3 == 0, base - i * 60_000, Content::Text { body })
+                let content = text(&format!("Older message {}", i + 1));
+                Message { id: id(page, i), ..self.message(chat, &name, i % 3 == 0, base - i * MINUTE, content) }
             })
             .collect();
+        if chat == "ana" && page == 2 && is_first(&self.account) {
+            let (small, _) = self.small_pictures().await?;
+            let thumbnail = Some(small.to_string_lossy().into_owned());
+            let photo = Media { caption: Some(VIEW.into()), thumbnail, ..Sample::Photo.described() };
+            // Between two others, in the middle of the page.
+            let ts = base - count / 2 * MINUTE - MINUTE / 2;
+            batch.push(Message { id: OLD.into(), ..self.message(chat, &name, false, ts, Content::Media(photo)) });
+        }
         self.host.upsert_messages(batch);
         Ok(true)
     }
@@ -439,49 +778,19 @@ impl Backend for Demo {
     async fn call(&self, action: CallAction) -> Result<Option<String>> {
         match action {
             CallAction::Start { chat, video } => {
-                let id = self.id();
-                let info = CallInfo {
-                    id: id.clone(),
-                    account: self.account.clone(),
-                    peer_name: self.host.get_chat(&self.account, &chat).map(|c| c.name).unwrap_or_default(),
-                    chat,
-                    video,
-                    outgoing: true,
-                    state: CallState::Dialing,
-                    started_ts: now_ms(),
-                    muted: false,
-                    camera_on: video,
-                    video_socket: None,
-                    ..Default::default()
-                };
-                self.host.call(info.clone());
-                let host = self.host.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(ms(2000)).await;
-                    host.call(CallInfo { state: CallState::Active, started_ts: now_ms(), ..info });
-                });
-                Ok(Some(id))
+                let call = self.call_with(&chat, video);
+                let id = call.id.clone();
+                self.calls.begin(call, Plot::Answered);
+                return Ok(Some(id));
             }
-            CallAction::Hangup { call } | CallAction::Reject { call } => {
-                self.host.call(CallInfo {
-                    id: call,
-                    account: self.account.clone(),
-                    chat: String::new(),
-                    peer_name: String::new(),
-                    video: false,
-                    outgoing: true,
-                    state: CallState::Ended { reason: "hangup".into() },
-                    started_ts: 0,
-                    muted: false,
-                    camera_on: false,
-                    video_socket: None,
-                    ..Default::default()
-                });
-                Ok(None)
-            }
-            CallAction::Accept { .. } | CallAction::Mute { .. } | CallAction::Camera { .. } => Ok(None),
+            CallAction::Accept { call } => self.calls.accept(&call),
+            CallAction::Reject { call } => self.calls.end(&call, "declined"),
+            CallAction::Hangup { call } => self.calls.end(&call, "hangup"),
+            CallAction::Mute { call, muted } => self.calls.mute(&call, muted),
+            CallAction::Camera { call, enabled } => self.calls.camera(&call, enabled),
             _ => bail!("not supported here"),
         }
+        Ok(None)
     }
 }
 
@@ -495,7 +804,7 @@ mod tests {
     use tokio::sync::broadcast;
 
     use super::*;
-    use crate::hub::tests::{hub, told, until};
+    use crate::hub::tests::{hub, login, told, until};
     use crate::hub::{Hub, lock};
     use crate::stickers::tests::{ENV, Folder};
 
@@ -549,7 +858,9 @@ mod tests {
             let Reply::Chats { chats, .. } = hub.handle(Request::ListChats { account: None }).await else { panic!() };
             chats.into_iter().map(|c| c.id).collect::<Vec<_>>()
         };
-        assert_eq!(list().await, ["family", "ana", "luis", MEDIA]);
+        // The ones of the networks come after the ones there always were.
+        let expected = ["family", "ana", "luis", MEDIA, "wa-marta", "wa-neighbours", "tg-stargazers", "sg-noor", "tg-old-flat"];
+        assert_eq!(list().await, expected);
         let chat = hub.get_chat(ACCOUNT, MEDIA).unwrap();
         assert_eq!((chat.name.as_str(), chat.kind, chat.network.as_deref()), ("Media samples", ChatKind::Direct, Some("whatsapp")));
         let ids = ["m-photo", "m-voice-1", "m-voice-2", "m-video", "m-song", "m-doc", "m-gone", "m-flaky", "m-big"];
@@ -574,10 +885,12 @@ mod tests {
         hub.message_played(ACCOUNT, MEDIA, "m-voice-1");
         backend.connect().await.unwrap();
         assert!(stored(&hub, "m-voice-1").played);
-        hub.remove_chat(ACCOUNT, MEDIA);
+        for chat in &expected[3..] {
+            hub.remove_chat(ACCOUNT, chat);
+        }
         let before = hub.get_chat(ACCOUNT, "ana").unwrap();
         backend.connect().await.unwrap();
-        assert_eq!(list().await, ["family", "ana", "luis", MEDIA]);
+        assert_eq!(list().await, expected);
         assert_eq!(messages().await.len(), ids.len());
         assert_eq!(hub.get_chat(ACCOUNT, "ana").unwrap(), before);
     }
@@ -702,5 +1015,208 @@ mod tests {
         told(&mut events, Some);
         backend.send_text("ana", "/played", None).await.unwrap();
         until("the echo", || hub.get_chat(ACCOUNT, "ana").unwrap().preview == "You said: /played").await;
+    }
+
+    #[tokio::test]
+    async fn the_conversations_of_the_networks_are_of_every_kind() {
+        let _guard = lock(&ENV);
+        let (hub, _backend, _dir) = demo("demo-networks").await;
+        let chats = lock(&hub.store).chats(Some(ACCOUNT)).unwrap();
+        let of = |network: Option<&str>| chats.iter().filter(|c| c.network.as_deref() == network).count();
+        assert_eq!([None, Some("whatsapp"), Some("telegram"), Some("signal")].map(of), [3, 3, 2, 1]);
+        let chat = |id: &str| chats.iter().find(|c| c.id == id).unwrap();
+        assert!(chat("wa-marta").pinned && chat("tg-stargazers").muted && chat("tg-old-flat").archived);
+        assert_eq!(chats.iter().map(|c| [c.pinned, c.muted, c.archived].iter().filter(|is| **is).count()).sum::<usize>(), 3);
+        let group = chat("wa-neighbours");
+        assert_eq!((group.kind, group.unread, group.preview.as_str()), (ChatKind::Group, 4, "Ingrid: Thank you for telling us"));
+
+        // What asks for more room than there is.
+        let wide = |id: &str| hub.get_message(ACCOUNT, "tg-stargazers", id).unwrap();
+        let longest_word = |text: &str| text.split_whitespace().map(|word| word.chars().count()).max().unwrap();
+        let Content::Media(file) = wide("demo-wide-file").content else { panic!() };
+        assert!(longest_word(file.file_name.as_deref().unwrap()) > 40);
+        assert!(wide("demo-wide-name").sender_name.chars().count() > 60);
+        let Content::Text { body } = wide("demo-wide-address").content else { panic!() };
+        assert!(longest_word(&body) > 100);
+        let quote = wide("demo-wide-quote");
+        assert!(quote.outgoing && quote.reply_to.as_deref() == Some("demo-wide-name") && quote.reply.unwrap().text.len() > 90);
+    }
+
+    #[tokio::test]
+    async fn demo_pages_are_counted_per_chat() {
+        let _guard = lock(&ENV);
+        let (hub, backend, _dir) = demo("demo-pages").await;
+        let count = |chat: &str| lock(&hub.store).messages(ACCOUNT, chat, None, 500).unwrap().0.len();
+        let old = || hub.get_message(ACCOUNT, "ana", OLD);
+        // The answers are there, and what they answer is not.
+        let answer = |id: &str| hub.get_message(ACCOUNT, "ana", id).unwrap();
+        let (text, picture, lost) = (answer("demo-quote-text"), answer("demo-quote-picture"), answer("demo-quote-lost"));
+        assert_eq!([&text, &picture, &lost].map(|m| m.reply_to.as_deref()), [Some(OLD), Some(OLD), Some(LOST)]);
+        let quoted = text.reply.unwrap();
+        assert!(quoted.text == VIEW && quoted.sender_name == "Ana" && quoted.kind.is_none() && quoted.thumbnail.is_none());
+        let quoted = picture.reply.unwrap();
+        assert!(quoted.kind == Some(MediaKind::Image) && Path::new(&quoted.thumbnail.unwrap()).is_file());
+
+        // Another conversation does not use up the pages of this one.
+        for chat in ["luis", "ana", "luis"] {
+            assert!(backend.load_older(chat, 50).await.unwrap());
+        }
+        let before = count("ana");
+        assert!(old().is_none());
+        assert!(backend.load_older("ana", 50).await.unwrap());
+        assert_eq!((count("ana"), count("luis")), (before + 21, 42));
+        let there = old().unwrap();
+        let Content::Media(photo) = &there.content else { panic!() };
+        assert_eq!((photo.kind, photo.caption.as_deref(), there.sender_name.as_str()), (MediaKind::Image, Some(VIEW), "Ana"));
+        assert!(backend.fetch_media("ana", OLD).await.unwrap().ends_with("photo.jpg"));
+        // The one of that page that goes before all the others.
+        let oldest = lock(&hub.store).messages(ACCOUNT, "ana", None, 500).unwrap().0.remove(0);
+        assert_eq!(oldest.id, "demo-older-2-19");
+
+        // They end, also for a program that starts again.
+        assert!(backend.load_older("ana", 50).await.unwrap());
+        assert!(!backend.load_older("ana", 50).await.unwrap());
+        let again = restore(hub.clone(), ACCOUNT).await.unwrap();
+        assert!(!again.load_older("ana", 50).await.unwrap());
+        assert!(again.load_older("luis", 50).await.unwrap() && !again.load_older("luis", 50).await.unwrap());
+        assert!(hub.get_message(ACCOUNT, "ana", LOST).is_none());
+    }
+
+    /// Links a demo account and waits for its conversations.
+    async fn link(hub: &Arc<Hub>) -> String {
+        let mut events = hub.subscribe();
+        let account = login(hub).await;
+        loop {
+            match events.recv().await.unwrap() {
+                Event::Account { account: a } if a.id == account && a.state == AccountState::Online => return account,
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_account_has_conversations_of_its_own() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("demo-second");
+        let accounts = [link(&hub).await, link(&hub).await];
+        assert_eq!(accounts, ["demo-1", "demo-2"]);
+        let Reply::Accounts { accounts: known } = hub.handle(Request::ListAccounts).await else { panic!() };
+        assert_eq!(known.iter().map(|a| a.label.as_str()).collect::<Vec<_>>(), ["demo@localhost", "second@localhost"]);
+        for account in &known {
+            let bridges: Vec<_> = account.bridges.iter().map(|b| (b.network.as_str(), b.connected, b.detail.is_some())).collect();
+            assert_eq!(bridges, [("whatsapp", true, false), ("telegram", true, false), ("signal", false, true)]);
+            let able = &account.features;
+            assert!(able.reply_media && able.edit && able.delete && able.played && able.recording, "{able:?}");
+        }
+        let chats = |account: &str| lock(&hub.store).chats(Some(account)).unwrap();
+        let ids = |account: &str| chats(account).into_iter().map(|c| c.id).collect::<Vec<_>>();
+        let (first, second) = (ids("demo-1"), ids("demo-2"));
+        assert_eq!(second, ["office", "julia", "wa-climbing", "tg-recipes", "sg-tomas"]);
+        assert!(!second.iter().any(|id| first.contains(id)));
+        let mut networks: Vec<_> = chats("demo-2").into_iter().filter_map(|c| c.network).collect();
+        networks.sort();
+        assert_eq!(networks, ["signal", "telegram", "whatsapp"]);
+    }
+
+    /// Sends a text through the hub and returns the message shown for it.
+    async fn say(hub: &Arc<Hub>, chat: &str, body: &str) -> Message {
+        let request = Request::SendText { account: ACCOUNT.into(), chat: chat.into(), body: body.into(), reply_to: Some("q".into()) };
+        let Reply::Sent { message } = hub.handle(request).await else { panic!() };
+        message
+    }
+
+    #[tokio::test]
+    async fn the_demo_can_tell_of_a_message_before_and_after_its_time() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("demo-echo");
+        link(&hub).await;
+        let own = |body: &str| {
+            let page = lock(&hub.store).messages(ACCOUNT, "luis", None, 500).unwrap().0;
+            page.into_iter().filter(|m| m.outgoing && m.content.preview() == body).collect::<Vec<_>>()
+        };
+        for body in ["/echo-first", "hello", "/fail-delivered"] {
+            let mut events = hub.subscribe();
+            let sent = say(&hub, "luis", body).await;
+            if body == "/fail-delivered" {
+                until("the failure", || own(body)[0].status == Delivery::Failed).await;
+                assert_eq!(own(body)[0].id, sent.id);
+            }
+            until("the message to be sent", || own(body)[0].status == Delivery::Sent).await;
+            // Whatever the order, there is one of it at every moment.
+            let mut shown = vec![sent.id.clone()];
+            let look = |e| match e {
+                Event::Messages { messages, .. } => messages.into_iter().find(|m| m.outgoing).map(|m| (m.id, m.replaces, false)),
+                Event::MessageRemoved { message, .. } => Some((message, None, true)),
+                _ => None,
+            };
+            tokio::time::sleep(ms(1000)).await;
+            for (id, replaces, gone) in told(&mut events, look) {
+                if let Some(old) = replaces {
+                    shown.retain(|there| *there != old);
+                }
+                match gone {
+                    true => shown.retain(|there| *there != id),
+                    false if !shown.contains(&id) => shown.push(id),
+                    false => {}
+                }
+                assert_eq!(shown.len(), 1, "{shown:?}");
+            }
+            let left = own(body);
+            assert_eq!((left.len(), &left[0].id, left[0].reply_to.as_deref()), (1, &shown[0], Some("q")));
+            assert!(left[0].id != sent.id && left[0].error.is_none() && left[0].send.is_none());
+        }
+        // A file fails too when its caption says so.
+        let media = OutgoingMedia { caption: Some("/fail".into()), ..Default::default() };
+        let result = restore(hub.clone(), ACCOUNT).await.unwrap().send_media("luis", media).await;
+        assert_eq!(result.unwrap_err().to_string(), "the demo was asked to fail");
+    }
+
+    #[tokio::test]
+    async fn the_demo_edits_and_deletes() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("demo-edit");
+        link(&hub).await;
+        let ask = async |request| assert!(matches!(hub.handle(request).await, Reply::Ok));
+        let id = "demo-quote-text";
+        let (account, chat, message) = (ACCOUNT.to_string(), "ana".to_string(), id.to_string());
+        let body = "I would go back there now".to_string();
+        let edit = Request::EditMessage { account: account.clone(), chat: chat.clone(), message: message.clone(), body, entities: None };
+        ask(edit).await;
+        let there = || hub.get_message(ACCOUNT, "ana", id).unwrap();
+        assert!(there().edited && there().content.preview() == "I would go back there now" && there().reply.is_some());
+        ask(Request::DeleteMessage { account, chat, message, for_everyone: true }).await;
+        assert!(there().content == Content::Deleted && there().reply.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_text_can_ask_for_a_call() {
+        let _guard = lock(&ENV);
+        let (hub, _dir) = hub("demo-calls");
+        link(&hub).await;
+        let mut events = hub.subscribe();
+        let mut next = async || loop {
+            if let Event::Call { call } = events.recv().await.unwrap() {
+                return call;
+            }
+        };
+        say(&hub, "ana", "/videocall").await;
+        let call = next().await;
+        assert_eq!((call.state, call.video, call.outgoing, call.peer_name.as_str()), (CallState::Ringing, true, false, "Ana"));
+        let ask = async |action| hub.handle(Request::Call { account: ACCOUNT.into(), action }).await;
+        assert!(matches!(ask(CallAction::Reject { call: call.id }).await, Reply::Ok));
+        assert_eq!(next().await.ended.as_deref(), Some("declined"));
+        say(&hub, "family", "/call busy").await;
+        assert_eq!(next().await.peer_name, "Family");
+        assert_eq!(next().await.ended.as_deref(), Some("busy"));
+        // It did what it was told: it does not say it again.
+        assert!(!hub.get_chat(ACCOUNT, "family").unwrap().preview.contains("You said"));
+
+        // A call does not outlive its account.
+        let Reply::Call { .. } = ask(CallAction::Start { chat: "ana".into(), video: true }).await else { panic!() };
+        next().await;
+        assert!(matches!(hub.handle(Request::RemoveAccount { account: ACCOUNT.into() }).await, Reply::Ok));
+        assert!(next().await.ended.is_some());
+        let Reply::Calls { calls } = hub.handle(Request::ListCalls).await else { panic!() };
+        assert!(calls.is_empty());
     }
 }

@@ -14,6 +14,10 @@ use crate::schema;
 /// Why a message that the last run was still sending was not sent.
 pub const STOPPED: &str = "The service stopped before this was sent";
 
+/// What the id of a message that was made here begins with, until its network
+/// gives it one.
+pub const LOCAL: &str = "local-";
+
 pub struct Store {
     db: Connection,
     /// Its file; none for one in memory.
@@ -28,6 +32,21 @@ pub struct StoredAccount {
     pub display_name: Option<String>,
 }
 
+/// Where a page of a list that goes back in time begins: at the messages before
+/// this time and, with an id, also those of this very time whose ids sort before
+/// that one. Several messages may share a time.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Before {
+    pub ts: Timestamp,
+    pub id: Option<String>,
+}
+
+impl Default for Before {
+    fn default() -> Self {
+        Before { ts: Timestamp::MAX, id: None }
+    }
+}
+
 /// A message that has a file on this device, or had it: it is not looked for
 /// here.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -40,6 +59,43 @@ pub struct MediaFile {
     pub outgoing: bool,
     pub status: Delivery,
     pub path: String,
+}
+
+/// How a message is written down. Which one it took the place of is told once,
+/// and is not a part of it.
+fn written(m: &Message) -> Result<String> {
+    Ok(match &m.replaces {
+        Some(_) => serde_json::to_string(&Message { replaces: None, ..m.clone() })?,
+        None => serde_json::to_string(m)?,
+    })
+}
+
+fn save_all(db: &Connection, messages: &[Message]) -> Result<()> {
+    let mut st = db.prepare(
+        "INSERT INTO messages(account, chat, id, ts, ord, data) VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(account, chat, id) DO UPDATE SET ts = ?4, ord = ?5, data = ?6",
+    )?;
+    for m in messages {
+        st.execute(params![m.account, m.chat, m.id, m.ts, m.order, written(m)?])?;
+    }
+    Ok(())
+}
+
+/// A pattern of `LIKE` that no text without `query` in it gets past. The
+/// database tells upper from lower case in letters like `é`: anything may
+/// stand in the place of those.
+fn pattern(query: &str) -> String {
+    let mut out = String::from("%");
+    for c in query.chars() {
+        match c {
+            '%' | '_' | '\\' => out.extend(['\\', c]),
+            c if c.is_ascii() => out.push(c),
+            _ if out.ends_with('%') && !out.ends_with("\\%") => {}
+            _ => out.push('%'),
+        }
+    }
+    out.push('%');
+    out
 }
 
 impl Store {
@@ -173,27 +229,102 @@ impl Store {
     }
 
     pub fn save_message(&self, m: &Message) -> Result<()> {
-        self.db.execute(
-            "INSERT INTO messages(account, chat, id, ts, ord, data) VALUES(?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(account, chat, id) DO UPDATE SET ts = ?4, ord = ?5, data = ?6",
-            params![m.account, m.chat, m.id, m.ts, m.order, serde_json::to_string(m)?],
-        )?;
-        Ok(())
+        save_all(&self.db, std::slice::from_ref(m))
     }
 
     pub fn save_messages(&mut self, messages: &[Message]) -> Result<()> {
+        self.settle(messages, &[])
+    }
+
+    /// Stores messages and deletes those whose place they take, all of it or
+    /// nothing.
+    pub fn settle(&mut self, messages: &[Message], replaced: &[Message]) -> Result<()> {
         let tx = self.db.transaction()?;
-        {
-            let mut st = tx.prepare(
-                "INSERT INTO messages(account, chat, id, ts, ord, data) VALUES(?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(account, chat, id) DO UPDATE SET ts = ?4, ord = ?5, data = ?6",
-            )?;
-            for m in messages {
-                st.execute(params![m.account, m.chat, m.id, m.ts, m.order, serde_json::to_string(m)?])?;
-            }
+        for m in replaced {
+            tx.execute("DELETE FROM messages WHERE account = ?1 AND chat = ?2 AND id = ?3", params![m.account, m.chat, m.id])?;
         }
+        save_all(&tx, messages)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// The messages of a chat that were made here and have no id of their
+    /// network yet, whether they are on their way or failed, oldest first.
+    pub fn unsent(&self, account: &str, chat: &str) -> Result<Vec<Message>> {
+        // As `LIKE 'local-%'`, but found by the index: `.` comes after `-`.
+        let mut st = self.db.prepare(
+            "SELECT data FROM messages WHERE account = ?1 AND chat = ?2 AND id >= 'local-' AND id < 'local.'
+             ORDER BY ts, rowid",
+        )?;
+        let rows = st.query_map(params![account, chat], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.iter().filter_map(|data| serde_json::from_str(data).ok()).collect())
+    }
+
+    /// Up to `limit` messages whose text or caption contains `query`, newest
+    /// first, of one chat or of the whole account, and whether there are more.
+    pub fn search(
+        &self,
+        account: &str,
+        chat: Option<&str>,
+        query: &str,
+        before: &Before,
+        limit: usize,
+    ) -> Result<(Vec<Message>, bool)> {
+        // Said this way, one chat is found by the index.
+        let place = if chat.is_some() { "chat = ?2" } else { "?2 IS NULL" };
+        let mut st = self.db.prepare(&format!(
+            "SELECT data FROM messages
+             WHERE account = ?1 AND {place} AND (ts < ?3 OR (ts = ?3 AND id < ?4))
+             AND CASE WHEN json_valid(data) THEN CASE json_extract(data, '$.content.type')
+                 WHEN 'text' THEN json_extract(data, '$.content.body') LIKE ?5 ESCAPE '\\'
+                 WHEN 'media' THEN json_extract(data, '$.content.caption') LIKE ?5 ESCAPE '\\' END END
+             ORDER BY ts DESC, id DESC",
+        ))?;
+        let wanted = query.to_lowercase();
+        let mut rows = st.query(params![account, chat, before.ts, before.id, pattern(query)])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let Ok(m) = serde_json::from_str::<Message>(row.get_ref(0)?.as_str()?) else { continue };
+            let text = match &m.content {
+                Content::Text { body } => Some(body),
+                Content::Media(media) => media.caption.as_ref(),
+                _ => None,
+            };
+            if !text.is_some_and(|text| text.to_lowercase().contains(&wanted)) {
+                continue;
+            }
+            if out.len() == limit {
+                return Ok((out, true));
+            }
+            out.push(m);
+        }
+        Ok((out, false))
+    }
+
+    /// Up to `limit` messages of a chat that carry a file of one of these
+    /// kinds, or of any when none is named, newest first, and whether there are
+    /// more.
+    pub fn list_media(
+        &self,
+        account: &str,
+        chat: &str,
+        kinds: &[MediaKind],
+        before: &Before,
+        limit: usize,
+    ) -> Result<(Vec<Message>, bool)> {
+        let mut st = self.db.prepare(
+            "SELECT data FROM messages
+             WHERE account = ?1 AND chat = ?2 AND (ts < ?3 OR (ts = ?3 AND id < ?4))
+             AND CASE WHEN json_valid(data) THEN json_extract(data, '$.content.type') = 'media'
+                 AND (?5 = '[]' OR json_extract(data, '$.content.kind') IN (SELECT value FROM json_each(?5))) END
+             ORDER BY ts DESC, id DESC LIMIT ?6",
+        )?;
+        let kinds = serde_json::to_string(kinds)?;
+        // One extra row tells whether there is more.
+        let page = params![account, chat, before.ts, before.id, kinds, limit as i64 + 1];
+        let rows = st.query_map(page, |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let more = rows.len() > limit;
+        Ok((rows.iter().take(limit).filter_map(|data| serde_json::from_str(data).ok()).collect(), more))
     }
 
     pub fn delete_message(&self, account: &str, chat: &str, id: &str) -> Result<()> {
@@ -307,7 +438,8 @@ impl Store {
                 if let Ok(m) = serde_json::from_str::<Message>(&row?)
                     && m.status == Delivery::Pending
                 {
-                    unsent.push(Message { status: Delivery::Failed, error: Some(STOPPED.into()), ..m });
+                    let send = SendState { phase: SendPhase::Failed, code: fail::UNCONFIRMED.into(), retry: true, ..Default::default() };
+                    unsent.push(Message { status: Delivery::Failed, error: Some(STOPPED.into()), send: Some(send), ..m });
                 }
             }
         }
@@ -505,6 +637,8 @@ mod tests {
         let unsent = s.message("a", "c", "local-1700000000000-4").unwrap().unwrap();
         assert_eq!(unsent.status, Delivery::Failed);
         assert_eq!(unsent.error.as_deref(), Some("The service stopped before this was sent"));
+        let send = unsent.send.clone().unwrap();
+        assert_eq!((send.phase, send.code.as_str(), send.retry, send.at), (SendPhase::Failed, "unconfirmed", true, None));
         assert_eq!(unsent.content, Content::Text { body: "body local-1700000000000-4".into() });
         // One that had failed before keeps its own reason.
         assert_eq!(s.message("a", "c", &refused.id).unwrap().unwrap(), refused);
@@ -538,6 +672,113 @@ mod tests {
         };
         assert_eq!(found[0], expected);
         assert_eq!(s.pictures().unwrap(), ["/a.jpg", "/b.jpg", "/face.jpg"]);
+    }
+
+    fn ids(found: &[Message]) -> Vec<&str> {
+        found.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    fn attached(id: &str, ts: i64, kind: MediaKind, caption: Option<&str>) -> Message {
+        let media = Media { kind, caption: caption.map(str::to_string), file_name: Some("sunset.jpg".into()), ..Default::default() };
+        Message { content: Content::Media(media), ..msg(id, ts) }
+    }
+
+    #[test]
+    fn search_matches_text_and_captions_not_keys() {
+        let mut s = Store::in_memory();
+        let says = |id: &str, ts, body: &str| Message { content: Content::Text { body: body.into() }, ..msg(id, ts) };
+        s.save_messages(&[
+            says("m1", 10, "The Sunset was red"),
+            says("m2", 20, "It is 100% sure"),
+            attached("m3", 30, MediaKind::Image, Some("SUNSET from the roof")),
+            attached("m4", 40, MediaKind::File, None),
+            says("m5", 50, "La CANCIÓN de los niños"),
+            Message { content: Content::Notice { body: "sunset".into() }, ..msg("m6", 60) },
+            Message { chat: "d".into(), ..says("m7", 70, "sunset elsewhere") },
+            Message { account: "b".into(), ..says("m8", 80, "sunset of another account") },
+        ])
+        .unwrap();
+        s.db.execute("INSERT INTO messages(account, chat, id, ts, data) VALUES('a', 'c', 'broken', 1, '{')", []).unwrap();
+        let find = |chat: Option<&str>, query: &str| s.search("a", chat, query, &Before::default(), 10).unwrap().0;
+        assert_eq!(ids(&find(Some("c"), "sunset")), ["m3", "m1"]);
+        assert_eq!(ids(&find(None, "sunset")), ["m7", "m3", "m1"]);
+        // Letters that are not plain ones have two forms too.
+        for query in ["canción", "CANCIÓN", "Ión de los NIÑ"] {
+            assert_eq!(ids(&find(Some("c"), query)), ["m5"], "{query}");
+        }
+        assert!(find(None, "cancion").is_empty());
+        // What is around the text is not a part of it, nor is a file's name.
+        for query in ["body", "caption", "content", "media", "jpg", "\"", "{", "_unset", "s%t", "red\\"] {
+            assert!(find(None, query).is_empty(), "{query}");
+        }
+        assert_eq!(ids(&find(None, "0% S")), ["m2"]);
+
+        let page = |before: Before| s.search("a", None, "sunset", &before, 2).unwrap();
+        let (first, more) = page(Before::default());
+        assert_eq!((ids(&first), more), (vec!["m7", "m3"], true));
+        let (second, more) = page(Before { ts: 30, id: Some("m3".into()) });
+        assert_eq!((ids(&second), more), (vec!["m1"], false));
+    }
+
+    #[test]
+    fn list_media_filters_by_kind_and_pages() {
+        use MediaKind::*;
+        let mut s = Store::in_memory();
+        let kinds = [Image, Voice, Video, Image, File, Audio, Image, Sticker];
+        let all: Vec<_> = kinds.iter().zip(1i64..).map(|(kind, n)| attached(&format!("m{n}"), n * 10, *kind, None)).collect();
+        s.save_messages(&all).unwrap();
+        s.save_message(&msg("text", 100)).unwrap();
+        s.save_message(&Message { chat: "d".into(), ..attached("other", 5, Image, None) }).unwrap();
+        let list = |kinds: &[MediaKind], before: Before, limit| {
+            let (found, more) = s.list_media("a", "c", kinds, &before, limit).unwrap();
+            (ids(&found).join(" "), more)
+        };
+        let from_the_end = Before::default;
+        assert_eq!(list(&[], from_the_end(), 20), ("m8 m7 m6 m5 m4 m3 m2 m1".into(), false));
+        assert_eq!(list(&[Voice, Audio], from_the_end(), 20), ("m6 m2".into(), false));
+        assert_eq!(list(&[Image, Video], from_the_end(), 2), ("m7 m4".into(), true));
+        assert_eq!(list(&[Image, Video], Before { ts: 40, id: None }, 2), ("m3 m1".into(), false));
+    }
+
+    #[test]
+    fn paging_does_not_skip_messages_of_one_second() {
+        let mut s = Store::in_memory();
+        let all: Vec<_> = (1..=5).map(|n| attached(&format!("m{n}"), 1000, MediaKind::Image, Some("album"))).collect();
+        s.save_messages(&all).unwrap();
+        type Page<'a> = &'a dyn Fn(&Before) -> (Vec<Message>, bool);
+        let media: Page = &|before| s.list_media("a", "c", &[MediaKind::Image], before, 2).unwrap();
+        let found: Page = &|before| s.search("a", Some("c"), "album", before, 2).unwrap();
+        for page in [media, found] {
+            let (mut seen, mut before) = (Vec::new(), Before::default());
+            loop {
+                let (messages, more) = page(&before);
+                assert!(messages.len() <= 2);
+                let last = messages.last().unwrap();
+                before = Before { ts: last.ts, id: Some(last.id.clone()) };
+                seen.extend(messages);
+                if !more {
+                    break;
+                }
+            }
+            assert_eq!(ids(&seen), ["m5", "m4", "m3", "m2", "m1"]);
+            // The time alone goes past all of them.
+            assert_eq!(page(&Before { ts: 1000, id: None }), (Vec::new(), false));
+        }
+    }
+
+    #[test]
+    fn what_a_message_replaces_is_not_kept_and_goes_with_it() {
+        let mut s = Store::in_memory();
+        let mine = |id: &str, ts| Message { outgoing: true, ..msg(id, ts) };
+        s.save_messages(&[mine("local-2", 20), mine("local-1", 10), mine("locals", 5), msg("m1", 1)]).unwrap();
+        assert_eq!(ids(&s.unsent("a", "c").unwrap()), ["local-1", "local-2"]);
+        assert!(s.unsent("a", "d").unwrap().is_empty());
+        let settled = Message { replaces: Some("local-1".into()), ..mine("m2", 11) };
+        s.settle(std::slice::from_ref(&settled), &[mine("local-1", 10)]).unwrap();
+        assert_eq!(ids(&s.unsent("a", "c").unwrap()), ["local-2"]);
+        assert_eq!(s.message("a", "c", "m2").unwrap().unwrap(), mine("m2", 11));
+        s.save_message(&settled).unwrap();
+        assert_eq!(s.message("a", "c", "m2").unwrap().unwrap().replaces, None);
     }
 
     #[test]

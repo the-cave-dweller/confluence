@@ -3,6 +3,7 @@
 
 mod converters;
 mod demo;
+mod demo_calls;
 mod hub;
 mod network;
 mod notify;
@@ -55,6 +56,7 @@ fn main() -> Result<()> {
         .filter_module("confluenced", log::LevelFilter::Info)
         .filter_module("confluence_matrix", log::LevelFilter::Info)
         .filter_module("confluence_whatsapp", log::LevelFilter::Info)
+        .filter_module("confluence_sound", log::LevelFilter::Info)
         .parse_env("CONFLUENCE_LOG")
         .init();
 
