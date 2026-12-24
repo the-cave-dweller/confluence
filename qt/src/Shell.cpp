@@ -24,6 +24,11 @@ Shell::Shell(Link *link, Accounts *accounts, ChatList *chats, Conversation *chat
         if (up)
             refresh();
     });
+    connect(link, &Link::overdue, this, [this] {
+        qCWarning(LOG) << "[app] the daemon leaves" << missing_ << "of its lists without an answer";
+        together_ = false;
+        apply();
+    });
     connect(link, &Link::event, this, [this](const QJsonObject &event) {
         if (event["event"].toString() != QLatin1String("open_chat"))
             return;
@@ -39,6 +44,7 @@ Shell::Shell(Link *link, Accounts *accounts, ChatList *chats, Conversation *chat
     // Read as it arrives when the chat is on screen.
     connect(chat, &Conversation::received, this, &Shell::reportFocus);
     connect(chat, &Conversation::opened, this, &Shell::reportFocus);
+    connect(chat, &Conversation::closed, this, &Shell::reportFocus);
 }
 
 bool Shell::visible() const
@@ -76,27 +82,49 @@ void Shell::present()
     window_->requestActivate();
 }
 
+// Asks for everything the daemon has. What it reports until the lists are in
+// is newer than they are, so it waits and is applied after them. When the wait
+// is overdue, those that came are shown, and each of the others as it comes:
+// `replace` then keeps what was reported since.
 void Shell::refresh()
 {
-    link_->request({{"method", "list_accounts"}}, this, [this](const QJsonObject &reply, const QString &error) {
-        if (error.isEmpty())
-            accounts_->replace(reply["accounts"].toArray());
-    });
-    link_->request({{"method", "list_chats"}, {"account", QJsonValue::Null}}, this, [this](const QJsonObject &reply, const QString &error) {
-        if (!error.isEmpty())
-            return;
-        chats_->replace(reply["chats"].toArray());
-        if (const ChatKey pending = std::exchange(pending_, {}); !pending.second.isEmpty())
-            openChat(pending.first, pending.second);
-        else if (chat_->isOpen())
-            // What came while the daemon was away is only in its store.
-            chat_->show(chats_->find(chat_->key()));
-        reportFocus();
-    });
-    link_->request({{"method", "list_calls"}}, this, [this](const QJsonObject &reply, const QString &error) {
-        if (error.isEmpty())
-            calls_->replace(reply["calls"].toArray());
-    });
+    link_->hold();
+    lists_ = {};
+    missing_ = 3;
+    together_ = true;
+    const auto ask = [this](const QJsonObject &request, const char *name, std::optional<QJsonArray> Lists::*list) {
+        link_->request(request, this, [this, name, list](const QJsonObject &reply, const QString &error) {
+            if (error.isEmpty())
+                lists_.*list = reply[QLatin1String(name)].toArray();
+            else
+                qCWarning(LOG) << "[app] asking for the" << name << "failed:" << error;
+            --missing_;
+            if (link_->up() && (missing_ == 0 || !together_))
+                apply();
+        });
+    };
+    ask({{"method", "list_accounts"}}, "accounts", &Lists::accounts);
+    ask({{"method", "list_chats"}, {"account", QJsonValue::Null}}, "chats", &Lists::chats);
+    ask({{"method", "list_calls"}}, "calls", &Lists::calls);
+    // What came while the daemon was away is only in its store.
+    chat_->reload();
+}
+
+void Shell::apply()
+{
+    const Lists lists = std::exchange(lists_, {});
+    // The accounts first: the other two show what they say.
+    if (lists.accounts)
+        accounts_->replace(*lists.accounts);
+    if (lists.chats)
+        chats_->replace(*lists.chats);
+    if (lists.calls)
+        calls_->replace(*lists.calls);
+    link_->release();
+    // Only now: the chat may be one that was just reported.
+    if (const ChatKey pending = std::exchange(pending_, {}); !pending.second.isEmpty())
+        openChat(pending.first, pending.second);
+    reportFocus();
 }
 
 // Notifications stay quiet only for the chat that is really on screen.
@@ -119,6 +147,8 @@ void Shell::openChat(const QString &account, const QString &chat)
         pending_ = key;
         return;
     }
+    // One that was asked for before it is no longer wanted.
+    pending_ = {};
     if (chat_->key() != key)
         chat_->show(chats_->find(key));
     Q_EMIT chatWanted();

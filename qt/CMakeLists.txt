@@ -23,18 +23,26 @@ include(GNUInstallDirs)
 # The texts come from the table of the GTK interface, plus texts.json.
 set(TEXTS "${CMAKE_CURRENT_BINARY_DIR}/texts.json")
 set(I18N "${TOP}/crates/confluence-app/src/i18n.rs")
-file(GLOB TEXT_USERS CONFIGURE_DEPENDS qml/*.qml src/*.cpp)
+file(GLOB TEXT_USERS CONFIGURE_DEPENDS qml/*.qml src/*.cpp src/*.h)
 add_custom_command(
     OUTPUT "${TEXTS}"
-    COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tools/texts.py" "${TEXTS}" "${I18N}"
+    COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tools/texts.py" --strict "${TEXTS}" "${I18N}"
             "${CMAKE_CURRENT_SOURCE_DIR}/texts.json" "${CMAKE_CURRENT_SOURCE_DIR}/qml" "${CMAKE_CURRENT_SOURCE_DIR}/src"
     DEPENDS tools/texts.py texts.json "${I18N}" ${TEXT_USERS}
     VERBATIM)
 
+# Everything but main.cpp, compiled once for the program and its tests.
 file(GLOB SOURCES CONFIGURE_DEPENDS src/*.cpp src/*.h)
-qt_add_executable(confluence-qt ${SOURCES})
-target_compile_definitions(confluence-qt PRIVATE CONFLUENCE_VERSION="${CONFLUENCE_VERSION}" QT_NO_KEYWORDS)
-target_compile_options(confluence-qt PRIVATE -Wall -Wextra)
+list(REMOVE_ITEM SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
+qt_add_library(confluence-parts OBJECT ${SOURCES})
+target_compile_definitions(confluence-parts PUBLIC CONFLUENCE_VERSION="${CONFLUENCE_VERSION}" QT_NO_KEYWORDS)
+target_compile_options(confluence-parts PUBLIC -Wall -Wextra)
+target_include_directories(confluence-parts PUBLIC src)
+target_link_libraries(confluence-parts PUBLIC Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Qml Qt6::Quick
+    Qt6::Network Qt6::DBus Qt6::Svg Qt6::Multimedia)
+
+qt_add_executable(confluence-qt src/main.cpp)
+target_link_libraries(confluence-qt PRIVATE confluence-parts)
 
 file(GLOB QML_FILES RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" CONFIGURE_DEPENDS qml/*.qml)
 foreach(file IN LISTS QML_FILES)
@@ -53,7 +61,24 @@ qt_add_resources(confluence-qt icons PREFIX /icons FILES ${ICONS})
 set_source_files_properties("${TEXTS}" PROPERTIES QT_RESOURCE_ALIAS texts.json)
 qt_add_resources(confluence-qt texts PREFIX / FILES "${TEXTS}")
 
-target_link_libraries(confluence-qt PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Qml Qt6::Quick
-    Qt6::Network Qt6::DBus Qt6::Svg Qt6::Multimedia)
-
 install(TARGETS confluence-qt RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+
+# ctest runs each file of tests/ as a test of its name.
+option(BUILD_TESTING "Build the tests, which are not installed" ON)
+if(BUILD_TESTING)
+    enable_testing()
+    find_package(Qt6 6.8 REQUIRED COMPONENTS Test)
+    file(GLOB TESTS CONFIGURE_DEPENDS tests/*.cpp)
+    qt_add_executable(confluence-qt-tests ${TESTS} tests/Peer.h tests/Tests.h)
+    qt_add_resources(confluence-qt-tests test-texts PREFIX / FILES "${TEXTS}")
+    target_link_libraries(confluence-qt-tests PRIVATE confluence-parts Qt6::Test)
+    list(REMOVE_ITEM TESTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/main.cpp")
+    foreach(file IN LISTS TESTS)
+        get_filename_component(name "${file}" NAME_WE)
+        add_test(NAME ${name} COMMAND confluence-qt-tests ${name})
+        set_tests_properties(${name} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;LC_ALL=;LC_MESSAGES=;LANG=es_MX.UTF-8" TIMEOUT 60)
+    endforeach()
+    # The language is chosen once per run.
+    add_test(NAME texts-english COMMAND confluence-qt-tests texts)
+    set_tests_properties(texts-english PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;LC_ALL=;LC_MESSAGES=;LANG=en_US.UTF-8" TIMEOUT 60)
+endif()

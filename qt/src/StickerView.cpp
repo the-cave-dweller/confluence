@@ -16,12 +16,12 @@ struct Mood {
     const char *emoji, *name, *members;
 };
 constexpr Mood MOODS[] = {
-    {"❤", "Love", "❤😍🥰😘💕💖💗💓💞💘💝😻🫶💋♥🩷💜💙💚🧡💛🤍🖤💑💏"},
-    {"😂", "Happy", "😀😃😄😁😆😂🤣😊🙂😉😎🤩😋😛😜🤪😺😸😹🙃☺😇🤭😅"},
-    {"😢", "Sad", "😢😭😞😔😟🙁☹😿🥺😥😓😩😫💔😪🥲"},
-    {"😠", "Angry", "😠😡🤬😤👿💢😾🙄😒🖕"},
-    {"🎉", "Celebration", "🎉🥳🎊🎂🎈🍾🥂🎁🏆👏🙌💃🕺✨🎆🎇"},
-    {"👋", "Greetings", "👋🤗🙏🤝👍🫡✌🤙💪😴🌙☀🌅🫂"},
+    {"❤", QT_TR_NOOP("Love"), "❤😍🥰😘💕💖💗💓💞💘💝😻🫶💋♥🩷💜💙💚🧡💛🤍🖤💑💏"},
+    {"😂", QT_TR_NOOP("Happy"), "😀😃😄😁😆😂🤣😊🙂😉😎🤩😋😛😜🤪😺😸😹🙃☺😇🤭😅"},
+    {"😢", QT_TR_NOOP("Sad"), "😢😭😞😔😟🙁☹😿🥺😥😓😩😫💔😪🥲"},
+    {"😠", QT_TR_NOOP("Angry"), "😠😡🤬😤👿💢😾🙄😒🖕"},
+    {"🎉", QT_TR_NOOP("Celebration"), "🎉🥳🎊🎂🎈🍾🥂🎁🏆👏🙌💃🕺✨🎆🎇"},
+    {"👋", QT_TR_NOOP("Greetings"), "👋🤗🙏🤝👍🫡✌🤙💪😴🌙☀🌅🫂"},
 };
 
 // Emojis compare without the variation selector and skin tone they may

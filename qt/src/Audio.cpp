@@ -189,7 +189,7 @@ void Player::toggle(const QString &path)
 {
     if (!player_) {
         player_ = std::make_unique<QMediaPlayer>();
-        if (!silent_)
+        if (qEnvironmentVariable("CONFLUENCE_AUDIO_SINK").trimmed().isEmpty())
             player_->setAudioOutput(new QAudioOutput(player_.get()));
         connect(player_.get(), &QMediaPlayer::playbackStateChanged, this, &Player::changed);
         connect(player_.get(), &QMediaPlayer::durationChanged, this, &Player::changed);

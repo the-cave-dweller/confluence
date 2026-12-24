@@ -7,14 +7,26 @@ message, the steps of a sign-in, and calls with video.
 
     python3 tests/qt_fake_daemon.py SOCKET DATA_DIR
 
-Used by tests/qt_shots.py. Words that make it do things: a text sent as "call"
-or "video" makes a contact call back.
+Used by tests/qt_shots.py. Words that make it do things, sent as a text:
+
+    call, video   a contact calls back
+    odd           the answer is of a kind no interface knows
+    cut           a contact calls, and once that is answered the daemon goes
+                  away for two seconds; meanwhile the call ends and a message
+                  arrives
+    newer         the daemon goes away and comes back with another protocol
+
+With FAKE_TROUBLE=1 a chat changes while the list is on its way, and in every
+chat the first text sent and the first request for older messages fail. In the
+one of Marta, who has little more than a page stored, that is the first one
+that reaches the network.
 """
 
 import glob
 import json
 import math
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -25,6 +37,15 @@ import time
 NOW = int(time.time() * 1000)
 MINUTE = 60_000
 DAY = 24 * 60 * MINUTE
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Of the same version as the interface it is tested with.
+with open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8") as manifest:
+    VERSION = re.search(r'^version = "(.*)"', manifest.read(), re.M)[1]
+# What it implements of the optional parts of the protocol, by their names in
+# `ipc::feature`.
+FEATURES = []
+TROUBLE = os.environ.get("FAKE_TROUBLE") == "1"
+ASLEEP = {"reply": "error", "message": "the phone did not answer; it has to be online to send older messages"}
 WAVE = [int(20 + 75 * abs(math.sin(i / 3.1) * math.cos(i / 9))) for i in range(64)]
 
 
@@ -69,6 +90,10 @@ class Fake:
         self.path, self.data = path, data
         self.clients = []
         self.lock = threading.RLock()
+        self.server = None
+        self.protocol = 1
+        self.failed = set()
+        self.cut = None
         self.flow = 0
         self.login = None
         self.calls = {}
@@ -93,6 +118,11 @@ class Fake:
                 self.message(chat, "a", "Hola, ¿cómo va todo?", chat["last_ts"] - 5 * MINUTE),
                 self.message(chat, "b", "Muy bien, gracias. ¿Y tú?", chat["last_ts"], mine=True, status="read"),
             ]
+        if TROUBLE:
+            marta = self.chats[1]
+            self.messages[("whatsapp-1", "marta")] = [
+                self.message(marta, f"old{i}", f"Mensaje número {i + 1}", marta["last_ts"] - (44 - i) * MINUTE, mine=i % 2 == 0, status="read")
+                for i in range(44)]
         packs = [("Caritas", ["whatsapp"]), ("Caritas", ["whatsapp", "telegram"]), ("Colores", ["telegram"]), ("Colores", ["telegram"]),
                  ("Colores", ["whatsapp"]), (None, []), (None, ["matrix"]), ("Un paquete de nombre largo", [])]
         words = [["😂", "risa"], ["❤️", "amor"], ["👍"], ["😢"], ["😡"], [], ["🎉"], ["😴"]]
@@ -126,7 +156,9 @@ class Fake:
         media = lambda kind, **more: {"type": "media", "kind": kind, "mime": "", **more}
         file = lambda name: os.path.join(self.data, name)
         t = NOW - 5 * DAY
-        out = [self.message(chat, f"old{i}", f"Mensaje antiguo número {i + 1}", t + i * MINUTE, mine=i % 3 == 0, who="Marcos", status="read") for i in range(90)]
+        # Eight of them share a time, and the first page ends among them.
+        out = [self.message(chat, f"old{i}", f"Mensaje antiguo número {i + 1}", t + (60 if 60 <= i < 68 else i) * MINUTE, mine=i % 3 == 0, who="Marcos", status="read")
+               for i in range(90)]
         t = NOW - DAY
         out += [
             self.message(chat, "n1", {"type": "notice", "body": "Marcos añadió a Nuria"}, t),
@@ -174,15 +206,21 @@ class Fake:
             return {"reply": "ok"}
         return handler(body) or {"reply": "ok"}
 
-    def on_hello(self, _):
-        return {"reply": "hello", "version": 1, "daemon": "fake"}
+    def on_hello(self, body):
+        assert isinstance(body.get("understands", []), list)
+        return {"reply": "hello", "version": self.protocol, "daemon": VERSION, "features": FEATURES}
 
     def on_list_accounts(self, _):
         self.later(0.1, self.emit, "something_new")
         return {"reply": "accounts", "accounts": self.accounts}
 
     def on_list_chats(self, _):
-        return {"reply": "chats", "chats": self.chats}
+        chats = [dict(chat) for chat in self.chats]
+        if TROUBLE:
+            # Newer than the list it overtakes.
+            self.chats[1].update(unread=3, preview="Marta: ¿Me lees?")
+            self.emit("chat", chat=self.chats[1])
+        return {"reply": "chats", "chats": chats}
 
     def on_list_calls(self, _):
         return {"reply": "calls", "calls": list(self.calls.values())}
@@ -193,8 +231,23 @@ class Fake:
     def on_get_messages(self, body):
         every = self.messages.get((body["account"], body["chat"]), [])
         before = body.get("before")
+        if before is not None and body["chat"] != "marta" and self.fails(body):
+            return ASLEEP
         older = [m for m in every if before is None or m["ts"] < before]
         return {"reply": "messages", "messages": older[-body["limit"]:], "more": len(older) > body["limit"]}
+
+    def fails(self, body):
+        """Whether this is the first request of its kind in a chat, in trouble."""
+        what = (body["method"], body["chat"])
+        if not TROUBLE or what in self.failed:
+            return False
+        self.failed.add(what)
+        return True
+
+    def on_load_older(self, body):
+        if body["chat"] == "marta" and self.fails(body):
+            return ASLEEP
+        return {"reply": "messages", "messages": [], "more": False}
 
     def on_mark_read(self, body):
         for chat in self.chats:
@@ -214,8 +267,18 @@ class Fake:
         return {"reply": "sent", "message": {**message, "status": "pending"}}
 
     def on_send_text(self, body):
-        if body["body"] in ("call", "video"):
-            self.later(0.5, self.ring, body, body["body"] == "video")
+        word = body["body"]
+        if self.fails(body):
+            return {"reply": "error", "message": "WhatsApp is not connected"}
+        if word == "odd":
+            return {"reply": "something_new", "unknown_field": 1}
+        if word in ("call", "video"):
+            self.later(0.5, self.ring, body, word == "video")
+        elif word == "cut":
+            self.later(2, self.ring, body, False, cut=True)
+        elif word == "newer":
+            self.protocol = 2
+            self.later(0.5, self.go_away)
         return self.sent(body, body["body"], reply_to=body.get("reply_to"))
 
     def on_send_media(self, body):
@@ -233,6 +296,12 @@ class Fake:
                 if body["emoji"]:
                     message["reactions"].append({"emoji": body["emoji"], "count": 1, "mine": True})
                 self.later(0.05, self.emit, "messages", account=body["account"], chat=body["chat"], messages=[message])
+
+    def on_import_stickers(self, _):
+        return {"reply": "imported", "count": 0}
+
+    def on_export_stickers(self, body):
+        return {"reply": "imported", "count": len(body["stickers"])}
 
     def on_telegram_api(self, _):
         return {"reply": "flag", "value": os.environ.get("FAKE_TELEGRAM_API") == "1"}
@@ -294,11 +363,12 @@ class Fake:
 
     # Calls.
 
-    def ring(self, body, video):
+    def ring(self, body, video, cut=False):
         chat = self.find_chat(body)
         call = {"id": f"call{len(self.calls)}", "account": chat["account"], "chat": chat["id"], "peer_name": "Marta Gil", "video": video,
                 "outgoing": False, "state": {"state": "ringing"}, "started_ts": 0, "muted": False, "camera_on": video, "video_socket": None}
         self.calls[call["id"]] = call
+        self.cut = call["id"] if cut else None
         self.emit("call", call=call)
 
     def on_call(self, body):
@@ -315,6 +385,8 @@ class Fake:
             call.update(state={"state": "active"}, started_ts=int(time.time() * 1000))
             if call["video"]:
                 call["video_socket"] = self.serve_video(call["id"])
+            if call["id"] == self.cut:
+                self.later(2, self.go_away, over=call)
         elif action["action"] == "mute":
             call["muted"] = action["muted"]
         elif action["action"] == "camera":
@@ -365,15 +437,32 @@ class Fake:
         threading.Thread(target=relay, daemon=True).start()
         return path
 
+    def go_away(self, over=None):
+        """Ends every connection, and takes none for a while."""
+        if over:
+            self.calls.pop(over["id"])
+            chat = self.find_chat(over)
+            self.messages[(chat["account"], chat["id"])].append(self.message(chat, "missed", "Se cortó. ¿Hablamos luego?", int(time.time() * 1000), who="Marcos"))
+        os.unlink(self.path)
+        # Wakes `serve`, which waits for a connection.
+        self.server.shutdown(socket.SHUT_RDWR)
+        for client in list(self.clients):
+            client.shutdown(socket.SHUT_RDWR)
+
     def serve(self):
         os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
-        server = socket.socket(socket.AF_UNIX)
-        server.bind(self.path)
-        server.listen(8)
         while True:
-            client, _ = server.accept()
-            self.clients.append(client)
-            threading.Thread(target=self.read, args=(client,), daemon=True).start()
+            self.server = socket.socket(socket.AF_UNIX)
+            self.server.bind(self.path)
+            self.server.listen(8)
+            try:
+                while True:
+                    client, _ = self.server.accept()
+                    self.clients.append(client)
+                    threading.Thread(target=self.read, args=(client,), daemon=True).start()
+            except OSError:
+                self.server.close()
+                time.sleep(2)
 
     def read(self, client):
         for line in client.makefile("rb"):

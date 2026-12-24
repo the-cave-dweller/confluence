@@ -80,7 +80,8 @@ Item {
             [() => { const view = tour.find("messages"); view.contentY -= view.height * 0.8; }, 400], shot("34-older"),
             [() => { const view = tour.find("messages"); view.positionViewAtEnd(); }, 700],
             [() => { const view = tour.find("messages"); view.positionViewAtEnd(); }, 700],
-            check("older messages load", () => tour.find("messages").count > 95), shot("35-oldest"),
+            // Eight share the time at which the first page ends.
+            check("every message is there", () => tour.find("messages").count === 104), shot("35-oldest"),
             [() => { tour.find("messages").toEnd(); }, 400],
             ...hold("bubble", -1), shot("36-message-menu"),
             check("the menu has reply and copy", () => count("menu-entry") === 2),
@@ -109,6 +110,79 @@ Item {
             tap("entry"), type("video"), key(Qt.Key_Return), until(() => Calls.ringing), wait(300), shot("65-ringing"),
             tap("call-accept"), wait(2500), shot("66-video"), tap("call-mute"), shot("67-muted"), tap("call-hangup"), wait(500),
             check("call over", () => !Calls.active),
+        ];
+    }
+
+    // What the interface says, for the steps below.
+    property var said: []
+    Connections {
+        target: App
+        function onToast(text) { root.said.push(text); }
+    }
+    function saidLast(english) { return root.said[root.said.length - 1] === T.of(english); }
+    function row(name) {
+        for (let n = 0, item; (item = tour.find("chat-row", n)); ++n)
+            if (item.name === name)
+                return item;
+        return null;
+    }
+    property int openings: 0
+    Connections {
+        target: Chat
+        function onOpened() { ++root.openings; }
+        function onClosed() { ++root.openings; }
+    }
+
+    // The stand-in daemon fails, goes away and comes back.
+    function trouble() {
+        const entry = () => tour.find("entry");
+        const written = "¿Nos vemos a las nueve?";
+        const asleep = "the phone did not answer; it has to be online to send older messages";
+        const fling = speed => [() => { tour.find("messages").flick(0, speed); }, 900];
+        return [
+            until(() => count("chat-row") >= 6),
+            check("a chat that changed while its list was on the way", () => row("Marta Gil").unread === 3), shot("80-list"),
+            tap("chat-row", 0), until(() => count("bubble") > 3), wait(300),
+
+            // Older messages that do not come are asked for again.
+            [() => { Chat.loadOlder(true); }, 300],
+            [() => { const view = tour.find("messages"); view.stuck = false; view.positionViewAtEnd(); }, 300],
+            check("it says why", () => saidLast(asleep)),
+            check("and there may be more", () => Chat.more && tour.find("messages").count === 40), shot("81-history-failed"),
+            until(() => !Chat.loading), [() => { Chat.loadOlder(true); }, 500], until(() => !Chat.loading), [() => { Chat.loadOlder(true); }, 500], until(() => !Chat.loading),
+            check("every message is there", () => tour.find("messages").count === 104), shot("82-history"),
+            [() => { tour.find("messages").toEnd(); }, 400],
+
+            // A chat with little stored, scrolled as a finger does: its last
+            // page is short, and the phone sleeps when it is asked for more.
+            ...leaveChat(), tap("chat-row", 1), until(() => tour.find("messages").count === 40), wait(400), [() => { root.said = []; }, 10],
+            fling(6000), until(() => tour.find("messages").count === 44), wait(300),
+            check("it says once why there is no more", () => root.said.length === 1 && saidLast(asleep)), shot("82b-short-history"),
+            until(() => !Chat.loading), check("but there may be", () => Chat.more),
+            fling(-900), fling(6000), until(() => !Chat.more),
+            check("and scrolling asked again", () => root.said.length === 1), ...leaveChat(), tap("chat-row", 0), until(() => tour.find("messages").count === 40), wait(400),
+
+            // A text that is not taken is back in the entry, with its reply.
+            ...hold("bubble", -1), tap("menu-entry", 0), type(written), key(Qt.Key_Return),
+            until(() => entry().text === written), check("with its reply", () => Chat.reply.id === "m13"),
+            check("it says why", () => saidLast("WhatsApp is not connected")), wait(200), shot("83-text-back"),
+            key(Qt.Key_Return), wait(500), check("the second time it is taken", () => entry().text === "" && Chat.reply.id === undefined), shot("84-text-sent"),
+            // The next note waits until this one has gone.
+            wait(3000), type("odd"), key(Qt.Key_Return), until(() => entry().text === "odd"), wait(300), shot("85-not-understood"),
+            [() => { entry().clear(); }, 100],
+
+            // The daemon goes away in a call, while something is being written.
+            type("cut"), key(Qt.Key_Return), type(written), [() => { root.openings = 0; }, 10],
+            until(() => Calls.ringing), tap("call-accept"), wait(900), check("the call is on", () => Calls.active && !Calls.ringing), shot("86-call"),
+            until(() => !Calls.active), wait(300), shot("87-gone"),
+            check("the daemon is out of reach", () => Accounts.notice === T.of("Background service not reachable")),
+            until(() => tour.find("bubble", -1).message.message === "missed"), wait(300), shot("88-back"),
+            check("what was being written is still there", () => entry().text === written && root.openings === 0),
+            check("the call is over", () => !Calls.active),
+
+            // It comes back as another version.
+            [() => { entry().clear(); }, 50], type("newer"), key(Qt.Key_Return), wait(600), ...leaveChat(),
+            until(() => Accounts.notice === T.of("The background service is from another version of Confluence. Restart it or the device.")), wait(300), shot("89-other-version"),
         ];
     }
     function closeDialogIfAny() {
@@ -142,7 +216,7 @@ Item {
         tour.resize(parseInt(tour.option("WIDTH")), parseInt(tour.option("HEIGHT")));
         const scene = tour.option("SCENE");
         run([scheme(tour.option("SCHEME") || "dark")]);
-        run(scene === "demo" ? demo() : scene === "looks" ? looks() : full());
+        run(scene === "demo" ? demo() : scene === "looks" ? looks() : scene === "trouble" ? trouble() : full());
         run([[() => { tour.finish(0); }, 100]]);
         next.start();
     }

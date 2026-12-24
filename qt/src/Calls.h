@@ -4,6 +4,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QObject>
+#include <QSet>
 #include <QTimer>
 #include <memory>
 
@@ -38,6 +39,8 @@ public:
     bool cameraOn() const { return call_["camera_on"].toBool(); }
     bool seesRemote() const { return seesRemote_; }
 
+    // The calls the daemon has now, after it was out of reach. One it has
+    // reported since the connection was made is newer than this list.
     void replace(const QJsonArray &calls);
     Q_INVOKABLE void accept();
     // Declines a call that rings, ends any other.
@@ -59,6 +62,7 @@ private:
 
     Link *link_;
     QJsonObject call_;
+    QSet<QString> reported_;
     QTimer tick_;
     std::unique_ptr<VideoLink> pictures_;
     bool seesRemote_ = false;

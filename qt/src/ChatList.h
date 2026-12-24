@@ -4,6 +4,7 @@
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QSet>
 
 class Accounts;
 class Link;
@@ -32,6 +33,8 @@ public:
     bool empty() const { return all_.isEmpty(); }
     bool contains(const ChatKey &key) const { return all_.contains(key); }
     QJsonObject find(const ChatKey &key) const { return all_.value(key); }
+    // The list the daemon gave. A chat it has reported since the connection was
+    // made is newer than the list, and stays as it is.
     void replace(const QJsonArray &chats);
     // The times shown depend on what day it is.
     void refreshTimes();
@@ -51,6 +54,8 @@ private:
 
     Accounts *accounts_;
     QHash<ChatKey, QJsonObject> all_;
+    // An account that was removed is here without a chat.
+    QSet<ChatKey> reported_;
     QList<ChatKey> shown_;
     QString query_;
 };

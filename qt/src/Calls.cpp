@@ -6,6 +6,7 @@
 #include "VideoLink.h"
 
 #include <QDateTime>
+#include <algorithm>
 
 Calls::Calls(Link *link, QObject *parent)
     : QObject(parent)
@@ -15,8 +16,17 @@ Calls::Calls(Link *link, QObject *parent)
     tick_.setInterval(500);
     connect(&tick_, &QTimer::timeout, this, &Calls::changed);
     connect(link, &Link::event, this, [this](const QJsonObject &event) {
-        if (event["event"].toString() == QLatin1String("call"))
-            update(event["call"].toObject());
+        if (event["event"].toString() != QLatin1String("call"))
+            return;
+        reported_.insert(event["call"]["id"].toString());
+        update(event["call"].toObject());
+    });
+    // Nothing on the call screen works without the daemon, and it covers the
+    // window. If the call is still there, it comes back with the daemon.
+    connect(link, &Link::upChanged, this, [this](bool up) {
+        reported_.clear();
+        if (!up && active())
+            end();
     });
 }
 
@@ -40,14 +50,15 @@ QString Calls::status() const
 
 void Calls::replace(const QJsonArray &calls)
 {
-    // A call that ended while the daemon was out of reach is over.
-    bool alive = false;
-    for (const QJsonValue &call : calls)
-        alive |= call["id"] == call_["id"];
-    if (active() && !alive)
+    const QJsonValue shown = std::as_const(call_)["id"];
+    const bool alive = reported_.contains(shown.toString()) || std::any_of(calls.begin(), calls.end(), [&](const QJsonValue &call) { return call["id"] == shown; });
+    if (active() && !alive) {
         end();
+        Q_EMIT toast(text("Call ended"));
+    }
     for (const QJsonValue &call : calls)
-        update(call.toObject());
+        if (!reported_.contains(call["id"].toString()))
+            update(call.toObject());
 }
 
 void Calls::update(const QJsonObject &call)

@@ -4,16 +4,28 @@ the inside (tests/qt_tour.qml) and saves screenshots.
 
 Nothing touches the real desktop, session bus, home directory or accounts:
 there is no display, the bus address leads nowhere and HOME is a new folder.
+Nor does it reach a real camera, microphone or sound card: it fails if a
+program of the run holds one open.
 
-    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene demo|full|looks]...
-                              [--scheme dark|light] [--lang es_MX.UTF-8] [--app BINARY]
+    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene demo|full|looks|trouble]...
+                              [--scheme dark|light] [--lang es_MX.UTF-8]
+                              [--bin DIR] [--app BINARY] [--daemon BINARY] [--older-service]
 
-Scenes: `demo` uses the real daemon with its demo account; `full` and `looks`
-use tests/qt_fake_daemon.py, which has more networks and contacts nothing.
+Scenes: `demo` uses the real daemon with its demo account; the others use
+tests/qt_fake_daemon.py, which has more networks and contacts nothing. In
+`trouble` that one fails, goes away and comes back.
+
+--bin is a folder with `confluence-qt` and `confluenced`. Without it the
+interface is the one of qt/build, and the daemon the one beside the interface
+or else the one built last. The interface keeps the daemon it finds, instead
+of replacing it with the one beside it, when the daemon lacks `transfers` and
+with --older-service, which is for one made before the interface.
+
 Needs python-pillow and gst-launch-1.0.
 """
 
 import argparse
+import glob
 import json
 import os
 import shutil
@@ -26,6 +38,25 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
+from daemon_smoke import Client, built, write_png  # noqa: E402
+
+SCENES = ["demo", "full", "looks", "trouble"]
+
+
+# Plugins of GStreamer that look for cameras and sound cards as soon as they
+# are loaded, and those that play into one or record from it.
+DEVICE_PLUGINS = ("1394", "alsa", "dc1394", "decklink", "jack", "openal", "oss4", "ossaudio", "pipewire", "pulseaudio", "uvcgadget", "uvch264", "v4l2codecs", "video4linux2")
+
+
+def plugins(home):
+    """A folder with the plugins of this system that reach no device."""
+    folder = os.path.join(home, "gstreamer")
+    os.makedirs(folder)
+    for path in glob.glob("/usr/lib/gstreamer-1.0/*.so") + glob.glob("/usr/lib64/gstreamer-1.0/*.so") + glob.glob("/usr/lib/*/gstreamer-1.0/*.so"):
+        name = os.path.basename(path)
+        if name.removeprefix("libgst").removesuffix(".so") not in DEVICE_PLUGINS and not os.path.lexists(os.path.join(folder, name)):
+            os.symlink(path, os.path.join(folder, name))
+    return folder
 
 
 def environment(home, lang):
@@ -45,9 +76,13 @@ def environment(home, lang):
         "QT_FORCE_STDERR_LOGGING": "1",
         "CONFLUENCE_DEMO": "1",
         "CONFLUENCE_LOG": "info",
-        # No real microphone or camera.
+        # No real microphone, camera or sound card.
         "CONFLUENCE_MICROPHONE": "audiotestsrc is-live=true wave=pink-noise volume=0.3",
         "CONFLUENCE_CAMERA": "videotestsrc is-live=true pattern=ball",
+        "CONFLUENCE_AUDIO_SINK": "fakesink sync=true",
+        "GST_PLUGIN_SYSTEM_PATH_1_0": plugins(home),
+        # The daemon that is there is the one to talk to.
+        "CONFLUENCE_KEEP_SERVICE": "1",
     }
     for name in ("run", "tmp"):
         os.makedirs(os.path.join(home, name), mode=0o700)
@@ -68,6 +103,25 @@ def leftovers(home):
     return found
 
 
+def devices(home):
+    """The cameras and sound cards the processes of this home hold open."""
+    held = set()
+    for pid in leftovers(home):
+        for fd in glob.glob(f"/proc/{pid}/fd/*"):
+            try:
+                path = os.readlink(fd)
+            except OSError:
+                continue
+            if path.startswith(("/dev/video", "/dev/media", "/dev/snd/")):
+                held.add(path)
+    return held
+
+
+def features(socket_path):
+    """What the daemon says it can do."""
+    return Client(socket_path).call("hello").get("features", [])
+
+
 def stop(process):
     if process.poll() is None:
         process.send_signal(signal.SIGTERM)
@@ -80,8 +134,6 @@ def stop(process):
 
 def fill_library(socket_path, home):
     """Once the tour links the demo account, gives it a few stickers."""
-    from daemon_smoke import Client, write_png
-
     client = Client(socket_path)
     client.wait_event(lambda e: e["event"] == "account" and e["account"]["state"]["state"] == "online", timeout=60)
     account = client.call("list_accounts")["accounts"][0]["id"]
@@ -105,6 +157,8 @@ def run(options, scene, size):
     code = 1
     try:
         env = environment(home, options.lang)
+        if scene == "trouble":
+            env["FAKE_TROUBLE"] = "1"
         # A new home has no list of GStreamer's plugins; making it takes a while.
         subprocess.run(["gst-inspect-1.0", "opusenc"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
         socket_path = os.path.join(env["XDG_RUNTIME_DIR"], "confluence", "daemon.sock")
@@ -119,6 +173,8 @@ def run(options, scene, size):
             time.sleep(0.1)
         if scene == "demo":
             threading.Thread(target=fill_library, args=(socket_path, home), daemon=True).start()
+            if "transfers" in features(socket_path) and not options.older_service:
+                del env["CONFLUENCE_KEEP_SERVICE"]
 
         # As in Plasma: the accent of its colour scheme is the default one.
         os.makedirs(os.path.join(env["XDG_CONFIG_HOME"], "confluence"), exist_ok=True)
@@ -142,7 +198,17 @@ def run(options, scene, size):
         with open(os.path.join(out, "app.log"), "w") as log:
             app = subprocess.Popen([options.app], env=app_env, stdout=log, stderr=log, stdin=subprocess.DEVNULL)
         processes.append(app)
-        code = app.wait(timeout=180)
+        deadline = time.time() + 180
+        held = set()
+        while app.poll() is None:
+            if time.time() > deadline:
+                raise TimeoutError("the interface did not end, see " + out + "/app.log")
+            held |= devices(home)
+            time.sleep(0.3)
+        code = app.returncode
+        if held:
+            print("a real device was open:", ", ".join(sorted(held)))
+            code = code or 1
         if scene == "looks":
             with open(look) as f:
                 saved = json.load(f)
@@ -173,13 +239,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("out")
     parser.add_argument("--size", action="append")
-    parser.add_argument("--scene", action="append", choices=["demo", "full", "looks"])
+    parser.add_argument("--scene", action="append", choices=SCENES)
     parser.add_argument("--scheme", default="dark", choices=["dark", "light"])
     parser.add_argument("--lang", default="es_MX.UTF-8")
-    parser.add_argument("--app", default=os.path.join(ROOT, "qt", "build", "confluence-qt"))
-    parser.add_argument("--daemon", default=os.path.join(ROOT, "target", "debug", "confluenced"))
+    parser.add_argument("--bin")
+    parser.add_argument("--app")
+    parser.add_argument("--daemon")
+    parser.add_argument("--older-service", action="store_true")
     options = parser.parse_args()
-    codes = [run(options, scene, size) for scene in options.scene or ["demo", "full", "looks"] for size in options.size or ["400x760", "1100x720"]]
+    options.app = os.path.abspath(options.app or os.path.join(options.bin or os.path.join(ROOT, "qt", "build"), "confluence-qt"))
+    if not options.daemon:
+        beside = os.path.join(options.bin or os.path.dirname(options.app), "confluenced")
+        options.daemon = beside if options.bin or os.path.exists(beside) else built("confluenced")
+    options.daemon = os.path.abspath(options.daemon)
+    codes = [run(options, scene, size) for scene in options.scene or SCENES for size in options.size or ["400x760", "1100x720"]]
     return max(codes)
 
 

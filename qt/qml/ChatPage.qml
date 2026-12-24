@@ -88,9 +88,10 @@ Item {
             stuck = true;
             positionViewAtBeginning();
         }
-        function wantOlder() {
-            if (Chat.open && Chat.more && !Chat.loading && contentY - originY < 400)
-                Chat.loadOlder();
+        // `asked`: by the user, scrolling. That counts while others load, too.
+        function wantOlder(asked) {
+            if (Chat.open && Chat.more && (asked || !Chat.loading) && contentY - originY < 400)
+                Chat.loadOlder(asked);
         }
 
         visible: Chat.open
@@ -105,7 +106,7 @@ Item {
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         cacheBuffer: 600
-        Base.ScrollBar.vertical: Bar {}
+        Base.ScrollBar.vertical: Bar { id: bar }
         delegate: MessageRow {
             width: view.width
             most: page.most
@@ -114,7 +115,7 @@ Item {
         onContentYChanged: {
             if (moving)
                 stuck = fromEnd < 80;
-            wantOlder();
+            wantOlder(moving || bar.pressed);
         }
         onCountChanged: if (stuck) Qt.callLater(view.toEnd)
         onContentHeightChanged: if (stuck && !moving) Qt.callLater(view.toEnd)
@@ -123,8 +124,9 @@ Item {
             target: Chat
             function onSent() { view.toEnd(); }
             function onOpened() { view.toEnd(); }
+            function onReloaded() { view.toEnd(); }
             // A page that did not fill the view asks for the next one.
-            function onLoadingChanged() { if (!Chat.loading) Qt.callLater(view.wantOlder); }
+            function onPaged(asked) { Qt.callLater(view.wantOlder, asked); }
         }
     }
 

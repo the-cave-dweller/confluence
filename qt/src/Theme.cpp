@@ -25,13 +25,13 @@ struct Preset {
     std::array<const char *, 4> colors;
 };
 constexpr Preset PRESETS[] = {
-    {"System", {}},
-    {"Ocean", {"#1c71d8", "#1a5fb4", "#263a52", "#101a26"}},
-    {"Forest", {"#26a269", "#1f7a4f", "#24382d", "#0f1a14"}},
-    {"Sunset", {"#e66100", "#c64600", "#4a3026", "#1f1410"}},
-    {"Grape", {"#9141ac", "#813d9c", "#3d2b47", "#17101c"}},
-    {"Rose", {"#e01b6a", "#b5154f", "#fbe3ec", "#fff5f8"}},
-    {"Sand", {"#986a44", "#e8d5b5", "#ffffff", "#f3eadb"}},
+    {QT_TR_NOOP("System"), {}},
+    {QT_TR_NOOP("Ocean"), {"#1c71d8", "#1a5fb4", "#263a52", "#101a26"}},
+    {QT_TR_NOOP("Forest"), {"#26a269", "#1f7a4f", "#24382d", "#0f1a14"}},
+    {QT_TR_NOOP("Sunset"), {"#e66100", "#c64600", "#4a3026", "#1f1410"}},
+    {QT_TR_NOOP("Grape"), {"#9141ac", "#813d9c", "#3d2b47", "#17101c"}},
+    {QT_TR_NOOP("Rose"), {"#e01b6a", "#b5154f", "#fbe3ec", "#fff5f8"}},
+    {QT_TR_NOOP("Sand"), {"#986a44", "#e8d5b5", "#ffffff", "#f3eadb"}},
 };
 constexpr const char *COLOR_KEYS[] = {"accent", "bubble_mine", "bubble_theirs", "background"};
 

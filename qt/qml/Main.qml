@@ -41,10 +41,7 @@ Base.ApplicationWindow {
     }
     Connections {
         target: Chat
-        function onOpened() {
-            if (!Chat.open)
-                window.inChat = false;
-        }
+        function onClosed() { window.inChat = false; }
     }
 
     // The mobile Back key, and Escape, go back to the list.

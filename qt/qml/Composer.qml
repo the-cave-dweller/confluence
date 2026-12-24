@@ -16,20 +16,29 @@ Rectangle {
     function send() {
         if (!writing)
             return;
-        Chat.sendText(entry.text);
+        // Emptied first: a text that cannot be sent may be back at once.
+        const body = entry.text;
         entry.clear();
+        Chat.sendText(body);
     }
-    onWritingChanged: Chat.writing(writing)
+    // Set while the program itself puts text in the entry: nobody is typing.
+    property bool filling: false
+    function fill(text) {
+        filling = true;
+        entry.text = text;
+        entry.cursorPosition = entry.length;
+        filling = false;
+    }
+    function leave() {
+        entry.clear();
+        panel.shown = false;
+    }
     Connections {
         target: Chat
-        function onOpened() {
-            entry.clear();
-            panel.shown = false;
-        }
-        function onReplyChanged() {
-            if (Chat.reply.id !== undefined)
-                entry.forceActiveFocus();
-        }
+        function onOpened() { composer.leave(); }
+        function onClosed() { composer.leave(); }
+        function onReplying() { entry.forceActiveFocus(); }
+        function onReturned() { composer.fill(Chat.restored(entry.text)); }
     }
 
     Rectangle { width: parent.width; height: 1; color: Theme.line }
@@ -119,6 +128,11 @@ Rectangle {
                         wrapMode: TextEdit.Wrap
                         selectByMouse: true
                         Accessible.name: T.of("Message")
+                        onTextChanged: {
+                            const some = text.trim() !== "";
+                            if (!some || !composer.filling)
+                                Chat.writing(some);
+                        }
                         onPressAndHold: event => edit.openAt(Qt.point(event.x, event.y))
                         EditMenu { id: edit; editor: entry }
                         // Shift and Enter keep their meaning of a new line.

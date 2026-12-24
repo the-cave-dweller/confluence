@@ -2,6 +2,7 @@
 #pragma once
 #include <QJsonArray>
 #include <QObject>
+#include <QSet>
 #include <QVariantList>
 
 class Link;
@@ -31,6 +32,8 @@ public:
     QString noticeAction() const { return noticeAction_; }
     QString noticeLocked() const { return noticeLocked_; }
 
+    // The list the daemon gave. An account it has reported since the
+    // connection was made is newer than the list, and stays as it is.
     void replace(const QJsonArray &accounts);
     Q_INVOKABLE void remove(const QString &id);
     Q_INVOKABLE void unlock(const QString &id, const QString &recoveryKey);
@@ -46,5 +49,6 @@ private:
 
     Link *link_;
     QJsonArray accounts_;
+    QSet<QString> reported_;
     QString notice_, noticeAction_, noticeLocked_;
 };

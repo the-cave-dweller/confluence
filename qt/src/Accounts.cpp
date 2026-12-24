@@ -29,11 +29,16 @@ Accounts::Accounts(Link *link, QObject *parent)
     : QObject(parent)
     , link_(link)
 {
-    connect(link, &Link::upChanged, this, &Accounts::refresh);
+    connect(link, &Link::upChanged, this, [this] {
+        reported_.clear();
+        refresh();
+    });
+    connect(link, &Link::greeted, this, &Accounts::refresh);
     connect(link, &Link::event, this, [this](const QJsonObject &event) {
         const QString kind = event["event"].toString();
         if (kind == QLatin1String("account")) {
             const QJsonObject account = event["account"].toObject();
+            reported_.insert(account["id"].toString());
             qsizetype at = 0;
             while (at < accounts_.size() && accounts_[at].toObject()["id"] != account["id"])
                 ++at;
@@ -43,6 +48,7 @@ Accounts::Accounts(Link *link, QObject *parent)
                 accounts_.append(account);
             refresh();
         } else if (kind == QLatin1String("account_removed")) {
+            reported_.insert(event["account"].toString());
             for (qsizetype i = accounts_.size(); i-- > 0;)
                 if (accounts_[i].toObject()["id"] == event["account"])
                     accounts_.removeAt(i);
@@ -80,7 +86,19 @@ QVariantList Accounts::list() const
 
 void Accounts::replace(const QJsonArray &accounts)
 {
-    accounts_ = accounts;
+    QJsonArray all;
+    QSet<QString> newer = reported_;
+    for (const QJsonValue &account : accounts) {
+        const QString id = account["id"].toString();
+        // Empty for one that was removed.
+        const QJsonObject now = newer.remove(id) ? find(id) : account.toObject();
+        if (!now.isEmpty())
+            all.append(now);
+    }
+    for (const QJsonValue &account : std::as_const(accounts_))
+        if (newer.contains(account["id"].toString()))
+            all.append(account);
+    accounts_ = all;
     refresh();
 }
 
@@ -101,6 +119,8 @@ void Accounts::refresh()
     }
     if (!link_->up()) {
         notice_ = text("Background service not reachable");
+    } else if (link_->foreign()) {
+        notice_ = text("The background service is from another version of Confluence. Restart it or the device.");
     } else if (!relink.isEmpty()) {
         notice_ = relink + QStringLiteral(" · ") + text("Needs to be linked again");
         noticeAction_ = text("Accounts");

@@ -16,7 +16,5 @@
   "Pause": "Pausar",
   "Less": "Menos",
   "More": "Más",
-  "Clear": "Borrar el texto",
-  "not connected to the background service": "sin conexión con el servicio de fondo",
-  "the background service went away": "el servicio de fondo se cerró"
+  "Clear the text": "Borrar el texto"
 }

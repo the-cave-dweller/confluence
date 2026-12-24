@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Writes the table of interface texts the Qt interface carries.
 
-    python3 texts.py OUT.json I18N.rs OWN.json [SOURCE_DIR...]
+    python3 texts.py [--strict] OUT.json I18N.rs OWN.json [SOURCE_DIR...]
 
 The English source strings and their Spanish come from the table of the GTK
 interface (`i18n.rs`), so neither is kept twice; `OWN.json` adds the ones only
-Qt needs. With source directories, texts used there that no table has are
-reported as warnings.
+Qt needs. A text in both is taken from the first, with a warning. With source
+directories, texts used there that neither has are reported: as warnings, or
+with --strict as an error, and then nothing is written.
 """
 
+import argparse
 import json
 import os
 import re
@@ -16,7 +18,8 @@ import sys
 
 STRING = r'"((?:[^"\\]|\\.)*)"'
 PAIR = re.compile(r"\(\s*" + STRING + r"\s*,\s*" + STRING + r"\s*,?\s*\)", re.S)
-USED = re.compile(r"\b(?:T\.of|T\.fill|text|textWith)\(\s*" + STRING)
+# What the lookups are called with, and what is marked to be looked up later.
+USED = re.compile(r"\b(?:T\.of|T\.fill|text|textWith|QT_TR_NOOP)\(\s*" + STRING)
 
 
 def unescape(raw):
@@ -38,22 +41,35 @@ def shared_table(path):
     return table
 
 
+def used_in(folder):
+    """The texts the sources of a folder use, each with the file it is in."""
+    for name in sorted(os.listdir(folder)):
+        if name.endswith((".qml", ".cpp", ".h")):
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                for raw in USED.findall(f.read()):
+                    yield name, unescape(raw)
+
+
 def main():
-    out, shared, own = sys.argv[1:4]
-    table = shared_table(shared)
-    with open(own, encoding="utf-8") as f:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--strict", action="store_true")
+    parser.add_argument("out")
+    parser.add_argument("shared")
+    parser.add_argument("own")
+    parser.add_argument("sources", nargs="*")
+    options = parser.parse_args()
+    table = shared_table(options.shared)
+    with open(options.own, encoding="utf-8") as f:
         for en, es in json.load(f).items():
             if en in table:
                 print(f"texts: warning: {en!r} is already in the shared table", file=sys.stderr)
             table.setdefault(en, es)
-    for folder in sys.argv[4:]:
-        for name in sorted(os.listdir(folder)):
-            if name.endswith((".qml", ".cpp", ".h")):
-                with open(os.path.join(folder, name), encoding="utf-8") as f:
-                    for raw in USED.findall(f.read()):
-                        if unescape(raw) not in table:
-                            print(f"texts: warning: {name}: no translation of {unescape(raw)!r}", file=sys.stderr)
-    with open(out, "w", encoding="utf-8") as f:
+    missing = [(name, en) for folder in options.sources for name, en in used_in(folder) if en not in table]
+    for name, en in missing:
+        print(f"texts: {'error' if options.strict else 'warning'}: {name}: no translation of {en!r}", file=sys.stderr)
+    if missing and options.strict:
+        sys.exit(1)
+    with open(options.out, "w", encoding="utf-8") as f:
         json.dump(table, f, ensure_ascii=False, indent=0, sort_keys=True)
 
 

@@ -41,7 +41,7 @@ Base.TextField {
         anchors.right: parent.right
         name: "close"
         size: 16
-        text: T.of("Clear")
+        text: T.of("Clear the text")
         onClicked: field.clear()
     }
 }

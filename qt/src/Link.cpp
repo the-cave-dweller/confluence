@@ -7,24 +7,88 @@
 
 #include <QCoreApplication>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QProcess>
+#include <QRegularExpression>
+#include <QSet>
+
+namespace {
+
+// The version of the protocol this program speaks, `PROTOCOL_VERSION` in
+// `confluence_core::ipc`.
+constexpr int PROTOCOL = 1;
+
+// The optional parts of the protocol whose replies and events this program
+// reads, by their names in `confluence_core::ipc::feature`. None yet.
+const QStringList UNDERSTOOD{};
+
+// The kind of reply of every request whose reply is read. One of another kind
+// would pass for an empty list or a zero.
+const QHash<QString, QString> &answers()
+{
+    static const QHash<QString, QString> all{
+        {"list_accounts", "accounts"},
+        {"list_chats", "chats"},
+        {"list_calls", "calls"},
+        {"get_messages", "messages"},
+        {"load_older", "messages"},
+        {"login", "flow"},
+        {"telegram_api", "flag"},
+        {"list_stickers", "stickers"},
+        {"import_stickers", "imported"},
+        {"export_stickers", "imported"},
+        {"sticker_sync_status", "sticker_sync"},
+        {"set_sticker_sync", "sticker_sync"},
+        {"undo_sticker_sync", "sticker_sync"},
+    };
+    return all;
+}
+
+// Whether this program knows a kind of reply at all.
+bool known(const QString &kind)
+{
+    static const QSet<QString> all = [] {
+        QSet<QString> out{"ok", "hello", "sent", "call"};
+        for (const QString &one : answers())
+            out.insert(one);
+        return out;
+    }();
+    return all.contains(kind);
+}
+
+// The id in a line that is not JSON as a whole; -1 without one.
+qint64 idIn(const QByteArray &line)
+{
+    static const QRegularExpression id(QStringLiteral("^\\s*\\{\\s*\"t\"\\s*:\\s*\"res\"\\s*,\\s*\"id\"\\s*:\\s*(\\d+)"));
+    const QRegularExpressionMatch match = id.match(QString::fromUtf8(line.left(80)));
+    return match.hasMatch() ? match.captured(1).toLongLong() : -1;
+}
+
+} // namespace
 
 Link::Link(QObject *parent)
     : QObject(parent)
 {
+    limit_.setSingleShot(true);
+    connect(&limit_, &QTimer::timeout, this, [this] {
+        Q_EMIT overdue();
+        release();
+    });
     retry_.setSingleShot(true);
     connect(&retry_, &QTimer::timeout, this, &Link::connectNow);
     connect(&socket_, &QLocalSocket::connected, this, [this] {
         attempts_ = 0;
+        greet();
         Q_EMIT upChanged(true);
     });
     connect(&socket_, &QLocalSocket::readyRead, this, &Link::read);
     connect(&socket_, &QLocalSocket::disconnected, this, [this] {
-        const auto waiting = std::exchange(waiting_, {});
-        for (const Waiter &waiter : waiting)
-            if (waiter.context)
-                waiter.done({}, text("the background service went away"));
+        // What is kept back is older than the lists of the next connection.
+        limit_.stop();
+        held_.clear();
+        holding_ = foreign_ = false;
+        failAll(text("the background service went away"));
         Q_EMIT upChanged(false);
         retry_.start(1000);
     });
@@ -56,7 +120,7 @@ void Link::request(const QJsonObject &body, QObject *context, Done done)
         return;
     }
     const qint64 id = next_++;
-    waiting_.insert(id, {context, std::move(done)});
+    waiting_.insert(id, {context, std::move(done), answers().value(body["method"].toString())});
     const QJsonObject frame{{"t", "req"}, {"id", id}, {"body", body}};
     socket_.write(QJsonDocument(frame).toJson(QJsonDocument::Compact) + '\n');
 }
@@ -69,34 +133,96 @@ void Link::send(const QJsonObject &body)
     });
 }
 
+void Link::greet()
+{
+    request({{"method", "hello"}, {"understands", QJsonArray::fromStringList(UNDERSTOOD)}}, this, [this](const QJsonObject &reply, const QString &error) {
+        if (!error.isEmpty()) {
+            qCWarning(LOG) << "[link] asking the daemon for its version:" << error;
+            return;
+        }
+        const int version = reply["version"].toInt();
+        foreign_ = version != PROTOCOL;
+        if (foreign_)
+            qCCritical(LOG) << "[link] the daemon" << reply["daemon"].toString() << "speaks protocol" << version << "and this program protocol" << PROTOCOL;
+        Q_EMIT greeted();
+    });
+}
+
+void Link::hold()
+{
+    held_.clear();
+    holding_ = true;
+    limit_.start(holdMs);
+}
+
+void Link::release()
+{
+    limit_.stop();
+    holding_ = false;
+    const auto held = std::exchange(held_, {});
+    for (const QJsonObject &body : held)
+        Q_EMIT event(body);
+}
+
 void Link::read()
 {
     while (socket_.canReadLine()) {
+        const QByteArray line = socket_.readLine();
         QJsonParseError problem;
-        const QJsonObject frame = QJsonDocument::fromJson(socket_.readLine(), &problem).object();
+        const QJsonObject frame = QJsonDocument::fromJson(line, &problem).object();
         if (problem.error != QJsonParseError::NoError) {
             qCWarning(LOG) << "[link] bad frame from the daemon:" << problem.errorString();
-            continue;
-        }
-        const QString kind = frame["t"].toString();
-        const QJsonObject body = frame["body"].toObject();
-        if (kind == QLatin1String("ev")) {
-            Q_EMIT event(body);
-        } else if (kind == QLatin1String("res")) {
-            const Waiter waiter = waiting_.take(frame["id"].toInteger());
-            if (!waiter.context)
-                continue;
-            if (body["reply"].toString() == QLatin1String("error"))
-                waiter.done({}, body["message"].toString());
-            else
-                waiter.done(body, {});
+            finish(idIn(line), {}, problem.errorString());
+        } else if (frame["t"].toString() != QLatin1String("ev")) {
+            finish(frame["id"].toInteger(-1), frame["body"].toObject(), {});
+        } else if (holding_) {
+            held_.append(frame["body"].toObject());
+        } else {
+            Q_EMIT event(frame["body"].toObject());
         }
     }
+}
+
+// Ends the request `id` with its reply. One that cannot be read, from a newer
+// daemon, is still the only answer the request will get.
+void Link::finish(qint64 id, const QJsonObject &reply, const QString &problem)
+{
+    const QString kind = reply["reply"].toString(), message = reply["message"].toString();
+    const bool error = kind == QLatin1String("error") && !message.isEmpty();
+    if (id == 0 && error) {
+        // The daemon could not read a request, not even its id. One of those
+        // waiting will get no other answer and there is no telling which.
+        qCWarning(LOG) << "[link] the daemon could not read a request";
+        failAll(message);
+        return;
+    }
+    const Waiter waiter = waiting_.take(id);
+    if (!waiter.context)
+        return;
+    if (error) {
+        waiter.done({}, message);
+    } else if (known(kind) && (waiter.kind.isEmpty() || waiter.kind == kind)) {
+        waiter.done(reply, {});
+    } else {
+        qCWarning(LOG) << "[link] a reply that is not understood:" << kind;
+        waiter.done({}, textWith("the background service gave an answer that is not understood: {}", problem.isEmpty() ? kind : problem));
+    }
+}
+
+void Link::failAll(const QString &error)
+{
+    const auto waiting = std::exchange(waiting_, {});
+    for (const Waiter &waiter : waiting)
+        if (waiter.context)
+            waiter.done({}, error);
 }
 
 // Detached, so it outlives the window.
 void Link::spawnDaemon()
 {
+    // For tests: the daemon that is there is the one to talk to.
+    if (qgetenv("CONFLUENCE_KEEP_SERVICE") == "1")
+        return;
     const QString beside = QCoreApplication::applicationDirPath() + QStringLiteral("/confluenced");
     QProcess daemon;
     daemon.setProgram(QFileInfo::exists(beside) ? beside : QStringLiteral("confluenced"));

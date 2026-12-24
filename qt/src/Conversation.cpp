@@ -13,11 +13,12 @@
 #include <QMimeDatabase>
 #include <QTimer>
 #include <QUrl>
+#include <algorithm>
 
 namespace {
 
-// Messages fetched from the store per page.
-constexpr int PAGE = 40;
+// Lets the list settle before another page may be asked for.
+constexpr int SETTLE_MS = 300;
 
 QString kindName(const QString &kind)
 {
@@ -129,23 +130,44 @@ Conversation::Conversation(Link *link, Accounts *accounts, ChatList *chats, QObj
     connect(link, &Link::event, this, [this](const QJsonObject &event) {
         if (!isOpen() || event["account"] != chat_["account"] || event["chat"] != chat_["id"])
             return;
-        const QString kind = event["event"].toString();
-        if (kind == QLatin1String("messages")) {
-            bool incoming = false;
-            const QJsonArray messages = event["messages"].toArray();
-            for (const QJsonValue &message : messages) {
-                put(message.toObject());
-                incoming |= !message["outgoing"].toBool();
-            }
-            if (incoming)
-                Q_EMIT received();
-        } else if (kind == QLatin1String("message_removed")) {
-            take(event["message"].toString());
-        } else if (kind == QLatin1String("typing")) {
-            typing_ = event["users"].toVariant().toStringList();
-            Q_EMIT headerChanged();
-        }
+        if (opening_)
+            early_.append(event);
+        else
+            apply(event);
     });
+    rest_.setSingleShot(true);
+    connect(&rest_, &QTimer::timeout, this, [this] {
+        unsaid_.clear();
+        setLoading(false);
+        if (good_)
+            Q_EMIT paged(asked_);
+        else if (again_)
+            loadOlder(asked_);
+    });
+}
+
+// What the daemon reports about the conversation on screen.
+void Conversation::apply(const QJsonObject &event)
+{
+    const QString kind = event["event"].toString();
+    if (kind == QLatin1String("messages")) {
+        bool incoming = false;
+        const QJsonArray messages = event["messages"].toArray();
+        for (const QJsonValue &message : messages) {
+            const qint64 time = message["ts"].toInteger();
+            incoming |= !message["outgoing"].toBool();
+            // One that lies beyond comes, as it is by then, with its page.
+            if (!paging_.beyond(time) || find(message["id"].toString()) >= 0)
+                put(message.toObject(), [time](const QList<qint64> &times) { return Paging::reportedRow(times, time); });
+        }
+        if (incoming)
+            Q_EMIT received();
+    } else if (kind == QLatin1String("message_removed")) {
+        take(event["message"].toString());
+    } else if (kind == QLatin1String("typing")) {
+        typing_ = event["users"].toVariant().toStringList();
+        Q_EMIT headerChanged();
+    }
 }
 
 int Conversation::rowCount(const QModelIndex &parent) const
@@ -267,7 +289,18 @@ void Conversation::changedAt(int row, const QList<int> &roles)
         Q_EMIT dataChanged(index(row), index(row), roles);
 }
 
-void Conversation::put(const QJsonObject &message)
+QList<qint64> Conversation::times() const
+{
+    QList<qint64> out;
+    out.reserve(items_.size());
+    for (const Item &item : items_)
+        out.append(item.time);
+    return out;
+}
+
+// Shows a message and returns its row. One that is loaded already changes
+// where it is; a new one goes where `place` says, given the times of all.
+int Conversation::put(const QJsonObject &message, const std::function<int(const QList<qint64> &)> &place)
 {
     const QString id = message["id"].toString();
     if (wantsDownload(message) && !fetched_.contains(id)) {
@@ -275,7 +308,7 @@ void Conversation::put(const QJsonObject &message)
         link_->send({{"method", "fetch_media"}, {"account", message["account"]}, {"chat", message["chat"]}, {"message", id}});
     }
 
-    Item item{message, {}, false};
+    Item item{message, message["ts"].toInteger(), {}, false};
     const QString kind = kindOf(message);
     if (kind == QLatin1String("image") || kind == QLatin1String("sticker") || kind == QLatin1String("video")) {
         const QJsonObject content = message["content"].toObject();
@@ -286,28 +319,28 @@ void Conversation::put(const QJsonObject &message)
         }
     }
 
-    if (const int at = find(id); at >= 0) {
-        if (items_[at].message == message)
-            return;
+    int row = find(id);
+    if (row >= 0) {
+        if (items_[row].message == message)
+            return row;
         fetching_.remove(id);
-        items_[at] = item;
-        changedAt(at);
+        item.time = items_[row].time;
+        items_[row] = item;
+        changedAt(row);
     } else {
-        // The newest first; of two with the same time, the last to arrive.
-        const qint64 ts = message["ts"].toInteger();
-        int row = 0;
-        while (row < items_.size() && items_[row].message["ts"].toInteger() > ts)
-            ++row;
+        row = place(times());
         beginInsertRows({}, row, row);
         items_.insert(row, item);
         endInsertRows();
+        paging_.shown(item.time);
         // The one after it in time may no longer start the day.
         changedAt(row - 1, {DayRole});
     }
     // Replies already here can quote it now.
     for (int i = 0; i < items_.size(); ++i)
-        if (items_[i].message["reply_to"].toString() == id)
+        if (items_.at(i).message["reply_to"].toString() == id)
             changedAt(i, {QuoteWhoRole, QuoteWhatRole});
+    return row;
 }
 
 void Conversation::take(const QString &id)
@@ -327,10 +360,14 @@ void Conversation::setLoading(bool loading)
     Q_EMIT loadingChanged();
 }
 
+// A page of the store, oldest first.
 void Conversation::page(const QJsonArray &messages)
 {
-    for (const QJsonValue &message : messages)
-        put(message.toObject());
+    int previous = -1;
+    for (const QJsonValue &message : messages) {
+        const qint64 time = message["ts"].toInteger();
+        previous = put(message.toObject(), [previous, time](const QList<qint64> &times) { return Paging::pageRow(times, previous, time); });
+    }
 }
 
 QJsonObject Conversation::about(const char *method) const
@@ -341,37 +378,19 @@ QJsonObject Conversation::about(const char *method) const
 void Conversation::show(const QJsonObject &chat)
 {
     writing(false);
-    beginResetModel();
-    items_.clear();
-    endResetModel();
+    clear();
     chat_ = chat;
     typing_.clear();
-    fetched_.clear();
-    fetching_.clear();
-    storeMore_ = false;
-    netMore_ = true;
-    ++generation_;
     replyTo({});
+    // These were in the entry, which is emptied now.
+    returned_.clear();
+    returning_.clear();
+    Q_EMIT chatChanged();
     Q_EMIT opened();
     Q_EMIT headerChanged();
-    setLoading(true);
-
-    QJsonObject request = about("get_messages");
-    request["before"] = QJsonValue::Null;
-    request["limit"] = PAGE;
-    link_->request(request, this, [this, generation = generation_](const QJsonObject &answer, const QString &error) {
-        if (generation != generation_)
-            return;
-        if (!error.isEmpty())
-            Q_EMIT toast(daemonText(error));
-        const QJsonArray messages = answer["messages"].toArray();
-        storeMore_ = answer["more"].toBool();
-        page(messages);
-        setLoading(false);
-        // Little or nothing stored yet: ask the network right away.
-        if (error.isEmpty() && messages.size() < PAGE && !storeMore_)
-            loadOlder();
-    });
+    if (unsent_.contains(key()))
+        giveBack(key(), unsent_.take(key()));
+    loadNewest(false);
 }
 
 void Conversation::close()
@@ -379,27 +398,109 @@ void Conversation::close()
     if (!isOpen())
         return;
     writing(false);
-    beginResetModel();
-    items_.clear();
-    endResetModel();
+    clear();
     chat_ = {};
     ++generation_;
+    opening_ = false;
+    rest_.stop();
+    returned_.clear();
+    returning_.clear();
     replyTo({});
-    Q_EMIT opened();
+    Q_EMIT chatChanged();
+    Q_EMIT closed();
     Q_EMIT headerChanged();
     setLoading(false);
 }
 
-void Conversation::loadOlder()
+void Conversation::reload()
 {
-    if (!isOpen() || loading_ || !more())
+    if (!isOpen())
         return;
+    // Nobody says any more who is typing.
+    typing_.clear();
+    Q_EMIT headerChanged();
+    loadNewest(true);
+}
+
+// Takes every message off the list.
+void Conversation::clear()
+{
+    beginResetModel();
+    items_.clear();
+    endResetModel();
+    fetched_.clear();
+    fetching_.clear();
+    paging_ = {};
+    failure_.clear();
+}
+
+// The newest messages of the store take the place of what is on the list. What
+// the daemon reports until they are here is applied after them.
+void Conversation::loadNewest(bool again)
+{
+    ++generation_;
+    opening_ = true;
+    early_.clear();
+    rest_.stop();
+    asked_ = false;
+    unsaid_.clear();
+    setLoading(true);
+    QJsonObject request = about("get_messages");
+    request["before"] = QJsonValue::Null;
+    request["limit"] = Paging::PAGE;
+    link_->request(request, this, [this, again, generation = generation_](const QJsonObject &answer, const QString &error) {
+        if (generation != generation_)
+            return;
+        const bool good = error.isEmpty();
+        const QJsonArray messages = answer["messages"].toArray();
+        if (good) {
+            clear();
+            paging_.storeAnswered(answer["more"].toBool());
+            page(messages);
+            if (again)
+                Q_EMIT reloaded();
+        } else {
+            Q_EMIT toast(daemonText(error));
+        }
+        opening_ = false;
+        const auto early = std::exchange(early_, {});
+        for (const QJsonObject &event : early)
+            apply(event);
+        setLoading(false);
+        if (!good) {
+            // An empty list cannot be scrolled to ask again.
+            if (items_.isEmpty())
+                QTimer::singleShot(paging_.failed(false).ms, this, [this, generation] {
+                    if (generation == generation_)
+                        loadOlder(false);
+                });
+        } else if (messages.size() < Paging::PAGE && !paging_.fromStore()) {
+            // Little or nothing stored yet: ask the network right away.
+            loadOlder(false);
+        } else {
+            Q_EMIT paged(false);
+        }
+    });
+}
+
+void Conversation::loadOlder(bool asked)
+{
+    if (!isOpen() || !more())
+        return;
+    if (loading_) {
+        if (asked && !asked_)
+            takeOver();
+        return;
+    }
+    asked_ = asked;
     // First from the daemon's store, then from the network.
-    const bool fromStore = storeMore_;
+    const bool fromStore = paging_.fromStore();
     QJsonObject request = about(fromStore ? "get_messages" : "load_older");
     if (fromStore) {
-        request["before"] = items_.isEmpty() ? QJsonValue() : items_.last().message["ts"];
-        request["limit"] = PAGE;
+        const auto loaded = std::count_if(items_.cbegin(), items_.cend(), [this](const Item &item) { return item.time == paging_.oldest(); });
+        const Paging::Page page = paging_.next(loaded);
+        request["before"] = page.before ? QJsonValue(*page.before) : QJsonValue();
+        request["limit"] = page.limit;
     }
     setLoading(true);
     link_->request(request, this, [this, fromStore, generation = generation_](const QJsonObject &answer, const QString &error) {
@@ -407,21 +508,50 @@ void Conversation::loadOlder()
             return;
         if (!error.isEmpty()) {
             qCWarning(LOG) << "[chat] loading history:" << error;
-            storeMore_ = netMore_ = false;
-        } else if (fromStore) {
-            storeMore_ = answer["more"].toBool();
+            const Paging::Rest pause = paging_.failed(asked_);
+            if (asked_)
+                complain(error);
+            else
+                unsaid_ = error;
+            rest(pause.ms, false, pause.again);
+            return;
+        }
+        if (fromStore) {
+            paging_.storeAnswered(answer["more"].toBool());
             page(answer["messages"].toArray());
         } else {
-            // What the network gave is in the store now; its newest part
-            // also arrives as an event.
-            storeMore_ = netMore_ = answer["more"].toBool();
+            paging_.networkAnswered(answer["more"].toBool());
         }
-        // Lets the list settle before another page may be asked for.
-        QTimer::singleShot(300, this, [this, generation] {
-            if (generation == generation_)
-                setLoading(false);
-        });
+        failure_.clear();
+        rest(SETTLE_MS, true, false);
     });
+}
+
+void Conversation::rest(int ms, bool good, bool again)
+{
+    good_ = good;
+    again_ = again;
+    rest_.start(ms);
+}
+
+// The user scrolls for older messages while the program asks for them by
+// itself, or rests because that failed: from here on it is as if the user had
+// asked. The rest is no longer than after a request of the user's, and what is
+// asked for now is asked for when it ends.
+void Conversation::takeOver()
+{
+    asked_ = true;
+    if (unsaid_.isEmpty())
+        return;
+    complain(std::exchange(unsaid_, {}));
+    const int rested = rest_.interval() - rest_.remainingTime();
+    rest(std::max(0, Paging::restMs - rested), false, true);
+}
+
+void Conversation::complain(const QString &error)
+{
+    if (std::exchange(failure_, error) != error)
+        Q_EMIT toast(daemonText(error));
 }
 
 void Conversation::writing(bool active)
@@ -442,17 +572,50 @@ void Conversation::replyTo(const QString &message)
     else
         reply_ = {{"id", message}, {"who", textWith("Replying to {}", senderOf(items_[at].message))}, {"what", summary(items_[at].message)}};
     Q_EMIT replyChanged();
+    if (at >= 0)
+        Q_EMIT replying();
 }
 
-void Conversation::deliver(const QJsonObject &request, const char *failure)
+void Conversation::deliver(const QJsonObject &request, const std::function<void(const QString &)> &refused)
 {
     Q_EMIT sent();
-    link_->request(request, this, [this, failure](const QJsonObject &, const QString &error) {
+    link_->request(request, this, [refused](const QJsonObject &, const QString &error) {
         if (error.isEmpty())
             return;
         qCWarning(LOG) << "[chat] sending:" << error;
-        Q_EMIT toast(failure ? text(QString::fromUtf8(failure)) : daemonText(error));
+        refused(error);
     });
+}
+
+// In the order they were sent; they can be refused in another.
+void Conversation::sort(QList<Unsent> &unsent)
+{
+    std::sort(unsent.begin(), unsent.end(), [](const Unsent &a, const Unsent &b) { return a.turn < b.turn; });
+}
+
+QString Conversation::textOf(const QList<Unsent> &unsent)
+{
+    QStringList out;
+    for (const Unsent &one : unsent)
+        out.append(one.body);
+    return out.join(QLatin1Char('\n'));
+}
+
+QString Conversation::restored(const QString &written)
+{
+    QString since = written;
+    if (!returned_.isEmpty()) {
+        const QString before = textOf(returned_);
+        if (written == before || written.startsWith(before + QLatin1Char('\n')))
+            since.remove(0, before.size() + 1);
+        else
+            // Changed or sent again: what is left is the user's own text.
+            returned_.clear();
+    }
+    returned_.append(std::exchange(returning_, {}));
+    sort(returned_);
+    const QString text = textOf(returned_);
+    return since.trimmed().isEmpty() ? text : text + QLatin1Char('\n') + since;
 }
 
 void Conversation::sendText(const QString &body)
@@ -463,9 +626,37 @@ void Conversation::sendText(const QString &body)
     QJsonObject request = about("send_text");
     request["body"] = trimmed;
     request["reply_to"] = reply_.isEmpty() ? QJsonValue() : QJsonValue(reply_["id"].toString());
+    const Unsent unsent{++turn_, trimmed, reply_};
+    // What was given back before is part of this one, if it was still there.
+    returned_.clear();
     replyTo({});
     writing(false);
-    deliver(request, nullptr);
+    deliver(request, [this, key = key(), unsent](const QString &error) {
+        Q_EMIT toast(daemonText(error));
+        giveBack(key, {unsent});
+    });
+}
+
+// The daemon did not take these messages, so they exist nowhere else: they go
+// back to where they were written.
+void Conversation::giveBack(const ChatKey &key, const QList<Unsent> &unsent)
+{
+    if (!isOpen() || key != this->key()) {
+        // That conversation was left meanwhile: they wait until it is opened.
+        QList<Unsent> &waiting = unsent_[key];
+        waiting.append(unsent);
+        sort(waiting);
+        return;
+    }
+    // Of several, the reply of the first.
+    for (const Unsent &one : unsent) {
+        if (reply_.isEmpty() && !one.reply.isEmpty()) {
+            reply_ = one.reply;
+            Q_EMIT replyChanged();
+        }
+    }
+    returning_.append(unsent);
+    Q_EMIT returned();
 }
 
 void Conversation::sendMedia(const QJsonObject &media)
@@ -474,7 +665,7 @@ void Conversation::sendMedia(const QJsonObject &media)
         return;
     QJsonObject request = about("send_media");
     request["media"] = media;
-    deliver(request, "Could not send the file");
+    deliver(request, [this](const QString &) { Q_EMIT toast(text("Could not send the file")); });
 }
 
 void Conversation::sendFile(const QUrl &file)
@@ -494,7 +685,7 @@ void Conversation::sendSticker(const QString &sticker)
         return;
     QJsonObject request = about("send_sticker");
     request["sticker"] = sticker;
-    deliver(request, "Could not send the sticker");
+    deliver(request, [this](const QString &) { Q_EMIT toast(text("Could not send the sticker")); });
 }
 
 void Conversation::call(bool video)

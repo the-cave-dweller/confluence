@@ -52,7 +52,9 @@ private:
 };
 
 // `Player` in QML: one for the whole program, so starting a file stops the
-// one before.
+// one before. With CONFLUENCE_AUDIO_SINK in the environment, which tests set,
+// it opens no sound device: Qt cannot play into the GStreamer element the
+// variable names, so it plays at the same pace into nothing.
 class Player : public QObject
 {
     Q_OBJECT
@@ -68,8 +70,6 @@ public:
     bool playing() const;
     qint64 position() const;
     qint64 length() const;
-    // For tests: plays without a sound device.
-    void setSilent() { silent_ = true; }
 
     Q_INVOKABLE void toggle(const QString &path);
     Q_INVOKABLE void stop();
@@ -82,5 +82,4 @@ Q_SIGNALS:
 private:
     std::unique_ptr<QMediaPlayer> player_;
     QString path_;
-    bool silent_ = false;
 };

@@ -33,14 +33,26 @@ ChatList::ChatList(Link *link, Accounts *accounts, QObject *parent)
     : QAbstractListModel(parent)
     , accounts_(accounts)
 {
+    connect(link, &Link::upChanged, this, [this] { reported_.clear(); });
     connect(link, &Link::event, this, [this](const QJsonObject &event) {
         const QString kind = event["event"].toString();
-        if (kind == QLatin1String("chat"))
-            put(event["chat"].toObject());
-        else if (kind == QLatin1String("chat_removed"))
-            remove({event["account"].toString(), event["chat"].toString()});
+        if (kind == QLatin1String("chat")) {
+            const QJsonObject chat = event["chat"].toObject();
+            reported_.insert(keyOf(chat));
+            put(chat);
+        } else if (kind == QLatin1String("chat_removed")) {
+            const ChatKey key(event["account"].toString(), event["chat"].toString());
+            reported_.insert(key);
+            remove(key);
+        }
+    });
+    // The mark of the network is the account's.
+    connect(accounts, &Accounts::changed, this, [this] {
+        if (!shown_.isEmpty())
+            Q_EMIT dataChanged(index(0), index(int(shown_.size()) - 1), {NetworkIconRole});
     });
     connect(accounts, &Accounts::removed, this, [this](const QString &account) {
+        reported_.insert({account, {}});
         const QList<ChatKey> keys = all_.keys();
         for (const ChatKey &key : keys)
             if (key.first == account)
@@ -156,8 +168,14 @@ void ChatList::remove(const ChatKey &key)
 void ChatList::replace(const QJsonArray &chats)
 {
     const QHash<ChatKey, QJsonObject> old = std::exchange(all_, {});
-    for (const QJsonValue &chat : chats)
-        all_.insert(keyOf(chat.toObject()), chat.toObject());
+    for (const QJsonValue &value : chats) {
+        const QJsonObject chat = value.toObject();
+        if (const ChatKey key = keyOf(chat); !reported_.contains(key) && !reported_.contains({key.first, {}}))
+            all_.insert(key, chat);
+    }
+    for (auto it = old.begin(); it != old.end(); ++it)
+        if (reported_.contains(it.key()))
+            all_.insert(it.key(), it.value());
     rebuild();
     for (auto it = old.begin(); it != old.end(); ++it)
         if (!all_.contains(it.key()))

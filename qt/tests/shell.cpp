@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
+#include "Shell.h"
+
+#include "Accounts.h"
+#include "Calls.h"
+#include "Conversation.h"
+#include "Link.h"
+#include "Peer.h"
+#include "Tests.h"
+#include "Texts.h"
+
+#include <QSignalSpy>
+
+// What happens when the daemon is reached, goes away and comes back.
+class ShellTest : public QObject
+{
+    Q_OBJECT
+    struct Program {
+        Link link;
+        Accounts accounts{&link};
+        ChatList chats{&link, &accounts};
+        Conversation chat{&link, &accounts, &chats};
+        Calls calls{&link};
+        Shell shell{&link, &accounts, &chats, &chat, &calls};
+    };
+    std::unique_ptr<Peer> peer_;
+    std::unique_ptr<Program> p_;
+    // Methods that are left without an answer.
+    QStringList waiting_;
+    QJsonArray accounts_, chats_, calls_, messages_;
+
+    static QJsonObject account(const char *id, const char *state = "online") { return {{"id", id}, {"label", id}, {"protocol", "telegram"}, {"state", QJsonObject{{"state", state}}}}; }
+    static QJsonObject chat(const char *id = "ana", int unread = 0, const char *account = "a")
+    {
+        return {{"account", account}, {"id", id}, {"name", id}, {"kind", "direct"}, {"unread", unread}, {"last_ts", 1000}};
+    }
+    static QJsonObject call(const char *state, const char *id = "c1") { return {{"id", id}, {"account", "a"}, {"chat", "ana"}, {"peer_name", "Ana"}, {"state", QJsonObject{{"state", state}}}}; }
+
+    QJsonObject answer(const QString &method)
+    {
+        if (waiting_.contains(method))
+            return {};
+        if (method == "list_accounts")
+            return {{"reply", "accounts"}, {"accounts", accounts_}};
+        if (method == "list_chats")
+            return {{"reply", "chats"}, {"chats", chats_}};
+        if (method == "list_calls")
+            return {{"reply", "calls"}, {"calls", calls_}};
+        if (method == "get_messages" || method == "load_older")
+            return {{"reply", "messages"}, {"messages", method == "load_older" ? QJsonArray{} : messages_}, {"more", false}};
+        return {{"reply", "ok"}};
+    }
+    int unreadShown() const { return p_->chats.index(0).data(ChatList::UnreadRole).toInt(); }
+    QString stateOfA() const
+    {
+        const QJsonObject account = p_->accounts.find("a");
+        return account["state"]["state"].toString();
+    }
+    QStringList chatsShown() const
+    {
+        QStringList out;
+        for (int row = 0; row < p_->chats.rowCount(); ++row)
+            out.append(p_->chats.index(row).data(ChatList::ChatRole).toString());
+        out.sort();
+        return out;
+    }
+    // Connects while a list has no answer, and waits until it is overdue.
+    void startWithout(const QStringList &methods)
+    {
+        Link::holdMs = 100;
+        waiting_ = methods;
+        QSignalSpy overdue(&p_->link, &Link::overdue);
+        p_->link.start();
+        QVERIFY(overdue.wait());
+        for (const QString &method : methods)
+            QCOMPARE(peer_->asked(method).size(), 1);
+    }
+    // The answer comes after all; what follows it is applied, too.
+    void answerLate()
+    {
+        const QString method = waiting_.takeFirst();
+        QSignalSpy events(&p_->link, &Link::event);
+        peer_->reply(peer_->idOf(method), answer(method));
+        peer_->say({{"event", "something_new"}});
+        QTRY_COMPARE(events.size(), 1);
+    }
+
+private Q_SLOTS:
+    void init()
+    {
+        waiting_.clear();
+        accounts_ = {account("a")};
+        chats_ = {chat()};
+        calls_ = messages_ = {};
+        peer_ = std::make_unique<Peer>();
+        peer_->answer = [this](const QString &method, const QJsonObject &) { return answer(method); };
+        p_ = std::make_unique<Program>();
+    }
+
+    void cleanup()
+    {
+        p_.reset();
+        peer_.reset();
+        Link::holdMs = 15'000;
+    }
+
+    void whatIsReportedMeanwhileIsNewerThanTheLists()
+    {
+        // The list says 0; the report that came before it says 5.
+        waiting_ = {"list_chats"};
+        p_->link.start();
+        QTRY_COMPARE(peer_->asked("list_calls").size(), 1);
+        QTRY_COMPARE(peer_->asked("list_chats").size(), 1);
+        peer_->say({{"event", "chat"}, {"chat", chat("ana", 5)}});
+        peer_->say({{"event", "call"}, {"call", call("ringing")}});
+        QTest::qWait(50);
+        QCOMPARE(p_->chats.rowCount(), 0);
+        QVERIFY(!p_->calls.active());
+
+        waiting_.clear();
+        peer_->reply(peer_->idOf("list_chats"), answer("list_chats"));
+        QTRY_COMPARE(p_->chats.rowCount(), 1);
+        QCOMPARE(unreadShown(), 5);
+        QVERIFY(p_->calls.ringing());
+        QCOMPARE(p_->chats.index(0).data(ChatList::NetworkIconRole).toString(), "confluence-telegram-symbolic");
+    }
+
+    void aListThatFailsDoesNotKeepTheOthersBack()
+    {
+        waiting_ = {"list_calls"};
+        p_->link.start();
+        QTRY_COMPARE(peer_->asked("list_calls").size(), 1);
+        peer_->reply(peer_->idOf("list_calls"), {{"reply", "error"}, {"message", "no calls today"}});
+        QTRY_COMPARE(p_->chats.rowCount(), 1);
+    }
+
+    void aDaemonThatDoesNotAnswerDoesNotStopTheEvents()
+    {
+        Link::holdMs = 100;
+        waiting_ = {"list_chats", "list_accounts", "list_calls"};
+        p_->link.start();
+        QTRY_COMPARE(peer_->asked("list_calls").size(), 1);
+        peer_->say({{"event", "chat"}, {"chat", chat()}});
+        QTRY_COMPARE(p_->chats.rowCount(), 1);
+    }
+
+    void theListsThatCameAreShownWithoutTheOneThatDoesNot()
+    {
+        p_->shell.openChat("a", "ana");
+        startWithout({"list_calls"});
+        QCOMPARE(chatsShown(), QStringList{"ana"});
+        QCOMPARE(p_->accounts.raw().size(), 1);
+        QVERIFY(p_->chat.isOpen());
+        // And what is reported goes on.
+        peer_->say({{"event", "chat"}, {"chat", chat("ana", 2)}});
+        QTRY_COMPARE(unreadShown(), 2);
+
+        calls_ = {call("active")};
+        answerLate();
+        QVERIFY(p_->calls.active());
+        QCOMPARE(unreadShown(), 2);
+    }
+
+    // The other one may never come.
+    void aListThatComesLateDoesNotWaitForAnother()
+    {
+        startWithout({"list_chats", "list_calls"});
+        QCOMPARE(p_->accounts.raw().size(), 1);
+        QCOMPARE(p_->chats.rowCount(), 0);
+        answerLate();
+        QCOMPARE(chatsShown(), QStringList{"ana"});
+    }
+
+    void aChatListThatComesLateIsOlderThanWhatWasReported()
+    {
+        chats_ = {chat("ana"), chat("bea"), chat("carl"), chat("dora", 0, "gone")};
+        p_->shell.openChat("a", "carl");
+        startWithout({"list_chats"});
+        QVERIFY(!p_->chat.isOpen());
+        peer_->say({{"event", "chat"}, {"chat", chat("ana", 5)}});
+        peer_->say({{"event", "chat"}, {"chat", chat("new")}});
+        peer_->say({{"event", "chat_removed"}, {"account", "a"}, {"chat", "bea"}});
+        peer_->say({{"event", "account_removed"}, {"account", "gone"}});
+        QTRY_COMPARE(p_->chats.rowCount(), 2);
+        QTest::qWait(50);
+        answerLate();
+        QCOMPARE(chatsShown(), QStringList({"ana", "carl", "new"}));
+        QCOMPARE(p_->chats.find({"a", "ana"})["unread"].toInt(), 5);
+        // The one asked for at the start is there now.
+        QCOMPARE(p_->chat.chat(), "carl");
+    }
+
+    void anAccountListThatComesLateIsOlderThanWhatWasReported()
+    {
+        accounts_ = {account("a", "connecting"), account("b"), account("c")};
+        startWithout({"list_accounts"});
+        peer_->say({{"event", "account"}, {"account", account("a", "online")}});
+        peer_->say({{"event", "account"}, {"account", account("new")}});
+        peer_->say({{"event", "account_removed"}, {"account", "b"}});
+        QTRY_COMPARE(p_->accounts.raw().size(), 2);
+        QTest::qWait(50);
+        // The rows of the chats show the network of the account.
+        QSignalSpy rows(&p_->chats, &ChatList::dataChanged);
+        answerLate();
+        QCOMPARE(rows.size(), 1);
+        QCOMPARE(rows.first().last().value<QList<int>>(), QList<int>{ChatList::NetworkIconRole});
+        QStringList ids;
+        for (const QJsonValue &one : p_->accounts.raw())
+            ids.append(one["id"].toString());
+        QCOMPARE(ids, QStringList({"a", "c", "new"}));
+        QCOMPARE(stateOfA(), "online");
+    }
+
+    void aCallListThatComesLateIsOlderThanWhatWasReported()
+    {
+        // It rang and ended meanwhile; another one began.
+        calls_ = {call("ringing", "c1")};
+        startWithout({"list_calls"});
+        peer_->say({{"event", "call"}, {"call", call("ringing", "c1")}});
+        peer_->say({{"event", "call"}, {"call", call("ended", "c1")}});
+        peer_->say({{"event", "call"}, {"call", call("dialing", "c2")}});
+        QTRY_VERIFY(p_->calls.active());
+        QSignalSpy toasts(&p_->calls, &Calls::toast);
+        answerLate();
+        QVERIFY(p_->calls.active());
+        QVERIFY(!p_->calls.ringing());
+        QCOMPARE(toasts.size(), 0);
+        // The first one would be declined, as a second call is.
+        QTest::qWait(50);
+        QCOMPARE(peer_->asked("call").size(), 0);
+    }
+
+    // Only what this connection reported is newer than its lists.
+    void theListsOfTheNextConnectionCount()
+    {
+        p_->link.start();
+        QTRY_COMPARE(p_->chats.rowCount(), 1);
+        peer_->say({{"event", "chat"}, {"chat", chat("ana", 5)}});
+        peer_->say({{"event", "account"}, {"account", account("a", "connecting")}});
+        QTRY_COMPARE(unreadShown(), 5);
+        QTRY_COMPARE(stateOfA(), "connecting");
+        peer_->leave();
+        QTRY_VERIFY(!p_->link.up());
+        chats_ = {chat("ana", 1), chat("bea")};
+        peer_->listen();
+        QTRY_COMPARE_WITH_TIMEOUT(p_->chats.rowCount(), 2, 10'000);
+        QCOMPARE(p_->chats.find({"a", "ana"})["unread"].toInt(), 1);
+        QCOMPARE(stateOfA(), "online");
+    }
+
+    void aCallEndsWithTheDaemonAndTheConversationIsLoadedAgain()
+    {
+        calls_ = {call("active")};
+        p_->link.start();
+        QTRY_VERIFY(p_->calls.active());
+        p_->shell.openChat("a", "ana");
+        QTRY_VERIFY(!p_->chat.loading());
+        QCOMPARE(p_->chat.rowCount(), 0);
+
+        QSignalSpy opened(&p_->chat, &Conversation::opened), reloaded(&p_->chat, &Conversation::reloaded);
+        peer_->leave();
+        QTRY_VERIFY(!p_->link.up());
+        QVERIFY(!p_->calls.active());
+
+        calls_ = {};
+        messages_ = {QJsonObject{{"account", "a"}, {"chat", "ana"}, {"id", "m"}, {"ts", 1}, {"content", QJsonObject{{"type", "text"}, {"body", "hello"}}}}};
+        peer_->listen();
+        QTRY_COMPARE_WITH_TIMEOUT(p_->chat.rowCount(), 1, 10'000);
+        QCOMPARE(reloaded.size(), 1);
+        QCOMPARE(opened.size(), 0);
+        QVERIFY(!p_->calls.active());
+    }
+
+    void aCallThatIsStillThereComesBack()
+    {
+        calls_ = {call("active")};
+        p_->link.start();
+        QTRY_VERIFY(p_->calls.active());
+        peer_->leave();
+        QTRY_VERIFY(!p_->calls.active());
+        peer_->listen();
+        QTRY_VERIFY_WITH_TIMEOUT(p_->calls.active(), 10'000);
+    }
+
+    void aCallTheDaemonNoLongerHasIsOver()
+    {
+        QSignalSpy toasts(&p_->calls, &Calls::toast);
+        p_->calls.replace({call("active")});
+        QVERIFY(p_->calls.active());
+        p_->calls.replace({});
+        QVERIFY(!p_->calls.active());
+        QCOMPARE(toasts.size(), 1);
+        QCOMPARE(toasts.first().first().toString(), text("Call ended"));
+    }
+
+    void aChatAskedForBeforeTheListOpensWithIt()
+    {
+        QSignalSpy wanted(&p_->shell, &Shell::chatWanted);
+        p_->shell.openChat("a", "ana");
+        QCOMPARE(wanted.size(), 0);
+        p_->link.start();
+        QTRY_COMPARE(wanted.size(), 1);
+        QVERIFY(p_->chat.isOpen());
+    }
+
+    // It was made while the lists were on their way.
+    void aChatAskedForThatWasOnlyReportedOpens()
+    {
+        chats_ = {};
+        waiting_ = {"list_chats"};
+        p_->shell.openChat("a", "ana");
+        p_->link.start();
+        QTRY_COMPARE(peer_->asked("list_chats").size(), 1);
+        peer_->say({{"event", "chat"}, {"chat", chat()}});
+        QTest::qWait(50);
+        waiting_.clear();
+        peer_->reply(peer_->idOf("list_chats"), answer("list_chats"));
+        QTRY_COMPARE(p_->chat.chat(), "ana");
+    }
+
+    void theLastChatAskedForWins()
+    {
+        chats_ = {chat("ana"), chat("bea")};
+        waiting_ = {"list_chats"};
+        p_->shell.openChat("a", "ana");
+        p_->link.start();
+        QTRY_COMPARE(peer_->asked("list_chats").size(), 1);
+        peer_->say({{"event", "open_chat"}, {"account", "a"}, {"chat", "bea"}});
+        QTest::qWait(50);
+        waiting_.clear();
+        peer_->reply(peer_->idOf("list_chats"), answer("list_chats"));
+        QTRY_VERIFY(p_->chat.isOpen());
+        QCOMPARE(p_->chat.chat(), "bea");
+    }
+};
+
+CONFLUENCE_TEST(ShellTest, "shell")
+#include "shell.moc"

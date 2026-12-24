@@ -5,6 +5,7 @@
 #include <QObject>
 #include <QQuickWindow>
 #include <QUrl>
+#include <optional>
 
 class Accounts;
 class Calls;
@@ -60,8 +61,14 @@ Q_SIGNALS:
     void quitWanted();
 
 private:
+    // The lists of the daemon that have come and are not shown yet. One that
+    // does not come leaves what there was.
+    struct Lists {
+        std::optional<QJsonArray> accounts, chats, calls;
+    };
     void reportFocus();
     void refresh();
+    void apply();
 
     Link *link_;
     Accounts *accounts_;
@@ -70,5 +77,9 @@ private:
     Calls *calls_;
     QQuickWindow *window_ = nullptr;
     ChatKey pending_;
+    Lists lists_;
+    // How many are still to come, and whether the others wait for them.
+    int missing_ = 0;
+    bool together_ = true;
     bool chatShown_ = false, sealed_ = false;
 };

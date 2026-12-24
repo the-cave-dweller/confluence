@@ -103,6 +103,7 @@ int main(int argc, char **argv)
     QObject::connect(&player, &Player::failed, &shell, [&shell] { Q_EMIT shell.toast(text("Could not play the audio")); });
     // What is being recorded belongs to the chat it was started in.
     QObject::connect(&chat, &Conversation::opened, &recorder, &Recorder::cancel);
+    QObject::connect(&chat, &Conversation::closed, &recorder, &Recorder::cancel);
 
     constexpr const char *uri = "Confluence";
     const auto bridge = [](const char *name, auto *object) { qmlRegisterSingletonInstance(uri, 1, 0, name, object); };
@@ -157,7 +158,6 @@ int main(int argc, char **argv)
 
     if (const QString script = qEnvironmentVariable("CONFLUENCE_QT_TOUR"); !script.isEmpty()) {
         shell.setSealed();
-        player.setSilent();
         auto *tour = new Tour(window, &app);
         engine.rootContext()->setContextProperty(QStringLiteral("tour"), tour);
         QQmlComponent component(&engine, QUrl::fromLocalFile(script));
