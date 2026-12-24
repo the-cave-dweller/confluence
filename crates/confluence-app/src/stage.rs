@@ -40,6 +40,8 @@ struct Actor {
     /// Shown over the picture while a tap would play it.
     mark: glib::WeakRef<gtk::Widget>,
     path: String,
+    /// Longest side its frames are kept at.
+    side: u32,
     role: Role,
     /// Turns left after a tap.
     turns: Cell<u32>,
@@ -58,7 +60,7 @@ struct Actor {
 struct Stage {
     actors: RefCell<Vec<Rc<Actor>>>,
     /// Frames in use, shared by the copies of one sticker.
-    decoded: RefCell<HashMap<String, Weak<Animation>>>,
+    decoded: RefCell<HashMap<(String, u32), Weak<Animation>>>,
     asked: Cell<bool>,
     watching: Cell<bool>,
 }
@@ -165,15 +167,16 @@ impl Actor {
         if self.playing.replace(true) {
             return;
         }
-        let ready = STAGE.with(|s| s.decoded.borrow().get(&self.path).and_then(Weak::upgrade));
+        let key = (self.path.clone(), self.side);
+        let ready = STAGE.with(|s| s.decoded.borrow().get(&key).and_then(Weak::upgrade));
         if let Some(frames) = ready {
             self.run(frames);
             return;
         }
-        let (this, path) = (Rc::downgrade(self), self.path.clone());
+        let this = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let file = path.clone();
-            let decoded = gio::spawn_blocking(move || pictures::decode_frames(&file)).await;
+            let (file, side) = key.clone();
+            let decoded = gio::spawn_blocking(move || pictures::decode_frames(&file, side)).await;
             let Some(this) = this.upgrade() else { return };
             let Some(decoded) = decoded.ok().flatten().filter(|frames| frames.len() > 1) else {
                 // Its place goes to another one.
@@ -189,7 +192,7 @@ impl Actor {
             STAGE.with(|s| {
                 let mut all = s.decoded.borrow_mut();
                 all.retain(|_, f| f.strong_count() > 0);
-                all.insert(path, Rc::downgrade(&frames));
+                all.insert(key, Rc::downgrade(&frames));
             });
             this.run(frames);
         });
@@ -280,6 +283,12 @@ pub fn moved() {
 
 /// Has a picture that already shows its first frame play when it may.
 pub fn animate(picture: &gtk::Picture, path: &str, role: Role) {
+    animate_at(picture, path, role, pictures::FRAME_SIDE);
+}
+
+/// The same for one shown larger than a sticker, with frames up to `side`
+/// pixels long.
+pub fn animate_at(picture: &gtk::Picture, path: &str, role: Role, side: u32) {
     if !pictures::is_animated(path) {
         return;
     }
@@ -290,6 +299,7 @@ pub fn animate(picture: &gtk::Picture, path: &str, role: Role) {
         picture: picture.downgrade(),
         mark: glib::WeakRef::new(),
         path: path.to_string(),
+        side,
         role,
         turns: Cell::new(if role == Role::Opened { TURNS } else { 0 }),
         still: Cell::new(false),

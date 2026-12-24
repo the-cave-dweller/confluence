@@ -7,17 +7,19 @@ use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib, pango};
-use confluence_core::ipc::{Event, Reply, Request};
+use confluence_core::ipc::{Event, Reply, Request, feature};
 use confluence_core::model::*;
 
-use crate::audio::Player;
+use crate::audio::{PlayState, Player};
 use crate::call::CallScreen;
 use crate::chat_view::ChatView;
 use crate::client::{Client, Standing};
 use crate::i18n::tr;
 use crate::login::{self, LoginListener};
-use crate::stage;
 use crate::toasts::{self, Toast};
+use crate::transfers::Transfers;
+use crate::viewer::Viewer;
+use crate::{fit, mpris, player_bar, settings, stage};
 
 type Key = (String, String);
 
@@ -26,6 +28,9 @@ const KEY_SEPARATOR: char = '\u{1f}';
 /// Longest that events wait for the lists. A daemon that leaves a request
 /// without an answer must not keep them back for good.
 const HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+/// How long the program stays for something paused after its window was
+/// closed. The controls of the shell can still have it go on.
+const PAUSED_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 struct ChatRow {
     row: gtk::ListBoxRow,
@@ -50,6 +55,14 @@ pub struct MainWindow {
     banner: adw::Banner,
     chat_view: Rc<ChatView>,
     call_screen: Rc<CallScreen>,
+    player: Rc<Player>,
+    transfers: Rc<Transfers>,
+    viewer: Rc<Viewer>,
+    /// Keeps the program going while something plays with the window closed.
+    background: RefCell<Option<gio::ApplicationHoldGuard>>,
+    /// Counts the times that something that plays there was paused or went
+    /// on.
+    paused: Cell<u64>,
     client: Client,
     accounts: RefCell<Vec<Account>>,
     /// The sticker manager, while its dialog is open.
@@ -105,6 +118,24 @@ impl Held {
     }
 }
 
+/// What to do with a program whose window is closed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Unseen {
+    /// Something plays, or is about to.
+    Stays,
+    /// It is paused: it stays for a while.
+    Waits,
+    Ends,
+}
+
+fn unseen(state: &PlayState) -> Unseen {
+    match (&state.track, state.playing) {
+        (None, _) => Unseen::Ends,
+        (Some(_), true) => Unseen::Stays,
+        (Some(_), false) => Unseen::Waits,
+    }
+}
+
 fn row_key(row: &gtk::ListBoxRow) -> Option<Key> {
     let name = row.widget_name();
     let (account, chat) = name.split_once(KEY_SEPARATOR)?;
@@ -143,10 +174,24 @@ impl MainWindow {
     pub fn new(app: &adw::Application, client: Client) -> Rc<MainWindow> {
         let everywhere = adw::ToastOverlay::new();
         let conversation = adw::ToastOverlay::new();
-        let lasting = |seconds| toasts::over(&conversation, seconds, toasts::on(&everywhere, seconds));
+        let over_viewer = adw::ToastOverlay::new();
+        let lasting = |seconds| {
+            let beneath = toasts::over(&conversation, seconds, toasts::on(&everywhere, seconds));
+            toasts::over(&over_viewer, seconds, beneath)
+        };
         let toast = lasting(toasts::USUAL);
-        let player = Player::new();
-        let chat_view = ChatView::new(client.clone(), player, &conversation, toast.clone());
+        let player = Player::new(client.clone(), toast.clone());
+        let transfers = Transfers::new(client.clone());
+        let viewer =
+            Viewer::new(client.clone(), player.clone(), transfers.clone(), toast.clone(), &over_viewer, &everywhere);
+        let chat_view = ChatView::new(
+            client.clone(),
+            player.clone(),
+            transfers.clone(),
+            viewer.clone(),
+            &conversation,
+            toast.clone(),
+        );
         let call_screen = CallScreen::new(client.clone(), toast.clone(), lasting(toasts::BRIEF));
 
         // Sidebar: header, banner, search, list.
@@ -154,7 +199,7 @@ impl MainWindow {
         menu.append(Some(tr("Add account")), Some("app.add-account"));
         menu.append(Some(tr("Accounts")), Some("app.accounts"));
         menu.append(Some(tr("Sticker manager")), Some("app.stickers"));
-        menu.append(Some(tr("Appearance")), Some("app.appearance"));
+        menu.append(Some(tr("Settings")), Some("app.settings"));
         menu.append(Some(tr("About Confluence")), Some("app.about"));
         let menu_button = gtk::MenuButton::new();
         menu_button.set_icon_name("open-menu-symbolic");
@@ -214,13 +259,18 @@ impl MainWindow {
         split.set_content(Some(&chat_view.page));
         split.set_min_sidebar_width(280.0);
         split.set_max_sidebar_width(380.0);
-        everywhere.set_child(Some(&split));
+        split.set_vexpand(true);
+        // What plays has its bar over both the list and the conversation.
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.append(&split);
+        everywhere.set_child(Some(&content));
 
         let window = adw::ApplicationWindow::new(app);
         window.set_title(Some("Confluence"));
         window.set_default_size(400, 720);
         window.set_size_request(300, 360);
-        window.set_content(Some(&everywhere));
+        window.set_content(Some(&viewer.root));
+        viewer.listen_to(&window);
         // Below tablet width the list and the conversation take turns.
         let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
             adw::BreakpointConditionLengthType::MaxWidth,
@@ -228,20 +278,6 @@ impl MainWindow {
             adw::LengthUnit::Sp,
         ));
         narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
-        // For sizes that suit a finger and would be too much on a desktop.
-        let weak = window.downgrade();
-        narrow.connect_apply(move |_| {
-            if let Some(window) = weak.upgrade() {
-                window.add_css_class("narrow");
-            }
-        });
-        let weak = window.downgrade();
-        narrow.connect_unapply(move |_| {
-            if let Some(window) = weak.upgrade() {
-                window.remove_css_class("narrow");
-            }
-        });
-        window.add_breakpoint(narrow);
 
         let this = Rc::new_cyclic(|me| MainWindow {
             window,
@@ -254,6 +290,11 @@ impl MainWindow {
             banner,
             chat_view,
             call_screen,
+            player,
+            transfers,
+            viewer,
+            background: RefCell::new(None),
+            paused: Cell::new(0),
             client,
             accounts: RefCell::new(Vec::new()),
             sticker_manager: RefCell::new(None),
@@ -268,6 +309,21 @@ impl MainWindow {
             mismatch: Cell::new(false),
             me: me.clone(),
         });
+
+        let weak = this.me.clone();
+        narrow.connect_apply(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.set_wide(false);
+            }
+        });
+        let weak = this.me.clone();
+        narrow.connect_unapply(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.set_wide(true);
+            }
+        });
+        this.window.add_breakpoint(narrow);
+        this.play_along(app, &content);
 
         // Pinned chats first, then the most recent.
         let chats = this.chats.clone();
@@ -333,8 +389,113 @@ impl MainWindow {
                 _ => this.show_accounts(),
             }
         });
+        let weak = this.me.clone();
+        gio::NetworkMonitor::default().connect_network_metered_notify(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.hint_network();
+            }
+        });
         this.refresh_status();
         this
+    }
+
+    /// For sizes that suit a finger and would be too much on a desktop, and
+    /// the other way round.
+    fn set_wide(&self, wide: bool) {
+        if wide {
+            self.window.remove_css_class("narrow");
+        } else {
+            self.window.add_css_class("narrow");
+        }
+        fit::set_wide(wide);
+        self.chat_view.refit();
+        self.viewer.refit();
+    }
+
+    /// Everything around the player: its bar on top of `content`, the
+    /// controls of the system, and playing on with the window closed.
+    fn play_along(&self, app: &adw::Application, content: &gtk::Box) {
+        let weak = self.me.clone();
+        let bar = player_bar::build(&self.player, move |(account, chat, message)| {
+            let Some(this) = weak.upgrade() else { return };
+            let key = (account, chat);
+            this.open_chat(&key);
+            if this.chat_view.key() == Some(key) {
+                this.chat_view.scroll_to(&message);
+            }
+        });
+        content.prepend(&bar);
+        if let Some(connection) = app.dbus_connection() {
+            let weak = self.me.clone();
+            mpris::publish(connection, &self.player, move || {
+                if let Some(this) = weak.upgrade() {
+                    this.window.present();
+                }
+            });
+        }
+
+        let (weak, of) = (self.me.clone(), app.downgrade());
+        self.window.connect_close_request(move |window| {
+            let (Some(this), Some(app)) = (weak.upgrade(), of.upgrade()) else { return glib::Propagation::Proceed };
+            this.viewer.close();
+            if unseen(&this.player.state()) != Unseen::Stays {
+                return glib::Propagation::Proceed;
+            }
+            // No microphone stays open in a window nobody sees.
+            this.chat_view.finish_recording();
+            *this.background.borrow_mut() = Some(app.hold());
+            window.set_visible(false);
+            this.report_focus();
+            log::info!("[ui] the window is closed and playing goes on");
+            glib::Propagation::Stop
+        });
+        let weak = self.me.clone();
+        self.viewer.on_cover(move || {
+            if let Some(this) = weak.upgrade() {
+                this.report_focus();
+            }
+        });
+        let weak = self.me.clone();
+        self.window.connect_show(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.background.borrow_mut().take();
+            }
+        });
+        let (weak, of) = (self.me.clone(), app.downgrade());
+        let last = Cell::new(Unseen::Ends);
+        self.player.listen(move |state| {
+            let Some(this) = weak.upgrade() else { return false };
+            let now = unseen(state);
+            if last.replace(now) == now {
+                return true;
+            }
+            let turn = this.paused.get() + 1;
+            this.paused.set(turn);
+            let after = match now {
+                Unseen::Stays => return true,
+                Unseen::Waits => PAUSED_LIMIT,
+                Unseen::Ends => std::time::Duration::ZERO,
+            };
+            let (weak, of) = (weak.clone(), of.clone());
+            // Not from in here: the player is in the middle of telling.
+            glib::timeout_add_local_once(after, move || {
+                let (Some(this), Some(app)) = (weak.upgrade(), of.upgrade()) else { return };
+                if this.paused.get() == turn && this.background.borrow().is_some() {
+                    log::info!("[ui] nothing plays any more and no window is open");
+                    app.quit();
+                }
+            });
+            true
+        });
+    }
+
+    /// Tells the daemon whether this connection costs money, for when it
+    /// cannot find out by itself.
+    fn hint_network(&self) {
+        if self.linked.get() && self.client.has(feature::SETTINGS) {
+            let metered = gio::NetworkMonitor::default().is_network_metered();
+            self.client.send(Request::NetworkHint { metered });
+        }
     }
 
     /// Called when the conversation page comes into view or leaves it. A
@@ -348,7 +509,8 @@ impl MainWindow {
 
     /// Tells the daemon which chat the user is looking at, if any.
     fn report_focus(&self) {
-        let visible = self.window.is_active() && (!self.split.is_collapsed() || self.split.shows_content());
+        let seen = self.window.is_active() && self.window.is_visible() && !self.viewer.is_open();
+        let visible = seen && (!self.split.is_collapsed() || self.split.shows_content());
         let chat = self.chat_view.key().filter(|_| visible);
         if let Some((account, chat)) = chat.clone() {
             let unread = self.chats.borrow().get(&(account.clone(), chat.clone())).is_some_and(|c| c.unread > 0);
@@ -392,6 +554,12 @@ impl MainWindow {
             let accounts = client.request(Request::ListAccounts).await;
             let chats = client.request(Request::ListChats { account: None }).await;
             let calls = client.request(Request::ListCalls).await;
+            // What an earlier connection told of downloads is over, also
+            // with a daemon that does not know of them.
+            let transfers = match client.has(feature::TRANSFERS) {
+                true => client.request(Request::ListTransfers).await,
+                false => Ok(Reply::Transfers { transfers: Vec::new() }),
+            };
             let Some(this) = weak.upgrade() else { return };
             if this.fetch.get() != fetch {
                 // The daemon went and came back meanwhile: the lists asked
@@ -428,10 +596,15 @@ impl MainWindow {
             if let Ok(Reply::Calls { calls }) = calls {
                 this.call_screen.replace(&this.window, calls);
             }
+            if let Ok(Reply::Transfers { transfers }) = transfers {
+                this.transfers.replace(transfers);
+            }
             if replace {
                 this.await_next_daemon();
                 return;
             }
+            this.hint_network();
+            this.ask_settings();
             // What was on screen may have changed while the daemon was out
             // of reach, and none of it was reported.
             this.chat_view.reload();
@@ -445,6 +618,26 @@ impl MainWindow {
                 this.open_chat(&key);
             }
             this.report_focus();
+        });
+    }
+
+    /// Asks for the settings that count here. The lists do not wait for
+    /// them: the daemon looks for programs before it answers.
+    fn ask_settings(&self) {
+        if !self.client.has(feature::SETTINGS) {
+            return;
+        }
+        let (client, weak) = (self.client.clone(), self.me.clone());
+        glib::spawn_future_local(async move {
+            match client.request(Request::GetSettings).await {
+                Ok(Reply::Settings { settings, .. }) => {
+                    if let Some(this) = weak.upgrade() {
+                        this.player.settings(&settings.playback);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!("[ui] asking for the settings: {e:#}"),
+            }
         });
     }
 
@@ -574,6 +767,7 @@ impl MainWindow {
         };
         // The last chat asked for is the one that counts.
         self.pending_open.borrow_mut().take();
+        self.viewer.close();
         if self.chat_view.key().as_ref() != Some(key) {
             let accounts = self.accounts.borrow();
             self.chat_view.open(chat, accounts.iter().find(|a| a.id == key.0));
@@ -633,6 +827,7 @@ impl MainWindow {
     }
 
     fn apply(&self, event: Event) {
+        settings::on_event(&event);
         match event {
             Event::Account { account } => {
                 {
@@ -658,13 +853,22 @@ impl MainWindow {
             Event::ChatRemoved { account, chat } => self.remove_chat(&(account, chat)),
             Event::Messages { account, chat, messages } => {
                 let incoming = messages.iter().any(|m| !m.outgoing);
+                self.player.messages(&account, &chat, &messages);
+                self.viewer.messages(&account, &chat, &messages);
                 self.chat_view.messages(&account, &chat, messages);
                 if incoming && self.chat_view.key() == Some((account, chat)) {
                     // Read as it arrives when the chat is on screen.
                     self.report_focus();
                 }
             }
-            Event::MessageRemoved { account, chat, message } => self.chat_view.remove(&account, &chat, &message),
+            Event::MessageRemoved { account, chat, message } => {
+                self.player.forget(&account, &chat, &message);
+                self.viewer.forget(&account, &chat, &message);
+                self.chat_view.remove(&account, &chat, &message);
+            }
+            Event::Transfer { transfer } => self.transfers.update(transfer),
+            Event::MediaRemoved { .. } => self.chat_view.media_removed(),
+            Event::Settings { settings, .. } => self.player.settings(&settings.playback),
             Event::Typing { account, chat, users } => self.chat_view.typing(&account, &chat, users),
             Event::Login { flow, step } => {
                 let listener = self.login_listener.borrow().clone();
@@ -676,6 +880,8 @@ impl MainWindow {
                 if !matches!(call.state, CallState::Ended { .. }) {
                     // The call takes the microphone and covers the recorder.
                     self.chat_view.finish_recording();
+                    self.player.pause();
+                    self.viewer.pause();
                 }
                 self.call_screen.update(&self.window, call);
             }
@@ -895,6 +1101,21 @@ mod tests {
             Event::ChatRemoved { chat, .. } => chat,
             _ => "",
         }
+    }
+
+    #[test]
+    fn a_program_without_a_window_stays_for_what_plays() {
+        use crate::audio::Track;
+        let voice = Content::Media(Media { kind: MediaKind::Voice, ..Default::default() });
+        let track = Track::of(&Message { id: "m".into(), content: voice, ..Default::default() });
+        assert_eq!(unseen(&PlayState::default()), Unseen::Ends);
+        let mut state = PlayState { track, playing: true, ..PlayState::default() };
+        assert_eq!(unseen(&state), Unseen::Stays);
+        // The next one is still on its way.
+        state.waiting = true;
+        assert_eq!(unseen(&state), Unseen::Stays);
+        state.playing = false;
+        assert_eq!(unseen(&state), Unseen::Waits);
     }
 
     #[test]

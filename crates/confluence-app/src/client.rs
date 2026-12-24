@@ -19,7 +19,7 @@ use confluence_core::paths;
 /// Names of `ipc::feature` whose replies and events this program reads. The
 /// daemon is told at every connection, and sends the others in a form that
 /// is understood without them.
-const UNDERSTANDS: &[&str] = &[];
+const UNDERSTANDS: &[&str] = &[feature::TRANSFERS, feature::SETTINGS, feature::STORAGE, feature::PLAYED];
 
 /// Where the package puts the programs. Only from there is the systemd unit
 /// the one that goes with this program.
@@ -263,6 +263,11 @@ impl Client {
 
     /// Sends a request and waits for its reply. A `Reply::Error` becomes `Err`.
     pub async fn request(&self, body: Request) -> Result<Reply> {
+        if log::log_enabled!(log::Level::Debug) {
+            // Its name and nothing it says.
+            let method = serde_json::to_value(&body).ok().and_then(|v| Some(v.get("method")?.as_str()?.to_string()));
+            log::debug!("[client] asks for {}", method.unwrap_or_default());
+        }
         let id = self.0.next.get();
         self.0.next.set(id + 1);
         let (tx, rx) = async_channel::bounded(1);
@@ -353,8 +358,73 @@ fn spawn_daemon() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::future::Future;
+
     use super::*;
+
+    /// The daemon's end of a connection, worked by the test.
+    pub struct Peer {
+        stream: UnixStream,
+        requests: async_channel::Receiver<(u64, Request)>,
+    }
+
+    impl Peer {
+        /// A client, and the daemon with these features it is connected to.
+        pub async fn meet(features: &[&str]) -> (Client, Peer) {
+            let (near, far) = UnixStream::pair().unwrap();
+            let (tx, requests) = async_channel::unbounded();
+            let reader = BufReader::new(far.try_clone().unwrap());
+            std::thread::spawn(move || {
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Ok(Frame::Req { id, body }) = serde_json::from_str(&line)
+                        && tx.send_blocking((id, body)).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let client = Client::keeping(true);
+            let (up, linked) = async_channel::unbounded();
+            client.on_link(move |is_up| up.try_send(is_up).unwrap_or_default());
+            let this = client.clone();
+            glib::spawn_future_local(async move { this.run(near).await });
+            assert!(linked.recv().await.unwrap());
+            client.learn(&hello(PROTOCOL_VERSION, "0.0.1", features));
+            (client, Peer { stream: far, requests })
+        }
+
+        /// The next request, which has to come soon.
+        pub async fn asked(&self) -> (u64, Request) {
+            let next = glib::future_with_timeout(Duration::from_secs(10), self.requests.recv());
+            next.await.expect("nothing was asked for").unwrap()
+        }
+
+        /// Whether nothing is asked for in a while.
+        pub async fn hears_nothing(&self) -> bool {
+            glib::future_with_timeout(Duration::from_millis(400), self.requests.recv()).await.is_err()
+        }
+
+        fn say(&self, frame: Frame) {
+            let mut line = serde_json::to_vec(&frame).unwrap();
+            line.push(b'\n');
+            (&self.stream).write_all(&line).unwrap();
+        }
+
+        pub fn answer(&self, id: u64, body: Reply) {
+            self.say(Frame::Res { id, body });
+        }
+
+        pub fn tell(&self, body: Event) {
+            self.say(Frame::Ev { body });
+        }
+    }
+
+    /// Runs a test on a main loop of its own.
+    pub fn on_a_loop(test: impl Future<Output = ()>) {
+        let context = glib::MainContext::new();
+        context.with_thread_default(|| context.block_on(test)).unwrap();
+    }
 
     #[test]
     fn a_reply_that_cannot_be_read_still_ends_its_request() {

@@ -12,7 +12,9 @@ was built last, release or debug. `cargo test` builds neither: run
 `cargo build` first.
 
 --older-service is for a `confluenced` made before the interface next to it:
-the interface keeps it instead of replacing it with the one installed.
+the interface keeps it instead of replacing it with the one installed. Such a
+service has no samples and tells nothing of its downloads; what is tried then
+is that a file it lacks comes at a tap.
 CONFLUENCE_SHOTS_MOTION=off|on sets the animations; without it they follow the
 system.
 
@@ -20,8 +22,10 @@ Needs Xvfb, xdotool and dbus-run-session.
 """
 
 import argparse
+import ctypes
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -48,6 +52,33 @@ HELD = (58, 128)
 # The WhatsApp and Telegram rows of the protocol list, down from the top of
 # the dialog.
 ROWS = (200, 260)
+# The narrowest phone: no message may ask for more width than it has.
+NARROWEST = 360
+# The samples of the chat `media` that come by themselves.
+SAMPLES = ("m-photo", "m-voice-1", "m-voice-2", "m-video", "m-song")
+# Where they are, at 400x760 and at 1100x720: turns of the wheel up from the
+# end of the conversation, and the place of the button or the picture then.
+PLACES = {
+    "narrow": {
+        "m-photo": (12, 166, 330), "m-voice-1": (12, 46, 526), "m-video": (6, 166, 301), "m-song": (6, 46, 461),
+        "m-flaky": (0, 100, 404), "m-big": (0, 166, 544),
+    },
+    "wide": {
+        "m-photo": (12, 524, 200), "m-voice-1": (12, 394, 404), "m-video": (6, 524, 205), "m-song": (6, 394, 372),
+        "m-flaky": (0, 440, 349), "m-big": (0, 524, 497),
+    },
+}
+# The bar of the player takes this height, and the button of the speed comes
+# this far after the one that plays.
+PLAYER_BAR = 46
+SPEED = {"narrow": 270, "wide": 298}
+# What a new day in the middle of the samples takes: they are some hours old,
+# so that once a day midnight falls between them.
+DAY_ROW = 37
+# The middle of the sticker of the chat `family` while it is the last message:
+# from the left edge, at the same two sizes, and up from the bottom edge.
+STICKER = {"narrow": (77, 170), "wide": (425, 170)}
+MPRIS = "org.mpris.MediaPlayer2.confluence"
 
 
 BUS_CONFIG = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
@@ -98,6 +129,40 @@ def real_devices(pid):
         except OSError:
             continue
     return [path for path in held if path.startswith(("/dev/video", "/dev/snd/"))]
+
+
+class CloseMessage(ctypes.Structure):
+    """An X client message, with the room every X event takes."""
+
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("message_type", ctypes.c_ulong),
+        ("format", ctypes.c_int),
+        ("data", ctypes.c_long * 5),
+        ("rest", ctypes.c_long * 12),
+    ]
+
+
+def close_window(display, window):
+    """Asks a window to close, as its button does. The way of xdotool goes
+    through a window manager, and there is none here."""
+    x11 = ctypes.CDLL("libX11.so.6")
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XInternAtom.restype = ctypes.c_ulong
+    x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    connection = x11.XOpenDisplay(display.encode())
+    assert connection, f"no X server at {display}"
+    message = CloseMessage(type=33, window=int(window), format=32)
+    message.message_type = x11.XInternAtom(connection, b"WM_PROTOCOLS", 0)
+    message.data[0] = x11.XInternAtom(connection, b"WM_DELETE_WINDOW", 0)
+    x11.XSendEvent(connection, int(window), 0, 0, ctypes.byref(message))
+    x11.XCloseDisplay(connection)
 
 
 def main():
@@ -191,6 +256,7 @@ def main():
         with open(os.path.join(env["XDG_CONFIG_HOME"], "confluence", "appearance.json"), "w") as f:
             json.dump({"motion": motion}, f)
     procs = []
+    app_log = os.path.join(home, "app.log")
 
     def shot(name):
         # Without a window manager GTK only paints a new frame on input.
@@ -220,6 +286,41 @@ def main():
         xdo("mousemove", str(x), str(y), "click", "1")
         time.sleep(0.8)
 
+    def until(what, true, limit=15):
+        """Waits for something to be so, and gives what it was."""
+        deadline = time.time() + limit
+        while True:
+            is_so = true()
+            if is_so:
+                return is_so
+            assert time.time() < deadline, f"it did not happen: {what}"
+            time.sleep(0.2)
+
+    def logged(pattern):
+        """What the program wrote down so far that matches."""
+        with open(app_log, encoding="utf-8", errors="replace") as f:
+            return re.findall(pattern, f.read())
+
+    def windows():
+        found = subprocess.run(
+            ["xdotool", "search", "--onlyvisible", "--class", "confluence"], env=env, stdout=subprocess.PIPE, text=True
+        )
+        return found.stdout.split()
+
+    def media_player(method, *parameters):
+        """Asks the player on the private bus as a shell does."""
+        asked = subprocess.run(
+            ["gdbus", "call", "--session", "--dest", MPRIS, "--object-path", "/org/mpris/MediaPlayer2", "--method", method, *parameters],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20,
+        )
+        return asked.stdout.strip() if asked.returncode == 0 else None
+
+    def track_of(metadata):
+        return re.search(r"/app/confluence/track/\w+", metadata).group()
+
+    def playing(name):
+        return media_player("org.freedesktop.DBus.Properties.Get", "org.mpris.MediaPlayer2.Player", name) or ""
+
     try:
         # The server picks a free display itself, so two runs, or another
         # program's tests, never end up drawing on each other's screen.
@@ -238,7 +339,12 @@ def main():
         procs.append(subprocess.Popen([daemon], env=env))
         client = Client(os.path.join(env["XDG_RUNTIME_DIR"], "confluence", "daemon.sock"))
 
-        procs.append(subprocess.Popen([app], env=env))
+        with open(app_log, "w") as log:
+            # It names what it asks of the service, and says how wide the
+            # messages are.
+            told = {**env, "CONFLUENCE_LOG": "info,confluence=debug"}
+            procs.append(subprocess.Popen([app], env=told, stderr=log))
+        window = procs[-1]
         subprocess.run(
             ["xdotool", "search", "--sync", "--onlyvisible", "--class", "confluence"],
             env=env, check=True, timeout=30, stdout=subprocess.DEVNULL,
@@ -315,7 +421,7 @@ def main():
             click(68, height - 270)  # the sticker button again closes the panel
 
         # Video call button in the conversation header.
-        click(width - 64, 24)
+        click(width - 108, 24)
         time.sleep(0.5)
         shot("07-calling")
         time.sleep(2.5)
@@ -338,19 +444,24 @@ def main():
         shot("10-menu")
         xdo("key", "Escape")
         time.sleep(0.5)
+
+        def leave_dialog():
+            """The first Escape goes back to the list of protocols."""
+            for _ in range(2):
+                xdo("key", "Escape")
+                time.sleep(0.6)
+
         action("add-account")
         shot("11-add-account")
         top = height - 620 if narrow else (height - 620) // 2  # where the dialog starts
         left = 200 if narrow else width // 2
         click(left, top + ROWS[0])  # WhatsApp
         shot("12-whatsapp")
-        xdo("key", "Escape")
-        time.sleep(0.8)
+        leave_dialog()
         action("add-account")
         click(left, top + ROWS[1])  # Telegram
         shot("12b-telegram")
-        xdo("key", "Escape")
-        time.sleep(0.8)
+        leave_dialog()
 
         # The sticker manager.
         action("stickers")
@@ -366,6 +477,182 @@ def main():
         shot("14b-motion")
         xdo("key", "Escape")
         time.sleep(0.8)
+
+        pane = 0 if narrow else min(max(width // 4, 280), 380)  # where the conversation starts
+        middle = pane + (width - pane) // 2
+
+        def wheel(button, turns):
+            xdo("mousemove", str(middle), str(height // 2), "click", "--repeat", str(turns), "--delay", "15", button)
+            time.sleep(1)
+
+        def day_of(message):
+            return time.localtime(message["ts"] / 1000)[:3]
+
+        def tap(sample):
+            """Goes to a sample and touches it. Tells where that was."""
+            turns, x, y = PLACES["narrow" if narrow else "wide"][sample]
+            media = held_by("media")
+            if day_of(media[sample]) != day_of(media["m-big"]):
+                y -= DAY_ROW
+            wheel("5", 40)
+            if turns:
+                wheel("4", turns)
+            click(x, y)
+            return x, y
+
+        def sample(name):
+            return held_by("media")[name]
+
+        def sticker_of_an_older_service():
+            """Nobody fetches a file there that is not asked for: a tap does,
+            on a sticker too."""
+            sticker = held_by("family")["demo-sticker"]["content"]["path"]
+            os.remove(sticker)
+            open_chat("ana")
+            asked = len(logged("asks for fetch_media"))
+            open_chat("family")
+            shot("15-older-sticker")
+            assert len(logged("asks for fetch_media")) == asked, "opening a conversation asked for a file"
+            x, up = STICKER["narrow" if narrow else "wide"]
+            click(x, height - up)
+            assert len(logged("asks for fetch_media")) == asked + 1, "a tap on a sticker did not ask for its file"
+            until("the sticker came", lambda: os.path.isfile(sticker))
+            shot("15b-older-sticker-came")
+
+        def show_media():
+            """The chat with the samples: what comes by itself, players, viewers
+            and downloads."""
+            # The service asks for what comes by itself: the program asks for
+            # nothing when a conversation is opened.
+            asked = len(logged("asks for fetch_media"))
+            open_chat("media")
+
+            def samples():
+                media = held_by("media")
+                here = all(media[m]["content"]["path"] for m in SAMPLES)
+                return media if here and media["m-gone"]["content"].get("state") == "gone" else None
+
+            until("the samples came", samples)
+            time.sleep(1)
+            shot("15-media")
+            assert len(logged("asks for fetch_media")) == asked, "opening a conversation asked for files"
+
+            # Two voice messages, one after the other.
+            tap("m-voice-1")
+            shot("16-voice-playing")
+            assert sample("m-voice-1")["played"] and not sample("m-voice-2")["played"], "the first voice message does not play"
+            if narrow:
+                click(24, 70)  # back to the list, under the bar of the player
+                shot("17-voice-list")
+                open_chat("media")
+            until("the second voice message plays", lambda: sample("m-voice-2")["played"])
+            shot("18-voice-next")
+            until("the player ended", lambda: not playing("PlaybackStatus"))
+
+            # Faster, and then a sound of another kind at that speed.
+            x, y = tap("m-voice-1")
+            click(x + SPEED["narrow" if narrow else "wide"], y + PLAYER_BAR)
+            assert client.call("get_settings")["settings"]["playback"]["speed"] == 150, "the speed was not kept"
+            assert "1.5" in playing("Rate")
+            shot("18b-faster")
+            media_player("org.mpris.MediaPlayer2.Player.Stop")
+            tap("m-song")
+            assert "Tone.wav" in playing("Metadata"), "the sound file does not play"
+            until("the player ended", lambda: not playing("PlaybackStatus"))
+            client.call("set_settings", changes={"playback": {"speed": 100}})
+
+            # The viewers. Nothing beneath gets a key while one is open.
+            tap("m-photo")
+            shot("19-picture-viewer")
+            xdo("key", "Right")
+            shot("19b-next-page")
+            xdo("key", "Escape")
+            time.sleep(0.5)
+            tap("m-video")
+            shot("20-video-viewer")
+            xdo("key", "Escape")
+            time.sleep(0.5)
+
+            # Downloads: one that fails, and one that takes its time.
+            tap("m-flaky")
+            until("the file failed", lambda: sample("m-flaky")["content"].get("state") == "failed")
+            shot("25-failed-download")
+            tap("m-big")
+            xdo("mousemove", str(middle), "28")  # off the button, whose hint covers the number
+            shot("26-progress")
+            tap("m-big")  # the same button stops it
+            until("the download was stopped", lambda: sample("m-big")["content"].get("state") == "declined")
+            assert not client.call("list_transfers")["transfers"]
+            click(width - 28, 28)
+            shot("27-keep-media")
+            xdo("key", "Escape")
+            time.sleep(0.5)
+
+        def play_unseen():
+            """Playing goes on with the window closed, and the system's controls
+            work it."""
+            open_chat("media")
+            tap("m-voice-1")
+            close_window(env["DISPLAY"], windows()[0])
+            until("the window closed", lambda: not windows())
+            assert "Playing" in playing("PlaybackStatus"), "closing the window stopped the voice message"
+            about = playing("Metadata")
+            assert "xesam:title" in about and "Media samples" in about and "mpris:length" in about, about
+            media_player("org.mpris.MediaPlayer2.Player.Pause")
+            assert "Paused" in playing("PlaybackStatus")
+            media_player("org.mpris.MediaPlayer2.Player.SetPosition", track_of(about), "1000000")
+            position = int(re.search(r"\d{4,}", playing("Position")).group())
+            assert 900_000 <= position <= 1_100_000, position
+            media_player("org.mpris.MediaPlayer2.Player.PlayPause")
+            media_player("org.mpris.MediaPlayer2.Player.Next")
+            time.sleep(0.5)
+            assert track_of(playing("Metadata")) != track_of(about), "the next voice message does not play"
+            assert not windows(), "the window came back by itself"
+            media_player("org.mpris.MediaPlayer2.Raise")
+            until("the window came back", windows)
+            time.sleep(0.5)
+            shot("29-back-again")
+            media_player("org.mpris.MediaPlayer2.Player.Previous")
+            close_window(env["DISPLAY"], windows()[0])
+            print("ui shots: playing to the end without a window", flush=True)
+            # With nothing left to play and no window, the program ends.
+            assert window.wait(timeout=25) == 0
+            procs.remove(window)
+            assert not playing("PlaybackStatus")
+
+        if args.older_service:
+            sticker_of_an_older_service()
+        else:
+            show_media()
+
+        # Long words, on the narrowest phone. In a group, where the sender is
+        # named.
+        long = "Mira: https://github.com/organicmaps/organicmaps/blob/master/data/fonts_and_more/DATA_LICENSE.txt"
+        client.call("send_text", account=account, chat="family", body=long)
+
+        def arrived():
+            return [m for m in held_by("family").values() if m["content"].get("body") == long and not m["id"].startswith("local-")]
+
+        first = until("it was sent", arrived)[0]
+        client.call("send_text", account=account, chat="family", body="Eso", reply_to=first["id"])
+        file = os.path.join(home, "KernelDSP-1.19.0-Experimental-release-signed-arm64-v8a.apk")
+        with open(file, "wb") as f:
+            f.write(bytes(249_000))
+        client.call("send_media", account=account, chat="family", media={"kind": "file", "path": file})
+        open_chat("family")
+        if narrow:
+            xdo("windowsize", windows()[0], str(NARROWEST), str(height))
+        time.sleep(1.5)
+        shot("28-long-words")
+        if narrow:
+            xdo("windowsize", windows()[0], str(width), str(height))
+            time.sleep(1)
+        needs = [int(px) for px in logged(r"the messages need (\d+) px of width")]
+        print(f"ui shots: the messages need {needs[-1]} px, and never more than {max(needs)}", flush=True)
+        assert max(needs) <= NARROWEST, f"a conversation asks for {max(needs)} px of width"
+
+        if not args.older_service:
+            play_unseen()
         client.call("hello")
         ok = all(p.poll() is None for p in procs)
         print("ui shots:", "ok" if ok else "A PROCESS DIED", "->", out)
@@ -378,6 +665,9 @@ def main():
                     p.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     p.kill()
+        if os.path.exists(app_log):
+            for line in logged(r"(?m)^.*(?:WARN|ERROR|CRITICAL|WARNING).*$"):
+                print("confluence:", line)
 
 
 if __name__ == "__main__":

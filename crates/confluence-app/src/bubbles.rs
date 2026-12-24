@@ -1,29 +1,43 @@
-//! Widgets for one message: bubble, media, voice-message player, footer.
+//! Widgets for one message: bubble, quote, body, footer and menu. Its media
+//! are built in `media_tile` and `voice_widget`.
 
 use std::rc::Rc;
 
 use gtk::prelude::*;
-use gtk::{gdk, gio, glib, pango};
+use gtk::{gdk, glib, pango};
 use confluence_core::ipc::Request;
 use confluence_core::model::*;
 
 use crate::audio::Player;
 use crate::client::Client;
-use crate::i18n::{tr, trf};
-use crate::{network, pictures, stage};
+use crate::fit::Wrap;
+use crate::i18n::{decimal_mark, tr, tr_dyn, trf};
+use crate::transfers::Transfers;
+use crate::{media_tile, network, pictures, voice_widget};
 
-/// Longest side of an inline picture, in pixels.
-const PICTURE_MAX: f64 = 260.0;
+/// Width in characters that a line of a bubble asks for at most.
+const LINE_CHARS: i32 = 36;
 const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
 
 pub enum Action {
     Reply(Message),
     Toast(String),
+    /// Hear a message, from a part of its length.
+    Play { message: String, from: f64 },
+    /// See the media of a message, or have its file come first.
+    Open(String),
+    /// The picture of a message cannot be drawn.
+    Unreadable(String),
 }
 
+#[derive(Clone)]
 pub struct Context {
     pub client: Client,
     pub player: Rc<Player>,
+    pub transfers: Rc<Transfers>,
+    /// The picture of the conversation: of the other one, when it is
+    /// between two.
+    pub avatar: Option<gdk::Texture>,
     /// Whether incoming bubbles name their sender.
     pub group: bool,
     /// The linked accounts: they decide where a sticker can be kept.
@@ -63,8 +77,32 @@ pub fn duration(ms: u64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-fn size(bytes: u64) -> String {
-    glib::format_size(bytes).to_string()
+/// A size the way people read it: `18 kB`, `1.2 MB`.
+fn sized(bytes: u64, mark: char) -> String {
+    if bytes < 1000 {
+        return format!("{bytes} B");
+    }
+    let thousands = bytes / 1000 + u64::from(bytes % 1000 >= 500);
+    if thousands < 1000 {
+        return format!("{thousands} kB");
+    }
+    let mut unit = 1_000_000u64;
+    for name in ["MB", "GB", "TB"] {
+        // In tenths of the unit, rounded.
+        let tenths = (bytes as u128 * 10 + unit as u128 / 2) / unit as u128;
+        if tenths < 10_000 || name == "TB" {
+            return match tenths % 10 {
+                0 => format!("{} {name}", tenths / 10),
+                rest => format!("{}{mark}{rest} {name}", tenths / 10),
+            };
+        }
+        unit *= 1000;
+    }
+    unreachable!("the last unit takes any size")
+}
+
+pub(crate) fn size_text(bytes: u64) -> String {
+    sized(bytes, decimal_mark())
 }
 
 fn kind_name(kind: MediaKind) -> &'static str {
@@ -95,7 +133,7 @@ fn text_label(text: &str) -> gtk::Label {
     label.set_wrap(true);
     label.set_wrap_mode(pango::WrapMode::WordChar);
     label.set_xalign(0.0);
-    label.set_max_width_chars(36);
+    label.set_max_width_chars(LINE_CHARS);
     label
 }
 
@@ -117,196 +155,82 @@ pub fn has_file(m: &Message) -> bool {
     matches!(&m.content, Content::Media(media) if local_file(media).is_some())
 }
 
-fn open_file(widget: &impl IsA<gtk::Widget>, path: &str) {
-    let window = widget.root().and_downcast::<gtk::Window>();
-    let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(path)));
-    launcher.launch(window.as_ref(), gio::Cancellable::NONE, |result| {
-        if let Err(e) = result {
-            log::warn!("[ui] cannot open the file: {e}");
+fn media_widget(ctx: &Rc<Context>, m: &Message, media: &Media, stamp: &gtk::Widget) -> Body {
+    let caption = media.caption.as_ref().filter(|c| !c.is_empty());
+    // A picture nobody can draw is a file.
+    let refused = media.path.as_deref().is_some_and(pictures::is_refused);
+    let (body, stamped): (gtk::Widget, bool) = match media.kind {
+        MediaKind::Voice | MediaKind::Audio => (voice_widget::build(ctx, m, media, stamp), true),
+        MediaKind::Image | MediaKind::Video if !refused => {
+            (media_tile::picture(ctx, m, media, caption.is_none().then_some(stamp)), caption.is_none())
         }
-    });
-}
-
-fn fetch_button(ctx: &Context, m: &Message, media: &Media) -> gtk::Button {
-    let mut text = format!("{} · {}", tr("Download"), kind_name(media.kind));
-    if let Some(name) = media.file_name.as_ref().filter(|_| media.kind == MediaKind::File) {
-        text = format!("{} · {name}", tr("Download"));
-    }
-    if let Some(bytes) = media.size {
-        text = format!("{text} ({})", size(bytes));
-    }
-    let content = adw::ButtonContent::new();
-    content.set_icon_name("folder-download-symbolic");
-    content.set_label(&text);
-    let button = gtk::Button::new();
-    button.set_child(Some(&content));
-    button.add_css_class("flat");
-    let (client, account, chat, id) = (ctx.client.clone(), m.account.clone(), m.chat.clone(), m.id.clone());
-    let on_action = ctx.on_action.clone();
-    button.connect_clicked(move |b| {
-        b.set_sensitive(false);
-        let (client, on_action, b) = (client.clone(), on_action.clone(), b.clone());
-        let request = Request::FetchMedia {
-            account: account.clone(),
-            chat: chat.clone(),
-            message: id.clone(),
-            part: MediaPart::Main,
-        };
-        glib::spawn_future_local(async move {
-            // On success the message comes back with its path and the bubble
-            // is rebuilt, so only failure needs handling here.
-            if let Err(e) = client.request(request).await {
-                b.set_sensitive(true);
-                on_action(Action::Toast(format!("{e:#}")));
-            }
-        });
-    });
-    button
-}
-
-fn picture(path: &str, media: &Media) -> Option<gtk::Widget> {
-    let texture = pictures::load(path)?;
-    let (w, h) = (texture.width() as f64, texture.height() as f64);
-    if w < 1.0 || h < 1.0 {
-        return None;
-    }
-    let limit = if media.kind == MediaKind::Sticker { PICTURE_MAX / 2.0 } else { PICTURE_MAX };
-    let scale = (limit / w).min(limit / h).min(1.0);
-    let picture = gtk::Picture::for_paintable(&texture);
-    picture.set_can_shrink(true);
-    picture.add_css_class("bubble-picture");
-    picture.set_overflow(gtk::Overflow::Hidden);
-    let click = gtk::GestureClick::new();
-    let file = path.to_string();
-    click.connect_released(move |g, _, _, _| {
-        if let Some(picture) = g.widget().and_downcast::<gtk::Picture>()
-            && !stage::tapped(&picture)
-        {
-            open_file(&picture, &file);
+        MediaKind::Sticker => {
+            (media_tile::sticker(ctx, m, media).unwrap_or_else(|| dim_label(kind_name(media.kind)).upcast()), false)
         }
-    });
-    picture.add_controller(click);
-    // A picture asks for the size of its image, and the frames of a sticker
-    // are smaller than its file. Laid over a box of a fixed size it takes
-    // that size, whatever it shows and however much room there is.
-    let area = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    area.set_size_request((w * scale) as i32, (h * scale) as i32);
-    let framed = gtk::Overlay::new();
-    framed.set_child(Some(&area));
-    framed.add_overlay(&picture);
-    framed.set_halign(gtk::Align::Start);
-    if media.kind != MediaKind::Sticker || !pictures::is_animated(path) {
-        return Some(framed.upcast());
-    }
-    stage::animate(&picture, path, stage::Role::Listed);
-    let mark = gtk::Image::from_icon_name("media-playback-start-symbolic");
-    mark.add_css_class("play-mark");
-    mark.set_halign(gtk::Align::End);
-    mark.set_valign(gtk::Align::End);
-    // A tap on it is one on the sticker.
-    mark.set_can_target(false);
-    stage::mark(&picture, &mark);
-    framed.add_overlay(&mark);
-    Some(framed.upcast())
-}
-
-/// Draws the waveform with the played part in the accent colour.
-fn waveform_area(samples: Vec<u8>) -> (gtk::DrawingArea, Rc<std::cell::Cell<f64>>) {
-    let progress = Rc::new(std::cell::Cell::new(0.0));
-    let area = gtk::DrawingArea::new();
-    area.set_content_width(150);
-    area.set_content_height(28);
-    area.set_valign(gtk::Align::Center);
-    let shown = progress.clone();
-    area.set_draw_func(move |area, cr, width, height| {
-        let color = area.color();
-        let bars = if samples.is_empty() { vec![30u8; 32] } else { samples.clone() };
-        let step = width as f64 / bars.len() as f64;
-        for (i, v) in bars.iter().enumerate() {
-            let played = (i as f64 + 0.5) / bars.len() as f64 <= shown.get();
-            let alpha = if played { 1.0 } else { 0.35 };
-            cr.set_source_rgba(color.red() as f64, color.green() as f64, color.blue() as f64, alpha);
-            let h = (height as f64 * (*v as f64 / 100.0)).max(2.0);
-            cr.rectangle(i as f64 * step, (height as f64 - h) / 2.0, (step - 1.0).max(1.0), h);
-            let _ = cr.fill();
+        _ => {
+            let row = media_tile::file(ctx, m, media, kind_name(media.kind), caption.is_none().then_some(stamp));
+            (row, caption.is_none())
         }
-    });
-    (area, progress)
+    };
+    let Some(caption) = caption else { return Body { widget: body, stamped } };
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    column.append(&body);
+    let text = text_label(caption);
+    text.add_css_class("media-caption");
+    column.append(&text);
+    Body { widget: column.upcast(), stamped }
 }
 
-fn audio_player(ctx: &Context, path: &str, media: &Media) -> gtk::Widget {
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let button = gtk::Button::from_icon_name("media-playback-start-symbolic");
-    button.add_css_class("circular");
-    button.set_valign(gtk::Align::Center);
-    let (area, progress) = waveform_area(media.waveform.clone());
-    let total = media.duration_ms.unwrap_or(0);
-    let time = gtk::Label::new(Some(&duration(total)));
-    time.add_css_class("numeric");
+/// What a message says, and whether its time went in there.
+struct Body {
+    widget: gtk::Widget,
+    stamped: bool,
+}
+
+impl From<gtk::Widget> for Body {
+    fn from(widget: gtk::Widget) -> Body {
+        Body { widget, stamped: false }
+    }
+}
+
+/// The time of a message, and for one's own what became of it.
+fn stamp(m: &Message) -> gtk::Widget {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let mut text = clock(m.ts);
+    if m.edited {
+        text = format!("{} · {text}", tr("edited"));
+    }
+    let time = gtk::Label::new(Some(&text));
     time.add_css_class("caption");
-    row.append(&button);
-    row.append(&area);
+    time.add_css_class("dim-label");
     row.append(&time);
-
-    let (player, file, on_action) = (ctx.player.clone(), path.to_string(), ctx.on_action.clone());
-    button.connect_clicked(move |_| {
-        if let Err(e) = player.toggle(&file) {
-            log::warn!("[audio] {e:#}");
-            on_action(Action::Toast(tr("Could not play the audio").to_string()));
-        }
-    });
-
-    let file = path.to_string();
-    let (weak_button, weak_area, weak_time) = (button.downgrade(), area.downgrade(), time.downgrade());
-    ctx.player.listen(move |state| {
-        let (Some(button), Some(area), Some(time)) = (weak_button.upgrade(), weak_area.upgrade(), weak_time.upgrade())
-        else {
-            return false;
-        };
-        let mine = state.path.as_deref() == Some(file.as_str());
-        let playing = mine && state.playing;
-        button.set_icon_name(if playing { "media-playback-pause-symbolic" } else { "media-playback-start-symbolic" });
-        let length = if mine && state.duration_ms > 0 { state.duration_ms } else { total };
-        let fraction = if mine && length > 0 { state.position_ms as f64 / length as f64 } else { 0.0 };
-        progress.set(fraction.clamp(0.0, 1.0));
-        time.set_text(&duration(if mine && state.position_ms > 0 { state.position_ms } else { length }));
-        area.queue_draw();
-        true
-    });
+    if m.outgoing && matches!(&m.content, Content::Media(media) if media.kind == MediaKind::Voice) {
+        // It lights up once the other side has listened.
+        let heard = gtk::Image::from_icon_name("audio-input-microphone-symbolic");
+        heard.set_pixel_size(14);
+        heard.add_css_class(if m.played { "accent" } else { "dim-label" });
+        row.append(&heard);
+    }
+    if let Some(mark) = status_mark(m) {
+        row.append(&mark);
+    }
     row.upcast()
 }
 
-fn media_widget(ctx: &Context, m: &Message, media: &Media) -> gtk::Widget {
-    let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    let body: gtk::Widget = match (local_file(media), media.kind) {
-        (Some(path), MediaKind::Image | MediaKind::Sticker) => {
-            picture(path, media).unwrap_or_else(|| dim_label(kind_name(media.kind)).upcast())
-        }
-        (Some(path), MediaKind::Voice | MediaKind::Audio) => audio_player(ctx, path, media),
-        (Some(path), MediaKind::Video | MediaKind::File) => {
-            let content = adw::ButtonContent::new();
-            content.set_icon_name(if media.kind == MediaKind::Video { "camera-video-symbolic" } else { "mail-attachment-symbolic" });
-            content.set_label(media.file_name.as_deref().unwrap_or(kind_name(media.kind)));
-            let button = gtk::Button::new();
-            button.set_child(Some(&content));
-            button.add_css_class("flat");
-            let path = path.to_string();
-            button.connect_clicked(move |b| open_file(b, &path));
-            button.upcast()
-        }
-        (None, _) => {
-            let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
-            // The small preview the protocol sent stands in until the download.
-            if let Some(thumb) = media.thumbnail.as_deref().and_then(|t| picture(t, media)) {
-                column.append(&thumb);
-            }
-            column.append(&fetch_button(ctx, m, media));
-            column.upcast()
-        }
+/// Why a message did not leave, as far as anybody knows.
+fn not_sent(m: &Message) -> gtk::Widget {
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let line = |text: &str, class: &str| {
+        let label = text_label(text);
+        label.set_halign(gtk::Align::End);
+        label.set_justify(gtk::Justification::Right);
+        label.add_css_class("caption");
+        label.add_css_class(class);
+        column.append(&label);
     };
-    column.append(&body);
-    if let Some(caption) = media.caption.as_ref().filter(|c| !c.is_empty()) {
-        column.append(&text_label(caption));
+    line(tr("Not sent"), "error");
+    if let Some(reason) = m.error.as_deref().filter(|reason| !reason.is_empty()) {
+        line(&tr_dyn(reason), "dim-label");
     }
     column.upcast()
 }
@@ -453,7 +377,7 @@ fn show_menu(bubble: &gtk::Box, ctx: &Context, m: &Message) {
 
 /// Builds the row for a message. `quoted` is the message it replies to, when
 /// that one is loaded.
-pub fn build(m: &Message, ctx: &Context, quoted: Option<&Message>) -> gtk::Widget {
+pub fn build(m: &Message, ctx: &Rc<Context>, quoted: Option<&Message>) -> gtk::Widget {
     // Service lines sit centred, without a bubble.
     let service = match &m.content {
         Content::Notice { body } => Some(body.clone()),
@@ -473,6 +397,7 @@ pub fn build(m: &Message, ctx: &Context, quoted: Option<&Message>) -> gtk::Widge
     if let Some(text) = service {
         let label = gtk::Label::new(Some(&format!("{text} · {}", clock(m.ts))));
         label.set_wrap(true);
+        label.set_wrap_mode(pango::WrapMode::WordChar);
         label.set_justify(gtk::Justification::Center);
         label.add_css_class("service-line");
         label.add_css_class("caption");
@@ -482,9 +407,16 @@ pub fn build(m: &Message, ctx: &Context, quoted: Option<&Message>) -> gtk::Widge
 
     let bubble = gtk::Box::new(gtk::Orientation::Vertical, 4);
     bubble.add_css_class("bubble");
-    // A sticker stands on its own, without the bubble's background.
-    if matches!(&m.content, Content::Media(media) if media.kind == MediaKind::Sticker && local_file(media).is_some()) {
-        bubble.add_css_class("sticker");
+    if let Content::Media(media) = &m.content {
+        match media.kind {
+            // A sticker stands on its own, without the bubble's background.
+            MediaKind::Sticker => bubble.add_css_class("sticker"),
+            // A picture goes up to the edges.
+            MediaKind::Image | MediaKind::Video if !media.path.as_deref().is_some_and(pictures::is_refused) => {
+                bubble.add_css_class("media");
+            }
+            _ => {}
+        }
     }
     bubble.add_css_class(if m.outgoing { "mine" } else { "theirs" });
     bubble.set_halign(if m.outgoing { gtk::Align::End } else { gtk::Align::Start });
@@ -498,6 +430,8 @@ pub fn build(m: &Message, ctx: &Context, quoted: Option<&Message>) -> gtk::Widge
         let name = gtk::Label::new(Some(&m.sender_name));
         name.set_xalign(0.0);
         name.set_ellipsize(pango::EllipsizeMode::End);
+        name.set_max_width_chars(LINE_CHARS);
+        name.add_css_class("sender-name");
         name.add_css_class("caption-heading");
         name.add_css_class("accent");
         bubble.append(&name);
@@ -513,10 +447,13 @@ pub fn build(m: &Message, ctx: &Context, quoted: Option<&Message>) -> gtk::Widge
         if !who.is_empty() {
             let who = gtk::Label::new(Some(&who));
             who.set_xalign(0.0);
+            who.set_ellipsize(pango::EllipsizeMode::End);
+            who.set_max_width_chars(30);
             who.add_css_class("caption-heading");
             quote.append(&who);
         }
-        let what = gtk::Label::new(Some(&what));
+        // One line: what it answers may have many.
+        let what = gtk::Label::new(Some(&what.split_whitespace().collect::<Vec<_>>().join(" ")));
         what.set_xalign(0.0);
         what.set_ellipsize(pango::EllipsizeMode::End);
         what.set_max_width_chars(30);
@@ -525,63 +462,65 @@ pub fn build(m: &Message, ctx: &Context, quoted: Option<&Message>) -> gtk::Widge
         bubble.append(&quote);
     }
 
-    let body: gtk::Widget = match &m.content {
-        Content::Text { body } => text_label(body).upcast(),
-        Content::Media(media) => media_widget(ctx, m, media),
+    let stamp = stamp(m);
+    let body: Body = match &m.content {
+        Content::Text { body } => text_label(body).upcast::<gtk::Widget>().into(),
+        Content::Media(media) => media_widget(ctx, m, media, &stamp),
         Content::Deleted => {
             let label = dim_label(tr("Message deleted"));
             label.add_css_class("deleted");
-            label.upcast()
+            label.upcast::<gtk::Widget>().into()
         }
-        Content::Unsupported { description } => dim_label(&crate::i18n::tr_dyn(description)).upcast(),
+        Content::Unsupported { description } => dim_label(&tr_dyn(description)).upcast::<gtk::Widget>().into(),
         Content::Notice { .. } | Content::Call { .. } => unreachable!("service lines returned above"),
-        _ => dim_label(&m.content.preview()).upcast(),
+        _ => dim_label(&m.content.preview()).upcast::<gtk::Widget>().into(),
     };
-    bubble.append(&body);
+    bubble.append(&body.widget);
 
-    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    // Many reactions go on in another line.
+    let footer = Wrap::new(4, true);
+    footer.add_css_class("bubble-footer");
     footer.set_halign(gtk::Align::End);
     for r in &m.reactions {
         let chip = gtk::Label::new(Some(&if r.count > 1 { format!("{} {}", r.emoji, r.count) } else { r.emoji.clone() }));
+        // On some networks a reaction is any text.
+        chip.set_ellipsize(pango::EllipsizeMode::End);
+        chip.set_max_width_chars(16);
         chip.add_css_class("reaction");
         if r.mine {
             chip.add_css_class("mine");
         }
         footer.append(&chip);
     }
-    let mut stamp = clock(m.ts);
-    if m.edited {
-        stamp = format!("{} · {stamp}", tr("edited"));
+    if !body.stamped {
+        footer.append(&stamp);
     }
-    let time = gtk::Label::new(Some(&stamp));
-    time.add_css_class("caption");
-    time.add_css_class("dim-label");
-    footer.append(&time);
-    if let Some(mark) = status_mark(m) {
-        footer.append(&mark);
+    if !body.stamped || !m.reactions.is_empty() {
+        bubble.append(&footer);
     }
-    bubble.append(&footer);
+    if m.outgoing && m.status == Delivery::Failed {
+        bubble.append(&not_sent(m));
+    }
 
     if !matches!(m.content, Content::Deleted) && !m.id.starts_with("local-") {
-        let menu_ctx = Rc::new((ctx.client.clone(), ctx.player.clone(), ctx.group, ctx.on_action.clone(), m.clone(), ctx.accounts.clone()));
         let open = {
-            let weak = bubble.downgrade();
+            let (weak, ctx, message) = (bubble.downgrade(), ctx.clone(), Rc::new(m.clone()));
             move || {
-                let Some(bubble) = weak.upgrade() else { return };
-                let (client, player, group, on_action, message, accounts) = &*menu_ctx;
-                let ctx = Context {
-                    client: client.clone(),
-                    player: player.clone(),
-                    group: *group,
-                    accounts: accounts.clone(),
-                    on_action: on_action.clone(),
-                };
-                show_menu(&bubble, &ctx, message);
+                if let Some(bubble) = weak.upgrade() {
+                    show_menu(&bubble, &ctx, &message);
+                }
             }
         };
         let long_press = gtk::GestureLongPress::new();
+        // Before the buttons in there, which take a finger at once and leave
+        // nothing for later.
+        long_press.set_propagation_phase(gtk::PropagationPhase::Capture);
         let open_long = open.clone();
-        long_press.connect_pressed(move |_, _, _| open_long());
+        long_press.connect_pressed(move |g, _, _| {
+            // Letting go afterwards must not press what lies under it.
+            g.set_state(gtk::EventSequenceState::Claimed);
+            open_long();
+        });
         bubble.add_controller(long_press);
         let right_click = gtk::GestureClick::new();
         right_click.set_button(gdk::BUTTON_SECONDARY);
@@ -590,13 +529,6 @@ pub fn build(m: &Message, ctx: &Context, quoted: Option<&Message>) -> gtk::Widge
     }
 
     bubble.upcast()
-}
-
-/// Whether a message's media should be downloaded as soon as it is shown:
-/// pictures and voice messages are small and expected to be just there.
-pub fn wants_download(m: &Message) -> bool {
-    matches!(&m.content, Content::Media(media)
-        if local_file(media).is_none() && matches!(media.kind, MediaKind::Image | MediaKind::Sticker | MediaKind::Voice))
 }
 
 pub fn typing_text(users: &[String], group: bool) -> String {
@@ -648,20 +580,35 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_is_gone_is_downloaded_again() {
+    fn a_file_that_was_cleaned_away_is_not_here() {
         let file = std::env::temp_dir().join(format!("confluence-bubbles-{}.png", std::process::id()));
         std::fs::write(&file, b"picture").unwrap();
         let downloaded = picture_message(file.to_str());
         assert!(has_file(&downloaded));
-        assert!(!wants_download(&downloaded));
 
         // The cache was emptied: the message still names the file.
         std::fs::remove_file(&file).unwrap();
         assert!(!has_file(&downloaded));
-        assert!(wants_download(&downloaded));
+        assert!(!has_file(&picture_message(None)));
+    }
 
-        let never = picture_message(None);
-        assert!(!has_file(&never));
-        assert!(wants_download(&never));
+    #[test]
+    fn size_text_rounds() {
+        assert_eq!(sized(0, ','), "0 B");
+        assert_eq!(sized(999, ','), "999 B");
+        assert_eq!(sized(18_000, ','), "18 kB");
+        assert_eq!(sized(18_499, ','), "18 kB");
+        assert_eq!(sized(18_500, ','), "19 kB");
+        assert_eq!(sized(1_240_000, ','), "1,2 MB");
+        assert_eq!(sized(1_250_000, '.'), "1.3 MB");
+        assert_eq!(sized(62_914_560, ','), "62,9 MB");
+        // A round number needs no decimal.
+        assert_eq!(sized(12_000_000, ','), "12 MB");
+        // Rounding up to the next unit takes its name too.
+        assert_eq!(sized(999_499, ','), "999 kB");
+        assert_eq!(sized(999_600, ','), "1 MB");
+        assert_eq!(sized(999_960_000, ','), "1 GB");
+        assert_eq!(sized(2_500_000_000, '.'), "2.5 GB");
+        assert_eq!(sized(u64::MAX, '.'), "18446744.1 TB");
     }
 }

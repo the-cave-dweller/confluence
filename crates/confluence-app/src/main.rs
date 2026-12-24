@@ -5,20 +5,32 @@ mod appearance;
 mod audio;
 mod bubbles;
 mod call;
+mod canvas;
 mod chat_view;
 mod client;
+mod clip;
+mod fit;
 mod i18n;
 mod login;
+mod media_tile;
 // Not every movement it has is used yet.
 #[allow(dead_code)]
 mod motion;
+mod mpris;
 mod network;
 mod pictures;
+mod player_bar;
+mod ring;
+mod seek_line;
+mod settings;
 mod stage;
 mod sticker_manager;
 mod sticker_panel;
 mod toasts;
+mod transfers;
 mod video;
+mod viewer;
+mod voice_widget;
 mod window;
 
 use std::cell::RefCell;
@@ -30,6 +42,7 @@ use confluence_core::APP_ID;
 
 use crate::client::Client;
 use crate::i18n::tr;
+use crate::settings::Page;
 use crate::window::MainWindow;
 
 const STYLE: &str = include_str!("style.css");
@@ -115,12 +128,30 @@ fn main() -> glib::ExitCode {
                 main.show_accounts();
             }
         });
+        // The settings: from their first page, or at one of them.
+        let show_settings: Rc<dyn Fn(Page)> = {
+            let (weak, client) = (Rc::downgrade(&main), client.clone());
+            Rc::new(move |page| {
+                if let Some(main) = weak.upgrade() {
+                    settings::show(&main.window, &client, &theme, page);
+                }
+            })
+        };
+        let all_settings = gio::SimpleAction::new("settings", None);
         let look = gio::SimpleAction::new("appearance", None);
-        let weak = Rc::downgrade(&main);
-        look.connect_activate(move |_, _| {
-            if let Some(main) = weak.upgrade() {
-                theme.show_dialog(&main.window);
-            }
+        for action in [&all_settings, &look] {
+            let show = show_settings.clone();
+            action.connect_activate(move |_, _| show(Page::Appearance));
+        }
+        let settings_page = gio::SimpleAction::new("settings-page", Some(&String::static_variant_type()));
+        settings_page.connect_activate(move |_, parameter| {
+            let name = parameter.and_then(|p| p.get::<String>()).unwrap_or_default();
+            show_settings(match name.as_str() {
+                "media" => Page::Media,
+                "storage" => Page::Storage,
+                "privacy" => Page::Privacy,
+                _ => Page::Appearance,
+            });
         });
         let stickers = gio::SimpleAction::new("stickers", None);
         let weak = Rc::downgrade(&main);
@@ -157,7 +188,7 @@ fn main() -> glib::ExitCode {
         let quit = gio::SimpleAction::new("quit", None);
         let target = app.clone();
         quit.connect_activate(move |_, _| target.quit());
-        for action in [&add_account, &accounts, &stickers, &look, &about, &open_chat, &quit] {
+        for action in [&add_account, &accounts, &stickers, &all_settings, &look, &settings_page, &about, &open_chat, &quit] {
             app.add_action(action);
         }
         app.set_accels_for_action("app.quit", &["<Control>q"]);

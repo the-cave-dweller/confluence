@@ -30,6 +30,171 @@
 .bubble-picture {
   border-radius: 10px;
 }
+
+/* A picture or a video fills its bubble; the text around it does not. */
+.bubble.media {
+  padding: 3px;
+}
+.bubble.media .sender-name,
+.bubble.media .media-caption,
+.bubble.media .bubble-footer {
+  margin: 0 8px;
+}
+.bubble.media .sender-name {
+  margin-top: 3px;
+}
+.bubble.media .quote {
+  margin: 3px 5px;
+}
+.bubble.media .bubble-footer {
+  margin-bottom: 3px;
+}
+.media-tile {
+  border-radius: 13px;
+  background-color: alpha(currentColor, 0.12);
+}
+.bubble.mine .media-tile {
+  border-bottom-right-radius: 3px;
+}
+.bubble.theirs .media-tile {
+  border-bottom-left-radius: 3px;
+}
+/* Everything on a picture is white on dark, whatever the picture is. */
+.media-note,
+.media-pill {
+  padding: 2px 7px;
+  border-radius: 10px;
+  color: white;
+  background-color: rgba(0, 0, 0, 0.45);
+}
+.media-pill {
+  margin: 6px;
+}
+.media-pill .dim-label {
+  opacity: 1;
+}
+.media-pill .accent {
+  color: #7cc7ff;
+}
+button.media-button {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  color: white;
+  background-color: rgba(0, 0, 0, 0.5);
+}
+button.media-button:hover {
+  background-color: rgba(0, 0, 0, 0.62);
+}
+button.media-button:active {
+  background-color: rgba(0, 0, 0, 0.74);
+}
+
+/* Voice messages, audio files and files */
+.bubble.mine .voice-wave,
+.bubble.mine .file-tile {
+  color: @bubble_mine_accent;
+}
+.bubble.theirs .voice-wave,
+.bubble.theirs .file-tile {
+  color: @bubble_theirs_accent;
+}
+button.voice-button {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+}
+.bubble.theirs button.voice-button {
+  color: @accent_fg_color;
+  background-color: @accent_bg_color;
+}
+.bubble.mine button.voice-button {
+  color: @bubble_mine_accent;
+  background-color: alpha(@bubble_mine_accent, 0.18);
+}
+.voice-badge {
+  min-width: 16px;
+  min-height: 16px;
+  border-radius: 8px;
+  color: @bubble_theirs_accent;
+  background-color: @window_bg_color;
+}
+.unplayed-dot {
+  min-width: 6px;
+  min-height: 6px;
+  border-radius: 3px;
+  background-color: @bubble_theirs_accent;
+}
+button.speed-pill {
+  min-width: 40px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 14px;
+  font-size: 0.85em;
+  background-color: alpha(currentColor, 0.1);
+}
+.file-tile {
+  border-radius: 10px;
+}
+.bubble.mine .file-tile {
+  background-color: alpha(@bubble_mine_accent, 0.15);
+}
+.bubble.theirs .file-tile {
+  background-color: alpha(@bubble_theirs_accent, 0.15);
+}
+button.file-row {
+  padding: 3px 6px 3px 3px;
+  font-weight: normal;
+}
+
+/* What plays, over the list and the conversation */
+.player-bar {
+  background-color: @headerbar_bg_color;
+  color: @headerbar_fg_color;
+}
+.player-row {
+  min-height: 44px;
+  padding: 0 6px;
+}
+button.player-title {
+  padding: 4px 6px;
+  font-weight: normal;
+}
+.player-line {
+  color: @accent_color;
+  background-color: alpha(currentColor, 0.2);
+}
+
+/* A picture or a video over the whole window */
+.viewer {
+  color: white;
+  background-color: black;
+}
+.viewer-bar {
+  padding: 6px 8px;
+  background-color: rgba(0, 0, 0, 0.55);
+}
+.viewer .voice-wave,
+button.viewer-button {
+  color: white;
+}
+button.viewer-button {
+  min-width: 36px;
+  min-height: 36px;
+}
+button.viewer-side {
+  margin: 12px;
+}
+.viewer-trouble {
+  margin: 24px;
+  padding: 20px;
+  border-radius: 14px;
+  background-color: rgba(0, 0, 0, 0.7);
+}
+.viewer-trouble button {
+  color: white;
+  background-color: rgba(255, 255, 255, 0.16);
+}
 .play-mark {
   min-width: 28px;
   min-height: 28px;

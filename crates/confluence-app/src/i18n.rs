@@ -503,6 +503,186 @@ const ES: &[(&str, &str)] = &[
     ("Play on tap", "Reproducir al tocar"),
     ("Never play", "No reproducir"),
     ("Downloading…", "Descargando…"),
+    ("Could not download", "No se pudo descargar"),
+    ("No longer on the server", "Ya no está en el servidor"),
+    ("{} of {}", "{} de {}"),
+    ("Try again", "Reintentar"),
+    ("Play", "Reproducir"),
+    ("Pause", "Pausar"),
+    ("Stop", "Detener"),
+    ("Playback speed", "Velocidad de reproducción"),
+    ("Close", "Cerrar"),
+    ("Recording too short", "Grabación demasiado corta"),
+    (
+        "Voice messages need the GStreamer Opus plugin (gstreamer1.0-plugins-base).",
+        "Los mensajes de voz necesitan el complemento Opus de GStreamer (gstreamer1.0-plugins-base).",
+    ),
+    ("Could not play the video", "No se pudo reproducir el vídeo"),
+    (
+        "This video needs a decoder that is not installed (gstreamer1.0-libav).",
+        "Este vídeo necesita un decodificador que no está instalado (gstreamer1.0-libav).",
+    ),
+    ("Open with another application", "Abrir con otra aplicación"),
+    ("Save a copy…", "Guardar una copia…"),
+    ("Delete from this device", "Borrar de este dispositivo"),
+    ("Could not save the file", "No se pudo guardar el archivo"),
+    ("Could not open the file", "No se pudo abrir el archivo"),
+    ("Previous", "Anterior"),
+    ("Next", "Siguiente"),
+    ("Full screen", "Pantalla completa"),
+    ("The account is not connected", "La cuenta no está conectada"),
+    ("The download stopped responding", "La descarga dejó de responder"),
+    ("Not enough free space", "No hay espacio libre suficiente"),
+    ("Cancelled", "Cancelado"),
+    ("The file is no longer on the server", "El archivo ya no está en el servidor"),
+    ("Connection lost", "Se perdió la conexión"),
+    (
+        "This audio is not Ogg/Opus and no converter is installed (ffmpeg or gstreamer1.0-tools)",
+        "Este audio no es Ogg/Opus y no hay ningún conversor instalado (ffmpeg o gstreamer1.0-tools)",
+    ),
+    ("Too long for a voice message", "Demasiado largo para un mensaje de voz"),
+    ("Could not convert the audio", "No se pudo convertir el audio"),
+    ("The service stopped before this was sent", "El servicio se detuvo antes de enviar esto"),
+    ("The phone did not send the file again; it has to be online", "El teléfono no volvió a enviar el archivo; tiene que estar conectado"),
+    ("Could not save the settings", "No se pudieron guardar los ajustes"),
+    ("Too late to cancel", "Ya es tarde para cancelar"),
+    ("Settings", "Ajustes"),
+    ("Media", "Multimedia"),
+    ("Storage", "Almacenamiento"),
+    ("Privacy", "Privacidad"),
+    ("The background service is from an older version", "El servicio en segundo plano es de una versión anterior"),
+    ("Restart it to use these settings. Messages are not lost.", "Reinícialo para usar estos ajustes. Los mensajes no se pierden."),
+    ("Restart the service", "Reiniciar el servicio"),
+    ("Automatic download", "Descarga automática"),
+    ("Connection now: Wi-Fi or cable", "Conexión actual: Wi-Fi o cable"),
+    ("Connection now: mobile data (metered)", "Conexión actual: datos móviles (de uso medido)"),
+    ("On Wi-Fi or cable", "Con Wi-Fi o cable"),
+    ("On mobile data", "Con datos móviles"),
+    ("Voice messages", "Mensajes de voz"),
+    ("Audio files", "Archivos de audio"),
+    ("Videos", "Vídeos"),
+    ("Files", "Archivos"),
+    ("Largest file", "Tamaño máximo"),
+    ("No limit", "Sin límite"),
+    ("Private chats", "Chats privados"),
+    ("Groups", "Grupos"),
+    ("Channels", "Canales"),
+    ("Stickers always download.", "Los stickers se descargan siempre."),
+    ("up to {}", "hasta {}"),
+    ("Nothing", "Nada"),
+    ("Play the next one automatically", "Reproducir el siguiente automáticamente"),
+    ("Converter for voice messages", "Conversor para mensajes de voz"),
+    (
+        "Not installed. Audio files that are not Ogg/Opus cannot be sent as voice messages. Install ffmpeg or gstreamer1.0-tools.",
+        "No instalado. Los audios que no sean Ogg/Opus no se pueden enviar como mensajes de voz. Instala ffmpeg o gstreamer1.0-tools.",
+    ),
+    ("On this device", "En este dispositivo"),
+    ("1 file", "1 archivo"),
+    ("{} files", "{} archivos"),
+    ("Voice messages and audio", "Mensajes de voz y audio"),
+    ("Stickers received", "Stickers recibidos"),
+    ("Other files", "Otros archivos"),
+    ("Previews and avatars", "Vistas previas y avatares"),
+    ("Sticker library", "Biblioteca de stickers"),
+    ("Messages and accounts", "Mensajes y cuentas"),
+    ("Free space", "Espacio libre"),
+    ("Clear downloaded files…", "Borrar archivos descargados…"),
+    ("Clear downloaded files?", "¿Borrar los archivos descargados?"),
+    ("Which", "Cuáles"),
+    ("All of them", "Todos"),
+    ("Older than a week", "De hace más de una semana"),
+    ("Older than a month", "De hace más de un mes"),
+    (
+        "Messages stay. Files are downloaded again when you open them, if the network still has them.",
+        "Los mensajes se quedan. Los archivos se vuelven a descargar al abrirlos, si la red aún los tiene.",
+    ),
+    ("Clear", "Vaciar"),
+    ("Freed {}", "Se liberaron {}"),
+    ("Nothing to clear", "No hay nada que borrar"),
+    ("Delete automatically", "Borrado automático"),
+    (
+        "Files leave this device after the time you choose. Messages stay, and a file is downloaded again when you open it. WhatsApp keeps files for a limited time: an old one may not come back.",
+        "Los archivos salen de este dispositivo pasado el tiempo que elijas. Los mensajes se quedan, y un archivo se vuelve a descargar al abrirlo. WhatsApp guarda los archivos un tiempo limitado: uno antiguo puede no volver.",
+    ),
+    ("Never", "Nunca"),
+    ("After 1 day", "Tras 1 día"),
+    ("After 3 days", "Tras 3 días"),
+    ("After 1 week", "Tras 1 semana"),
+    ("After 1 month", "Tras 1 mes"),
+    ("After 3 months", "Tras 3 meses"),
+    ("After {} days", "Tras {} días"),
+    ("Also files I sent", "También los archivos que envié"),
+    ("Keep at most", "Guardar como máximo"),
+    ("Delete files older than {} now and from now on?", "¿Borrar ahora, y de aquí en adelante, los archivos de más de {}?"),
+    (
+        "Delete the oldest files now and from now on, to stay under {}?",
+        "¿Borrar ahora, y de aquí en adelante, los archivos más antiguos para no pasar de {}?",
+    ),
+    ("1 day", "1 día"),
+    ("3 days", "3 días"),
+    ("1 week", "1 semana"),
+    ("1 month", "1 mes"),
+    ("3 months", "3 meses"),
+    ("{} days", "{} días"),
+    ("What others see", "Lo que ven los demás"),
+    ("Read receipts", "Confirmaciones de lectura"),
+    ("Typing and recording", "Escribiendo y grabando"),
+    ("That I listened to a voice message", "Que escuché un mensaje de voz"),
+    ("Notifications", "Notificaciones"),
+    ("Notify new messages", "Avisar de mensajes nuevos"),
+    ("Show the message text", "Mostrar el texto del mensaje"),
+    ("Not sent. Tap to retry", "No enviado. Toca para reintentar"),
+    ("Send as an audio file", "Enviar como archivo de audio"),
+    ("Edit", "Editar"),
+    ("Editing", "Editando"),
+    ("Delete for everyone", "Borrar para todos"),
+    ("Delete for me", "Borrar para mí"),
+    ("This network cannot edit messages", "Esta red no permite editar mensajes"),
+    ("This network cannot delete messages for everyone", "Esta red no permite borrar mensajes para todos"),
+    ("Forward", "Reenviar"),
+    ("Forward to…", "Reenviar a…"),
+    ("Could not forward: the file is no longer available", "No se pudo reenviar: el archivo ya no está disponible"),
+    ("{} is recording a voice message…", "{} está grabando un mensaje de voz…"),
+    ("{} are recording voice messages…", "{} están grabando mensajes de voz…"),
+    ("Add a caption…", "Añade un comentario…"),
+    ("Send as a file", "Enviar como archivo"),
+    ("Send as a voice message", "Enviar como mensaje de voz"),
+    ("Needs ffmpeg or gstreamer1.0-tools", "Necesita ffmpeg o gstreamer1.0-tools"),
+    ("Photos and videos", "Fotos y vídeos"),
+    ("Voice and audio", "Voz y audio"),
+    ("Keep the media of this conversation", "Conservar los archivos de esta conversación"),
+    ("Search in this chat", "Buscar en este chat"),
+    ("No results", "Sin resultados"),
+    ("That message is too far back to show here", "Ese mensaje queda demasiado atrás para mostrarlo aquí"),
+    ("Turn the sound on", "Activar el sonido"),
+    ("Turn the sound off", "Quitar el sonido"),
+    ("This network cannot store a mute", "Esta red no puede guardar el silencio"),
+    ("This network cannot pin chats from here", "Esta red no permite fijar chats desde aquí"),
+    ("This network cannot archive chats from here", "Esta red no permite archivar chats desde aquí"),
+    ("This network cannot delete chats from here", "Esta red no permite borrar chats desde aquí"),
+    ("This network cannot start a chat from here", "Esta red no permite iniciar un chat desde aquí"),
+    ("This network cannot create groups from here", "Esta red no permite crear grupos desde aquí"),
+    ("Not supported by this service", "Este servicio no lo admite"),
+    ("Not supported in this chat", "No se admite en este chat"),
+    ("Not supported by this account", "Esta cuenta no lo admite"),
+    ("No account of that network is connected", "No hay ninguna cuenta de esa red conectada"),
+    ("The account is paused", "La cuenta está en pausa"),
+    ("The file is no longer available", "El archivo ya no está disponible"),
+    ("The network asks to wait {}", "La red pide esperar {}"),
+    ("Telegram asks to wait {} before trying again", "Telegram pide esperar {} antes de volver a intentarlo"),
+    ("1 second", "1 segundo"),
+    ("{} seconds", "{} segundos"),
+    ("1 minute", "1 minuto"),
+    ("{} minutes", "{} minutos"),
+    ("1 hour", "1 hora"),
+    ("{} hours", "{} horas"),
+    ("Voice message from {}", "Mensaje de voz de {}"),
+    ("Busy", "Comunica"),
+    ("No answer", "No contesta"),
+    ("Declined", "Rechazada"),
+    ("The call failed", "La llamada falló"),
+    ("Answered on another device", "Respondida en otro dispositivo"),
+    ("Could not use the microphone or the speaker", "No se pudo usar el micrófono o el altavoz"),
 ];
 
 fn spanish() -> bool {
@@ -541,11 +721,48 @@ fn fit<'a>(pattern: &str, text: &'a str) -> Option<&'a str> {
     (!inner.is_empty() && !inner.contains('\n')).then_some(inner)
 }
 
+/// Lengths of time as the daemon and the networks write them. Each one is an
+/// entry of the table.
+const SPANS: [&str; 6] = ["1 second", "{} seconds", "1 minute", "{} minutes", "1 hour", "{} hours"];
+
+fn whole(text: &str) -> Option<&'static str> {
+    ES.iter().find(|(en, _)| *en == text).map(|(_, es)| *es)
+}
+
+/// The Spanish for a length of time, as in "5 minutes".
+fn span(text: &str) -> Option<String> {
+    SPANS.iter().find_map(|en| {
+        if *en == text {
+            return whole(en).map(str::to_string);
+        }
+        let number = fit(en, text).filter(|n| n.bytes().all(|b| b.is_ascii_digit()))?;
+        Some(whole(en)?.replacen("{}", number, 1))
+    })
+}
+
+/// The Spanish for a sentence that asks to wait: the time in it is
+/// translated too. Only there: a poll may well be called "5 minutes".
+fn waiting(text: &str) -> Option<String> {
+    ES.iter().filter(|(en, _)| en.contains("wait {}")).find_map(|(en, es)| Some(es.replacen("{}", &span(fit(en, text)?)?, 1)))
+}
+
+/// Whether an entry is no more than a number and what it counts, as in
+/// "{} files". Such an entry fits nothing but a number: any sentence that
+/// ends in that word would do otherwise.
+fn counts(entry: &str) -> bool {
+    entry.strip_prefix("{} ").is_some_and(|what| !what.contains(' '))
+}
+
 /// The Spanish for a text the table holds: as it is, or with a name or a
 /// number where the entry has its `{}`, as in "Poll: Lunch?".
 fn direct(text: &str) -> Option<String> {
-    let whole = ES.iter().find(|(en, _)| *en == text).map(|(_, es)| es.to_string());
-    whole.or_else(|| ES.iter().find_map(|(en, es)| fit(en, text).map(|inner| es.replacen("{}", inner, 1))))
+    let known = whole(text).map(str::to_string).or_else(|| waiting(text));
+    known.or_else(|| {
+        ES.iter().find_map(|(en, es)| {
+            let inner = fit(en, text)?;
+            (!counts(en) || inner.bytes().all(|b| b.is_ascii_digit())).then(|| es.replacen("{}", inner, 1))
+        })
+    })
 }
 
 /// The Spanish for a text of the daemon or of a network, as far as the
@@ -586,6 +803,30 @@ fn spanish_of(s: &str) -> String {
 /// Translates a string with one `{}` placeholder and fills it in.
 pub fn trf(s: &'static str, arg: &str) -> String {
     tr(s).replacen("{}", arg, 1)
+}
+
+/// Fills the first `{}` of `template` with `a` and the second one with `b`.
+/// The template is cut at its placeholders, so that a value that holds a
+/// `{}` itself stays as it is.
+fn fill2(template: &str, a: &str, b: &str) -> String {
+    let mut parts = template.splitn(3, "{}");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for (value, rest) in [a, b].iter().zip(parts) {
+        out.push_str(value);
+        out.push_str(rest);
+    }
+    out
+}
+
+/// Translates a string with two `{}` placeholders and fills them in, in the
+/// order they come in the translation.
+pub fn trf2(s: &'static str, a: &str, b: &str) -> String {
+    fill2(tr(s), a, b)
+}
+
+/// What stands between the units and the decimals of a number.
+pub fn decimal_mark() -> char {
+    if spanish() { ',' } else { '.' }
 }
 
 /// Translates a string that counts something and fills the count in:
@@ -668,6 +909,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_time_in_a_wait_is_translated_too() {
+        assert_eq!(spanish_of("The network asks to wait 30 seconds"), "La red pide esperar 30 segundos");
+        assert_eq!(spanish_of("The network asks to wait 1 hour"), "La red pide esperar 1 hora");
+        assert_eq!(
+            spanish_of("Telegram asks to wait 1 minute before trying again: rpc error 420"),
+            "Telegram pide esperar 1 minuto antes de volver a intentarlo: rpc error 420"
+        );
+        // What someone named after a time keeps its name.
+        assert_eq!(spanish_of("Poll: 5 minutes"), "Encuesta: 5 minutes");
+        // And a time nobody knows how to say stays as it came.
+        assert_eq!(spanish_of("The network asks to wait a while"), "La red pide esperar a while");
+    }
+
+    #[test]
+    fn a_count_fits_nothing_but_a_number() {
+        assert_eq!(spanish_of("12 files"), "12 archivos");
+        assert_eq!(spanish_of("the store has lost its files"), "the store has lost its files");
+        assert_eq!(spanish_of("no answer in 20 seconds"), "no answer in 20 seconds");
+    }
+
+    #[test]
+    fn trf2_fills_both_placeholders_in_order() {
+        assert_eq!(fill2("{} of {}", "45 %", "1.2 MB"), "45 % of 1.2 MB");
+        // A value with a placeholder of its own is a value like any other.
+        assert_eq!(fill2("{} of {}", "{}", "b"), "{} of b");
+        assert_eq!(fill2("<{}|{}>", "a", "{}"), "<a|{}>");
+        assert_eq!(fill2("nothing", "a", "b"), "nothing");
+    }
+
     // The table above is also read by a tool, as pairs of texts: the
     // tests keep clear of writing two texts side by side as it does.
     const ONE: &str = "{} sticker could not be changed";
@@ -717,8 +988,13 @@ mod tests {
             "{} stickers will be deleted from the library and from the networks where they can be removed.",
             "The copy made by the sync will be removed from the networks. The stickers stay in the library.",
             "The {} copies made by the sync will be removed from the networks. The stickers stay in the library.",
+            "1 file",
+            "{} files",
         ];
         for key in counted {
+            assert!(seen.contains_key(key), "{key:?}");
+        }
+        for key in SPANS {
             assert!(seen.contains_key(key), "{key:?}");
         }
     }

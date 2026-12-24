@@ -1,22 +1,24 @@
 //! The conversation page: message list, composer and voice recorder.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
-use confluence_core::ipc::{Reply, Request};
+use confluence_core::ipc::{Reply, Request, feature};
 use confluence_core::model::*;
 
-use crate::audio::{Player, Recorder, Recording};
+use crate::audio::{self, Player, Queue, Recorder, Recording, Track};
 use crate::bubbles::{self, Action};
 use crate::client::Client;
 use crate::i18n::{tr, tr_dyn, trf};
 use crate::sticker_panel::StickerPanel;
 use crate::toasts::Toast;
-use crate::{motion, stage};
+use crate::transfers::{self, Transfers, View};
+use crate::viewer::{self, Viewer};
+use crate::{fit, motion, pictures, stage};
 
 /// Messages fetched from the store per page.
 const PAGE: u32 = 40;
@@ -32,6 +34,11 @@ const RETRY_LIMIT: Duration = Duration::from_secs(60);
 /// How often such a page is asked for again by itself. Every try may reach
 /// the network, or the user's phone: it is not asked without end.
 const RETRY_TRIES: u32 = 5;
+/// Pages of the store looked through for a message to go to.
+const TARGET_PAGES: u32 = 5;
+/// How often a message to go to is looked at again until it has its place,
+/// and how many times.
+const PLACE_AGAIN: (Duration, u32) = (Duration::from_millis(60), 20);
 /// Longest voice message: at this length a recording stops by itself.
 const RECORDING_LIMIT: Duration = Duration::from_secs(30 * 60);
 
@@ -76,8 +83,11 @@ struct State {
     /// A finished recording that waits in the recorder row to be sent or
     /// discarded: one the daemon did not take, or one that reached the limit.
     unsent: Option<OutgoingMedia>,
-    /// Messages whose media download was already asked for.
-    fetched: HashSet<String>,
+    /// A message to go to, and how many older pages may still be looked
+    /// through for it.
+    target: Option<(String, u32)>,
+    /// The picture of the chat, and the file it came from.
+    face: Option<(String, gdk::Texture)>,
     typing_sent: bool,
     typing_users: Vec<String>,
     accounts: Vec<Account>,
@@ -143,6 +153,9 @@ pub struct ChatView {
     title: adw::WindowTitle,
     call_voice: gtk::Button,
     call_video: gtk::Button,
+    more: gtk::MenuButton,
+    /// The entry of the menu that keeps the files of this chat.
+    keep_media: gio::SimpleAction,
     scroller: gtk::ScrolledWindow,
     list: gtk::Box,
     entry: gtk::TextView,
@@ -158,8 +171,15 @@ pub struct ChatView {
     stickers: Rc<StickerPanel>,
     client: Client,
     player: Rc<Player>,
+    transfers: Rc<Transfers>,
+    viewer: Rc<Viewer>,
     toast: Toast,
     state: RefCell<State>,
+    /// Counts the files opened, so that one that comes late does not open
+    /// over something else.
+    opened: Cell<u64>,
+    /// Least width the messages asked for at the last look.
+    least: Cell<i32>,
     stick: Cell<bool>,
     /// Height of the list before older messages were inserted above.
     prepend_from: Cell<Option<f64>>,
@@ -178,12 +198,27 @@ fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
 impl ChatView {
     /// `toasts` is put around the messages, above the composer; `toast` shows
     /// a text there.
-    pub fn new(client: Client, player: Rc<Player>, toasts: &adw::ToastOverlay, toast: Toast) -> Rc<ChatView> {
+    pub fn new(
+        client: Client,
+        player: Rc<Player>,
+        transfers: Rc<Transfers>,
+        viewer: Rc<Viewer>,
+        toasts: &adw::ToastOverlay,
+        toast: Toast,
+    ) -> Rc<ChatView> {
         let title = adw::WindowTitle::new("", "");
         let header = adw::HeaderBar::new();
         header.set_title_widget(Some(&title));
         let call_voice = icon_button("call-start-symbolic", tr("Voice call"));
         let call_video = icon_button("camera-video-symbolic", tr("Video call"));
+        let menu = gio::Menu::new();
+        menu.append(Some(tr("Keep the media of this conversation")), Some("chat.keep-media"));
+        let more = gtk::MenuButton::new();
+        more.set_icon_name("view-more-symbolic");
+        more.set_tooltip_text(Some(tr("Menu")));
+        more.set_menu_model(Some(&menu));
+        more.set_visible(false);
+        header.pack_end(&more);
         header.pack_end(&call_voice);
         header.pack_end(&call_video);
 
@@ -305,6 +340,10 @@ impl ChatView {
         stack.add_named(&view, Some("chat"));
         let page = adw::NavigationPage::new(&stack, tr("Chats"));
         page.set_tag(Some("chat"));
+        let keep_media = gio::SimpleAction::new_stateful("keep-media", None, &false.to_variant());
+        let actions = gio::SimpleActionGroup::new();
+        actions.add_action(&keep_media);
+        page.insert_action_group("chat", Some(&actions));
 
         // The panel is built before the view it reports to exists.
         let stickers = {
@@ -330,6 +369,8 @@ impl ChatView {
             title,
             call_voice,
             call_video,
+            more,
+            keep_media,
             scroller,
             list,
             entry,
@@ -345,8 +386,12 @@ impl ChatView {
             stickers,
             client,
             player,
+            transfers,
+            viewer,
             toast,
             state: RefCell::new(State::default()),
+            opened: Cell::new(0),
+            least: Cell::new(0),
             stick: Cell::new(true),
             prepend_from: Cell::new(None),
             filling: Cell::new(false),
@@ -435,6 +480,20 @@ impl ChatView {
             });
         }
 
+        let weak = this.me.clone();
+        this.keep_media.connect_activate(move |action, _| {
+            let Some(this) = weak.upgrade() else { return };
+            let Some((account, chat)) = this.key() else { return };
+            let keep = !action.state().and_then(|state| state.get::<bool>()).unwrap_or(false);
+            // The mark changes when the daemon says that the chat did.
+            let (client, toast) = (this.client.clone(), this.toast.clone());
+            glib::spawn_future_local(async move {
+                if let Err(e) = client.request(Request::SetChatKeepMedia { account, chat, keep }).await {
+                    toast(tr_dyn(&format!("{e:#}")));
+                }
+            });
+        });
+
         let adjustment = this.scroller.vadjustment();
         let weak = this.me.clone();
         adjustment.connect_value_changed(move |adj| {
@@ -450,6 +509,7 @@ impl ChatView {
         adjustment.connect_changed(move |adj| {
             stage::moved();
             let Some(this) = weak.upgrade() else { return };
+            this.look_at_width();
             let before = this.prepend_from.take();
             // This runs while the list is being laid out, when a new position
             // is not applied to what is on screen; move right after instead.
@@ -479,11 +539,23 @@ impl ChatView {
         buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string()
     }
 
-    fn context(&self) -> bubbles::Context {
+    /// The picture of the chat, read once.
+    fn face(&self) -> Option<gdk::Texture> {
+        let mut st = self.state.borrow_mut();
+        let path = st.chat.as_ref().filter(|c| c.kind == ChatKind::Direct).and_then(|c| c.avatar.clone())?;
+        if st.face.as_ref().is_none_or(|(of, _)| *of != path) {
+            st.face = gdk::Texture::from_filename(&path).ok().map(|face| (path, face));
+        }
+        st.face.as_ref().map(|(_, face)| face.clone())
+    }
+
+    fn context(&self) -> Rc<bubbles::Context> {
         let weak = self.me.clone();
-        bubbles::Context {
+        Rc::new(bubbles::Context {
             client: self.client.clone(),
             player: self.player.clone(),
+            transfers: self.transfers.clone(),
+            avatar: self.face(),
             group: self.state.borrow().chat.as_ref().is_some_and(|c| c.kind != ChatKind::Direct),
             accounts: self.state.borrow().accounts.clone(),
             on_action: Rc::new(move |action| {
@@ -491,8 +563,179 @@ impl ChatView {
                 match action {
                     Action::Reply(m) => this.set_reply(Some(m)),
                     Action::Toast(text) => (this.toast)(text),
+                    Action::Play { message, from } => this.play(&message, from),
+                    Action::Open(id) => this.open_media(&id),
+                    Action::Unreadable(id) => this.unreadable(&id),
                 }
             }),
+        })
+    }
+
+    /// Plays a message, and after a voice message those that came later.
+    fn play(&self, id: &str, from: f64) {
+        let found = {
+            let st = self.state.borrow();
+            let messages = || st.items.iter().map(|i| &i.msg);
+            let track = messages().find(|m| m.id == id).and_then(Track::of);
+            track.map(|track| (track, Queue::after(messages(), id)))
+        };
+        if let Some((track, queue)) = found {
+            self.player.play(track, queue, from);
+        }
+    }
+
+    fn message(&self, id: &str) -> Option<Message> {
+        self.state.borrow().items.iter().find(|i| i.msg.id == id).map(|i| i.msg.clone())
+    }
+
+    /// Opens the media of a message. One that is not here is asked for; a
+    /// video and a file then open by themselves, once, unless the user went
+    /// elsewhere meanwhile.
+    fn open_media(&self, id: &str) {
+        let Some(m) = self.message(id) else { return };
+        let Content::Media(media) = &m.content else { return };
+        self.opened.set(self.opened.get() + 1);
+        let key = transfers::key_of(&m);
+        let looks = matches!(media.kind, MediaKind::Image | MediaKind::Video);
+        if self.transfers.view(&key, media) == View::Here {
+            let Some(path) = media.path.clone() else { return };
+            if looks && !pictures::is_refused(&path) {
+                let messages: Vec<Message> = self.state.borrow().items.iter().map(|i| i.msg.clone()).collect();
+                self.viewer.open(messages, id);
+            } else {
+                viewer::launch(&path, &self.page, &self.toast);
+            }
+            return;
+        }
+        let opens = matches!(media.kind, MediaKind::Video | MediaKind::File);
+        let turn = self.opened.get();
+        let (client, weak) = (self.client.clone(), self.me.clone());
+        glib::spawn_future_local(async move {
+            // The view, for as long as the file is to be opened in it.
+            let there = || {
+                let this = weak.upgrade().filter(|_| opens)?;
+                let looks_on = this.is_current(&key.0, &key.1) && this.list.is_mapped() && this.opened.get() == turn;
+                looks_on.then_some(this)
+            };
+            let known = || there().is_none_or(|this| this.message(&key.2).is_some_and(|m| bubbles::has_file(&m)));
+            match transfers::bring(&client, &key, m.ts, known).await {
+                Ok(message) => {
+                    let Some(this) = there() else { return };
+                    if let Some(m) = message {
+                        this.messages(&key.0, &key.1, vec![m]);
+                    }
+                    this.transfers.arrived(&key);
+                    if this.message(&key.2).is_some_and(|m| bubbles::has_file(&m)) {
+                        this.open_media(&key.2);
+                    }
+                }
+                Err(e) => {
+                    if let Some(this) = weak.upgrade() {
+                        audio::tell_failed_fetch(&this.toast, &e);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Shows as a file a picture that cannot be drawn.
+    fn unreadable(&self, id: &str) {
+        let Some(m) = self.message(id) else { return };
+        let Content::Media(Media { path: Some(path), .. }) = &m.content else { return };
+        log::info!("[ui] a picture cannot be drawn and is shown as a file");
+        pictures::refuse(path);
+        self.rebuild(id);
+    }
+
+    /// Gives a message a new bubble for what it is now.
+    fn rebuild(&self, id: &str) {
+        let Some(m) = self.message(id) else { return };
+        let bubble = self.build_bubble(&m);
+        let mut st = self.state.borrow_mut();
+        if let Some(item) = st.items.iter_mut().find(|i| i.msg.id == id) {
+            item.row.remove(&item.bubble);
+            item.row.append(&bubble);
+            item.bubble = bubble;
+            item.has_file = bubbles::has_file(&m);
+        }
+    }
+
+    /// Files were deleted in bulk: what is shown of them is not here any
+    /// more. A message that plays keeps its form until it is over.
+    pub fn media_removed(&self) {
+        let gone: Vec<String> = {
+            let st = self.state.borrow();
+            let lost = |i: &&Item| i.has_file && !bubbles::has_file(&i.msg) && !self.player.holds(&transfers::key_of(&i.msg));
+            st.items.iter().filter(lost).map(|i| i.msg.id.clone()).collect()
+        };
+        for id in gone {
+            self.rebuild(&id);
+        }
+    }
+
+    /// Goes to a message of the chat on screen, looking for it in a few
+    /// older pages when it is not loaded.
+    pub fn scroll_to(&self, message: &str) {
+        self.state.borrow_mut().target = Some((message.to_string(), TARGET_PAGES));
+        self.look_for_target();
+    }
+
+    fn look_for_target(&self) {
+        let (id, row) = {
+            let mut st = self.state.borrow_mut();
+            // Whoever is loading looks again when that is done.
+            if st.loading {
+                return;
+            }
+            let Some((id, left)) = st.target.take() else { return };
+            let row = st.items.iter().find(|i| i.msg.id == id).map(|i| i.row.clone());
+            if row.is_none() && st.store_more && left > 0 {
+                st.target = Some((id.clone(), left - 1));
+            }
+            (id, row)
+        };
+        match row {
+            Some(row) => self.show_row(row, id, PLACE_AGAIN.1),
+            None if self.state.borrow().target.is_some() => self.load_older(true),
+            None => (self.toast)(tr("That message is too far back to show here").to_string()),
+        }
+    }
+
+    /// Brings a row to the middle of the view once it has a place.
+    fn show_row(&self, row: gtk::Box, id: String, tries: u32) {
+        self.stick.set(false);
+        let weak = self.me.clone();
+        glib::timeout_add_local_once(PLACE_AGAIN.0, move || {
+            let Some(this) = weak.upgrade() else { return };
+            let adjustment = this.scroller.vadjustment();
+            let place = row.compute_bounds(&this.list).filter(|place| place.height() > 0.0 && row.is_mapped());
+            let Some(place) = place else {
+                if tries > 0 {
+                    this.show_row(row, id, tries - 1);
+                }
+                return;
+            };
+            let middle = (place.y() + place.height() / 2.0) as f64 + this.list.margin_top() as f64;
+            adjustment.set_value(middle - adjustment.page_size() / 2.0);
+            let st = this.state.borrow();
+            if let Some(item) = st.items.iter().find(|i| i.msg.id == id) {
+                motion::flash(&item.bubble);
+            }
+        });
+    }
+
+    /// The window changed between phone and desktop: pictures take another
+    /// size.
+    pub fn refit(&self) {
+        motion::each(self.list.upcast_ref(), fit::FIT, &mut |widget| widget.queue_resize());
+    }
+
+    /// Notes how much width the messages need at least. More than the window
+    /// has would cut every one of them off at the right.
+    fn look_at_width(&self) {
+        let least = self.list.measure(gtk::Orientation::Horizontal, -1).0;
+        if self.least.replace(least) != least {
+            log::debug!("[ui] the messages need {least} px of width");
         }
     }
 
@@ -519,7 +762,7 @@ impl ChatView {
             st.history_error = None;
             st.history_tries = 0;
             st.reply_to = None;
-            st.fetched.clear();
+            st.target = None;
             st.typing_users.clear();
             st.drafts.remove(&(chat.account.clone(), chat.id.clone())).unwrap_or_default()
         };
@@ -585,7 +828,6 @@ impl ChatView {
                         st.net_more = true;
                         st.history_error = None;
                         st.history_tries = 0;
-                        st.fetched.clear();
                     }
                     this.stick.set(true);
                     this.prepend_from.set(None);
@@ -610,6 +852,7 @@ impl ChatView {
                     Early::Removed(id) => this.forget(&id),
                 }
             }
+            this.look_for_target();
             if short {
                 // Little or nothing stored yet: ask the network right away.
                 this.load_older(false);
@@ -637,7 +880,8 @@ impl ChatView {
     pub fn finish_recording(&self) {
         let Some(recorder) = self.state.borrow_mut().recorder.take() else { return };
         match recorder.finish() {
-            Ok(recording) => self.hold_recording(voice(recording)),
+            Ok(Some(recording)) => self.hold_recording(voice(recording)),
+            Ok(None) => self.too_short(),
             Err(e) => {
                 log::warn!("[audio] recording: {e:#}");
                 self.composer.set_visible_child_name("text");
@@ -645,11 +889,18 @@ impl ChatView {
         }
     }
 
+    fn too_short(&self) {
+        self.composer.set_visible_child_name("text");
+        (self.toast)(tr("Recording too short").to_string());
+    }
+
     pub fn update_header(&self, chat: &Chat) {
         if !self.is_current(&chat.account, &chat.id) {
             return;
         }
         self.title.set_title(&chat.name);
+        self.more.set_visible(self.client.has(feature::STORAGE));
+        self.keep_media.set_state(&chat.keep_media.to_variant());
         self.page.set_title(if chat.name.is_empty() { tr("Chats") } else { &chat.name });
         let typing = {
             let mut st = self.state.borrow_mut();
@@ -761,14 +1012,6 @@ impl ChatView {
     /// gets a new bubble where it is; a new one goes where `slot` says,
     /// given the times of the loaded ones.
     fn place(&self, m: Message, slot: impl FnOnce(&[Timestamp]) -> usize) -> usize {
-        if bubbles::wants_download(&m) && self.state.borrow_mut().fetched.insert(m.id.clone()) {
-            self.client.send(Request::FetchMedia {
-                account: m.account.clone(),
-                chat: m.chat.clone(),
-                message: m.id.clone(),
-                part: MediaPart::Main,
-            });
-        }
         let has_file = bubbles::has_file(&m);
         let existing = self.state.borrow().items.iter().position(|i| i.msg.id == m.id);
         if let Some(pos) = existing {
@@ -870,8 +1113,9 @@ impl ChatView {
                         this.state.borrow_mut().store_more = more;
                         this.add_page(messages);
                     } else {
-                        // What the network returned went into the store; the
-                        // newest part also arrives as an event.
+                        // What the network returned went into the store. It
+                        // also arrives as an event, but this answer may come
+                        // before that, and then the event is not shown.
                         let mut st = this.state.borrow_mut();
                         st.net_more = more;
                         st.store_more = more;
@@ -879,7 +1123,9 @@ impl ChatView {
                     let mut st = this.state.borrow_mut();
                     st.history_error = None;
                     st.history_tries = 0;
-                    (SETTLE, false)
+                    // Hence the page is taken from the store at once: a chat
+                    // with little on screen cannot be scrolled to ask for it.
+                    (SETTLE, !from_store && st.store_more)
                 }
                 Ok(_) => (SETTLE, false),
                 Err(e) => {
@@ -912,8 +1158,9 @@ impl ChatView {
                 }
                 st.loading = false;
             }
+            this.look_for_target();
             if again {
-                this.load_older(false);
+                this.load_older(by_user);
             }
         });
     }
@@ -1098,8 +1345,12 @@ impl ChatView {
                 return;
             }
         }
+        if !audio::can_record() {
+            (self.toast)(tr("Voice messages need the GStreamer Opus plugin (gstreamer1.0-plugins-base).").to_string());
+            return;
+        }
         // Playback would leak into the recording.
-        self.player.stop();
+        self.player.pause();
         match Recorder::start(&account) {
             Ok(recorder) => {
                 self.state.borrow_mut().recorder = Some(recorder);
@@ -1149,7 +1400,8 @@ impl ChatView {
             return;
         }
         match recorder.finish() {
-            Ok(recording) => self.send_voice(voice(recording)),
+            Ok(Some(recording)) => self.send_voice(voice(recording)),
+            Ok(None) => self.too_short(),
             Err(e) => {
                 log::warn!("[audio] recording: {e:#}");
                 (self.toast)(tr("Could not record audio").to_string());
