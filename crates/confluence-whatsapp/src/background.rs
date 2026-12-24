@@ -13,6 +13,7 @@ use confluence_core::model::ChatKind;
 use tokio::sync::mpsc;
 use whatsapp_rust::http::{HttpRequest, HttpStatusError};
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::types::message::AddressingMode;
 use whatsapp_rust::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType, schemas};
 
 use crate::{errors, jid};
@@ -153,6 +154,7 @@ async fn group(shared: &Shared, client: &Arc<Client>, id: &str) -> Result<()> {
     let jid = jid::parse(id).context("not a group")?;
     let meta = client.groups().fetch_metadata(&jid).await?;
     shared.store.set_group(id, meta.subject.as_deref(), Some(meta.participants.len() as u32))?;
+    shared.store.set_addressing(id, meta.addressing_mode == AddressingMode::Lid)?;
     shared.store.set_timer(id, meta.ephemeral.as_ref().and_then(|e| e.expiration).unwrap_or(0))?;
     shared.refresh_name(id);
     let mut pairs = Vec::new();

@@ -14,11 +14,11 @@ use whatsapp_rust::wacore::stanza::groups::{GroupNotificationAction, GroupPartic
 use whatsapp_rust::wacore_binary::JidExt;
 
 use crate::background::Errand;
+use crate::changes::{By, WAIT_FOR};
 use crate::convert::{self, Action, Body};
-use crate::{jid, media};
-use crate::shared::{Shared, check};
-use crate::stickers;
+use crate::shared::{Shared, check, now_ms};
 use crate::store::{Dated, Entry, ME, rank};
+use crate::{jid, outgoing, stickers};
 
 pub enum Job {
     Event(Arc<Event>),
@@ -26,6 +26,10 @@ pub enum Job {
     Batch(Vec<InboundMessage>, oneshot::Sender<()>),
     /// Addresses learned by a lookup, as (lid, phone number).
     Learned(Vec<(String, String)>),
+    /// The account is connected.
+    Connected,
+    /// The message this copy belongs to had its time to come.
+    Alone { chat: String, id: String },
     Stop,
 }
 
@@ -33,9 +37,13 @@ pub fn start(shared: Arc<Shared>, jobs: async_channel::Receiver<Job>) -> std::io
     std::thread::Builder::new().name("whatsapp-events".into()).spawn(move || {
         while let Ok(job) = jobs.recv_blocking() {
             match job {
-                Job::Event(event) => shared.on_event(&event),
+                Job::Event(event) => {
+                    shared.meet_senders(&event);
+                    shared.on_event(&event);
+                }
                 Job::Batch(messages, done) => {
                     for m in &messages {
+                        shared.runtime.block_on(shared.ask_addresses(shared.strangers(&m.info)));
                         shared.on_message(&m.message, &m.info, m.ephemeral_expiration);
                     }
                     let _ = done.send(());
@@ -45,6 +53,8 @@ pub fn start(shared: Arc<Shared>, jobs: async_channel::Receiver<Job>) -> std::io
                         shared.learn_lid(&lid, &pn);
                     }
                 }
+                Job::Connected => shared.catch_up(),
+                Job::Alone { chat, id } => shared.show_alone(&chat, &id, true),
                 Job::Stop => break,
             }
         }
@@ -53,6 +63,30 @@ pub fn start(shared: Arc<Shared>, jobs: async_channel::Receiver<Job>) -> std::io
 }
 
 impl Shared {
+    /// What is left from another time: done at every connection, and most of
+    /// it only once.
+    pub fn catch_up(&self) {
+        check("dropping changes", self.store.stop_waiting(now_ms() - WAIT_FOR));
+        check("dropping tokens", self.store.drop_tokens(now_ms() - outgoing::TOKEN_LASTS));
+        self.tell_held_pairs();
+        self.repair();
+        self.show_lone_copies();
+        self.end_pins();
+    }
+
+    /// Asks the library for the phone numbers of the people an event is from,
+    /// while there is still no chat with the address they came under.
+    fn meet_senders(&self, event: &Event) {
+        let unknown = match event {
+            Event::Messages(batch) if !batch.hook_committed => {
+                batch.messages.iter().flat_map(|m| self.strangers(&m.info)).collect()
+            }
+            Event::UndecryptableMessage(u) => self.strangers(&u.info),
+            _ => return,
+        };
+        self.runtime.block_on(self.ask_addresses(unknown));
+    }
+
     pub fn on_event(self: &Arc<Self>, event: &Event) {
         self.settings.saw(self, event);
         match event {
@@ -64,6 +98,8 @@ impl Shared {
             }
             Event::UndecryptableMessage(u) => self.on_undecryptable(u),
             Event::Receipt(r) => self.on_receipt(r),
+            Event::ServerAck(a) => self.late_answer(&a.id, a.error.as_deref()),
+            Event::ReachoutTimelockUpdate(u) => self.saw_restriction(&u.state),
             Event::ChatPresence(p) => {
                 if !p.source.is_from_me {
                     self.doing(&self.canonical(&p.source.chat), &self.canonical(&p.source.sender), p.state);
@@ -81,6 +117,8 @@ impl Shared {
                 self.learn_names(&self.canonical(&c.jid), name, None);
             }
             Event::ContactNumberChanged(c) => {
+                let (old, new) = (self.canonical(&c.old_jid), self.canonical(&c.new_jid));
+                self.change_number(&old, &new, c.timestamp.as_millis());
                 if let Some(lid) = &c.new_lid {
                     self.learn_pair(lid, &c.new_jid);
                 }
@@ -132,9 +170,17 @@ impl Shared {
             }
             Event::DeleteMessageForMeUpdate(u) => {
                 let chat = self.settled(&u.chat_jid, None);
+                if check("reading a message", self.store.parent_of(&chat, &u.message_id)) != u.message_id {
+                    self.drop_part(&chat, &u.message_id, true);
+                    return;
+                }
                 self.forget_preview(&chat, &u.message_id);
                 check("deleting a message", self.store.delete_message(&chat, &u.message_id));
                 self.host.remove_message(&self.account, &chat, &u.message_id);
+            }
+            Event::StarUpdate(u) => {
+                let chat = self.settled(&u.chat_jid, None);
+                self.star(&chat, &u.message_id, u.action.starred == Some(true), u.timestamp.as_millis());
             }
             Event::FavoriteStickerUpdate(u) => self.on_favorite_sticker(u),
             Event::RemoveRecentStickerUpdate(u) => self.on_recent_sticker_removed(u),
@@ -178,18 +224,43 @@ impl Shared {
     }
 
     pub fn on_message(self: &Arc<Self>, message: &wa::Message, info: &MessageInfo, timer: Option<u32>) {
+        if info.source.is_from_me && info.source.chat.is_broadcast_list() {
+            return self.on_own_list(message, info);
+        }
+        self.take_in(message, info, timer, false);
+    }
+
+    /// `to_list`: an own message that went to a broadcast list, in the chat of
+    /// one of its people. It answers nothing there, and says nothing of how
+    /// long the messages of that chat last.
+    fn take_in(self: &Arc<Self>, message: &wa::Message, info: &MessageInfo, timer: Option<u32>, to_list: bool) {
         let Some(chat) = self.place(info) else { return };
         let from_me = info.source.is_from_me;
+        if from_me && self.is_on_its_way(&info.id) {
+            // Another device of the account has it, so the server does.
+            return self.arrived(&info.id);
+        }
         let sender = self.canonical(&info.source.sender);
+        if convert::is_album(message) {
+            return self.on_album(self.entry_of(&chat, info), message);
+        }
         match convert::action(message) {
             Action::Show(body) => {
-                if jid::kind(&chat) == ChatKind::Direct || timer.is_some() {
+                if !to_list && (jid::kind(&chat) == ChatKind::Direct || timer.is_some()) {
                     check("saving a timer", self.store.set_timer(&chat, timer.unwrap_or(0)));
                 }
                 if !from_me {
                     self.doing(&chat, &sender, ChatActivity::Idle);
                 }
-                self.show(&chat, info, *body, convert::secret(message));
+                let mut entry = self.entry_of(&chat, info);
+                entry.proto = body.proto.clone();
+                entry.kind = Some(body.kind.into());
+                entry.secret = convert::secret(message);
+                (entry.parent, entry.link) = self.whole_of(&chat, &info.id, message).unzip();
+                if entry.part_of().is_some() {
+                    return self.on_part(entry, body.thumbnail);
+                }
+                self.show(entry, *body, to_list);
                 if from_me && let Some(sticker) = stickers::from_message(message, info.timestamp.as_millis()) {
                     // Sent from another device, so it is one the user likes.
                     self.note_sticker(sticker);
@@ -199,40 +270,55 @@ impl Shared {
                     self.note_pack(message);
                 }
             }
-            Action::Edit { target, body } => {
-                self.edit(&chat, &sender, from_me, &target, *body, info.timestamp.as_millis());
-            }
-            Action::Revoke { target } => {
-                // The server stamps what a group admin deletes; nothing in
-                // the message itself can be trusted to say so.
-                let by_admin = info.edit == EditAttribute::AdminRevoke;
-                self.revoke(&chat, &sender, from_me, &target, by_admin);
-            }
             Action::React { target, emoji } => {
                 self.reaction(&chat, &target, if from_me { ME } else { &sender }, &emoji);
             }
-            Action::Timer { seconds } => check("saving a timer", self.store.set_timer(&chat, seconds)),
-            Action::Ignore => {}
+            Action::Timer { seconds } if !to_list => check("saving a timer", self.store.set_timer(&chat, seconds)),
+            Action::Timer { .. } | Action::Ignore => {}
+            change => {
+                // The server stamps what a group admin deletes; nothing in
+                // the message itself can be trusted to say so.
+                let admin = info.edit == EditAttribute::AdminRevoke;
+                self.change(&chat, &By { sender, from_me, ts: info.timestamp.as_millis(), admin }, change, message);
+            }
         }
     }
 
-    fn show(&self, chat: &str, info: &MessageInfo, body: Body, secret: Option<[u8; 32]>) {
-        let from_me = info.source.is_from_me;
-        let entry = Entry {
+    /// An own message to a broadcast list, sent from another device: each of
+    /// the people it went to has it in the chat with them.
+    fn on_own_list(self: &Arc<Self>, message: &wa::Message, info: &MessageInfo) {
+        if info.bcl_participants.is_empty() {
+            log::info!("[whatsapp] a message to a broadcast list does not say who got it, and is not shown");
+        }
+        for person in info.bcl_participants.iter().filter(|p| jid::is_chat(p)) {
+            let mut copy = info.clone();
+            copy.source.chat = person.to_non_ad();
+            copy.source.recipient = None;
+            copy.source.recipient_alt = None;
+            copy.bcl_participants.clear();
+            self.take_in(message, &copy, None, true);
+        }
+    }
+
+    /// What the envelope of a message says about it, for the side store.
+    fn entry_of(&self, chat: &str, info: &MessageInfo) -> Entry {
+        Entry {
             chat: chat.to_string(),
             id: info.id.to_string(),
             wire_chat: jid::bare(&info.source.chat),
             sender: jid::bare(&info.source.sender),
-            from_me,
+            from_me: info.source.is_from_me,
             ts: info.timestamp.as_millis(),
-            unread: !from_me,
-            proto: body.proto.clone(),
+            unread: !info.source.is_from_me,
             order: self.order(chat, &info.id),
-            secret,
-            kind: Some(body.kind.into()),
             server_id: info.newsletter_server_id.and_then(|n| i64::try_from(n).ok()),
             ..Entry::default()
-        };
+        }
+    }
+
+    fn show(&self, entry: Entry, body: Body, to_list: bool) {
+        let (chat, from_me) = (entry.chat.as_str(), entry.from_me);
+        let stood_in = check("reading a message", self.store.entry(chat, &entry.id)).filter(|e| e.stands_in());
         let fresh = match self.store.add(std::slice::from_ref(&entry)) {
             Ok(f) => f.first() == Some(&true),
             Err(e) => {
@@ -240,23 +326,37 @@ impl Shared {
                 true
             }
         };
-        if !fresh && self.is_filed(chat, &entry.id) {
+        if !fresh && stood_in.is_none() && self.is_filed(chat, &entry.id) {
             // The server repeats messages whose acknowledgement it missed.
             return;
         }
-        let message = self.compose(&entry, body, if from_me { Delivery::Sent } else { Delivery::Read });
+        let mut message = self.compose(&entry, body, if from_me { Delivery::Sent } else { Delivery::Read });
+        self.dress(&entry, &mut message);
+        if stood_in.is_some_and(|copy| self.one_author(&copy, &entry))
+            && let Some(before) = self.host.get_message(&self.account, chat, &entry.id)
+        {
+            take_over(&mut message, before);
+        }
+        self.apply_waiting(&entry, &mut message);
+        // One deleted before it came is news to nobody.
+        let news = fresh && !from_me && message.content != Content::Deleted;
+        if fresh && !news {
+            check("recording a message", self.store.set_unread(chat, &entry.id, false));
+        }
+        // Answering from the phone means the chat was read there.
+        let answers = from_me && !to_list;
         self.update_chat(chat, |c| {
-            if from_me {
-                // Answering from the phone means the chat was read there.
+            if answers {
                 c.unread = 0;
-            } else if fresh {
+            } else if news {
                 c.unread += 1;
             }
         });
-        if from_me {
+        if answers {
             check("marking a chat read", self.store.mark_read(chat, entry.ts, false));
         }
-        self.host.upsert_message(message, fresh && !from_me);
+        self.host.upsert_message(message, news);
+        self.free_strangers(chat, &entry.id, true);
     }
 
     /// Whether a message that is recorded has nothing more to do: it is shown,
@@ -268,7 +368,7 @@ impl Shared {
 
     /// Whether one of these addresses, as the text spells them, is the
     /// account's own.
-    fn names_me(&self, mentions: &[String]) -> bool {
+    pub fn names_me(&self, mentions: &[String]) -> bool {
         mentions.iter().filter_map(|m| jid::parse(m)).any(|j| self.is_me(&jid::bare(&j)))
     }
 
@@ -283,6 +383,7 @@ impl Shared {
             let name = if sender == entry.chat { self.chat_name(&sender) } else { self.person(&sender) };
             (sender, name)
         };
+        let whole = |id: &String| check("reading a message", self.store.parent_of(&entry.chat, id));
         Message {
             account: self.account.clone(),
             chat: entry.chat.clone(),
@@ -291,7 +392,8 @@ impl Shared {
             sender_name,
             outgoing: entry.from_me,
             ts: entry.ts,
-            reply_to: body.reply_to.clone(),
+            // An answer to a copy is one to the message it belongs to.
+            reply_to: body.reply_to.as_ref().map(whole),
             mention: !entry.from_me && self.names_me(&body.mentions),
             content: self.finish(&entry.chat, &entry.id, body),
             reactions: check("reading reactions", self.store.reactions(&entry.chat, &entry.id)),
@@ -306,7 +408,7 @@ impl Shared {
     }
 
     /// Names the people mentioned and saves the inline preview.
-    fn finish(&self, chat: &str, id: &str, body: Body) -> Content {
+    pub fn finish(&self, chat: &str, id: &str, body: Body) -> Content {
         let name = |jid: &str| self.person_at(jid);
         match body.content {
             Content::Text { body: text } => {
@@ -327,58 +429,8 @@ impl Shared {
         }
     }
 
-    /// Whether `sender` wrote the stored message.
-    fn is_author(&self, stored: &Message, sender: &str, from_me: bool) -> bool {
-        if stored.outgoing { from_me } else { !from_me && self.store.canonical(&stored.sender) == sender }
-    }
-
-    pub fn edit(&self, chat: &str, sender: &str, from_me: bool, target: &str, body: Body, ts: Timestamp) {
-        let Some(mut m) = self.host.get_message(&self.account, chat, target) else { return };
-        if !self.is_author(&m, sender, from_me) || m.content == Content::Deleted {
-            return;
-        }
-        // The edit of a caption may come without the keys of its file.
-        let whole = !matches!(body.content, Content::Media(_)) || body.proto.as_deref().is_some_and(media::has_keys);
-        let proto = body.proto.as_deref().filter(|_| whole);
-        check("saving an edit", self.store.edited(chat, target, proto, ts));
-        m.mention = !m.outgoing && self.names_me(&body.mentions);
-        let mut content = self.finish(chat, target, body);
-        if let (Content::Media(new), Content::Media(old)) = (&mut content, &m.content) {
-            // Editing a caption repeats the media, not the local copies.
-            new.path = old.path.clone();
-            new.thumbnail = new.thumbnail.take().or_else(|| old.thumbnail.clone());
-        }
-        m.content = content;
-        m.edited = true;
-        self.host.upsert_message(m, false);
-    }
-
-    /// Deletes a message for its author, or for an admin where there are any.
-    /// The library only checks a revoke against its own envelope: whether the
-    /// sender wrote the message it names is known here alone.
-    pub fn revoke(&self, chat: &str, sender: &str, from_me: bool, target: &str, by_admin: bool) {
-        let Some(mut m) = self.host.get_message(&self.account, chat, target) else { return };
-        let by_admin = by_admin && jid::kind(chat) != ChatKind::Direct;
-        if !by_admin && !self.is_author(&m, sender, from_me) {
-            return;
-        }
-        check("emptying a message", self.store.wipe(chat, target));
-        self.forget_preview(chat, target);
-        if let Content::Media(media) = &m.content {
-            let ours = self.media_dir();
-            for path in [&media.path, &media.thumbnail].into_iter().flatten() {
-                if std::path::Path::new(path).starts_with(&ours) {
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-        }
-        m.content = Content::Deleted;
-        m.reactions.clear();
-        m.mention = false;
-        self.host.upsert_message(m, false);
-    }
-
     pub fn reaction(&self, chat: &str, target: &str, sender: &str, emoji: &str) {
+        let target = &check("reading a message", self.store.parent_of(chat, target));
         check("saving a reaction", self.store.react(chat, target, sender, emoji));
         if let Some(mut m) = self.host.get_message(&self.account, chat, target) {
             m.reactions = check("reading reactions", self.store.reactions(chat, target));
@@ -408,12 +460,24 @@ impl Shared {
             ..Entry::default()
         };
         self.update_chat(&chat, |_| {});
-        let body = Body::from(Content::Unsupported { description: what.into() });
-        self.host.upsert_message(self.compose(&entry, body, Delivery::Sent), false);
+        let content = if self.is_deleted_ahead(&entry) {
+            // There is nothing to wait for.
+            Content::Deleted
+        } else {
+            Content::Unsupported { description: what.into() }
+        };
+        self.host.upsert_message(self.compose(&entry, content.into(), Delivery::Sent), false);
     }
 
-    fn on_receipt(&self, r: &whatsapp_rust::types::events::Receipt) {
+    fn on_receipt(self: &Arc<Self>, r: &whatsapp_rust::types::events::Receipt) {
         let chat = self.canonical(&r.source.chat);
+        for id in &r.message_ids {
+            if r.r#type != ReceiptType::ServerError {
+                self.arrived(id);
+            } else if !r.source.is_from_me {
+                self.file_was_lost(id);
+            }
+        }
         let level = match r.r#type {
             ReceiptType::Delivered => Delivery::Delivered,
             ReceiptType::Read | ReceiptType::Played => Delivery::Read,
@@ -443,6 +507,7 @@ impl Shared {
         let user = self.canonical(&r.source.sender);
         let recipients = self.recipients(&chat);
         for id in &r.message_ids {
+            let id = &check("reading a message", self.store.parent_of(&chat, id));
             let reached = match self.store.receipt(&chat, id, &user, level, recipients) {
                 Ok(reached) => reached,
                 Err(e) => {
@@ -560,5 +625,18 @@ impl Shared {
             },
             false,
         );
+    }
+}
+
+/// Gives a message what was known of it before: of the copy that stood in for
+/// it, or of itself when it is sent again.
+pub fn take_over(message: &mut Message, before: Message) {
+    message.starred = before.starred;
+    message.pinned = before.pinned;
+    message.kept = before.kept;
+    if let (Content::Media(new), Content::Media(old)) = (&mut message.content, before.content) {
+        new.path = old.path;
+        new.motion_path = old.motion_path.filter(|_| new.motion);
+        new.state = old.state;
     }
 }

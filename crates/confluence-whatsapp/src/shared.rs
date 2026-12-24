@@ -1,10 +1,10 @@
 //! State shared by the connection, the event worker and the UI's requests,
 //! with the operations on chats and names all of them need.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
@@ -12,7 +12,7 @@ use confluence_core::backend::HostRef;
 use confluence_core::model::*;
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
-use whatsapp_rust::prelude::*;
+use whatsapp_rust::prelude::{MessageInfo, *};
 use whatsapp_rust::types::presence::ChatActivity;
 
 use crate::appstate::AccountSettings;
@@ -20,7 +20,7 @@ use crate::background::Errand;
 use crate::calls::Calls;
 use crate::gates::Gates;
 use crate::login::LoginEvent;
-use crate::store::SideStore;
+use crate::store::{Dated, SideStore};
 use crate::worker::Job;
 use crate::{jid, texts};
 
@@ -60,6 +60,18 @@ pub struct Shared {
     active: Mutex<HashMap<String, Doing>>,
     /// Requests for older history waiting for the phone, by request id.
     history: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    /// Lids the library was asked about.
+    asked: Mutex<HashSet<String>>,
+    /// Who waits for the server's word on a message, by its id. The word is an
+    /// error code, or nothing when all is well.
+    pub acks: Mutex<HashMap<String, oneshot::Sender<Option<String>>>>,
+    /// What keeps the tries to send one message apart, by its local id.
+    pub turns: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    /// While WhatsApp lets the account write to nobody new: until when, if it
+    /// says so.
+    pub restricted: Mutex<Option<Option<Timestamp>>>,
+    /// Until when the service was told to send nothing.
+    pub held: Mutex<Option<Timestamp>>,
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -121,6 +133,11 @@ impl Shared {
             chats: Mutex::new(()),
             active: Mutex::new(HashMap::new()),
             history: Mutex::new(HashMap::new()),
+            asked: Mutex::new(HashSet::new()),
+            acks: Mutex::new(HashMap::new()),
+            turns: Mutex::new(HashMap::new()),
+            restricted: Mutex::new(None),
+            held: Mutex::new(None),
         }
     }
 
@@ -313,34 +330,113 @@ impl Shared {
     }
 
     pub fn learn_lid(&self, lid: &str, pn: &str) {
-        if !check("saving an address", self.store.learn_lid(lid, pn)) {
+        if self.store.canonical(lid) == pn {
             return;
         }
-        let moved = check("joining chats", self.store.rename_chat(lid, pn));
-        let Some(old) = self.host.get_chat(&self.account, lid) else {
-            self.refresh_name(pn);
-            return;
-        };
+        if self.host.get_chat(&self.account, lid).is_some() && !self.host.keeps_identity() {
+            // The chat stays where it is until the service can move it.
+            return check("saving an address", self.store.hold_lid(lid, pn));
+        }
+        if check("saving an address", self.store.learn_lid(lid, pn)) {
+            self.move_chat(lid, pn);
+        }
+    }
+
+    /// Files under `new` what was under `old`, for good.
+    fn move_chat(&self, old: &str, new: &str) {
+        let moved = check("joining chats", self.store.rename_chat(old, new));
+        let Some(before) = self.host.get_chat(&self.account, old) else { return self.refresh_name(new) };
+        let there = self.host.get_chat(&self.account, new);
+        self.update_chat(new, |_| {});
+        self.host.rename_chat(&self.account, old, new, None);
+        self.update_known_chat(new, |c| {
+            // Put away stays only what was so in both.
+            c.archived = before.archived && there.is_none_or(|t| t.archived);
+            c.avatar = c.avatar.take().or(before.avatar);
+        });
+        let of_theirs = |m: &Message| m.sender == old;
         let messages: Vec<Message> = moved
             .iter()
-            .filter(|id| self.host.get_message(&self.account, pn, id).is_none())
-            .filter_map(|id| self.host.get_message(&self.account, lid, id))
-            .map(|m| {
-                let sender = if m.sender == lid { pn.to_string() } else { m.sender };
-                Message { chat: pn.to_string(), sender, ..m }
-            })
+            .filter_map(|id| self.host.get_message(&self.account, new, id))
+            .filter(of_theirs)
+            .map(|m| Message { sender: new.to_string(), ..m })
             .collect();
-        let existed = self.host.get_chat(&self.account, pn).is_some();
-        self.update_chat(pn, |c| {
-            c.unread += old.unread;
-            c.muted |= old.muted;
-            c.pinned |= old.pinned;
-            c.archived = old.archived && (c.archived || !existed);
-            c.avatar = c.avatar.take().or(old.avatar);
-        });
-        self.host.upsert_messages(messages);
-        self.host.remove_chat(&self.account, lid);
-        self.refresh_name(pn);
+        if !messages.is_empty() {
+            self.host.upsert_messages(messages);
+        }
+        self.refresh_name(new);
+    }
+
+    /// Tells the service what it could not be told when it was learned.
+    pub fn tell_held_pairs(&self) {
+        if !self.host.keeps_identity() {
+            return;
+        }
+        for (old, new) in check("reading addresses", self.store.held_lids()) {
+            if jid::parse(&old).is_some_and(|j| j.is_lid()) {
+                self.learn_lid(&old, &new);
+            } else {
+                check("saving an address", self.store.forget_lid(&old));
+                self.change_number(&old, &new, now_ms());
+            }
+        }
+    }
+
+    /// Somebody has a new phone number. Their old one may be another person's
+    /// some day, so it is not kept as an address of theirs.
+    pub fn change_number(&self, old: &str, new: &str, ts: Timestamp) {
+        if old == new || self.host.get_chat(&self.account, old).is_none() {
+            return;
+        }
+        if self.host.get_chat(&self.account, new).is_none() {
+            if self.host.keeps_identity() {
+                self.move_chat(old, new);
+            } else {
+                check("saving an address", self.store.hold_lid(old, new));
+            }
+            return;
+        }
+        // Both have messages, and which is which is for the user to see.
+        for chat in [old, new] {
+            let line = ServiceLine {
+                kind: "migrated".into(),
+                actor: Some(new.to_string()),
+                actor_name: Some(self.person(new)),
+                value: Some(jid::fallback_name(new)),
+                text: texts::NEW_NUMBER.into(),
+                ..ServiceLine::default()
+            };
+            check("saving a chat", self.store.saw_change(chat, Dated::ServiceLine, ts));
+            self.notice(chat, &format!("notice-number-{ts}"), ts, false, Content::Service(line));
+        }
+    }
+
+    /// The lids of an envelope that nobody has said the phone number of.
+    pub fn strangers(&self, info: &MessageInfo) -> Vec<Jid> {
+        let s = &info.source;
+        let named = [Some(&s.chat), Some(&s.sender), s.recipient.as_ref()].into_iter().flatten();
+        named
+            .chain(&info.bcl_participants)
+            .filter(|j| j.is_lid())
+            .map(|j| j.to_user_jid())
+            .filter(|j| !self.store.knows_lid(&jid::bare(j)))
+            .collect()
+    }
+
+    /// Asks the library, which keeps a list of its own, for the phone numbers
+    /// of these people. Each is asked for once.
+    pub async fn ask_addresses(&self, people: Vec<Jid>) {
+        let Ok(client) = self.client() else { return };
+        for lid in people {
+            if !lock(&self.asked).insert(jid::bare(&lid)) {
+                continue;
+            }
+            match client.get_lid_pn_entry(&lid).await {
+                Ok(Some(pair)) => self.learn_pair(&Jid::lid(&*pair.lid), &Jid::pn(&*pair.phone_number)),
+                Ok(None) => {}
+                Err(e) => log::warn!("[whatsapp] looking an address up: {e}"),
+            }
+        }
     }
 
     /// `Message::order` of a message that arrives now. One that is shown

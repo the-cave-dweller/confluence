@@ -90,6 +90,15 @@ pub fn by_code(code: u16, backoff: Option<u32>, detail: &str, now: Timestamp) ->
     }
 }
 
+/// What the answer of the server to a message means.
+pub fn answered(code: &str, now: Timestamp) -> SendFailed {
+    match code.parse() {
+        Ok(code) => by_code(code, None, "", now),
+        Err(_) => Failure::new(fail::OTHER, format!("WhatsApp: {code}")),
+    }
+    .into()
+}
+
 fn offline() -> Failure {
     Failure::new(fail::OFFLINE, texts::OFFLINE)
 }
@@ -152,8 +161,9 @@ fn send(e: &SendError, now: Timestamp) -> Failure {
 }
 
 fn upload(e: &ClientUploadError) -> Failure {
-    match e.http_status() {
-        Some(413) => Failure::new(fail::TOO_LARGE, texts::TOO_LARGE),
+    match (e, e.http_status()) {
+        (ClientUploadError::Session(IqError::NotConnected | IqError::Socket(_)), _) => offline(),
+        (_, Some(413)) => Failure::new(fail::TOO_LARGE, texts::TOO_LARGE),
         _ => Failure::new(fail::UPLOAD, texts::UPLOAD),
     }
 }
@@ -434,11 +444,19 @@ pub mod tests {
     }
 
     #[test]
+    fn the_answer_to_a_message_is_a_code() {
+        assert_eq!(answered("403", NOW).code, fail::NOT_ALLOWED);
+        assert_eq!((answered("429", NOW).code, answered("429", NOW).retry_at), (fail::RATE, Some(NOW + 60_000)));
+        assert_eq!(answered("what", NOW).detail.as_deref(), Some("WhatsApp: what"));
+    }
+
+    #[test]
     fn uploads_are_told_apart_by_their_size() {
         let refused = |status| ClientUploadError::Status { context: "upload".into(), status: HttpStatusError { status } };
         assert_eq!(upload(&refused(413)).code, fail::TOO_LARGE);
         assert_eq!(upload(&refused(500)).code, fail::UPLOAD);
         assert_eq!(upload(&ClientUploadError::NoHosts).code, fail::UPLOAD);
+        assert_eq!(upload(&ClientUploadError::Session(IqError::NotConnected)).code, fail::OFFLINE);
     }
 
     #[test]

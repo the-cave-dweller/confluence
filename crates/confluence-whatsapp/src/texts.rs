@@ -24,6 +24,7 @@ sentences! {
     NOT_MEMBER = "You are no longer in this chat";
     CHAT_GONE = "This chat no longer exists";
     REFUSED_BY_PEER = "The other side does not accept this message";
+    TOO_LONG = "The text is too long";
     TOO_LARGE = "The file is too large for this network";
     UPLOAD = "The file could not be uploaded";
     FILE_MISSING = "The file is no longer on this device";
@@ -31,6 +32,12 @@ sentences! {
     PHONE_ONLY = "To send and receive new messages in this chat, use your primary phone.";
     LOOK_FIRST = "It could not be confirmed. Look at your chats before trying again";
     TOO_OLD = "This message is too old to do that here; use the phone";
+    KIND_NOT_ALLOWED = "This kind of message is not allowed here";
+    RESTRICTED = "Your account on linked devices is restricted. You can't start new chats right now.";
+
+    // In a chat
+
+    NEW_NUMBER = "This person has a new phone number";
 
     // The account
 

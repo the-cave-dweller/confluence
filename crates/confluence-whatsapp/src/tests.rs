@@ -5,11 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use confluence_core::backend::Host;
+use confluence_core::backend::{Host, SendFailed};
 use confluence_core::model::*;
 use tokio::sync::mpsc;
 use whatsapp_rust::prelude::{MessageInfo, *};
-use whatsapp_rust::types::events::{ChatPresenceUpdate, Receipt};
+use whatsapp_rust::types::events::{
+    ChatPresenceUpdate, DecryptFailMode, Receipt, UnavailableType, UndecryptableMessage,
+};
 use whatsapp_rust::types::message::{EditAttribute, MessageSource};
 use whatsapp_rust::types::presence::{ChatActivity, ReceiptType};
 use whatsapp_rust::waproto::whatsapp::message as pb;
@@ -44,19 +46,22 @@ impl Drop for Scratch {
     }
 }
 
+/// The id a message had here, its id on the network, and why it did not go.
+type Outcome = (String, Option<String>, Option<SendFailed>);
+
 #[derive(Default)]
 pub struct Daemon {
     dir: PathBuf,
     chats: Mutex<BTreeMap<String, Chat>>,
     pub messages: Mutex<HashMap<(String, String), Message>>,
-    notified: Mutex<Vec<String>>,
+    pub notified: Mutex<Vec<String>>,
     states: Mutex<Vec<AccountState>>,
     stickers: Mutex<Vec<(PathBuf, StickerInfo)>>,
     unstarred: Mutex<Vec<String>>,
     /// Everything that was told about calls, in order.
     pub calls: Mutex<Vec<CallInfo>>,
     /// The messages of each batch of history, as they were handed over.
-    batches: Mutex<Vec<Vec<String>>>,
+    pub batches: Mutex<Vec<Vec<String>>>,
     typing: Mutex<Vec<Vec<String>>>,
     recording: Mutex<Vec<Vec<String>>>,
     /// Bytes told of the files of messages.
@@ -66,6 +71,18 @@ pub struct Daemon {
     pub settings: Mutex<Settings>,
     /// The secrets of the account, by name.
     pub secrets: Mutex<HashMap<String, String>>,
+    /// A service that can neither move a chat nor fold two messages.
+    pub forgetful: AtomicBool,
+    /// Every message that was handed over, one by one or in a batch.
+    pub told: Mutex<Vec<String>>,
+    /// Chats that became another one, and messages that did.
+    pub renamed: Mutex<Vec<(String, String)>>,
+    pub aliases: Mutex<Vec<(String, String)>>,
+    /// Chats and messages that were taken away.
+    pub removed: Mutex<Vec<String>>,
+    /// What became known of messages after they were sent.
+    pub outcomes: Mutex<Vec<Outcome>>,
+    pub waits: Mutex<Vec<Option<Timestamp>>>,
 }
 
 impl Daemon {
@@ -96,12 +113,17 @@ impl Host for Daemon {
         lock(&self.chats).get(chat).cloned()
     }
     fn remove_chat(&self, _: &str, chat: &str) {
+        lock(&self.removed).push(chat.into());
         lock(&self.chats).remove(chat);
         lock(&self.messages).retain(|(c, _), _| c != chat);
     }
     fn upsert_message(&self, m: Message, notify: bool) {
         if notify {
             lock(&self.notified).push(m.id.clone());
+        }
+        lock(&self.told).push(m.id.clone());
+        if let Some(local) = &m.replaces {
+            lock(&self.messages).remove(&(m.chat.clone(), local.clone()));
         }
         lock(&self.messages).insert((m.chat.clone(), m.id.clone()), m);
     }
@@ -115,6 +137,8 @@ impl Host for Daemon {
         lock(&self.messages).get(&(chat.into(), id.into())).cloned()
     }
     fn remove_message(&self, _: &str, chat: &str, id: &str) {
+        assert!(!lock(&self.aliases).iter().any(|(alias, _)| alias == id), "{id} is another message now");
+        lock(&self.removed).push(id.into());
         lock(&self.messages).remove(&(chat.into(), id.into()));
     }
     fn typing(&self, _: &str, _: &str, users: Vec<String>) {
@@ -156,6 +180,42 @@ impl Host for Daemon {
     fn settings(&self) -> Settings {
         lock(&self.settings).clone()
     }
+    fn keeps_identity(&self) -> bool {
+        !self.forgetful.load(Ordering::Relaxed)
+    }
+    fn rename_chat(&self, _: &str, old: &str, new: &str, prefix: Option<&str>) {
+        assert!(prefix.is_none() && self.keeps_identity());
+        let mut chats = lock(&self.chats);
+        let before = chats.remove(old).expect("the old chat is there");
+        let chat = chats.get_mut(new).expect("the new chat was handed over first");
+        chat.unread += before.unread;
+        chat.pinned |= before.pinned;
+        chat.muted |= before.muted;
+        chat.archived |= before.archived;
+        let mut messages = lock(&self.messages);
+        let moved: Vec<_> = messages.keys().filter(|(chat, _)| chat == old).cloned().collect();
+        for key in moved {
+            let m = messages.remove(&key).unwrap();
+            messages.entry((new.into(), key.1)).or_insert(Message { chat: new.into(), ..m });
+        }
+        lock(&self.renamed).push((old.into(), new.into()));
+    }
+    fn alias_message(&self, _: &str, chat: &str, alias: &str, id: &str) {
+        assert!(self.keeps_identity());
+        let mut messages = lock(&self.messages);
+        if let Some(m) = messages.remove(&(chat.into(), alias.into())) {
+            let kept = messages.entry((chat.into(), id.into()));
+            let kept = kept.or_insert_with(|| Message { id: id.into(), ..m.clone() });
+            kept.starred |= m.starred;
+        }
+        lock(&self.aliases).push((alias.into(), id.into()));
+    }
+    fn send_wait(&self, _: &str, until: Option<Timestamp>) {
+        lock(&self.waits).push(until);
+    }
+    fn send_outcome(&self, _: &str, _: &str, local: &str, id: Option<&str>, failed: Option<SendFailed>) {
+        lock(&self.outcomes).push((local.into(), id.map(Into::into), failed));
+    }
 }
 
 /// Builds the real client on an empty store. It must notice that no phone is
@@ -180,11 +240,11 @@ pub struct Bench {
     errands: mpsc::UnboundedReceiver<Errand>,
 }
 
-const ANA: &str = "34600111222@s.whatsapp.net";
-const ANA_LID: &str = "99887766@lid";
-const GROUP: &str = "120363000000000001@g.us";
+pub const ANA: &str = "34600111222@s.whatsapp.net";
+pub const ANA_LID: &str = "99887766@lid";
+pub const GROUP: &str = "120363000000000001@g.us";
 
-fn bench() -> Bench {
+pub fn bench() -> Bench {
     bench_in(PathBuf::new())
 }
 
@@ -223,21 +283,28 @@ pub fn envelope(id: &str, chat: &str, sender: &str, alt: Option<&str>) -> Messag
     info
 }
 
+/// A message that came and cannot be read yet.
+pub fn unreadable(id: &str, chat: &str, sender: &str) -> Event {
+    let u = UndecryptableMessage::builder().info(Arc::new(envelope(id, chat, sender, None)));
+    let u = u.is_unavailable(false).unavailable_type(UnavailableType::Unknown);
+    Event::UndecryptableMessage(u.decrypt_fail_mode(DecryptFailMode::Show).build())
+}
+
 impl Bench {
-    fn receive(&self, id: &str, chat: &str, sender: &str, alt: Option<&str>, message: &wa::Message) {
+    pub fn receive(&self, id: &str, chat: &str, sender: &str, alt: Option<&str>, message: &wa::Message) {
         self.shared.on_message(message, &envelope(id, chat, sender, alt), None);
     }
 
-    fn message(&self, chat: &str, id: &str) -> Message {
+    pub fn message(&self, chat: &str, id: &str) -> Message {
         self.host.get_message("", chat, id).expect("message is stored")
     }
 
-    fn chat(&self, id: &str) -> Chat {
+    pub fn chat(&self, id: &str) -> Chat {
         self.host.get_chat("", id).expect("chat is stored")
     }
 }
 
-fn protocol(kind: pb::protocol_message::Type, target: &str, edited: Option<wa::Message>) -> wa::Message {
+pub fn protocol(kind: pb::protocol_message::Type, target: &str, edited: Option<wa::Message>) -> wa::Message {
     let mut key = wa::MessageKey::default();
     key.id = Some(target.into());
     let mut p = pb::ProtocolMessage::default();
@@ -278,6 +345,164 @@ async fn a_person_has_one_chat_under_both_addresses() {
     assert_eq!(b.message(ANA, "A1").sender, ANA);
     b.receive("A3", ANA, ANA, None, &wa::Message::text("again"));
     assert_eq!(lock(&b.host.chats).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lid_chat_uses_library_mapping() {
+    use whatsapp_rust::test_support::CallFixture;
+    let b = bench();
+    let fixture = CallFixture::new().await.unwrap();
+    let (lid, phone) = (fixture.peer().to_string(), fixture.cache_peer_phone("34600111222").await.to_string());
+    b.shared.set_client(Some(fixture.client().clone()));
+    // The message itself does not say whose address it is.
+    let info = envelope("A1", &lid, &lid, None);
+    b.shared.ask_addresses(b.shared.strangers(&info)).await;
+    b.shared.on_message(&wa::Message::text("hi"), &info, None);
+    assert_eq!(lock(&b.host.chats).keys().cloned().collect::<Vec<_>>(), [phone.as_str()]);
+    assert_eq!(b.message(&phone, "A1").sender, phone);
+    // Nobody is asked about twice, and those who are known not at all.
+    assert!(b.shared.strangers(&info).is_empty());
+    let unknown = envelope("A2", "777@lid", "777@lid", None);
+    b.shared.ask_addresses(b.shared.strangers(&unknown)).await;
+    assert!(!b.shared.strangers(&unknown).is_empty());
+    fixture.shutdown().await.unwrap();
+}
+
+/// A chat with something the service knows of it.
+fn lid_chat() -> Bench {
+    let b = bench();
+    for id in ["A1", "A2"] {
+        b.receive(id, ANA_LID, ANA_LID, None, &wa::Message::text(id));
+    }
+    b.shared.update_known_chat(ANA_LID, |c| c.pinned = true);
+    b
+}
+
+#[tokio::test]
+async fn learned_pair_renames_open_chat() {
+    let b = lid_chat();
+    b.shared.learn_lid(ANA_LID, ANA);
+    b.shared.learn_lid(ANA_LID, ANA);
+    assert_eq!(*lock(&b.host.renamed), [(ANA_LID.to_string(), ANA.to_string())]);
+    // Who has it open is told of a new name and not of a chat that went away.
+    assert!(lock(&b.host.removed).is_empty());
+    assert_eq!((b.chat(ANA).unread, b.chat(ANA).pinned), (2, true));
+    assert_eq!(b.message(ANA, "A2").sender, ANA);
+
+    // Into one that is there: put away stays only what was so in both.
+    for (there, archived) in [(true, true), (false, false)] {
+        let b = lid_chat();
+        b.shared.update_known_chat(ANA_LID, |c| c.archived = true);
+        b.receive("B1", ANA, ANA, None, &wa::Message::text("B1"));
+        b.shared.update_known_chat(ANA, |c| c.archived = there);
+        b.shared.learn_lid(ANA_LID, ANA);
+        assert_eq!((b.chat(ANA).archived, b.chat(ANA).unread), (archived, 3));
+    }
+}
+
+#[tokio::test]
+async fn a_learned_pair_waits_for_the_service() {
+    let b = lid_chat();
+    b.host.forgetful.store(true, Ordering::Relaxed);
+    b.shared.learn_lid(ANA_LID, ANA);
+    b.shared.tell_held_pairs();
+    b.receive("A3", ANA_LID, ANA_LID, Some(ANA), &wa::Message::text("A3"));
+    // Nothing moves, and the chat goes on where it is.
+    assert!(lock(&b.host.renamed).is_empty() && lock(&b.host.removed).is_empty());
+    assert_eq!(lock(&b.host.chats).keys().cloned().collect::<Vec<_>>(), [ANA_LID]);
+    assert_eq!(b.chat(ANA_LID).unread, 3);
+    b.host.forgetful.store(false, Ordering::Relaxed);
+    b.shared.catch_up();
+    b.shared.catch_up();
+    assert_eq!(*lock(&b.host.renamed), [(ANA_LID.to_string(), ANA.to_string())]);
+    assert_eq!(listed(&b, ANA), ["A1", "A2", "A3"]);
+    assert_eq!(b.chat(ANA).unread, 3);
+    b.receive("A4", ANA_LID, ANA_LID, None, &wa::Message::text("A4"));
+    assert_eq!(b.message(ANA, "A4").sender, ANA);
+
+    // Without a chat under it an address can be learned at any time.
+    let b = bench();
+    b.host.forgetful.store(true, Ordering::Relaxed);
+    b.shared.learn_lid(ANA_LID, ANA);
+    b.receive("A1", ANA_LID, ANA_LID, None, &wa::Message::text("A1"));
+    assert_eq!(b.message(ANA, "A1").sender, ANA);
+}
+
+fn number_changed(old: &str, new: &str) -> Event {
+    let changed = whatsapp_rust::types::events::ContactNumberChanged::builder()
+        .old_jid(old.parse().unwrap())
+        .new_jid(new.parse().unwrap())
+        .timestamp(whatsapp_rust::wacore::time::from_secs(1_700_000_500).unwrap());
+    Event::ContactNumberChanged(changed.build())
+}
+
+#[tokio::test]
+async fn a_new_number_moves_the_chat() {
+    let new = "34611222333@s.whatsapp.net";
+    let b = bench();
+    b.receive("A1", ANA, ANA, None, &wa::Message::text("I am moving"));
+    b.shared.on_event(&number_changed(ANA, new));
+    assert_eq!(*lock(&b.host.renamed), [(ANA.to_string(), new.to_string())]);
+    assert_eq!((b.message(new, "A1").sender.as_str(), b.chat(new).unread), (new, 1));
+    // The old number is nobody's address now: it can be given to another.
+    b.receive("B1", ANA, ANA, None, &wa::Message::text("wrong person"));
+    assert_eq!(b.message(ANA, "B1").sender, ANA);
+
+    // With messages under both, each says so and stays.
+    b.shared.on_event(&number_changed(ANA, new));
+    b.shared.on_event(&number_changed(ANA, new));
+    assert_eq!(lock(&b.host.renamed).len(), 1);
+    for chat in [ANA, new] {
+        let ids = listed(&b, chat);
+        let Content::Service(line) = b.message(chat, &ids[1]).content else { panic!("no line in {chat}") };
+        assert_eq!((ids.len(), line.kind.as_str(), line.value.as_deref()), (2, "migrated", Some("+34611222333")));
+        assert_eq!(line.text, "This person has a new phone number");
+    }
+    // A number that never wrote is no news.
+    b.shared.on_event(&number_changed("34600999888@s.whatsapp.net", "34600999889@s.whatsapp.net"));
+    assert_eq!(lock(&b.host.chats).len(), 2);
+
+    // The service may not be able to move it yet.
+    let b = bench();
+    b.receive("A1", ANA, ANA, None, &wa::Message::text("I am moving"));
+    b.host.forgetful.store(true, Ordering::Relaxed);
+    b.shared.on_event(&number_changed(ANA, new));
+    b.receive("A2", ANA, ANA, None, &wa::Message::text("not yet"));
+    assert_eq!(listed(&b, ANA), ["A1", "A2"]);
+    b.host.forgetful.store(false, Ordering::Relaxed);
+    b.shared.catch_up();
+    assert_eq!(listed(&b, new), ["A1", "A2"]);
+    assert!(b.host.get_chat("", ANA).is_none());
+}
+
+#[tokio::test]
+async fn own_list_message_reaches_each_chat() {
+    let b = bench();
+    b.shared.learn_lid(ANA_LID, ANA);
+    let mut info = envelope("L1", "1700000000@broadcast", "34999:3@s.whatsapp.net", None);
+    let luis = "34600999888@s.whatsapp.net";
+    info.bcl_participants = [ANA_LID, luis].map(|j| j.parse().unwrap()).into();
+    b.receive("A1", ANA, ANA, None, &wa::Message::text("are you there?"));
+    b.shared.store.set_timer(ANA, 86_400).unwrap();
+    b.shared.on_message(&wa::Message::text("to all"), &info, None);
+    assert_eq!(lock(&b.host.chats).len(), 2);
+    // It answers nobody, and the messages of her chat still disappear.
+    assert_eq!((b.chat(ANA).unread, b.shared.store.unread_count(ANA).unwrap()), (1, 1));
+    assert_eq!((b.shared.store.timer(ANA).unwrap(), b.shared.store.timer(luis).unwrap()), (86_400, 0));
+    for chat in [ANA, luis] {
+        let m = b.message(chat, "L1");
+        assert_eq!((m.outgoing, m.content.preview().as_str(), m.status), (true, "to all", Delivery::Sent));
+    }
+    // What becomes of it in one chat is that chat's.
+    b.shared.on_event(&receipt(luis, luis, false, &["L1"], ReceiptType::Read));
+    assert_eq!((b.message(ANA, "L1").status, b.message(luis, "L1").status), (Delivery::Sent, Delivery::Read));
+}
+
+#[tokio::test]
+async fn without_names_nothing_is_made_up() {
+    let b = bench();
+    b.receive("L1", "1700000000@broadcast", "34999@s.whatsapp.net", None, &wa::Message::text("to all"));
+    assert!(lock(&b.host.chats).is_empty() && lock(&b.host.messages).is_empty());
 }
 
 #[tokio::test]
@@ -408,7 +633,7 @@ async fn the_last_reaction_of_the_history_is_the_one_that_stays() {
     assert_eq!(left(&[(false, "👍"), (true, "🎉"), (false, "🎉")]), [("🎉".to_string(), 2, true)]);
 }
 
-fn stored(id: &str, from_me: bool, ts: u64, message: Option<wa::Message>) -> wa::WebMessageInfo {
+pub fn stored(id: &str, from_me: bool, ts: u64, message: Option<wa::Message>) -> wa::WebMessageInfo {
     let mut key = wa::MessageKey::default();
     key.id = Some(id.into());
     key.from_me = Some(from_me);
@@ -421,7 +646,7 @@ fn stored(id: &str, from_me: bool, ts: u64, message: Option<wa::Message>) -> wa:
     w
 }
 
-fn conversation(id: &str, messages: Vec<wa::WebMessageInfo>) -> wa::Conversation {
+pub fn conversation(id: &str, messages: Vec<wa::WebMessageInfo>) -> wa::Conversation {
     let mut c = wa::Conversation::default();
     c.id = id.into();
     c.messages = messages
@@ -471,7 +696,7 @@ async fn history_fills_a_chat_quietly() {
 }
 
 /// Ids of a chat as the archive lists them.
-fn listed(b: &Bench, chat: &str) -> Vec<String> {
+pub fn listed(b: &Bench, chat: &str) -> Vec<String> {
     let messages = lock(&b.host.messages);
     let mut rows: Vec<_> =
         messages.values().filter(|m| m.chat == chat).map(|m| (m.ts, m.order, m.id.clone())).collect();
@@ -575,6 +800,22 @@ async fn numbers_of_the_phone_count_only_when_all_have_one() {
 }
 
 #[tokio::test]
+async fn a_time_after_the_next_message_is_that_ones() {
+    let second = 1_700_000_100;
+    // The one in the middle waited on its way, and says so with its time.
+    let b = bench();
+    let mut c = conversation(ANA, Vec::new());
+    for (id, ts, number) in [("C", second + 5, 3), ("B", second + 60, 2), ("A", second, 1)] {
+        let mut page = conversation(ANA, vec![stored(id, false, ts, Some(wa::Message::text(id)))]);
+        page.messages[0].msg_order_id = Some(number);
+        c.messages.append(&mut page.messages);
+    }
+    b.shared.on_conversation(&c, false);
+    assert_eq!(listed(&b, ANA), ["A", "B", "C"]);
+    assert_eq!(b.message(ANA, "B").ts, (second as i64 + 5) * 1000);
+}
+
+#[tokio::test]
 async fn joining_two_chats_keeps_the_order_of_their_messages() {
     let b = bench();
     for id in ["A1", "A2", "A3"] {
@@ -615,7 +856,7 @@ async fn history_voice_notes_are_stored_as_played() {
     assert!(!played("L1"));
 }
 
-fn receipt(chat: &str, by: &str, from_me: bool, ids: &[&str], kind: ReceiptType) -> Event {
+pub fn receipt(chat: &str, by: &str, from_me: bool, ids: &[&str], kind: ReceiptType) -> Event {
     let mut source = envelope("", chat, by, None).source;
     source.is_from_me = from_me;
     let now = whatsapp_rust::wacore::time::from_secs(1_700_000_900).unwrap();

@@ -3,6 +3,8 @@
 use std::hash::{BuildHasher, RandomState};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -19,7 +21,7 @@ use whatsapp_rust::prelude::*;
 use whatsapp_rust::upload::{UploadOptions, UploadResponse};
 use whatsapp_rust::wacore::download::{Downloadable, MediaType};
 use whatsapp_rust::waproto::codec;
-use whatsapp_rust::{MediaRetryResult, MediaReuploadError, MediaReuploadRequest};
+use whatsapp_rust::{ClientUploadError, MediaRetryResult, MediaReuploadError, MediaReuploadRequest};
 
 use crate::errors::Failure;
 use crate::jid::Target;
@@ -276,63 +278,127 @@ fn unreadable(e: std::io::Error) -> anyhow::Error {
     not_sent(Failure::new(fail::FILE_MISSING, texts::FILE_MISSING))
 }
 
-async fn upload(client: &Client, bytes: Vec<u8>, kind: MediaType) -> Result<UploadResponse> {
-    client.upload(bytes, kind, UploadOptions::default()).await.map_err(not_sent)
+/// What a file is sent as, with what the network wants to know of it.
+#[derive(Clone)]
+pub enum Shape {
+    Image(ImageOptions, u32, u32),
+    Video(VideoOptions),
+    Audio(AudioOptions),
+    Document(DocumentOptions),
+    Sticker(stickers::WebpInfo),
 }
 
-/// Uploads a file and builds the message that carries it.
-pub async fn outgoing(client: &Client, media: &OutgoingMedia) -> Result<wa::Message> {
+/// Where the files of messages go.
+#[async_trait]
+pub trait Uploads: Send + Sync {
+    /// Uploads a file and returns a message that carries it and nothing else.
+    async fn upload(&self, bytes: Vec<u8>, shape: Shape) -> Result<wa::Message, ClientUploadError>;
+}
+
+#[async_trait]
+impl Uploads for Client {
+    async fn upload(&self, bytes: Vec<u8>, shape: Shape) -> Result<wa::Message, ClientUploadError> {
+        let kind = match &shape {
+            Shape::Image(..) => MediaType::Image,
+            Shape::Video(_) => MediaType::Video,
+            Shape::Audio(_) => MediaType::Audio,
+            Shape::Document(_) => MediaType::Document,
+            Shape::Sticker(_) => MediaType::Sticker,
+        };
+        let uploaded = Client::upload(self, bytes, kind, UploadOptions::default()).await?;
+        Ok(match shape {
+            Shape::Image(options, width, height) => {
+                let mut m = image_message(uploaded, options);
+                if let Some(i) = m.image_message.as_option_mut() {
+                    (i.width, i.height) = (Some(width), Some(height));
+                }
+                m
+            }
+            Shape::Video(options) => video_message(uploaded, options),
+            Shape::Audio(options) => audio_message(uploaded, options),
+            Shape::Document(options) => document_message(uploaded, options),
+            Shape::Sticker(info) => sticker_message(uploaded, &info),
+        })
+    }
+}
+
+/// What is uploaded: a file as it is, or something made of one.
+enum Bytes<'a> {
+    File(&'a Path),
+    Made(Vec<u8>),
+}
+
+/// Pauses between the tries to upload a file.
+const TRY_AGAIN: [Duration; 3] = if cfg!(test) {
+    [Duration::from_millis(1); 3]
+} else {
+    [Duration::from_secs(1), Duration::from_secs(3), Duration::from_secs(9)]
+};
+
+/// Uploads a file, trying again when it fails.
+async fn upload(to: &dyn Uploads, bytes: Bytes<'_>, shape: Shape) -> Result<wa::Message> {
+    let mut pauses = TRY_AGAIN.iter();
+    loop {
+        let read = match &bytes {
+            // Read each time: a large one is not held twice.
+            Bytes::File(path) => tokio::fs::read(path).await.map_err(unreadable)?,
+            Bytes::Made(bytes) => bytes.clone(),
+        };
+        let why = match to.upload(read, shape.clone()).await {
+            Ok(message) => return Ok(message),
+            Err(e) => e,
+        };
+        match &why {
+            // Its whole answer has no place here.
+            ClientUploadError::Status { status, .. } => log::warn!("[whatsapp] uploading a file: answer {status}"),
+            why => log::warn!("[whatsapp] uploading a file: {why}"),
+        }
+        let why = Failure::from(why);
+        match pauses.next().filter(|_| why.code == fail::UPLOAD) {
+            Some(pause) => tokio::time::sleep(*pause).await,
+            None => return Err(not_sent(why)),
+        }
+    }
+}
+
+/// Uploads a file and builds the message that carries it, without the words
+/// under it or what it answers.
+pub async fn outgoing(to: &dyn Uploads, media: &OutgoingMedia) -> Result<wa::Message> {
     let path = PathBuf::from(&media.path);
     if tokio::fs::metadata(&path).await.map_err(unreadable)?.len() > MAX_UPLOAD {
         return Err(not_sent(Failure::new(fail::TOO_LARGE, texts::TOO_LARGE)));
     }
-    let bytes = tokio::fs::read(&path).await.map_err(unreadable)?;
     let mime = media.mime.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| guess_mime(&path, media.kind).into());
-    let caption = media.caption.clone().filter(|c| !c.is_empty());
-    let upload = |bytes: Vec<u8>, kind: MediaType| upload(client, bytes, kind);
 
     match media.kind {
         MediaKind::Image => {
-            let source = bytes.clone();
+            let source = tokio::fs::read(&path).await.map_err(unreadable)?;
             if let Some(p) = tokio::task::spawn_blocking(move || prepare_picture(source)).await? {
-                let mut options = ImageOptions::default().with_mimetype(p.mime).with_jpeg_thumbnail(p.thumbnail);
-                if let Some(c) = caption {
-                    options = options.with_caption(c);
-                }
-                let mut m = image_message(upload(p.bytes, MediaType::Image).await?, options);
-                if let Some(i) = m.image_message.as_option_mut() {
-                    (i.width, i.height) = (Some(p.width), Some(p.height));
-                }
-                return Ok(m);
+                let options = ImageOptions::default().with_mimetype(p.mime).with_jpeg_thumbnail(p.thumbnail);
+                return upload(to, Bytes::Made(p.bytes), Shape::Image(options, p.width, p.height)).await;
             }
             // Falls through: a picture nobody could show still arrives as a file.
         }
         MediaKind::Video => {
             let mut options = VideoOptions::default().with_mimetype(mime);
-            if let Some(c) = caption {
-                options = options.with_caption(c);
-            }
             if let Some(s) = seconds(media) {
                 options = options.with_duration_seconds(s);
             }
-            return Ok(video_message(upload(bytes, MediaType::Video).await?, options));
+            return upload(to, Bytes::File(&path), Shape::Video(options)).await;
         }
         MediaKind::Voice | MediaKind::Audio => {
             let options = audio_options(media, mime)?;
-            return Ok(audio_message(upload(bytes, MediaType::Audio).await?, options));
+            return upload(to, Bytes::File(&path), Shape::Audio(options)).await;
         }
         MediaKind::Sticker => {
-            return sticker(client, bytes).await;
+            return sticker(to, tokio::fs::read(&path).await.map_err(unreadable)?).await;
         }
         MediaKind::File => {}
     }
 
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
-    let mut options = DocumentOptions::default().with_mimetype(mime).with_file_name(name.clone()).with_title(name);
-    if let Some(c) = media.caption.clone().filter(|c| !c.is_empty()) {
-        options = options.with_caption(c);
-    }
-    Ok(document_message(upload(bytes, MediaType::Document).await?, options))
+    let options = DocumentOptions::default().with_mimetype(mime).with_file_name(name.clone()).with_title(name);
+    upload(to, Bytes::File(&path), Shape::Document(options)).await
 }
 
 /// Length for the network, which counts whole seconds.
@@ -366,16 +432,19 @@ fn bars(samples: &[u8]) -> Vec<u8> {
 }
 
 /// Uploads a sticker and builds its message, without sending it.
-pub async fn sticker(client: &Client, bytes: Vec<u8>) -> Result<wa::Message> {
+pub async fn sticker(to: &dyn Uploads, bytes: Vec<u8>) -> Result<wa::Message> {
     let prepared = tokio::task::spawn_blocking(move || stickers::prepare(bytes)).await?;
     let (bytes, info) = prepared.map_err(|e| {
         log::warn!("[whatsapp] a sticker cannot be sent: {e:#}");
         not_sent(Failure::new(fail::BAD_MEDIA, texts::BAD_MEDIA))
     })?;
-    let uploaded = upload(client, bytes, MediaType::Sticker).await?;
+    upload(to, Bytes::Made(bytes), Shape::Sticker(info)).await
+}
+
+fn sticker_message(uploaded: UploadResponse, info: &stickers::WebpInfo) -> wa::Message {
     // There is no builder for stickers; a picture has the same fields.
     let mut m = image_message(uploaded, ImageOptions::default());
-    let i = m.image_message.take().context("no upload")?;
+    let i = m.image_message.take().unwrap_or_default();
     let mut s = wa::message::StickerMessage::default();
     s.url = i.url;
     s.direct_path = i.direct_path;
@@ -389,38 +458,100 @@ pub async fn sticker(client: &Client, bytes: Vec<u8>) -> Result<wa::Message> {
     s.is_animated = Some(info.animated);
     let mut m = wa::Message::default();
     m.sticker_message = MessageField::some(s);
-    Ok(m)
+    m
 }
 
 /// Downloads a message's media and returns its local path.
 pub async fn fetch(shared: &Shared, chat: &str, id: &str) -> Result<String> {
+    fetch_from(shared, chat, id, || Ok(shared.online()? as Arc<dyn Source>)).await
+}
+
+/// Same, of the best copy there is of it: a picture often comes twice. `from`
+/// is asked for only when something has to come from there.
+async fn fetch_from(
+    shared: &Shared,
+    chat: &str,
+    id: &str,
+    from: impl Fn() -> Result<Arc<dyn Source>> + Send + Sync,
+) -> Result<String> {
     let stored = shared.host.get_message(&shared.account, chat, id).context("no such message")?;
-    let Content::Media(info) = &stored.content else { bail!("the message has no media") };
-    if let Some(path) = info.path.clone().filter(|p| Path::new(p).exists()) {
-        return Ok(path);
+    let Content::Media(info) = stored.content else { bail!("the message has no media") };
+    let here = info.path.clone().filter(|p| Path::new(p).exists());
+    let entry = shared.store.entry(chat, id)?;
+    let Some(entry) = entry else {
+        // Without its keys a file cannot be had from anywhere.
+        return here.ok_or_else(|| MediaGone.into());
+    };
+    let mut copy = shared.chosen(&entry);
+    loop {
+        if let Some(path) = &here
+            && entry.have.as_deref().unwrap_or(id) == copy.id
+        {
+            return Ok(path.clone());
+        }
+        let own = copy.id == entry.id;
+        let why = match fetch_copy(shared, &entry, &copy, &info, &from).await {
+            Ok(path) => return Ok(path),
+            Err(e) if own => return Err(e),
+            Err(e) => e,
+        };
+        if why.downcast_ref::<MediaGone>().is_none() {
+            // It may come another time; until then there is the other one.
+            return here.ok_or(why);
+        }
+        log::info!("[whatsapp] the better copy of a file is gone: {why:#}");
+        if shared.host.transfer_is_manual(&shared.account, chat, id) {
+            // Then the phone was asked for it, and has it no more.
+            shared.drop_part(chat, &copy.id, false);
+            copy = shared.chosen(&entry);
+        } else {
+            copy = entry.clone();
+        }
     }
-    // Without its keys a file cannot be had from anywhere.
-    let entry = shared.store.entry(chat, id)?.ok_or(MediaGone)?;
-    let proto = entry.proto.as_ref().ok_or(MediaGone)?;
+}
+
+/// Downloads one of the copies of a file and makes it the one of its message.
+async fn fetch_copy(
+    shared: &Shared,
+    whole: &Entry,
+    copy: &Entry,
+    info: &Media,
+    from: impl Fn() -> Result<Arc<dyn Source>>,
+) -> Result<String> {
+    let (chat, id) = (whole.chat.as_str(), whole.id.as_str());
+    let proto = copy.proto.as_ref().ok_or(MediaGone)?;
     let mut message = codec::message_decode(proto).map_err(|e| anyhow!("stored message: {e}"))?;
-    let name = format!("{}.{}", message_file(chat, id), extension(&info.mime, info.file_name.as_deref()));
-    let path = shared.media_dir().join(name);
+    let own = copy.id == whole.id;
+    let (name, extension) = match copy.link.filter(|_| !own) {
+        // Another name than that of the copy before it, for who shows it.
+        Some(link) => {
+            let mime = shared.stored_file(copy).map_or_else(|| info.mime.clone(), |file| file.mime);
+            (format!("{}-{}", message_file(chat, id), link.code()), extension(&mime, None))
+        }
+        None => (message_file(chat, id), extension(&info.mime, info.file_name.as_deref())),
+    };
+    let path = shared.media_dir().join(format!("{name}.{extension}"));
+    let done = |path: &Path| {
+        let path = path.to_string_lossy().into_owned();
+        shared.set_file(chat, id, &copy.id, &path);
+        path
+    };
 
     let sticker = stickers::from_message(&message, 0);
     // The same few stickers come up again and again.
-    let copy = sticker.as_ref().and_then(|s| shared.store.sticker(&s.hash).ok().flatten()).and_then(|s| s.path);
-    if let Some(copy) = copy.filter(|c| Path::new(c).exists()) {
+    let known = sticker.as_ref().and_then(|s| shared.store.sticker(&s.hash).ok().flatten()).and_then(|s| s.path);
+    if let Some(known) = known.filter(|c| Path::new(c).exists()) {
         // Copying a file onto itself would empty it.
-        if Path::new(&copy) != path {
+        if Path::new(&known) != path {
             let part = Aside::of(&path);
-            tokio::fs::copy(&copy, &part.0).await?;
+            tokio::fs::copy(&known, &part.0).await?;
             part.finish(&path).await?;
         }
-        return Ok(set_path(shared, chat, id, &path));
+        return Ok(done(&path));
     }
 
-    let client = shared.online()?;
-    obtain(shared, &*client, &entry, &mut message, info.size, &path).await?;
+    let size = downloadable(&message).and_then(|file| file.file_length()).or(info.size);
+    obtain(shared, &*from()?, copy, id, &mut message, size, &path).await?;
 
     if sticker.is_some()
         && let Some(sticker) = stickers::from_message(&message, 0)
@@ -428,7 +559,39 @@ pub async fn fetch(shared: &Shared, chat: &str, id: &str) -> Result<String> {
         // Its keys are needed if the user makes it a favourite.
         shared.note_sticker(stickers::Record { path: Some(path.to_string_lossy().into_owned()), ..sticker });
     }
-    Ok(set_path(shared, chat, id, &path))
+    Ok(done(&path))
+}
+
+/// Downloads the film of a photo and returns its local path.
+pub async fn fetch_film(shared: &Shared, chat: &str, id: &str) -> Result<String> {
+    fetch_film_from(shared, chat, id, || Ok(shared.online()? as Arc<dyn Source>)).await
+}
+
+async fn fetch_film_from(
+    shared: &Shared,
+    chat: &str,
+    id: &str,
+    from: impl Fn() -> Result<Arc<dyn Source>>,
+) -> Result<String> {
+    let whole = shared.store.entry(chat, id)?.context("no such message")?;
+    let film = shared.film_of(&whole).ok_or(MediaGone)?;
+    let path = shared.media_dir().join(format!("motion-{}.mp4", message_file(chat, id)));
+    if !path.exists() {
+        let mut message = codec::message_decode(film.proto.as_ref().ok_or(MediaGone)?)
+            .map_err(|e| anyhow!("stored message: {e}"))?;
+        let size = downloadable(&message).and_then(|file| file.file_length());
+        obtain(shared, &*from()?, &film, id, &mut message, size, &path).await?;
+    }
+    let path = path.to_string_lossy().into_owned();
+    // Read again: the message may have changed during the download.
+    if let Some(mut m) = shared.host.get_message(&shared.account, chat, id)
+        && let Content::Media(info) = &mut m.content
+        && info.motion_path.as_ref() != Some(&path)
+    {
+        info.motion_path = Some(path.clone());
+        shared.host.upsert_message(m, false);
+    }
+    Ok(path)
 }
 
 /// Hears how many bytes of a file there are.
@@ -436,7 +599,7 @@ type Told = Box<dyn FnMut(u64) + Send>;
 
 /// Where the files of messages come from.
 #[async_trait]
-trait Source: Sync {
+trait Source: Send + Sync {
     async fn download(&self, message: &wa::Message, path: &Path, told: Told) -> Result<()>;
     /// Asks the phone to upload a file again and returns its new address.
     async fn ask_phone(&self, target: &Target, key: &[u8; 32]) -> Result<String>;
@@ -454,18 +617,20 @@ impl Source for Client {
 }
 
 /// Downloads the file of a message and, when the user wants it, one the server
-/// no longer has.
+/// no longer has. `shown` is the message the user sees it in.
 async fn obtain(
     shared: &Shared,
     from: &dyn Source,
     entry: &Entry,
+    shown: &str,
     message: &mut wa::Message,
     size: Option<u64>,
     path: &Path,
 ) -> Result<()> {
     let (chat, id) = (entry.chat.as_str(), entry.id.as_str());
     let told = || -> Told {
-        let (host, account, chat, id) = (shared.host.clone(), shared.account.clone(), chat.to_string(), id.to_string());
+        let (host, account) = (shared.host.clone(), shared.account.clone());
+        let (chat, id) = (chat.to_string(), shown.to_string());
         let total = size.filter(|size| *size > 0);
         Box::new(move |done| host.transfer_progress(&account, &chat, &id, done, total))
     };
@@ -476,7 +641,7 @@ async fn obtain(
     // The server drops files after some weeks; the phone can upload again.
     // That is for the file somebody wants now, not for every old one of a page
     // of history.
-    let manual = shared.host.transfer_is_manual(&shared.account, chat, id);
+    let manual = shared.host.transfer_is_manual(&shared.account, chat, shown);
     let key = downloadable(message).and_then(|d| d.media_key()).and_then(|k| <[u8; 32]>::try_from(k).ok());
     let Some(key) = key.filter(|_| manual) else {
         return Err(if is_refused(&first) { first.context(MediaGone) } else { first });
@@ -528,19 +693,6 @@ fn uploaded_again(answer: Result<MediaRetryResult, MediaReuploadError>) -> Resul
         Err(e) => log::info!("[whatsapp] the phone did not upload a file again: {e}"),
     }
     bail!("The phone did not send the file again; it has to be online")
-}
-
-/// Records where a message's file is.
-fn set_path(shared: &Shared, chat: &str, id: &str, path: &Path) -> String {
-    let path = path.to_string_lossy().into_owned();
-    // Read again: the message may have changed during the download.
-    if let Some(mut m) = shared.host.get_message(&shared.account, chat, id)
-        && let Content::Media(info) = &mut m.content
-    {
-        info.path = Some(path.clone());
-        shared.host.upsert_message(m, false);
-    }
-    path
 }
 
 /// A file that is not whole yet, under a name that says so. It goes away with
@@ -625,13 +777,14 @@ pub async fn download(client: &Client, message: &wa::Message, path: &Path, told:
 mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;
-    use std::time::Duration;
 
     use whatsapp_rust::download::DownloadCause;
     use whatsapp_rust::test_support::CallFixture;
     use whatsapp_rust::wacore::error::BoxedErrorSource;
+    use whatsapp_rust::waproto::whatsapp::message_association::AssociationType;
 
     use super::*;
+    use crate::parts::tests as parts;
     use crate::shared::lock;
     use crate::tests::{Bench, Scratch, bench_in, envelope};
 
@@ -949,7 +1102,7 @@ mod tests {
             ..Entry::default()
         };
         b.shared.store.add(std::slice::from_ref(&entry)).unwrap();
-        obtain(&b.shared, from, &entry, &mut video("/old"), Some(4), &b.shared.media_dir().join("v.mp4")).await
+        obtain(&b.shared, from, &entry, "V1", &mut video("/old"), Some(4), &b.shared.media_dir().join("v.mp4")).await
     }
 
     #[tokio::test]
@@ -1068,6 +1221,100 @@ mod tests {
                 assert!(fetch(&b.shared, ANA, id).await.unwrap_err().is::<MediaGone>());
             }
         }
+    }
+
+    // One message with more than one file
+
+    async fn take_best(b: &Bench, from: &Arc<Fake>) -> Result<String> {
+        fetch_from(&b.shared, ANA, "P", || Ok(from.clone() as Arc<dyn Source>)).await
+    }
+
+    fn shown(b: &Bench) -> Media {
+        match b.message(ANA, "P").content {
+            Content::Media(m) => m,
+            other => panic!("not a file: {other:?}"),
+        }
+    }
+
+    fn addresses(fake: &Fake) -> Vec<String> {
+        lock(&fake.tried).iter().map(|(address, _)| address.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn fetch_prefers_better_copy() {
+        let dir = Scratch::new("better");
+        let b = bench_in(dir.path());
+        let fake = Arc::new(Fake::default());
+        b.receive("P", ANA, ANA, None, &parts::photo(1600, 1200, "/sd"));
+        let first = take_best(&b, &fake).await.unwrap();
+        assert_eq!((shown(&b).path.as_ref(), shown(&b).quality), (Some(&first), MediaQuality::Standard));
+
+        // The file that is here stays until the better one is.
+        b.receive("C", ANA, ANA, None, &parts::hd("P"));
+        assert_eq!((shown(&b).path.as_ref(), shown(&b).quality), (Some(&first), MediaQuality::Hd));
+        let second = take_best(&b, &fake).await.unwrap();
+        assert_ne!(first, second);
+        assert_eq!(shown(&b).path.as_ref(), Some(&second));
+        assert!(Path::new(&second).exists() && !Path::new(&first).exists());
+        assert_eq!(b.shared.store.entry(ANA, "P").unwrap().unwrap().have.as_deref(), Some("C"));
+
+        // Nor is it had twice, or is there anything but it.
+        assert_eq!(take_best(&b, &fake).await.unwrap(), second);
+        assert_eq!(addresses(&fake), ["/sd", "/hd"]);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(lock(&b.host.progress).iter().all(|(id, ..)| id == "P"));
+    }
+
+    #[tokio::test]
+    async fn hd_gone_falls_back_to_standard() {
+        let dir = Scratch::new("fall-back");
+        let b = bench_in(dir.path());
+        b.receive("P", ANA, ANA, None, &parts::photo(1600, 1200, "/sd"));
+        b.receive("C", ANA, ANA, None, &parts::hd("P"));
+        // Nobody asked for it, so nobody asks the phone, which may have it.
+        b.host.unasked.store(true, Ordering::Relaxed);
+        let fake = Arc::new(Fake { fails: vec!["refused"], ..Fake::default() });
+        let standard = take_best(&b, &fake).await.unwrap();
+        assert_eq!((addresses(&fake), *lock(&fake.asked)), (vec!["/hd".to_string(), "/sd".into()], 0));
+        assert_eq!((shown(&b).path.as_ref(), shown(&b).quality), (Some(&standard), MediaQuality::Hd));
+
+        // Without a network there is still the one that is here.
+        let fake = Arc::new(Fake { fails: vec!["timeout"], ..Fake::default() });
+        assert_eq!(take_best(&b, &fake).await.unwrap(), standard);
+        assert_eq!(addresses(&fake), ["/hd"]);
+
+        // Tapped, the phone says that it is gone: then it is no HD photo.
+        b.host.unasked.store(false, Ordering::Relaxed);
+        let answer = Some(MediaRetryResult::NotFound);
+        let fake = Arc::new(Fake { fails: vec!["refused"], answer, ..Fake::default() });
+        assert_eq!(take_best(&b, &fake).await.unwrap(), standard);
+        assert_eq!((addresses(&fake), *lock(&fake.asked)), (vec!["/hd".to_string()], 1));
+        assert_eq!((shown(&b).quality, shown(&b).width), (MediaQuality::Standard, Some(1600)));
+        // And nobody is asked again.
+        let fake = Arc::new(Fake::default());
+        assert_eq!(take_best(&b, &fake).await.unwrap(), standard);
+        assert!(addresses(&fake).is_empty());
+    }
+
+    #[tokio::test]
+    async fn motion_part_chooses_the_child() {
+        let dir = Scratch::new("motion");
+        let b = bench_in(dir.path());
+        let fake = Arc::new(Fake::default());
+        let film = || fetch_film_from(&b.shared, ANA, "P", || Ok(fake.clone() as Arc<dyn Source>));
+        b.receive("P", ANA, ANA, None, &parts::photo(1600, 1200, "/still"));
+        // It has none.
+        assert!(film().await.unwrap_err().is::<MediaGone>());
+        b.receive("F", ANA, ANA, None, &parts::of("P", AssociationType::MOTION_PHOTO, video("/film")));
+        assert!(shown(&b).motion && shown(&b).motion_path.is_none());
+        let still = take_best(&b, &fake).await.unwrap();
+        let path = film().await.unwrap();
+        assert_eq!(addresses(&fake), ["/still", "/film"]);
+        assert!(path.ends_with(".mp4") && Path::new(&path).exists() && Path::new(&still).exists());
+        assert_eq!((shown(&b).motion_path.as_ref(), shown(&b).path.as_ref()), (Some(&path), Some(&still)));
+        // Once is enough.
+        assert_eq!(film().await.unwrap(), path);
+        assert_eq!(addresses(&fake).len(), 2);
     }
 
     /// The real client against the library's made-up server, which gives no

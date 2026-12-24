@@ -870,6 +870,9 @@ pub mod tests {
         drop(sound);
         let gone = async {
             while threads().iter().any(|t| t.starts_with("dropped")) {
+                // A thread that ended its work waits a while for more, with
+                // its old name. Only one that is still at work stays.
+                ::gst::glib::ThreadPool::stop_unused_threads();
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };

@@ -1,6 +1,7 @@
 //! History sent by the phone: the first sync after linking, and older messages
 //! asked for later.
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 
 use confluence_core::model::*;
@@ -8,10 +9,13 @@ use whatsapp_rust::prelude::*;
 use whatsapp_rust::types::events::LazyHistorySync;
 use whatsapp_rust::waproto::whatsapp::conversation::EndOfHistoryTransferType as End;
 
-use crate::convert::{self, Action, Body};
+use crate::changes::By;
+use crate::convert::{self, Action, Body, Link};
 use crate::jid;
+use crate::parts::Fit;
 use crate::shared::{Shared, check, now_ms};
 use crate::store::{Dated, Entry, ME};
+use crate::worker::take_over;
 
 /// What a chunk contained.
 #[derive(Default)]
@@ -27,12 +31,18 @@ struct Line {
     edited: bool,
     /// Service lines belong to nobody, whoever caused them.
     service: bool,
+    /// Marked as the better copy of a picture that it does not name.
+    copy: bool,
 }
 
-/// Something that changes a message elsewhere in the chunk.
-enum Change {
-    Edit { sender: String, from_me: bool, target: String, body: Box<Body>, ts: Timestamp },
-    Revoke { sender: String, from_me: bool, target: String },
+/// What a conversation of the history comes down to.
+#[derive(Default)]
+struct Converted {
+    messages: Vec<Message>,
+    /// Filed parts of other messages, oldest first.
+    parts: Vec<Entry>,
+    /// Changes to other messages, newest first, each as it came.
+    changes: Vec<(By, Action, wa::Message)>,
 }
 
 impl Shared {
@@ -113,8 +123,9 @@ impl Shared {
         });
 
         let unread = if on_demand { 0 } else { c.unread_count.unwrap_or(0) };
-        let (messages, changes) = self.convert_history(&wire, &chat, c, unread);
+        let Converted { messages, parts, changes } = self.convert_history(&wire, &chat, c, unread);
         let count = messages.len();
+        let shown: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
         if count > 0 || self.host.get_chat(&self.account, &chat).is_some() {
             let last_ts = c.last_msg_timestamp.or(c.conversation_timestamp).unwrap_or(0) as i64 * 1000;
             self.update_chat(&chat, |to| {
@@ -130,25 +141,29 @@ impl Shared {
         if count > 0 {
             self.host.upsert_messages(messages);
         }
+        for part in parts {
+            match self.settle(&part) {
+                Fit::Strange => self.set_free(&chat, &part.id, false),
+                Fit::Waits => self.show_alone(&chat, &part.id, false),
+                Fit::Folded | Fit::Apart => {}
+            }
+        }
+        for id in shown {
+            self.free_strangers(&chat, &id, false);
+        }
         // Changes look their target up in the archive. Oldest first, so the
         // last edit is the one that stays.
-        for change in changes.into_iter().rev() {
-            match change {
-                Change::Edit { sender, from_me, target, body, ts } => {
-                    self.edit(&chat, &sender, from_me, &target, *body, ts);
-                }
-                // The phone only keeps the deletions it accepted itself, and
-                // its copy does not say which of them an admin made.
-                Change::Revoke { sender, from_me, target } => self.revoke(&chat, &sender, from_me, &target, true),
-            }
+        for (by, change, message) in changes.into_iter().rev() {
+            self.change(&chat, &by, change, &message);
         }
         Filed { messages: count, more }
     }
 
     /// Converts and records a conversation's messages; returns the new ones.
-    fn convert_history(&self, wire: &Jid, chat: &str, c: &wa::Conversation, unread: u32) -> (Vec<Message>, Vec<Change>) {
+    fn convert_history(&self, wire: &Jid, chat: &str, c: &wa::Conversation, unread: u32) -> Converted {
         let mut entries = Vec::new();
-        let mut lines = Vec::new();
+        let mut lines: Vec<Line> = Vec::new();
+        let mut parts = Vec::new();
         let mut changes = Vec::new();
         let mut reacted = HashSet::new();
         let mut last_line = None;
@@ -156,7 +171,7 @@ impl Shared {
         // Newest first, so the first `unread` incoming ones are the unread ones.
         let (mut infos, numbered) = in_order(&c.messages);
         infos.reverse();
-        for (order, w) in infos {
+        for (order, ts, w) in infos {
             let Some(key) = w.key.as_option() else { continue };
             let Some(id) = key.id.clone().filter(|id| !id.is_empty()) else { continue };
             let from_me = key.from_me == Some(true);
@@ -182,7 +197,7 @@ impl Shared {
                 wire_chat: jid::bare(wire),
                 sender,
                 from_me,
-                ts: w.message_timestamp.unwrap_or(0) as i64 * 1000,
+                ts,
                 order,
                 ..Entry::default()
             };
@@ -193,25 +208,23 @@ impl Shared {
                     entry.kind = Some("notice".into());
                     last_line.get_or_insert(entry.ts);
                     entries.push(entry);
-                    lines.push(Line { body: content.into(), status: Delivery::Read, edited: false, service: true });
+                    let (status, body) = (Delivery::Read, content.into());
+                    lines.push(Line { body, status, edited: false, service: true, copy: false });
                     continue;
                 }
             }
             let Some(message) = w.message.as_option() else { continue };
+            if convert::is_album(message) {
+                self.on_album(entry, message);
+                continue;
+            }
             let (body, edited) = match convert::action(message) {
                 Action::Show(body) => (body, false),
                 // The phone keeps an edited message as its last edit, under
                 // the original id.
                 Action::Edit { target, body } if target == entry.id => (body, true),
-                Action::Edit { target, body } => {
-                    changes.push(Change::Edit { sender: sender_id, from_me, target, body, ts: entry.ts });
-                    continue;
-                }
-                Action::Revoke { target } => {
-                    changes.push(Change::Revoke { sender: sender_id, from_me, target });
-                    continue;
-                }
                 Action::React { target, emoji } => {
+                    let target = check("reading a message", self.store.parent_of(chat, &target));
                     let who = if from_me { ME.to_string() } else { sender_id };
                     // Only the last one of each person counts.
                     if reacted.insert((target.clone(), who.clone())) {
@@ -220,18 +233,32 @@ impl Shared {
                     continue;
                 }
                 Action::Timer { .. } | Action::Ignore => continue,
+                change => {
+                    // The phone only keeps the deletions it accepted itself, and
+                    // its copy does not say which of them an admin made.
+                    let admin = matches!(change, Action::Revoke { .. });
+                    changes.push((By { sender: sender_id, from_me, ts, admin }, change, message.clone()));
+                    continue;
+                }
             };
-            if !from_me {
-                incoming += 1;
-                entry.unread = incoming <= unread;
-            }
             entry.proto = body.proto.clone();
             entry.kind = Some(body.kind.into());
             entry.secret = convert::as_secret(w.message_secret.as_deref()).or_else(|| convert::secret(message));
             entry.edited_ts = edited.then_some(entry.ts);
+            (entry.parent, entry.link) = self.whole_of(chat, &entry.id, message).unzip();
+            if entry.part_of().is_some() {
+                self.file_part(&entry, body.thumbnail);
+                parts.push(entry);
+                continue;
+            }
+            if !from_me {
+                incoming += 1;
+                entry.unread = incoming <= unread;
+            }
             let status = if from_me { convert::status(w.status) } else { Delivery::Read };
+            let copy = entry.parent.is_none() && convert::pairing(message).and_then(convert::pair_of).is_some();
             entries.push(entry);
-            lines.push(Line { body: *body, status, edited, service: false });
+            lines.push(Line { body: *body, status, edited, service: false, copy });
         }
         if let Some(ts) = last_line {
             check("saving a chat", self.store.saw_change(chat, Dated::ServiceLine, ts));
@@ -239,10 +266,13 @@ impl Shared {
         // The archive wants them oldest first.
         entries.reverse();
         lines.reverse();
+        parts.reverse();
+        self.pair_by_marks(chat, &mut entries, &mut lines, &mut parts);
         if !numbered {
             check("placing history", self.store.place_before(&mut entries));
         }
 
+        let stood_in = check("reading messages", self.store.stand_ins(chat));
         let fresh = self.store.add(&entries).unwrap_or_else(|e| {
             log::error!("[whatsapp] recording history: {e:#}");
             vec![true; entries.len()]
@@ -252,7 +282,7 @@ impl Shared {
             .zip(lines)
             .zip(fresh)
             // A live copy is at least as good as the phone's.
-            .filter(|((e, _), fresh)| *fresh || !self.is_filed(chat, &e.id))
+            .filter(|((e, _), fresh)| *fresh || stood_in.contains_key(&e.id) || !self.is_filed(chat, &e.id))
             .map(|((entry, line), _)| {
                 let mut m = self.compose(entry, line.body, line.status);
                 m.edited = line.edited;
@@ -260,10 +290,42 @@ impl Shared {
                 // The phone does not say what was listened to; without this
                 // every old voice message would look like a new one.
                 m.played = !m.outgoing && is_sound(&m.content);
+                if !line.service {
+                    self.dress(entry, &mut m);
+                    if stood_in.get(&entry.id).is_some_and(|copy| self.one_author(copy, entry))
+                        && let Some(before) = self.host.get_message(&self.account, chat, &entry.id)
+                    {
+                        take_over(&mut m, before);
+                    }
+                    self.apply_waiting(entry, &mut m);
+                }
                 m
             })
             .collect();
-        (messages, changes)
+        Converted { messages, parts, changes }
+    }
+
+    /// Takes the better copies out that do not say of what, where the marks of
+    /// two pictures leave no doubt.
+    fn pair_by_marks(&self, chat: &str, entries: &mut Vec<Entry>, lines: &mut Vec<Line>, parts: &mut Vec<Entry>) {
+        if !lines.iter().any(|line| line.copy) {
+            return;
+        }
+        let mut among = check("reading files", self.store.files(chat));
+        among.retain(|e| !entries.iter().any(|new| new.id == e.id));
+        among.extend(entries.iter().filter(|e| e.kind.as_deref() == Some("media")).cloned());
+        let mut at = 0;
+        while at < entries.len() {
+            let whole = if lines[at].copy { self.pair_for(&entries[at], &among) } else { None };
+            let Some(whole) = whole else {
+                at += 1;
+                continue;
+            };
+            let link = Some(Link::Copy(MediaQuality::Hd));
+            let part = Entry { parent: Some(whole), link, unread: false, ..entries.remove(at) };
+            self.file_part(&part, lines.remove(at).body.thumbnail);
+            parts.push(part);
+        }
     }
 
     fn history_sender(&self, chat: &Jid, w: &wa::WebMessageInfo, key: &wa::MessageKey) -> String {
@@ -286,9 +348,9 @@ impl Shared {
 }
 
 /// The messages of a conversation, oldest first, each with its place among
-/// those of the same second. Tells whether the places are the phone's own
-/// numbers; otherwise they only hold inside this list.
-fn in_order(messages: &[wa::HistorySyncMsg]) -> (Vec<(i64, &wa::WebMessageInfo)>, bool) {
+/// those of the same second and its time. Tells whether the places are the
+/// phone's own numbers; otherwise they only hold inside this list.
+fn in_order(messages: &[wa::HistorySyncMsg]) -> (Vec<(i64, Timestamp, &wa::WebMessageInfo)>, bool) {
     let time = |w: &wa::WebMessageInfo| w.message_timestamp.unwrap_or(0);
     let mut listed: Vec<_> = messages.iter().filter_map(|m| Some((m.message.as_option()?, m.msg_order_id))).collect();
     // The list usually comes newest first.
@@ -302,8 +364,19 @@ fn in_order(messages: &[wa::HistorySyncMsg]) -> (Vec<(i64, &wa::WebMessageInfo)>
     let numbers = numbers.filter(|all| all.iter().collect::<HashSet<_>>().len() == all.len());
     let numbered = numbers.is_some();
     let orders = numbers.unwrap_or_else(|| (1..=listed.len() as i64).collect());
-    let mut placed: Vec<_> = orders.into_iter().zip(listed.into_iter().map(|(w, _)| w)).collect();
-    placed.sort_by_key(|(order, w)| (time(w), *order));
+    let mut placed: Vec<_> =
+        orders.into_iter().zip(listed).map(|(order, (w, _))| (order, time(w) as i64 * 1000, w)).collect();
+    if numbered {
+        // The numbers say what came after what. A message whose time says
+        // otherwise is one that waited on its way, and has that of the next.
+        placed.sort_by_key(|(order, ..)| Reverse(*order));
+        let mut next = Timestamp::MAX;
+        for (_, ts, _) in &mut placed {
+            *ts = next.min(*ts);
+            next = if *ts > 0 { *ts } else { next };
+        }
+    }
+    placed.sort_by_key(|(order, ts, _)| (*ts, *order));
     (placed, numbered)
 }
 

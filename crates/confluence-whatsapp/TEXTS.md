@@ -49,3 +49,7 @@ This proxy address is not valid	Esta dirección de proxy no es válida
 The proxy does not answer	El proxy no responde
 The proxy refused the connection	El proxy rechazó la conexión
 Calls do not use the proxy	Las llamadas no usan el proxy
+This person has a new phone number	Esta persona tiene un número de teléfono nuevo
+The text is too long	El texto es demasiado largo
+This kind of message is not allowed here	Este tipo de mensaje no se permite aquí
+Your account on linked devices is restricted. You can't start new chats right now.	Tu cuenta está restringida en los dispositivos vinculados. Ahora no puedes iniciar chats nuevos.

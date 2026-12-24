@@ -1,15 +1,21 @@
 //! Protobuf messages to the daemon's model. Pure functions, no I/O.
 
-use confluence_core::model::{Content, Delivery, Media, MediaKind};
+use confluence_core::model::{Content, Delivery, Media, MediaKind, MediaQuality};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::waproto::codec;
+use whatsapp_rust::waproto::whatsapp::KeepType;
+use whatsapp_rust::waproto::whatsapp::context_info::PairedMediaType;
+use whatsapp_rust::waproto::whatsapp::message::pin_in_chat_message::Type as PinType;
 use whatsapp_rust::waproto::whatsapp::message::protocol_message::Type as ProtocolType;
+use whatsapp_rust::waproto::whatsapp::message_association::AssociationType;
 use whatsapp_rust::waproto::whatsapp::web_message_info::{Status, StubType};
 
 use crate::stickers::LOTTIE;
 
 /// Most amplitude samples a voice note keeps.
 pub const WAVEFORM_SAMPLES: usize = 64;
+/// How long a pin lasts that does not say, in seconds: what the phone offers first.
+const PIN_LASTS: u32 = 7 * 24 * 3600;
 /// Largest quoted message kept inside the one that quotes it.
 const MAX_QUOTED: usize = 64 * 1024;
 
@@ -29,6 +35,160 @@ pub struct Body {
     pub kind: &'static str,
 }
 
+/// What a message is of the one it names as its parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    /// One of the pictures of an album: shown, together with the others.
+    Album,
+    /// The same picture or film again, better.
+    Copy(MediaQuality),
+    /// The same film again, in a codec that may not play here.
+    OtherCodec,
+    /// The short film of a photo.
+    Motion,
+    EventCover,
+    PollOption,
+    /// Something this version does not know, which is not for the user to see.
+    Hidden,
+}
+
+impl Link {
+    /// The number the side store knows it by; see `store::SHOWN`.
+    pub fn code(self) -> i64 {
+        match self {
+            Link::Album => 1,
+            Link::Copy(MediaQuality::Original) => 3,
+            Link::Copy(_) => 2,
+            Link::OtherCodec => 4,
+            Link::Motion => 5,
+            Link::EventCover => 6,
+            Link::PollOption => 7,
+            Link::Hidden => 8,
+        }
+    }
+
+    pub fn of(code: i64) -> Self {
+        match code {
+            1 => Link::Album,
+            2 => Link::Copy(MediaQuality::Hd),
+            3 => Link::Copy(MediaQuality::Original),
+            4 => Link::OtherCodec,
+            5 => Link::Motion,
+            6 => Link::EventCover,
+            7 => Link::PollOption,
+            _ => Link::Hidden,
+        }
+    }
+}
+
+/// That a message belongs to another one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Association {
+    pub link: Link,
+    pub parent: String,
+    /// Its place among the pictures of an album, when that is said.
+    pub index: Option<i32>,
+}
+
+/// Reads what a message belongs to. It travels beside the message or beside
+/// what one of its wrappers holds; what it quotes has nothing to say here.
+pub fn association(message: &wa::Message) -> Option<Association> {
+    let mut level = message;
+    loop {
+        if let Some(found) = said_beside(level) {
+            return Some(found);
+        }
+        level = opened(level)?;
+    }
+}
+
+fn said_beside(message: &wa::Message) -> Option<Association> {
+    let said = message.message_context_info.as_option()?.message_association.as_option()?;
+    let parent = said.parent_message_key.as_option()?.id.clone().filter(|id| !id.is_empty())?;
+    let link = match said.association_type {
+        Some(AssociationType::MEDIA_ALBUM) => Link::Album,
+        Some(AssociationType::HD_VIDEO_DUAL_UPLOAD | AssociationType::HD_IMAGE_DUAL_UPLOAD) => {
+            Link::Copy(MediaQuality::Hd)
+        }
+        Some(AssociationType::ORIGINAL_VIDEO_DUAL_UPLOAD | AssociationType::ORIGINAL_IMAGE_DUAL_UPLOAD) => {
+            Link::Copy(MediaQuality::Original)
+        }
+        Some(
+            AssociationType::HEVC_VIDEO_DUAL_UPLOAD
+            | AssociationType::AV1_VIDEO_DUAL_UPLOAD
+            | AssociationType::STREAMED_HD_VIDEO_DUAL_UPLOAD,
+        ) => Link::OtherCodec,
+        Some(AssociationType::MOTION_PHOTO) => Link::Motion,
+        Some(AssociationType::EVENT_COVER_IMAGE) => Link::EventCover,
+        Some(AssociationType::MEDIA_POLL | AssociationType::POLL_ADD_OPTION) => Link::PollOption,
+        // A number this version has no name for reads as none.
+        _ => Link::Hidden,
+    };
+    Some(Association { link, parent, index: said.message_index })
+}
+
+/// The message inside a wrapper, or inside an edit.
+fn opened(message: &wa::Message) -> Option<&wa::Message> {
+    macro_rules! wrappers {
+        ($($field:ident),*) => {
+            [$(message.$field.as_option().and_then(|w| w.message.as_option())),*]
+        };
+    }
+    wrappers!(
+        device_sent_message,
+        ephemeral_message,
+        view_once_message,
+        view_once_message_v2,
+        view_once_message_v2_extension,
+        document_with_caption_message,
+        group_mentioned_message,
+        bot_invoke_message,
+        associated_child_message,
+        poll_creation_option_image_message,
+        event_cover_image,
+        group_status_message,
+        group_status_message_v2,
+        group_status_mention_message,
+        status_add_yours,
+        status_mention_message,
+        question_message,
+        question_reply_message,
+        spoiler_message,
+        lottie_sticker_message,
+        audio_sticker_message,
+        limit_sharing_message,
+        newsletter_admin_profile_message,
+        newsletter_admin_profile_message_v2,
+        poll_creation_message_v4,
+        bot_forwarded_message,
+        edited_message
+    )
+    .into_iter()
+    .flatten()
+    .next()
+    .or_else(|| message.protocol_message.as_option()?.edited_message.as_option())
+}
+
+/// The mark two uploads of one picture or film carry: which of them this is.
+pub fn pairing(message: &wa::Message) -> Option<PairedMediaType> {
+    message.context_info()?.paired_media_type.filter(|t| *t != PairedMediaType::NOT_PAIRED_MEDIA)
+}
+
+/// The mark the other upload has when this one is the better of the two.
+pub fn pair_of(child: PairedMediaType) -> Option<PairedMediaType> {
+    match child {
+        PairedMediaType::HD_IMAGE_CHILD => Some(PairedMediaType::SD_IMAGE_PARENT),
+        PairedMediaType::HD_VIDEO_CHILD => Some(PairedMediaType::SD_VIDEO_PARENT),
+        _ => None,
+    }
+}
+
+/// Whether a message is the header of an album, which only names the pictures
+/// that follow.
+pub fn is_album(message: &wa::Message) -> bool {
+    message.get_base_message().album_message.is_set()
+}
+
 /// What an incoming protobuf message asks for.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -38,7 +198,13 @@ pub enum Action {
     React { target: String, emoji: String },
     /// New disappearing-message timer, in seconds.
     Timer { seconds: u32 },
-    /// Key exchanges, votes and other traffic with nothing to show.
+    /// Pins a message for so many seconds, or with none takes the pin off.
+    Pin { target: String, seconds: Option<u32> },
+    /// Keeps a message that would disappear, or stops keeping it.
+    Keep { target: String, kept: bool },
+    /// A vote in the poll of that message.
+    Vote { target: String },
+    /// Key exchanges and other traffic with nothing to show.
     Ignore,
 }
 
@@ -49,7 +215,16 @@ pub fn action(message: &wa::Message) -> Action {
         return match (p.r#type, target) {
             (Some(ProtocolType::REVOKE), Some(target)) => Action::Revoke { target },
             (Some(ProtocolType::MESSAGE_EDIT), Some(target)) => match p.edited_message.as_option().and_then(body) {
-                Some(body) => Action::Edit { target, body: Box::new(body) },
+                Some(mut body) => match association(message) {
+                    // The words of a copy are those of the message it copies,
+                    // which keeps a file of its own.
+                    Some(Association { link: Link::Copy(_) | Link::OtherCodec, parent, .. }) => {
+                        body.proto = None;
+                        Action::Edit { target: parent, body: Box::new(body) }
+                    }
+                    Some(Association { link, .. }) if link != Link::Album => Action::Ignore,
+                    _ => Action::Edit { target, body: Box::new(body) },
+                },
                 None => Action::Ignore,
             },
             (Some(ProtocolType::EPHEMERAL_SETTING), _) => {
@@ -64,10 +239,44 @@ pub fn action(message: &wa::Message) -> Action {
             None => Action::Ignore,
         };
     }
+    if let Some(p) = base.pin_in_chat_message.as_option() {
+        let seconds = message.message_context_info.as_option().or(base.message_context_info.as_option());
+        let seconds = seconds.and_then(|c| c.message_add_on_duration_in_secs).unwrap_or(PIN_LASTS);
+        return match (p.key.as_option().and_then(|k| k.id.clone()), p.r#type) {
+            (Some(target), Some(PinType::PIN_FOR_ALL)) => Action::Pin { target, seconds: Some(seconds) },
+            (Some(target), Some(PinType::UNPIN_FOR_ALL)) => Action::Pin { target, seconds: None },
+            _ => Action::Ignore,
+        };
+    }
+    if let Some(k) = base.keep_in_chat_message.as_option() {
+        return match (k.key.as_option().and_then(|k| k.id.clone()), k.keep_type) {
+            (Some(target), Some(KeepType::KEEP_FOR_ALL)) => Action::Keep { target, kept: true },
+            (Some(target), Some(KeepType::UNDO_KEEP_FOR_ALL)) => Action::Keep { target, kept: false },
+            _ => Action::Ignore,
+        };
+    }
+    if let Some(v) = base.poll_update_message.as_option() {
+        return match v.poll_creation_message_key.as_option().and_then(|k| k.id.clone()) {
+            Some(target) => Action::Vote { target },
+            None => Action::Ignore,
+        };
+    }
     match body(message) {
         Some(body) => Action::Show(Box::new(body)),
         None => Action::Ignore,
     }
+}
+
+/// Whether a picture or film of this size counts as HD without a second copy.
+fn quality(kind: MediaKind, width: Option<u32>, height: Option<u32>) -> MediaQuality {
+    let (Some(w), Some(h)) = (width, height) else { return MediaQuality::Standard };
+    let (short, long) = (w.min(h), w.max(h));
+    let hd = match kind {
+        MediaKind::Image => long >= 2560,
+        MediaKind::Video => short >= 720 || (long > 864 && short >= 480),
+        _ => false,
+    };
+    if hd { MediaQuality::Hd } else { MediaQuality::Standard }
 }
 
 /// The visible part of a message, or `None` when it has none.
@@ -90,6 +299,7 @@ fn body(message: &wa::Message) -> Option<Body> {
             caption: text(&m.caption),
             width: m.width,
             height: m.height,
+            quality: quality(MediaKind::Image, m.width, m.height),
             ..media(MediaKind::Image, m.mimetype.as_deref(), "image/jpeg")
         }));
     } else if let Some(m) = base.video_message.as_option().or(base.ptv_message.as_option()) {
@@ -100,6 +310,7 @@ fn body(message: &wa::Message) -> Option<Body> {
             duration_ms: m.seconds.map(|s| u64::from(s) * 1000),
             width: m.width,
             height: m.height,
+            quality: quality(MediaKind::Video, m.width, m.height),
             ..media(MediaKind::Video, m.mimetype.as_deref(), "video/mp4")
         }));
     } else if let Some(m) = base.audio_message.as_option() {
@@ -306,15 +517,23 @@ fn contact_card(name: Option<&str>, vcard: Option<&str>) -> String {
 }
 
 /// Encodes what is needed to download, quote, answer or resend a message. A
-/// file goes without its inline picture and what it replied to, and any other
-/// message without a quoted one that is too large.
+/// file goes without its inline picture and what it replied to, except for the
+/// mark that it was sent twice, and any other message without a quoted one
+/// that is too large.
 pub fn encode_kept(base: &wa::Message) -> Vec<u8> {
     let mut m = base.clone();
     macro_rules! slim {
         ($($field:ident),*) => {$(
             if let Some(x) = m.$field.as_option_mut() {
                 x.jpeg_thumbnail = None;
-                x.context_info = MessageField::none();
+                x.context_info = match x.context_info.as_option().and_then(|c| c.paired_media_type) {
+                    Some(mark) if mark != PairedMediaType::NOT_PAIRED_MEDIA => {
+                        let mut kept = wa::ContextInfo::default();
+                        kept.paired_media_type = Some(mark);
+                        MessageField::some(kept)
+                    }
+                    _ => MessageField::none(),
+                };
             }
         )*};
     }
@@ -338,6 +557,17 @@ pub fn encode_kept(base: &wa::Message) -> Vec<u8> {
     }
     m.message_context_info = MessageField::none();
     codec::message_to_vec(&m)
+}
+
+/// Puts other words under a file.
+pub fn set_caption(message: &mut wa::Message, caption: Option<String>) {
+    if let Some(m) = message.image_message.as_option_mut() {
+        m.caption = caption;
+    } else if let Some(m) = message.video_message.as_option_mut() {
+        m.caption = caption;
+    } else if let Some(m) = message.document_message.as_option_mut() {
+        m.caption = caption;
+    }
 }
 
 /// Fits a waveform to the model: at most 64 samples from 0 to 100.
@@ -605,6 +835,164 @@ mod tests {
         let mut m = wa::Message::default();
         m.reaction_message = MessageField::some(r);
         assert_eq!(action(&m), Action::React { target: "X3".into(), emoji: "👍".into() });
+    }
+
+    fn beside(mut m: wa::Message, kind: Option<AssociationType>, parent: Option<&str>) -> wa::Message {
+        let mut a = wa::MessageAssociation::default();
+        a.association_type = kind;
+        if let Some(parent) = parent {
+            a.parent_message_key = key(parent);
+        }
+        let mut c = wa::MessageContextInfo::default();
+        c.message_association = MessageField::some(a);
+        m.message_context_info = MessageField::some(c);
+        m
+    }
+
+    fn photo(width: u32, height: u32) -> wa::Message {
+        let mut i = pb::ImageMessage::default();
+        i.width = Some(width);
+        i.height = Some(height);
+        let mut m = wa::Message::default();
+        m.image_message = MessageField::some(i);
+        m
+    }
+
+    #[test]
+    fn every_association_has_its_link() {
+        use AssociationType as A;
+        for (kind, link) in [
+            (A::MEDIA_ALBUM, Link::Album),
+            (A::HD_VIDEO_DUAL_UPLOAD, Link::Copy(MediaQuality::Hd)),
+            (A::HD_IMAGE_DUAL_UPLOAD, Link::Copy(MediaQuality::Hd)),
+            (A::ORIGINAL_VIDEO_DUAL_UPLOAD, Link::Copy(MediaQuality::Original)),
+            (A::ORIGINAL_IMAGE_DUAL_UPLOAD, Link::Copy(MediaQuality::Original)),
+            (A::HEVC_VIDEO_DUAL_UPLOAD, Link::OtherCodec),
+            (A::AV1_VIDEO_DUAL_UPLOAD, Link::OtherCodec),
+            (A::STREAMED_HD_VIDEO_DUAL_UPLOAD, Link::OtherCodec),
+            (A::MOTION_PHOTO, Link::Motion),
+            (A::EVENT_COVER_IMAGE, Link::EventCover),
+            (A::MEDIA_POLL, Link::PollOption),
+            (A::POLL_ADD_OPTION, Link::PollOption),
+            (A::STICKER_ANNOTATION, Link::Hidden),
+            (A::STATUS_EXTERNAL_RESHARE, Link::Hidden),
+        ] {
+            let found = association(&beside(photo(1, 1), Some(kind), Some("P"))).unwrap();
+            assert_eq!((found.link, found.parent.as_str()), (link, "P"), "{kind:?}");
+            assert_eq!(Link::of(link.code()), link);
+        }
+        // One that does not say of what is a message like any other.
+        assert_eq!(association(&beside(photo(1, 1), Some(A::HD_IMAGE_DUAL_UPLOAD), None)), None);
+        assert_eq!(association(&beside(photo(1, 1), Some(A::HD_IMAGE_DUAL_UPLOAD), Some(""))), None);
+        assert_eq!(association(&photo(1, 1)), None);
+    }
+
+    #[test]
+    fn unknown_association_is_hidden() {
+        // Number 25, as it would come: beside the message, in field 1 of field 13.
+        let mut known = codec::message_to_vec(&beside(photo(1, 1), Some(AssociationType::MEDIA_ALBUM), Some("P")));
+        let at = known.windows(2).rposition(|w| w == [8, 1]).unwrap();
+        known[at + 1] = 25;
+        let found = association(&codec::message_decode(&known).unwrap()).unwrap();
+        assert_eq!((found.link, found.parent.as_str()), (Link::Hidden, "P"));
+    }
+
+    #[test]
+    fn associations_inside_wrappers_and_edits() {
+        let copy = || beside(photo(1, 1), Some(AssociationType::HD_IMAGE_DUAL_UPLOAD), Some("P"));
+        let wrap = |m: wa::Message| {
+            let mut w = pb::FutureProofMessage::default();
+            w.message = MessageField::some(m);
+            MessageField::some(w)
+        };
+        let mut child = wa::Message::default();
+        child.associated_child_message = wrap(copy());
+        let mut ephemeral = wa::Message::default();
+        ephemeral.ephemeral_message = wrap(child.clone());
+        for m in [&child, &ephemeral] {
+            assert_eq!(association(m).unwrap().link, Link::Copy(MediaQuality::Hd));
+        }
+        // An edit that a copy carries is one of the message it copies.
+        let edit = |edited: wa::Message| {
+            let mut p = pb::ProtocolMessage::default();
+            p.key = key("C");
+            p.r#type = Some(ProtocolType::MESSAGE_EDIT);
+            p.edited_message = MessageField::some(edited);
+            let mut m = wa::Message::default();
+            m.protocol_message = MessageField::some(p);
+            m
+        };
+        let Action::Edit { target, body } = action(&edit(copy())) else { panic!() };
+        assert_eq!((target.as_str(), body.proto), ("P", None));
+        let film = beside(photo(1, 1), Some(AssociationType::MOTION_PHOTO), Some("P"));
+        assert_eq!(action(&edit(film)), Action::Ignore);
+        let Action::Edit { target, .. } = action(&edit(photo(1, 1))) else { panic!() };
+        assert_eq!(target, "C");
+    }
+
+    #[test]
+    fn quoted_associations_are_ignored() {
+        let mut c = wa::ContextInfo::default();
+        c.stanza_id = Some("ABC".into());
+        c.quoted_message =
+            MessageField::some(beside(photo(1, 1), Some(AssociationType::HD_IMAGE_DUAL_UPLOAD), Some("P")));
+        assert_eq!(association(&wa::Message::text_with_context("nice", c)), None);
+    }
+
+    #[test]
+    fn large_files_are_hd_by_themselves() {
+        let of = |kind, w, h| quality(kind, Some(w), Some(h));
+        assert_eq!(of(MediaKind::Image, 1600, 1200), MediaQuality::Standard);
+        assert_eq!(of(MediaKind::Image, 1920, 2560), MediaQuality::Hd);
+        assert_eq!(of(MediaKind::Video, 848, 480), MediaQuality::Standard);
+        assert_eq!(of(MediaKind::Video, 480, 865), MediaQuality::Hd);
+        assert_eq!(of(MediaKind::Video, 720, 720), MediaQuality::Hd);
+        assert_eq!(quality(MediaKind::Image, None, Some(9000)), MediaQuality::Standard);
+        let Content::Media(m) = shown(&photo(4000, 3000)).content else { panic!() };
+        assert_eq!(m.quality, MediaQuality::Hd);
+    }
+
+    #[test]
+    fn a_file_keeps_the_mark_of_its_pair() {
+        let mut m = photo(1, 1);
+        let mut c = wa::ContextInfo::default();
+        c.stanza_id = Some("ABC".into());
+        c.paired_media_type = Some(PairedMediaType::SD_IMAGE_PARENT);
+        m.image_message.as_option_mut().unwrap().context_info = MessageField::some(c);
+        let kept = codec::message_decode(&shown(&m).proto.unwrap()).unwrap();
+        assert_eq!(pairing(&kept), Some(PairedMediaType::SD_IMAGE_PARENT));
+        assert_eq!(kept.context_info().unwrap().stanza_id, None);
+        assert_eq!(pair_of(PairedMediaType::HD_IMAGE_CHILD), pairing(&kept));
+        assert_eq!(pairing(&photo(1, 1)), None);
+    }
+
+    #[test]
+    fn pins_keeps_and_votes() {
+        let mut p = pb::PinInChatMessage::default();
+        p.key = key("X1");
+        p.r#type = Some(PinType::PIN_FOR_ALL);
+        let mut m = wa::Message::default();
+        m.pin_in_chat_message = MessageField::some(p);
+        assert_eq!(action(&m), Action::Pin { target: "X1".into(), seconds: Some(PIN_LASTS) });
+        let mut c = wa::MessageContextInfo::default();
+        c.message_add_on_duration_in_secs = Some(86_400);
+        m.message_context_info = MessageField::some(c);
+        assert_eq!(action(&m), Action::Pin { target: "X1".into(), seconds: Some(86_400) });
+        m.pin_in_chat_message.as_option_mut().unwrap().r#type = Some(PinType::UNPIN_FOR_ALL);
+        assert_eq!(action(&m), Action::Pin { target: "X1".into(), seconds: None });
+
+        let mut k = pb::KeepInChatMessage::default();
+        k.key = key("X2");
+        k.keep_type = Some(KeepType::KEEP_FOR_ALL);
+        let mut m = wa::Message::default();
+        m.keep_in_chat_message = MessageField::some(k);
+        assert_eq!(action(&m), Action::Keep { target: "X2".into(), kept: true });
+
+        let mut v = pb::PollUpdateMessage::default();
+        v.poll_creation_message_key = key("X3");
+        let mut m = wa::Message::default();
+        m.poll_update_message = MessageField::some(v);
+        assert_eq!(action(&m), Action::Vote { target: "X3".into() });
     }
 
     #[test]

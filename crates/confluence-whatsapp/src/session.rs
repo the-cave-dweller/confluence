@@ -200,6 +200,7 @@ async fn keep_up(
             let end = run_client(bot, &fatal, &mut stopped).await;
             shared.calls.drop_all(&shared, calls::End::ConnectionLost);
             shared.set_client(None);
+            shared.end_answers();
             let linked = !pairing || shared.me().pn.is_some();
             match end {
                 End::Asked => return,
@@ -330,7 +331,15 @@ impl EventHandler for Events {
                 let runtime = shared.runtime.clone();
                 runtime.spawn(on_connected(shared));
             }
+            // Whoever sent the message waits for it, and the next one for them.
+            Event::ServerAck(a) => {
+                let of_message = a.class.as_deref().is_none_or(|class| class == "message");
+                if of_message && !shared.answer(&a.id, a.error.as_deref()) {
+                    let _ = shared.jobs.try_send(Job::Event(event));
+                }
+            }
             Event::Disconnected(_) => {
+                shared.end_answers();
                 if !self.fatal.load(Ordering::Relaxed) {
                     shared.state(AccountState::Connecting);
                 }
@@ -387,8 +396,11 @@ async fn on_connected(shared: Arc<Shared>) {
         // Offline until the user does something here.
         let _ = client.presence().set_unavailable().await;
     }
+    let _ = shared.jobs.send(Job::Connected).await;
     shared.settings.connected(&shared);
     tokio::spawn(gates::settle(Arc::downgrade(&shared)));
+    let restricted = shared.clone();
+    tokio::spawn(async move { restricted.ask_about_restriction().await });
     flush_receipts(&shared).await;
     background::resume(&shared);
 }
@@ -428,6 +440,12 @@ pub async fn flush_receipts(shared: &Shared) {
 #[cfg(test)]
 pub fn deliver(shared: &Arc<Shared>, event: Event) {
     Events { shared: Arc::downgrade(shared), fatal: Arc::default() }.handle_event(Arc::new(event));
+}
+
+/// Takes the events of a client, as when it was built here.
+#[cfg(test)]
+pub fn listen(shared: &Arc<Shared>, client: &Arc<Client>) {
+    client.subscribe_handler(Arc::new(Events { shared: Arc::downgrade(shared), fatal: Arc::default() })).detach();
 }
 
 #[cfg(test)]
