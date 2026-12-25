@@ -73,7 +73,7 @@ fi
 # The root Cargo.toml has the version of every program, and no other file does.
 # A build that comes before a release adds its suffix (`~t1`) here: Cargo and
 # CMake refuse the tilde.
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)~t2
 root=$(mktemp -d)
 chmod 755 "$root"
 trap 'rm -rf "$root"' EXIT
