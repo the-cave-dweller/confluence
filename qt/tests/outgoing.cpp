@@ -69,6 +69,10 @@ class OutgoingTest : public QObject
         }
         return out;
     }
+    void peer(const char *event, const char *old, const char *now)
+    {
+        stage_->peer.say({{"event", event}, {"account", "a"}, {"old", old}, {"chat", Stage::chatOf(now)}});
+    }
     void replyTo(const char *id)
     {
         stage_->peer.say({{"event", "messages"}, {"account", "a"}, {"chat", "ana"},
@@ -310,6 +314,55 @@ private Q_SLOTS:
         QCOMPARE(stage_->toasts, QStringList({text("Could not open the file")}));
         // What was looked at is still there.
         QCOMPARE(files_->count(), 1);
+    }
+
+    void theyGoToARenamedChatUnderItsId()
+    {
+        const QVariantMap here = files_->here();
+        const auto rename = [this](const char *old, const char *now) {
+            peer("chat_renamed", old, now);
+            QTRY_COMPARE(stage_->chat.chat(), now);
+        };
+        files_->offer(here, {QUrl::fromLocalFile(made("a.txt")), QUrl::fromLocalFile(made("b.txt"))}, false);
+        rename("ana", "otto");
+        files_->send();
+        QTRY_COMPARE(stage_->peer.asked("send_media").size(), 2);
+        // One that was chosen before that, in a dialog that was open.
+        files_->offer(here, {QUrl::fromLocalFile(made("c.txt"))}, false);
+        files_->send();
+        QTRY_COMPARE(stage_->peer.asked("send_media").size(), 3);
+        for (const QJsonObject &one : stage_->peer.asked("send_media"))
+            QCOMPARE(one["chat"], "otto");
+    }
+
+    // What they answer has another id there, or is not there any more.
+    void theyAnswerWhatHasAnotherIdNow()
+    {
+        for (const bool there : {true, false}) {
+            start({"settings", "transfers", "resend", "voice_guard"}, "ffmpeg");
+            replyTo("$q");
+            QVariantMap here = files_->here();
+            // As it is after it went through the interface.
+            QVariantMap reply = here["reply"].toMap();
+            reply["message"] = reply["message"].toJsonObject().toVariantMap();
+            here["reply"] = reply;
+            files_->offer(here, {QUrl::fromLocalFile(made("a.txt"))}, false);
+            QJsonObject answered = stage_->chat.items()[0].message;
+            answered["chat"] = "otto";
+            answered["id"] = "g$q";
+            stage_->peer.answer = [answered, there](const QString &method, const QJsonObject &) {
+                if (method == "get_messages")
+                    return QJsonObject{{"reply", "messages"}, {"messages", there ? QJsonArray{answered} : QJsonArray{}}, {"more", false}};
+                return QJsonObject{{"reply", method == "load_older" ? "messages" : "ok"}};
+            };
+            QSignalSpy followed(&stage_->chat, &Conversation::followed);
+            peer("chat_renamed", "ana", "otto");
+            QTRY_COMPARE(followed.size(), 1);
+            QTRY_COMPARE(stage_->chat.reply()["id"].toString(), there ? "g$q" : "");
+            files_->send();
+            QTRY_COMPARE(sent(), QStringList({there ? "file:a.txt::g$q" : "file:a.txt::"}));
+            QVERIFY(stage_->chat.reply().isEmpty());
+        }
     }
 
     void whatIsCopiedIsOffered()

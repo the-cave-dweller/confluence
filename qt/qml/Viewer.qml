@@ -272,7 +272,21 @@ FocusScope {
         Column {
             anchors { left: leave.right; leftMargin: 8; right: tools.left; rightMargin: 12; verticalCenter: parent.verticalCenter }
             Txt { objectName: "viewer-who"; width: parent.width; text: viewer.about.who ?? ""; color: "#ffffff"; font.weight: Font.DemiBold; wrapMode: Text.NoWrap; elide: Text.ElideRight }
-            Txt { objectName: "viewer-when"; width: parent.width; text: viewer.about.when ?? ""; color: "#c8c8cc"; font.pixelSize: Theme.small; wrapMode: Text.NoWrap; elide: Text.ElideRight }
+            Row {
+                width: parent.width
+                spacing: 6
+                Txt {
+                    id: when
+                    objectName: "viewer-when"
+                    width: Math.min(Math.ceil(implicitWidth), parent.width - (better.visible ? better.width + parent.spacing : 0))
+                    text: viewer.about.when ?? ""
+                    color: "#c8c8cc"
+                    font.pixelSize: Theme.small
+                    wrapMode: Text.NoWrap
+                    elide: Text.ElideRight
+                }
+                QualityMark { id: better; anchors.verticalCenter: when.verticalCenter; quality: viewer.page?.quality ?? "" }
+            }
         }
         Row {
             id: tools

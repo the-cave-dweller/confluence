@@ -100,6 +100,7 @@ Q_SIGNALS:
 private:
     void lookFor(const QString &query);
     void begin();
+    void lookAgain();
     void clear();
     // Shows what there is up to the number wanted, and asks for what is
     // missing.

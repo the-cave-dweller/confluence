@@ -3,15 +3,19 @@ import QtQuick
 import Confluence
 
 // What a message carries besides text: a picture, a video, a sticker, sound or
-// a file.
+// a file, or several of them.
 Loader {
     id: attachment
     required property var message
     required property var holder
 
-    sourceComponent: message.kind === "sticker" ? sticker : holder.pictured ? tile
+    sourceComponent: holder.album ? album : message.kind === "sticker" ? sticker : holder.pictured ? tile
         : message.kind === "voice" || message.kind === "audio" ? sound : file
 
+    Component {
+        id: album
+        AlbumParts { holder: attachment.holder }
+    }
     Component {
         id: sticker
         StickerSpot { message: attachment.message; holder: attachment.holder }

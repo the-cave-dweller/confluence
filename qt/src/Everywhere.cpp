@@ -120,6 +120,7 @@ Everywhere::Everywhere(Link *link, Accounts *accounts, ChatList *chats, QObject 
     connect(chats, &ChatList::removed, this, [this](const ChatKey &key) {
         drop([&key](const QJsonObject &message, const QString &) { return chatOf(message) == key; });
     });
+    connect(chats, &ChatList::renamed, this, &Everywhere::lookAgain);
     connect(link, &Link::event, this, &Everywhere::hear);
 }
 
@@ -139,6 +140,18 @@ void Everywhere::lookFor(const QString &query)
         wait_.start(waitMs);
     }
     Q_EMIT stateChanged();
+}
+
+// What was found of a chat that has another id may have others too. It stays
+// until the new ones are in.
+void Everywhere::lookAgain()
+{
+    if (query_.isEmpty() || wait_.isActive())
+        return;
+    ++turn_;
+    wanted_ = Back::FOUND;
+    old_ = !rows_.isEmpty();
+    begin();
 }
 
 void Everywhere::begin()

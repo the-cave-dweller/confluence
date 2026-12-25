@@ -44,7 +44,12 @@ Found::Found(Link *link, Conversation *chat, QObject *parent)
     wait_.setSingleShot(true);
     connect(&wait_, &QTimer::timeout, this, &Found::more);
     connect(link, &Link::event, this, &Found::hear);
-    connect(chat, &Conversation::chatChanged, this, [this] { setQuery({}); });
+    connect(chat, &Conversation::opened, this, [this] { setQuery({}); });
+    connect(chat, &Conversation::closed, this, [this] { setQuery({}); });
+    connect(chat, &Conversation::renamed, this, [this](const ChatKey &, const ChatKey &now) {
+        if (chat_->is(now))
+            lookAgain();
+    });
 }
 
 void Found::clear()
@@ -71,6 +76,18 @@ void Found::setQuery(const QString &query)
     }
     Q_EMIT queryChanged();
     Q_EMIT stateChanged();
+}
+
+// The conversation has another id, and what was found in it may have others
+// too.
+void Found::lookAgain()
+{
+    if (query_.isEmpty() || wait_.isActive())
+        return;
+    ++turn_;
+    back_ = {};
+    clear();
+    more();
 }
 
 void Found::more()

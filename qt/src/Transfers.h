@@ -21,6 +21,9 @@ public:
     // Whether one can be stopped.
     bool known() const;
     void cancel(const QString &account, const QString &chat, const QString &message);
+    // A conversation has another id, by account and chat. What is sent there
+    // goes on; the daemon ends the downloads, and says so.
+    void renamed(const QPair<QString, QString> &old, const QPair<QString, QString> &now);
 
 Q_SIGNALS:
     void changed(const QString &account, const QString &chat, const QString &message);

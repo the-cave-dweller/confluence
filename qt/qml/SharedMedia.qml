@@ -16,6 +16,10 @@ Item {
         Qt.callLater(looks.fill);
     }
     Component.onDestruction: Shared.close()
+    function reopen() {
+        Shared.open();
+        Qt.callLater(tab === "looks" ? looks.fill : lines.fill);
+    }
     onTabChanged: Qt.callLater(tab === "looks" ? looks.fill : lines.fill)
     Rectangle { anchors.fill: parent; color: Theme.window }
     MouseArea { anchors.fill: parent }
@@ -25,11 +29,9 @@ Item {
     }
     Connections {
         target: Chat
-        // Loaded again after the daemon was away.
-        function onReloaded() {
-            Shared.open();
-            Qt.callLater(shared.tab === "looks" ? looks.fill : lines.fill);
-        }
+        // Loaded again after the daemon was away, or under another id.
+        function onReloaded() { shared.reopen(); }
+        function onFollowed() { shared.reopen(); }
     }
 
     Choices {

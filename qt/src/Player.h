@@ -147,6 +147,7 @@ private:
     void setPlaying(bool playing);
     void setSpeed(int speed);
     void hear(const QJsonObject &event);
+    void renamed(const ChatKey &old, const ChatKey &now);
     void tell();
 
     Link *link_;

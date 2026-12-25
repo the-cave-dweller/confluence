@@ -227,6 +227,33 @@ private Q_SLOTS:
         QTRY_COMPARE(found.count(), 0);
     }
 
+    // It is looked for once more, and what was found stays until then.
+    void whatWasFoundInARenamedChatIsThere()
+    {
+        Stage stage({"search"});
+        Everywhere found(&stage.link, &stage.accounts, &stage.chats);
+        stage.accounts.replace({QJsonObject{{"id", "a"}, {"protocol", "whatsapp"}}});
+        const QJsonObject chat{{"account", "a"}, {"id", "c"}, {"name", "Ana"}, {"kind", "direct"}};
+        stage.chats.replace({chat});
+        QJsonObject one = message("a", "1", 10);
+        stage.peer.answer = [&one](const QString &, const QJsonObject &) { return page({one}); };
+        stage.chats.setQuery("sea");
+        QTRY_COMPARE(found.count(), 1);
+        QSignalSpy went(&found, &Everywhere::rowsRemoved);
+        QJsonObject now = chat;
+        now["id"] = "d";
+        now["name"] = "Otto";
+        one["chat"] = "d";
+        one["id"] = "g1";
+        stage.peer.say({{"event", "chat_renamed"}, {"account", "a"}, {"old", "c"}, {"chat", now}});
+        stage.peer.say({{"event", "chat_removed"}, {"account", "a"}, {"chat", "c"}});
+        QTRY_COMPARE(roles(found, Everywhere::MessageRole), QStringList{"g1"});
+        QCOMPARE(roles(found, Everywhere::ChatRole), QStringList{"d"});
+        QCOMPARE(roles(found, Everywhere::NameRole), QStringList{"Otto"});
+        QCOMPARE(went.size(), 0);
+        QCOMPARE(stage.peer.asked("search_messages").size(), 2);
+    }
+
     // Others take the place of those that go, or there would be no whole page
     // to go on from.
     void aPageStaysWhole()

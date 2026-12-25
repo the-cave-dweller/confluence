@@ -9,17 +9,23 @@ Rectangle {
     required property var message
     property int most: 500
 
+    // What was sent together, each with what a bubble needs of it. Empty for one
+    // message alone.
+    readonly property var parts: message.parts ?? []
+    readonly property bool album: parts.length > 1
+
     readonly property bool mine: message.outgoing
-    readonly property bool media: ["image", "video", "audio", "voice", "sticker", "file"].indexOf(message.kind) >= 0
-    readonly property bool sound: message.kind === "voice" || message.kind === "audio"
+    readonly property bool media: !(message.joined ?? false) && ["image", "video", "audio", "voice", "sticker", "file"].indexOf(message.kind) >= 0
+    readonly property bool sound: !album && (message.kind === "voice" || message.kind === "audio")
     // A sticker stands on its own, without the background of a bubble; not
     // over a picture, where what it says needs something behind it.
     readonly property bool bare: message.kind === "sticker" && message.fileState === "here" && Theme.wallpaper === ""
     // A picture or a video fills the bubble. A file that is here and cannot be
     // drawn is one like any other.
-    readonly property bool pictured: message.kind === "video" || (message.kind === "image" && message.drawable)
+    function isPicture(part): bool { return part.kind === "video" || (part.kind === "image" && part.drawable); }
+    readonly property bool pictured: album ? parts.some(isPicture) : isPicture(message)
     // The time goes on the picture when there is nothing under it.
-    readonly property bool stampOnPicture: pictured && message.body === "" && message.reactions.length === 0
+    readonly property bool stampOnPicture: pictured && message.body === "" && message.reactions.length === 0 && parts.every(isPicture)
     readonly property color ink: bare ? Theme.onBackground : mine ? Theme.onMine : Theme.onTheirs
     // What it is written on, and the accent that reads there.
     readonly property color ground: bare ? Theme.background : mine ? Theme.mine : Theme.theirs
@@ -29,7 +35,7 @@ Rectangle {
     readonly property int pad: bare ? 4 : 12
     // Around a picture. One that moves has square corners, which must not
     // stick out of the round ones of the bubble.
-    readonly property int edge: !pictured ? pad : message.animated ? Math.max(3, Math.ceil(Theme.radius * 0.3)) : 3
+    readonly property int edge: !pictured ? pad : (album ? parts.some(part => part.animated) : message.animated) ? Math.max(3, Math.ceil(Theme.radius * 0.3)) : 3
     // The most a line of text can take, and what is attached.
     readonly property int inside: most - 2 * pad
     readonly property int room: most - 2 * edge
@@ -48,11 +54,15 @@ Rectangle {
     bottomRightRadius: mine ? Theme.tail : Theme.radius
     objectName: "bubble"
 
-    function openMenu(position) {
+    // `part`: whose menu it is in an album. Without it, that of the one that is
+    // there, or else of the one with the words.
+    function openMenu(position, part) {
         if (!message.hasMenu)
             return;
-        const about = Chat.menuOf(message.message);
-        Ui.menu(bubble, Acts.entriesOf(Chat, message.message), position, {
+        const id = !album ? message.message
+            : part || attachment.item?.partAt(mapToItem(attachment.item, position)) || (parts.find(one => one.body !== "") ?? parts[0]).message;
+        const about = Chat.menuOf(id);
+        Ui.menu(bubble, Acts.entriesOf(Chat, id), position, {
             sheet: true,
             message: about.message,
             reactions: about.reacts ? { mine: about.mine, run: emoji => { if (Acts.isHere(about)) Chat.react(about.message, emoji); } } : null
@@ -252,7 +262,11 @@ Rectangle {
                 width: label.width
                 height: bubble.message.retry ? Math.max(32, label.height) : label.height
                 Accessible.name: label.text
-                onClicked: Chat.resend(bubble.message.message, false)
+                onClicked: {
+                    for (const part of bubble.album ? bubble.parts : [bubble.message])
+                        if (part.retry)
+                            Chat.resend(part.message, false);
+                }
                 onPressAndHold: bubble.openMenu(mapToItem(bubble, pressX, pressY))
                 containmentMask: Item { x: -12; y: (unsent.height - height) / 2; width: unsent.width + 24; height: Math.max(44, unsent.height) }
                 contentItem: Item {

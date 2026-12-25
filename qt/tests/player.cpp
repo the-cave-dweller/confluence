@@ -642,6 +642,61 @@ private Q_SLOTS:
         QTRY_VERIFY(player().position() > 0);
     }
 
+    // What plays goes on, and what follows it, in a chat with another id.
+    void itGoesOnInARenamedChat_data()
+    {
+        QTest::addColumn<bool>("before");
+        QTest::newRow("a download ends before the daemon tells of it") << true;
+        QTest::newRow("it ends after that") << false;
+    }
+    void itGoesOnInARenamedChat()
+    {
+        QFETCH(const bool, before);
+        greetAs({"transfers", "settings", "played", "identity"});
+        store_ = {note("bad", 1, write("bad.ogg", "words\n")), note("v1", 2, sound("v1", 700)), note("v2", 3, ""), note("v3", 4, sound("v3", 5000))};
+        late_ = {"v2"};
+        open();
+        player().play("bad");
+        QTRY_COMPARE_WITH_TIMEOUT(player().message(), "v1", 10'000);
+        QTRY_VERIFY(player().position() > 0);
+        QSignalSpy jumped(&player(), &Player::jumped);
+        for (QJsonObject &one : store_)
+            one["chat"] = "otto";
+        peer_->say({{"event", "chat_renamed"}, {"account", "a"}, {"old", "ana"}, {"chat", QJsonObject{{"account", "a"}, {"id", "otto"}, {"name", "Otto"}, {"kind", "direct"}}}});
+        QTRY_COMPARE(player().track(), "a\notto\nv1");
+        QVERIFY(player().playing());
+        QCOMPARE(player().broken(), QStringList{"a\notto\nbad"});
+        QTRY_COMPARE(player().message(), "v2");
+        QVERIFY(player().waiting());
+        QTRY_VERIFY(asked("fetch_media").contains("v2"));
+        QCOMPARE(peer_->asked("fetch_media").last()["chat"].toString(), "otto");
+        // Once more, as its file is on the way: the daemon ends that, and it
+        // is asked for again.
+        const qint64 first = peer_->idOf("fetch_media");
+        const QJsonObject ended{{"reply", "error"}, {"message", "Cancelled"}};
+        if (before) {
+            peer_->reply(first, ended);
+            QTest::qWait(50);
+            QVERIFY(player().waiting());
+        }
+        peer_->forget();
+        for (QJsonObject &one : store_)
+            one["chat"] = "olaf";
+        peer_->say({{"event", "chat_renamed"}, {"account", "a"}, {"old", "otto"}, {"chat", QJsonObject{{"account", "a"}, {"id", "olaf"}, {"name", "Otto"}, {"kind", "direct"}}}});
+        QTRY_COMPARE(player().track(), "a\nolaf\nv2");
+        if (!before)
+            peer_->reply(first, ended);
+        QTRY_VERIFY(asked("fetch_media").contains("v2"));
+        QCOMPARE(peer_->asked("fetch_media").last()["chat"].toString(), "olaf");
+        put("v2", 300);
+        peer_->reply(peer_->idOf("fetch_media"), {{"reply", "ok"}});
+        QTRY_COMPARE(player().message(), "v3");
+        QCOMPARE(player().chat(), "olaf");
+        QCOMPARE(jumped.size(), 0);
+        player().previous();
+        QCOMPARE(player().track(), "a\nolaf\nv2");
+    }
+
     void backToTheStartOrToTheOneBefore()
     {
         store_ = {note("v1", 1, sound("v1", 5000)), note("v2", 2, sound("v2", 5000))};

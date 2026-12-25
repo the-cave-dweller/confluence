@@ -66,6 +66,8 @@ Player::Player(Link *link, Conversation *chat, Settings *settings, Calls *calls,
         Q_EMIT moved();
     });
     connect(link, &Link::event, this, &Player::hear);
+    connect(chat, &Conversation::renamed, this, &Player::renamed);
+    connect(chat, &Conversation::renumbered, this, &Player::hear);
     connect(settings, &Settings::changed, this, [this] {
         if (const int speed = settings_->value(QStringLiteral("playback.speed")).toInt(); speed > 0)
             setSpeed(speed);
@@ -152,7 +154,7 @@ void Player::play(const QString &message, qreal from, MediaList *of)
 // or nothing once it is no longer wanted; `done` gets what went wrong.
 void Player::bring(const Track &track, const std::function<Track *()> &mine, const std::function<void(const QString &)> &done)
 {
-    conversation_->bring(track.chat, track.message, [this, mine, done, of = track.chat, time = track.time](const QString &error) {
+    conversation_->bring(track.chat, track.message, [this, mine, done, time = track.time](const QString &error) {
         const Track *known = mine();
         if (!known)
             return;
@@ -163,7 +165,7 @@ void Player::bring(const Track &track, const std::function<Track *()> &mine, con
         // The daemon sends answers and events in no order: the message with
         // its file may still be on its way, and its store has it already.
         // Messages of one time always share a page, however short it is.
-        const QJsonObject page{{"method", "get_messages"}, {"account", of.first}, {"chat", of.second}, {"before", time + 1}, {"limit", 1}};
+        const QJsonObject page{{"method", "get_messages"}, {"account", known->chat.first}, {"chat", known->chat.second}, {"before", time + 1}, {"limit", 1}};
         link_->request(page, this, [mine, done](const QJsonObject &reply, const QString &problem) {
             Track *track = mine();
             if (!track)
@@ -504,6 +506,27 @@ void Player::setSpeed(int speed)
     state_.speed = speed;
     if (engine_ && !opening_)
         engine_->setPlaybackRate(speed / 100.0);
+    tell();
+}
+
+// A conversation has another id, and with it all that is played of it.
+void Player::renamed(const ChatKey &old, const ChatKey &now)
+{
+    if (wanted_) {
+        wanted_->track.renamed(old, now);
+        wanted_->queue.renamed(old, now);
+    }
+    queue_.renamed(old, now);
+    for (Track &track : past_)
+        track.renamed(old, now);
+    if (state_.track)
+        state_.track->renamed(old, now);
+    const auto begins = [](const ChatKey &chat) { return chat.first + QLatin1Char('\n') + chat.second + QLatin1Char('\n'); };
+    const QString before = begins(old);
+    for (QString &name : broken_)
+        if (name.startsWith(before))
+            name.replace(0, before.size(), begins(now));
+    Q_EMIT brokenChanged();
     tell();
 }
 

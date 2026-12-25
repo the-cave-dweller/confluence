@@ -62,6 +62,7 @@ private:
     void hear(const QJsonObject &event);
     void take(const QString &message);
     void clear();
+    void lookAgain();
 
     Link *link_;
     Conversation *chat_;

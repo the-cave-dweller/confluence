@@ -67,6 +67,7 @@ Recorder::Recorder(ChatList *chats, Conversation *chat, Calls *calls, QObject *p
     connect(chat, &Conversation::opened, this, [this, chat] { setChat(chat->key()); });
     connect(chat, &Conversation::closed, this, [this] { setChat({}); });
     connect(chats, &ChatList::gone, this, &Recorder::forget);
+    connect(chats, &ChatList::renamed, this, &Recorder::follow);
     // A call takes the microphone and covers the composer.
     connect(calls, &Calls::begins, this, &Recorder::keep);
 }
@@ -125,6 +126,24 @@ void Recorder::forget(const ChatKey &chat)
         drop(*take);
         tellState();
     }
+}
+
+// What is recorded in a conversation, or waits there, stays in it under its
+// other id.
+void Recorder::follow(const ChatKey &old, const ChatKey &now)
+{
+    const bool here = chat_ == old;
+    if (here)
+        chat_ = now;
+    if (const TakePtr take = takes_.take(old)) {
+        take->chat = now;
+        // There is only one for each: of two, the one that is in sight.
+        if (const TakePtr other = takes_.value(now); other && !here)
+            drop(*take);
+        else if (takes_.insert(now, take); other)
+            drop(*other);
+    }
+    tellState();
 }
 
 void Recorder::start()

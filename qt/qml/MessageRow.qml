@@ -2,7 +2,8 @@
 import QtQuick
 import Confluence
 
-// One message: the day it starts, if it does, and its bubble or line.
+// One message: the day it starts, if it does, and its bubble or line. That of an
+// album has all of it, and those of its other parts take no room.
 Item {
     id: row
     required property string message
@@ -44,16 +45,21 @@ Item {
     required property string waits
     required property bool goesUp
     required property bool stoppable
+    required property string quality
+    required property var parts
+    required property bool joined
     required property bool hasMenu
     property int most: 760
     // The one the user asked for: it stands out for a moment.
     property bool sought: false
-    // Its menu is open.
-    readonly property bool marked: Ui.marked === message
+    // Its menu is open, or that of one of its parts.
+    readonly property bool marked: Ui.marked !== "" && (Ui.marked === message || parts.some(part => part.message === Ui.marked))
 
     readonly property bool service: kind === "service"
     readonly property int side: Math.max(8, (width - most) / 2)
-    height: (heading.visible ? heading.height + 10 : 0) + (service ? line.height + 6 : bubble.height)
+    // Between it and the one above.
+    readonly property int apart: 6
+    height: joined ? 0 : apart + (heading.visible ? heading.height + 10 : 0) + (service ? line.height + 6 : bubble.height)
 
     component ServiceLine: Rectangle {
         property alias text: words.text
@@ -74,7 +80,7 @@ Item {
         }
     }
 
-    ServiceLine { id: heading; visible: row.day !== ""; y: 4; text: row.day }
+    ServiceLine { id: heading; visible: row.day !== ""; y: row.apart + 4; text: row.day }
     ServiceLine {
         id: line
         visible: row.service
@@ -84,7 +90,7 @@ Item {
     }
     Bubble {
         id: bubble
-        visible: !row.service
+        visible: !row.service && !row.joined
         anchors.bottom: parent.bottom
         x: row.outgoing ? row.width - row.side - width : row.side
         message: row

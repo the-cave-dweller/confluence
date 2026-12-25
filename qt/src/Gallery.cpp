@@ -13,6 +13,7 @@ constexpr int PAGES_LEFT = 3;
 
 const QList<int> ROLES{Conversation::IdRole, Conversation::KindRole, Conversation::PathRole, Conversation::ThumbnailRole, Conversation::ViewRole,
     Conversation::PercentRole, Conversation::NoteRole, Conversation::AnimatedRole, Conversation::WidthRole, Conversation::HeightRole,
+    Conversation::QualityRole,
     // After the state of the file: one that was sent is never away in between.
     Conversation::UploadRole, MediaList::AboutRole};
 
@@ -28,14 +29,16 @@ Gallery::Gallery(Link *link, Conversation *chat, QObject *parent)
     connect(&older_, &MediaList::paged, this, &Gallery::lookBack);
     // When another conversation follows, whoever opened this closes it.
     connect(chat, &Conversation::modelReset, this, [this] { waiting_ = true; });
-    connect(chat, &Conversation::reloaded, this, [this] {
+    const auto again = [this] {
         waiting_ = false;
         // What lies between the messages that are loaded now and those before
         // them may be missing.
         older_.stop();
         began_ = false;
         refreshAll();
-    });
+    };
+    connect(chat, &Conversation::reloaded, this, again);
+    connect(chat, &Conversation::followed, this, again);
 }
 
 void Gallery::follow(const QAbstractListModel *model, const QList<Item> &items)

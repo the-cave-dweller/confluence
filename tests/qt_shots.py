@@ -7,7 +7,7 @@ there is no display, the bus address leads nowhere and HOME is a new folder.
 Nor does it reach a real camera, microphone or sound card: it fails if a
 program of the run holds one open.
 
-    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene absent|calls|camera|demo|full|leave|limited|looks|media|messages|older|replaced|rows|settings|tabs|trouble|voice]...
+    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene absent|calls|camera|demo|full|leave|limited|looks|media|messages|older|photos|replaced|rows|settings|tabs|trouble|voice]...
                               [--scheme dark|light] [--motion on|off] [--lang es_MX.UTF-8]
                               [--bin DIR] [--app BINARY] [--daemon BINARY] [--older-service]
 
@@ -17,8 +17,8 @@ tests/qt_fake_daemon.py, which has more networks and contacts nothing. In
 fails, goes away and comes back. `media` has files in every state, the viewer
 and messages that are too wide, and is as narrow as a phone gets, and so is
 `voice`, with voice messages in every state and the bar of the player; `messages`
-is what can be done with one, what is sent and looked for; `older` has
-a daemon made before downloads were its business, and in `replaced` the
+is what can be done with one, what is sent and looked for; `photos` has albums
+and better copies, and its chat gets another id; `older` has a daemon made before downloads were its business, and in `replaced` the
 interface puts the real one in its place. `tabs` is the list of chats with
 accounts of many networks, and then with one; in `absent` there is no daemon
 until the user tries again, and then it takes its time. `rows` is what the rows
@@ -60,8 +60,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 from daemon_smoke import Client, built, write_png  # noqa: E402
 
-SCENES = ["absent", "calls", "camera", "demo", "full", "leave", "limited", "looks", "media", "messages", "older", "replaced", "rows", "settings", "tabs", "trouble", "voice"]
-SIZES = {scene: ["360x720", "1100x720"] for scene in ("calls", "camera", "limited", "media", "messages", "rows", "settings", "tabs", "voice")}
+SCENES = ["absent", "calls", "camera", "demo", "full", "leave", "limited", "looks", "media", "messages", "older", "photos", "replaced", "rows", "settings", "tabs", "trouble", "voice"]
+SIZES = {scene: ["360x720", "1100x720"] for scene in ("calls", "camera", "limited", "media", "messages", "photos", "rows", "settings", "tabs", "voice")}
 
 
 # The cameras of a phone, each with a pattern of its own.
@@ -197,6 +197,8 @@ def run(options, scene, size):
             env["FAKE_NETWORKS"] = "1"
         if scene == "settings":
             env["FAKE_STORED"] = "1"
+        if scene == "photos":
+            env["FAKE_PHOTOS"] = "1"
         if scene == "limited":
             env["FAKE_WITHOUT"] = "switches,storage"
         if scene == "absent":

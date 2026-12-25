@@ -65,8 +65,11 @@ ChatList::ChatList(Link *link, Accounts *accounts, Settings *settings, QObject *
     });
     connect(link, &Link::event, this, [this](const QJsonObject &event) {
         const QString kind = event["event"].toString();
-        if (kind == QLatin1String("chat")) {
+        if (kind == QLatin1String("chat") || kind == QLatin1String("chat_renamed")) {
             const QJsonObject chat = event["chat"].toObject();
+            // The daemon tells in both ways that one has another id.
+            if (const QString old = (kind == QLatin1String("chat") ? chat["replaces"] : event["old"]).toString(); !old.isEmpty())
+                rename({chat["account"].toString(), old}, chat);
             reported_.insert(keyOf(chat));
             put(chat);
         } else if (kind == QLatin1String("chat_removed")) {
@@ -218,9 +221,47 @@ bool ChatList::before(const QJsonObject &a, const QJsonObject &b) const
     return ta != tb ? ta > tb : keyOf(a) < keyOf(b);
 }
 
+ChatKey ChatList::calledNow(ChatKey key) const
+{
+    for (auto next = moved_.constFind(key); next != moved_.cend(); next = moved_.constFind(key))
+        key = *next;
+    return key;
+}
+
+void ChatList::rename(const ChatKey &old, const QJsonObject &chat)
+{
+    const ChatKey key = keyOf(chat);
+    if (old == key || moved_.value(old) == key)
+        return;
+    qCInfo(LOG) << "[chats] a chat goes on under another id";
+    moved_.remove(key);
+    moved_.insert(old, key);
+    // The list may be on its way, from before this.
+    reported_.insert(old);
+    missing_.remove(old);
+    all_.insert(key, chat);
+    if (shown_.contains(old)) {
+        // The row stays where it is, and is the only one.
+        if (const int spare = int(shown_.indexOf(key)); spare >= 0) {
+            beginRemoveRows({}, spare, spare);
+            shown_.removeAt(spare);
+            endRemoveRows();
+        }
+        shown_[shown_.indexOf(old)] = key;
+    }
+    all_.remove(old);
+    hits_.remove(old);
+    if (typing_.contains(old))
+        typing_.insert(key, typing_.take(old));
+    if (opened_ == old)
+        opened_ = key;
+    Q_EMIT renamed(old, key);
+}
+
 void ChatList::put(const QJsonObject &chat)
 {
     const ChatKey key = keyOf(chat);
+    moved_.remove(key);
     all_.insert(key, chat);
     if (searching())
         hits_.insert(key, search::hit(chat, wanted_));
@@ -307,6 +348,8 @@ void ChatList::replace(const QJsonArray &chats)
     for (auto it = old.begin(); it != old.end(); ++it)
         if (reported_.contains(it.key()))
             all_.insert(it.key(), it.value());
+    for (auto it = all_.cbegin(); it != all_.cend(); ++it)
+        moved_.remove(it.key());
     if (!all_.contains(opened_))
         opened_ = {};
     look();
@@ -361,8 +404,8 @@ void ChatList::setTyping(const ChatKey &key, bool typing)
     if (news)
         sayTyping(key);
     QTimer::singleShot(typingMs, this, [this, key, told = told_] {
-        if (typing_.value(key) == told)
-            setTyping(key, false);
+        if (const ChatKey now = calledNow(key); typing_.value(now) == told)
+            setTyping(now, false);
     });
 }
 

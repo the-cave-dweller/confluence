@@ -164,7 +164,7 @@ Base.ApplicationWindow {
     function showMessage(account, chat, message) {
         App.openChat(account, chat);
         // A chat that is no longer in the list is not there to be shown.
-        if (Chat.account === account && Chat.chat === chat)
+        if (Chat.is(account, chat))
             Chat.reach(message);
     }
 

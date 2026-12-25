@@ -35,6 +35,7 @@ struct Track {
     // Takes over what the message says by now, when it is this one, also with
     // the name it got when it was sent.
     void refresh(const QJsonObject &now);
+    void renamed(const ChatKey &old, const ChatKey &now);
 };
 
 // The voice messages to play after the one that plays, the next one first.
@@ -53,6 +54,7 @@ public:
     // changed, or a new one came after it.
     void take(const QJsonObject &message, const Track &current);
     void forget(const QString &message);
+    void renamed(const ChatKey &old, const ChatKey &now);
     // Before all others.
     void putFirst(const Track &track) { tracks_.prepend(track); }
     // Takes the next one out. One that nobody has any more is passed over.

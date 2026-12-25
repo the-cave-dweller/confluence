@@ -70,6 +70,16 @@ QString Calls::status() const
     return calls::stateText(call_, QDateTime::currentMSecsSinceEpoch());
 }
 
+ChatKey Calls::called(const ChatKey &chat) const
+{
+    return chats_ ? chats_->calledNow(chat) : chat;
+}
+
+ChatKey Calls::with() const
+{
+    return called({account(), call_["chat"].toString()});
+}
+
 QJsonObject Calls::chat() const
 {
     return chats_ ? chats_->find({account(), call_["chat"].toString()}) : QJsonObject();
@@ -111,7 +121,7 @@ QVariantList Calls::cameras() const
 
 bool Calls::staysFor(const QString &account, const QString &chat) const
 {
-    return shown() && call_["account"] == account && call_["chat"] == chat && (ringing() || (active() && !link_->has(QStringLiteral("switches"))));
+    return shown() && with() == called({account, chat}) && (ringing() || (active() && !link_->has(QStringLiteral("switches"))));
 }
 
 void Calls::replace(const QJsonArray &calls)
@@ -256,7 +266,7 @@ void Calls::place()
     step_ = Placing;
     said_.stop();
     Q_EMIT changed();
-    const QJsonObject action{{"action", "start"}, {"chat", call_["chat"]}, {"video", video()}};
+    const QJsonObject action{{"action", "start"}, {"chat", with().second}, {"video", video()}};
     link_->request({{"method", "call"}, {"account", account()}, {"action", action}}, this, [this, turn = turn_](const QJsonObject &reply, const QString &error) {
         const auto unwanted = std::find_if(unwanted_.begin(), unwanted_.end(), [turn](const Unwanted &one) { return one.turn == turn; });
         if (unwanted != unwanted_.end()) {

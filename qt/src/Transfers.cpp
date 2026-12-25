@@ -56,6 +56,18 @@ void Transfers::take(const QJsonObject &transfer)
         alive_.remove(keyOf(transfer));
 }
 
+void Transfers::renamed(const QPair<QString, QString> &old, const QPair<QString, QString> &now)
+{
+    const QList<QJsonObject> all = alive_.values();
+    for (QJsonObject transfer : all) {
+        if (!transfer["upload"].toBool() || transfer["account"].toString() != old.first || transfer["chat"].toString() != old.second)
+            continue;
+        alive_.remove(keyOf(transfer));
+        transfer["chat"] = now.second;
+        alive_.insert(keyOf(transfer), transfer);
+    }
+}
+
 void Transfers::cancel(const QString &account, const QString &chat, const QString &message)
 {
     if (known())

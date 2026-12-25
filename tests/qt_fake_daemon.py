@@ -41,6 +41,12 @@ Used by tests/qt_shots.py. Words that make it do things, sent as a text:
     signed out    it has to be linked again
     ffmpeg        is installed, which nobody is told of until the settings are
                   asked for again
+    hd            somebody sends a photo, and two seconds later there is a
+                  better copy of it
+    album N       somebody sends N photos together, that come one by one
+    part          one more that belongs to those comes late
+    rename NAME   the network calls this chat something else: it has another
+                  id, and that name; no file arrives until then
 
 What is sent has a row of its own at once, and becomes another one with the id
 of the network 0.3 seconds later. In "Envíos" there is one of everything that
@@ -84,6 +90,10 @@ that is an address is found by writing it, looking for "fail" does not work,
 "Nadie" cannot be written to and a group with the name "fail" is not made. With FAKE_SLOW=SECONDS the lists of
 accounts and chats take that long, and the settings half a second more.
 
+With FAKE_PHOTOS=1 there is "Fotos del viaje", with photos of every quality and
+albums of two and up to eight parts: of files, of both, with a file in every
+state, and one that did not leave as a whole.
+
 With FAKE_STORED=1 a document was downloaded in every chat, of another size in
 each. FAKE_WITHOUT names what it cannot do of what it says otherwise, as in
 `switches,storage`.
@@ -116,12 +126,13 @@ with open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8") as manifest:
 # What it implements of the optional parts of the protocol, by their names in
 # `ipc::feature`.
 FEATURES = [name for name in ("settings", "transfers", "storage", "played", "voice_guard", "resend", "edit", "forward", "search", "recording", "replaces", "switches", "caps",
-                         "mute", "chats", "chat_actions", "contacts")
+                         "mute", "chats", "chat_actions", "contacts", "identity")
             if name not in os.environ.get("FAKE_WITHOUT", "").split(",")]
 OLDER = os.environ.get("FAKE_OLDER") == "1"
 TROUBLE = os.environ.get("FAKE_TROUBLE") == "1"
 NETWORKS = os.environ.get("FAKE_NETWORKS") == "1"
 STORED = os.environ.get("FAKE_STORED") == "1"
+PHOTOS = os.environ.get("FAKE_PHOTOS") == "1"
 SLOW = float(os.environ.get("FAKE_SLOW", "0"))
 # What an older daemon does not know.
 SINCE = ("list_transfers", "cancel_transfer", "get_settings", "set_settings", "network_hint", "storage_usage", "clear_storage", "mark_played",
@@ -176,6 +187,21 @@ def pictures(data):
     draw.ellipse((350, 650, 850, 1150), outline=(250, 200, 90), width=14)
     tall.save(os.path.join(data, "tall.jpg"))
 
+    if PHOTOS:
+        # Each can be told from the others, whatever part of it is shown.
+        for i, (size, sky, ground) in enumerate((((900, 600), (140, 190, 240), (70, 120, 60)), ((600, 900), (240, 170, 120), (90, 60, 80)), ((800, 800), (60, 70, 130), (30, 40, 60)),
+                                                 ((1200, 500), (200, 220, 230), (190, 160, 110)), ((900, 600), (250, 210, 130), (150, 90, 50)), ((600, 800), (110, 160, 170), (40, 80, 90)),
+                                                 ((900, 600), (230, 150, 170), (100, 50, 90)), ((900, 600), (170, 210, 150), (60, 100, 110)))):
+            view = Image.new("RGB", size, sky)
+            draw = ImageDraw.Draw(view)
+            width, height = size
+            draw.polygon([(0, height * 0.7), (width * (0.2 + 0.08 * i), height * 0.35), (width, height * 0.75), (width, height), (0, height)], fill=ground)
+            draw.ellipse((width * 0.42, height * 0.12, width * 0.42 + 90, height * 0.12 + 90), fill=(255, 250, 225))
+            for dot in range(i + 1):
+                draw.ellipse((width * 0.4 + 26 * dot, height * 0.6, width * 0.4 + 26 * dot + 18, height * 0.6 + 18), fill=(255, 255, 255))
+            view.save(os.path.join(data, f"view{i}.jpg"), quality=90)
+            view.resize((width // 20, height // 20)).save(os.path.join(data, f"view{i}-small.jpg"))
+
     def face(color, turn=0, size=160):
         image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
         draw = ImageDraw.Draw(image)
@@ -227,6 +253,8 @@ class Fake:
         self.server = None
         self.protocol = 1
         self.failed = set()
+        # Whether files take long to begin.
+        self.files_wait = False
         # What is on its way, by account, chat and message, and who waits for it.
         self.transfers = {}
         self.waiting = {}
@@ -266,6 +294,10 @@ class Fake:
         ]
         if NETWORKS:
             self.more_networks()
+        if PHOTOS:
+            self.chats.append(self.chat("whatsapp-1", "photos", "Fotos del viaje", "group", 0, MINUTE, "Olga: 📷 La subida al refugio"))
+        # The ids that chats had.
+        self.moved = {}
         self.messages = {("whatsapp-1", "team"): self.showcase()}
         for chat in self.chats[1:]:
             self.messages[(chat["account"], chat["id"])] = [
@@ -287,6 +319,8 @@ class Fake:
         self.messages[("whatsapp-1", "wide")] = self.wide()
         self.messages[("whatsapp-1", "voices")] = self.voices()
         self.messages[("whatsapp-1", "unsent")] = self.unsent()
+        if PHOTOS:
+            self.messages[("whatsapp-1", "photos")] = self.photos()
         if STORED:
             self.store_some()
         packs = [("Caritas", ["whatsapp"]), ("Caritas", ["whatsapp", "telegram"]), ("Colores", ["telegram"]), ("Colores", ["telegram"]),
@@ -487,6 +521,93 @@ class Fake:
         start = chat["last_ts"] - len(contents) * MINUTE
         return [self.message(chat, f"w{i}", content, start + i * MINUTE, who=who, **more) for i, (content, more) in enumerate(contents)]
 
+    def view(self, i, state="here", quality=None, **more):
+        """One of the photos, by its number."""
+        width, height = [(900, 600), (600, 900), (800, 800), (1200, 500), (900, 600), (600, 800), (900, 600), (900, 600)][i % 8]
+        content = {"type": "media", "kind": "image", "mime": "image/jpeg", "width": width, "height": height, "size": 1_249_000,
+                   "state": state if state in ("failed", "gone") else "remote", **more}
+        if quality:
+            content["quality"] = quality
+        if state == "here":
+            content["path"] = os.path.join(self.data, f"view{i % 8}.jpg")
+        else:
+            content["thumbnail"] = os.path.join(self.data, f"view{i % 8}-small.jpg")
+        return content
+
+    def photos(self):
+        """Photos of every quality, and what was sent together."""
+        chat = next(c for c in self.chats if c["id"] == "photos")
+        paper = lambda name, size, here, **more: {"type": "media", "kind": "file", "mime": "application/pdf", "file_name": name, "size": size, "state": "remote",
+                                                  **({"path": os.path.join(self.data, "file.bin")} if here else {}), **more}
+        film = {"type": "media", "kind": "video", "mime": "video/webm", "path": os.path.join(self.data, "clip.webm"), "duration_ms": 5000, "width": 480, "height": 270}
+        love = [{"emoji": "❤️", "count": 1, "mine": False}]
+        groups = [
+            (None, "Olga", [("said", "¡Ya tengo las fotos!", {})]),
+            (None, "Olga", [("plain", self.view(0, quality="standard"), {})]),
+            (None, None, [("own-hd", self.view(3, quality="hd", caption="La cresta, en alta calidad"), {"status": "read"})]),
+            (None, "Olga", [("far-hd", self.view(4, "remote", "hd"), {})]),
+            ("two", "Olga", [("two-1", self.view(0, caption="La subida al refugio"), {}), ("two-2", self.view(4), {"reactions": love})]),
+            (None, "Marcos", [("between", "¡Qué día!", {})]),
+            ("three", None, [("three-1", self.view(1), {"status": "read"}), ("three-2", film, {"status": "read"}), ("three-3", self.view(6, quality="hd"), {"status": "delivered"})]),
+            ("four", "Olga", [("four-1", self.view(4), {"reactions": love}), ("four-2", self.view(1, "remote"), {}), ("four-3", self.view(6, "running"), {}),
+                              ("four-4", self.view(3, "failed", caption="Y esta la hizo Marcos"), {"reactions": [{"emoji": "❤️", "count": 1, "mine": True}]})]),
+            ("five", None, [(f"five-{i + 1}", self.view(i), {"status": "read"}) for i in range(4)]
+             + [("local-five", self.view(4), {"status": "failed", "error": "Connection lost", "send": {"phase": "failed", "attempts": 3, "code": "network", "retry": True}})]),
+            ("papers", "Olga", [("paper-1", paper("Horarios del autobús.pdf", 214_000, True, caption="Todo lo de la reserva"), {}),
+                                ("paper-2", paper("Reserva.pdf", 96_000, False), {}),
+                                ("paper-3", paper("Mapa de la zona con todos los senderos señalizados.pdf", 24_900_000, False), {})]),
+            ("both", None, [("both-1", self.view(5), {"status": "delivered"}), ("both-2", self.view(2), {"status": "delivered"}),
+                            ("both-3", paper("Lista.pdf", 31_000, True), {"status": "delivered"})]),
+            ("eight", "Olga", [(f"eight-{i + 1}", self.view(i), {}) for i in range(8)]),
+            (None, None, [("thanks", "Gracias, me las guardo todas", {"status": "read"})]),
+        ]
+        out = []
+        start = chat["last_ts"] - len(groups) * MINUTE
+        for i, (album, who, parts) in enumerate(groups):
+            for order, (id_, content, more) in enumerate(parts):
+                # Those of an album have one time, and are told apart by their order.
+                out.append(self.message(chat, id_, content, start + i * MINUTE, mine=who is None, who=who or "Lucía", order=order, **({"album": album} if album else {}), **more))
+                if id_ == "four-3" and not OLDER:
+                    self.transfers[(chat["account"], chat["id"], id_)] = self.transfer(chat, id_, "running", 562_050, 1_249_000)
+        return out
+
+    def comes(self, body, id_, content, **more):
+        """Somebody sends something."""
+        with self.lock:
+            chat = self.find_chat({**body, "chat": self.moved.get(body["chat"], body["chat"])})
+            message = self.message(chat, id_, content, more.pop("ts", int(time.time() * 1000)), who="Olga", **more)
+            messages = self.messages[(chat["account"], chat["id"])]
+            messages[:] = [m for m in messages if m["id"] != id_] + [message]
+            messages.sort(key=lambda m: (m["ts"], m.get("order", 0)))
+            self.emit("messages", account=chat["account"], chat=chat["id"], messages=[message])
+
+    def sends_photos(self, body, many):
+        self.album = {"ts": int(time.time() * 1000) + 500, "many": many, "id": f"new{self.locals}"}
+        for i in range(many):
+            self.later(0.5 * (i + 1), self.sends_part, body, i)
+
+    def sends_part(self, body, i):
+        self.comes(body, f"{self.album['id']}-{i + 1}", self.view(i, **({} if i else {"caption": "Las últimas"})), ts=self.album["ts"], order=i, album=self.album["id"])
+
+    def renames(self, body, name):
+        """The chat goes on under another id, which is told in every way there is."""
+        with self.lock:
+            self.files_wait = False
+            chat = self.find_chat(body)
+            account, old = chat["account"], chat["id"]
+            chat.update(id=old + "+", name=name)
+            self.moved[old] = chat["id"]
+            messages = self.messages[(account, chat["id"])] = self.messages.pop((account, old))
+            for message in messages:
+                message["chat"] = chat["id"]
+            # What came in ends; whoever looks at it there asks for it again.
+            for key in [key for key, transfer in self.transfers.items() if key[:2] == (account, old) and not transfer["upload"]]:
+                self.report(key, "cancelled")
+                self.answer_waiting(key, "Cancelled")
+            self.emit("chat_renamed", account=account, old=old, chat=dict(chat))
+            self.emit("chat", chat={**chat, "replaces": old})
+            self.emit("chat_removed", account=account, chat=old)
+
     def unsent(self):
         """What did not leave, and why."""
         chat = next(c for c in self.chats if c["id"] == "unsent")
@@ -529,7 +650,7 @@ class Fake:
             if key in self.transfers:
                 return
             self.report(key, "waiting")
-        self.later(0.15, self.go_on, key, 0)
+        self.later(5 if self.files_wait else 0.15, self.go_on, key, 0)
 
     def go_on(self, key, step):
         with self.lock:
@@ -956,6 +1077,7 @@ class Fake:
 
     def goes_up(self, key, tries, step, steps):
         with self.lock:
+            key = self.key_now(key)
             message = next((m for m in self.messages[key[:2]] if m["id"] == key[2]), None)
             # It was stopped, and may be on another try since.
             if message is None or message["status"] != "pending" or message["send"]["attempts"] != tries:
@@ -970,8 +1092,13 @@ class Fake:
             if step == steps:
                 self.arrived(key)
 
+    def key_now(self, key):
+        """Its chat may have another id since it was sent."""
+        return key[0], self.moved.get(key[1], key[1]), key[2]
+
     def not_sent(self, key, tries):
         with self.lock:
+            key = self.key_now(key)
             message = self.find_message(key)
             message.update(status="failed", error="Connection lost", send={"phase": "failed", "attempts": tries, "code": "network", "retry": True})
             self.emit("messages", account=key[0], chat=key[1], messages=[message])
@@ -979,6 +1106,7 @@ class Fake:
     def arrived(self, key):
         """It gets the id of the network: another row, which says what it was."""
         with self.lock:
+            key = self.key_now(key)
             message = next((m for m in self.messages[key[:2]] if m["id"] == key[2]), None)
             if message is None:
                 return
@@ -1105,6 +1233,19 @@ class Fake:
             self.chats = [chat for chat in self.chats if chat["account"] == self.accounts[0]["id"]]
             for account in others:
                 self.later(0.1, self.emit, "account_removed", account=account["id"])
+        elif word == "hd":
+            photo, at = f"photo{self.locals}", int(time.time() * 1000) + 500
+            self.later(0.2, self.comes, body, photo, self.view(6, quality="standard", caption="Esta es buena"), ts=at)
+            self.later(2.2, self.comes, body, photo, self.view(6, quality="hd", caption="Esta es buena", width=1800, height=1200), ts=at)
+        elif word.startswith("album "):
+            self.sends_photos(body, int(word.partition(" ")[2]))
+        elif word == "part":
+            self.later(1.5, self.sends_part, body, self.album["many"])
+            self.album["many"] += 1
+        elif word.startswith("rename "):
+            # What is asked for until then is still on its way.
+            self.files_wait = True
+            self.later(1.5, self.renames, body, word.partition(" ")[2])
         elif word == "others":
             for chat in self.chats:
                 if chat["id"] != body["chat"]:

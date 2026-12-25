@@ -50,7 +50,8 @@ public:
     Q_INVOKABLE void openAddress(const QString &address);
     Q_INVOKABLE void copy(const QString &text);
     Q_INVOKABLE QString picture(const QString &path, int radius) const;
-    Q_INVOKABLE QString cover(const QString &path, int radius) const;
+    // `corners`: those that are round; all of them without it.
+    Q_INVOKABLE QString cover(const QString &path, int radius, int corners = 15) const;
     Q_INVOKABLE QString fileUrl(const QString &path) const { return QUrl::fromLocalFile(path).toString(QUrl::FullyEncoded); }
     Q_INVOKABLE QString fileName(const QString &path) const { return path.section(QLatin1Char('/'), -1); }
     Q_INVOKABLE QString localPath(const QUrl &url) const { return url.toLocalFile(); }

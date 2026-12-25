@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 #pragma once
+#include "Album.h"
 #include "ChatList.h"
 #include "Media.h"
 #include "MessageMenu.h"
@@ -11,6 +12,7 @@
 #include <QTimer>
 #include <QVariantList>
 #include <functional>
+#include <memory>
 #include <optional>
 
 class Accounts;
@@ -18,7 +20,10 @@ class Link;
 class Transfers;
 
 // `Chat` in QML: the conversation on screen. As a model it lists its
-// messages, the newest first, for a list that grows upwards.
+// messages, the newest first, for a list that grows upwards. Those of an album
+// that follow one another are shown together, in the row of the first of them:
+// that one speaks for all, and has `parts`. The others have `joined`, and no
+// height.
 class Conversation : public QAbstractListModel
 {
     Q_OBJECT
@@ -40,7 +45,8 @@ class Conversation : public QAbstractListModel
     Q_PROPERTY(bool keepable READ keepable NOTIFY stoppableChanged)
     // Whether its media are never deleted by age.
     Q_PROPERTY(bool keepMedia READ keepMedia NOTIFY headerChanged)
-    // {id, who, what} of the message being replied to, or empty.
+    // {id, who, what, message} of the message being replied to, the last as it
+    // was told of; or empty.
     Q_PROPERTY(QVariantMap reply READ reply NOTIFY replyChanged)
     // Whether the entry has the text of a message that is being changed, and
     // {who, what} for the line over it: of that message or of `reply`.
@@ -72,6 +78,12 @@ public:
         // Whether its file is on its way out, and whether what is on its way
         // can be stopped.
         UploadRole, StoppableRole,
+        // How good the copy of a picture is that is here or can be had:
+        // `standard`, `hd` or `original`; empty when nobody knows.
+        QualityRole,
+        // Of an album: its messages in their order, each with what a role says
+        // of it alone, by its name. And whether it is shown with one before it.
+        PartsRole, JoinedRole,
         MenuRole,
     };
 
@@ -97,6 +109,10 @@ public:
     QHash<int, QByteArray> roleNames() const override;
 
     bool isOpen() const { return !chat_.isEmpty(); }
+    // Whether this is the one on screen, by the id it has or one that it had.
+    Q_INVOKABLE bool is(const QString &account, const QString &chat) const { return is(ChatKey(account, chat)); }
+    bool is(const ChatKey &one) const { return isOpen() && calledNow(one) == key(); }
+    ChatKey calledNow(const ChatKey &one) const { return chats_->calledNow(one); }
     ChatKey key() const { return {account(), chat()}; }
     QString account() const { return chat_["account"].toString(); }
     QString chat() const { return chat_["id"].toString(); }
@@ -157,6 +173,10 @@ public:
     // What answered it was not sent: it is replied to again, unless the user
     // went on to something else.
     void replyAgain(const ChatKey &of, const QVariantMap &reply);
+    // What something for a conversation is to answer, chosen a while ago, by the
+    // id that message has now. Empty when the conversation has another id since
+    // then and the message is not on the list.
+    QVariantMap replyNow(const ChatKey &of, const QVariantMap &reply) const;
     // The id to give media that answer a message; null where the network or the
     // daemon has no such thing.
     QJsonValue quotable(const QString &account, const QVariantMap &reply) const;
@@ -180,7 +200,11 @@ public:
     void use(const ChatKey &of, const QString &message);
     // Asks for the file of a message of any conversation. `done` gets what went
     // wrong, or nothing.
+    // One that the daemon lets go of as the conversation gets another id is
+    // asked for again there.
     void bring(const ChatKey &of, const QString &message, const std::function<void(const QString &error)> &done);
+    // How long a download that ended by itself waits for that. Tests shorten it.
+    static inline int renameMs = 3'000;
     // A message of the conversation on screen and those after it, in their
     // order.
     QList<QJsonObject> since(const QString &message) const;
@@ -199,6 +223,9 @@ public:
     void stopFile(const Item &item);
     // The place a picture of a message takes; see `media::box`.
     Q_INVOKABLE QSize box(int width, int height, bool wide) const { return media::box({width, height}, wide); }
+    // {height, cells: [{x, y, w, h, more, corners}]}: the places of the pictures
+    // of an album; see `album::layout`.
+    Q_INVOKABLE QVariantMap grid(int pictures, int width, int own) const;
     // Everything below names a message of the conversation on screen, loaded or
     // not. One that was sent while its menu was open is the one that took its
     // place.
@@ -231,6 +258,14 @@ Q_SIGNALS:
     void opened();
     void closed();
     void reloaded();
+    // A conversation, on screen or not, goes on under another id. When it is
+    // this one its messages, which may go by others too, are asked for again,
+    // and `followed` says that they are in: nothing else changed.
+    void renamed(const ChatKey &old, const ChatKey &now);
+    void followed();
+    // What the daemon would have reported of messages that have another id
+    // since then.
+    void renumbered(const QJsonObject &event);
     void headerChanged();
     void loadingChanged();
     void stoppableChanged();
@@ -285,6 +320,23 @@ private:
         // What was being written before.
         QString before;
     };
+    // A file that was asked for.
+    struct Fetch {
+        ChatKey of;
+        QString message;
+        std::function<void(const QString &)> done;
+        // Whether the user stopped it, or the daemon did by itself.
+        bool stopped = false, ended = false;
+    };
+    // How far the messages of a conversation that goes by another id are in.
+    struct Merging {
+        // Those that came, by the ids they have now, and the time of the oldest
+        // of them.
+        QSet<QString> there;
+        std::optional<qint64> oldest;
+        // How many more it may be.
+        int left;
+    };
     int find(const QString &id) const;
     // The row of the message, or of the one that took its place, and its id.
     int now(const QString &id) const;
@@ -294,7 +346,19 @@ private:
     void apply(const QJsonObject &event);
     void clear();
     void leave();
-    void loadNewest(bool again);
+    // Why the newest messages are asked for: the conversation is opened, its
+    // events were missed, or it has another id now.
+    enum class Load { Open, Again, Follow };
+    void loadNewest(Load why);
+    void loaded(const QString &error, bool few);
+    void follow(const ChatKey &old, const ChatKey &now);
+    void moveDraft(const ChatKey &old, const ChatKey &now);
+    void mergeNext(const Merging &before);
+    void merge(const QJsonArray &messages, QSet<QString> &there);
+    void seek(const ChatKey &key);
+    void found(const ChatKey &key, const QJsonObject &was, const QJsonObject &now);
+    void bringAgain();
+    void finish(const std::shared_ptr<Fetch> &fetch, const QString &error);
     void take(const QString &id);
     void lookAgain();
     void toldOf(const QString &message);
@@ -302,6 +366,12 @@ private:
     media::State stateOf(const Item &item) const;
     void ask(const QString &message, bool said);
     void changedAt(int row, const QList<int> &roles = {});
+    // The rows that share a bubble with one.
+    album::Run runOf(int row) const;
+    QList<QJsonObject> partsOf(const album::Run &run) const;
+    // A message came to a row, left it or is another now: it may join the ones
+    // beside it, or have parted them.
+    void regroup(int row);
     void setLoading(bool loading);
     void lookFor();
     void page(const QJsonArray &messages);
@@ -325,6 +395,7 @@ private:
 
     Link *link_;
     Accounts *accounts_;
+    ChatList *chats_;
     Transfers *transfers_;
     QJsonObject chat_;
     QList<Item> items_;
@@ -334,6 +405,8 @@ private:
     // The messages whose file was asked for and has no answer yet, and those
     // whose answer was an error.
     QSet<QString> asking_, refused_;
+    // Of any conversation, until it is known what came of them.
+    QList<std::shared_ptr<Fetch>> fetches_;
     // The one that opens when it comes.
     QString expected_;
     // The one asked for in `reach`.

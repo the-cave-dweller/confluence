@@ -39,7 +39,7 @@ Item {
     readonly property int px: Theme.fontSize
     readonly property int smallPx: Theme.small
     readonly property int room: card.width - 24
-    function openMenu(position) {}
+    function openMenu(position, part) {}
 
     objectName: "shared-row"
     height: words.height + part.height + 26

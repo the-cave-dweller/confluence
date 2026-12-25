@@ -61,6 +61,12 @@ Shell::Shell(Link *link, Accounts *accounts, Settings *settings, ChatList *chats
     connect(chat, &Conversation::received, this, &Shell::reportFocus);
     connect(chat, &Conversation::opened, this, &Shell::reportFocus);
     connect(chat, &Conversation::closed, this, &Shell::reportFocus);
+    connect(chat, &Conversation::renamed, this, [this](const ChatKey &, const ChatKey &now) {
+        if (chat_->key() != now)
+            return;
+        chats_->setOpened(now);
+        reportFocus();
+    });
 }
 
 bool Shell::visible() const
@@ -165,7 +171,8 @@ void Shell::reportFocus()
 
 void Shell::openChat(const QString &account, const QString &chat)
 {
-    const ChatKey key(account, chat);
+    // What asks for it may be from before it got another id.
+    const ChatKey key = chats_->calledNow({account, chat});
     if (!chats_->contains(key)) {
         pending_ = key;
         return;
@@ -272,9 +279,9 @@ QString Shell::picture(const QString &path, int radius) const
     return pictures::address(path, radius);
 }
 
-QString Shell::cover(const QString &path, int radius) const
+QString Shell::cover(const QString &path, int radius, int corners) const
 {
-    return pictures::coverAddress(path, radius);
+    return pictures::coverAddress(path, radius, corners);
 }
 
 QString Shell::clock(qint64 ms) const

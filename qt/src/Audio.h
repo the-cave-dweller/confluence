@@ -79,6 +79,7 @@ private:
     TakePtr shown() const { return takes_.value(chat_); }
     void setChat(const ChatKey &chat);
     void forget(const ChatKey &chat);
+    void follow(const ChatKey &old, const ChatKey &now);
     void measure(Take &take);
     bool end(const TakePtr &take);
     void ended(const TakePtr &take);

@@ -9,6 +9,19 @@
 
 #include <algorithm>
 
+namespace {
+
+// Where one goes in a list with the newest first. Those of one time, as the
+// pictures of an album often are, go by the number their network gave them. Of
+// equal ones it is the newest, or the oldest when it comes with a page.
+int placeOf(const QList<Conversation::Item> &list, const Place &place, bool paged)
+{
+    const auto newer = [&](const Conversation::Item &item) { return paged ? item.place >= place : item.place > place; };
+    return int(std::partition_point(list.begin(), list.end(), newer) - list.begin());
+}
+
+} // namespace
+
 MediaList::MediaList(Link *link, Conversation *chat, const QStringList &kinds, QObject *parent)
     : QAbstractListModel(parent)
     , link_(link)
@@ -67,14 +80,16 @@ void MediaList::more()
             return;
         }
         const QJsonArray page = answer["messages"].toArray();
-        QList<Conversation::Item> fresh;
-        for (const QJsonValue &message : page)
+        for (const QJsonValue &message : page) {
             // What was reported while the page was on its way is newer.
-            if (find(message["id"].toString()) < 0)
-                fresh.append(Conversation::itemOf(message.toObject()));
-        if (!fresh.isEmpty()) {
-            beginInsertRows({}, int(items_.size()), int(items_.size() + fresh.size()) - 1);
-            items_.append(fresh);
+            if (find(message["id"].toString()) >= 0)
+                continue;
+            // The daemon goes by the ids of those of one time, so they may
+            // belong among the ones of the page before.
+            const Conversation::Item item = Conversation::itemOf(message.toObject());
+            const int at = placeOf(items_, item.place, true);
+            beginInsertRows({}, at, at);
+            items_.insert(at, item);
             endInsertRows();
         }
         const QJsonValue last = page.isEmpty() ? QJsonValue() : page.last();
@@ -100,8 +115,7 @@ MediaList::Change MediaList::change(const QList<Conversation::Item> &list, const
             return {belongs ? Change::Replace : Change::Remove, at};
     if (!belongs)
         return {};
-    const qint64 time = message["ts"].toInteger();
-    const int at = int(std::partition_point(list.begin(), list.end(), [time](const Conversation::Item &item) { return item.place.time > time; }) - list.begin());
+    const int at = placeOf(list, {message["ts"].toInteger(), message["order"].toInteger()}, false);
     // One from before the list comes with its page.
     return at == list.size() && !ended ? Change{} : Change{Change::Insert, at};
 }

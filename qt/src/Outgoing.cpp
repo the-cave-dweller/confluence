@@ -292,8 +292,10 @@ void Outgoing::next(const Held &batch)
 {
     if (batch->items.isEmpty())
         return;
+    // It may have another id since they were chosen.
+    batch->to = chat_->calledNow(batch->to);
     const outgoing::Step step = outgoing::step(batch->items.first(), batch->words, batch->form);
-    const QVariantMap reply = std::exchange(batch->reply, {});
+    const QVariantMap reply = chat_->replyNow(batch->to, std::exchange(batch->reply, {}));
     // The line over the entry says it no more.
     if (!reply.isEmpty() && chat_->key() == batch->to && chat_->reply()["id"] == reply["id"])
         chat_->takeReply(batch->to);

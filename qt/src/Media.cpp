@@ -58,6 +58,8 @@ QString media::State::name() const
 
 media::State media::stateOf(const QJsonObject &transfer, const QJsonObject &content, bool exists)
 {
+    if (exists && !content["path"].toString().isEmpty())
+        return {View::Here};
     if (!transfer["upload"].toBool()) {
         const QString state = transfer["state"].toString();
         if (state == QLatin1String("waiting"))
@@ -65,8 +67,6 @@ media::State media::stateOf(const QJsonObject &transfer, const QJsonObject &cont
         if (state == QLatin1String("running"))
             return {View::Downloading, transfer["done"].toInteger(), transfer["total"].toInteger(-1)};
     }
-    if (exists && !content["path"].toString().isEmpty())
-        return {View::Here};
     const QString rest = content["state"].toString();
     if (rest == QLatin1String("gone"))
         return {View::Gone};

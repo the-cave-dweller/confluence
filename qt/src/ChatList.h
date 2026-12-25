@@ -86,8 +86,12 @@ public:
     QString query() const { return query_; }
     void setQuery(const QString &query);
     bool searching() const { return !wanted_.isEmpty(); }
-    bool contains(const ChatKey &key) const { return all_.contains(key); }
-    QJsonObject find(const ChatKey &key) const { return all_.value(key); }
+    // The id a chat goes by now, given one it had: something may still be on
+    // its way to it, or have been begun when it was called that.
+    ChatKey calledNow(ChatKey key) const;
+    // Under any of them.
+    bool contains(const ChatKey &key) const { return all_.contains(calledNow(key)); }
+    QJsonObject find(const ChatKey &key) const { return all_.value(calledNow(key)); }
     QList<QJsonObject> all() const { return all_.values(); }
     // The list the daemon gave. A chat it has reported since the connection was
     // made is newer than the list, and stays as it is.
@@ -156,6 +160,9 @@ Q_SIGNALS:
     // The user chose something else to see.
     void chosen();
     void updated(const QJsonObject &chat);
+    // The network calls a chat something else: what there is of it goes on
+    // under that id. Both may have been in the list, and are one now.
+    void renamed(const ChatKey &old, const ChatKey &now);
     // Neither it nor its messages are there any more.
     void removed(const ChatKey &key);
     // One that is emptied is removed and back at once. What the user made in a
@@ -168,6 +175,7 @@ private:
     bool shows(const QJsonObject &chat) const;
     bool before(const QJsonObject &a, const QJsonObject &b) const;
     void put(const QJsonObject &chat);
+    void rename(const ChatKey &old, const QJsonObject &chat);
     void remove(const ChatKey &key);
     // Tell the others about a chat.
     void tell(const QJsonObject &chat);
@@ -198,6 +206,9 @@ private:
     QSet<ChatKey> reported_;
     // Those that were removed and may be back.
     QSet<ChatKey> missing_;
+    // The ids that chats had, and the next one of each. A chat that is told of
+    // under an old id is another one.
+    QHash<ChatKey, ChatKey> moved_;
     QList<ChatKey> shown_;
     // As it was written, and as it is compared.
     QString query_, wanted_;

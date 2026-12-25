@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 #pragma once
+#include "ChatList.h"
 #include "Sight.h"
 #include "Speaker.h"
 
@@ -14,7 +15,6 @@
 #include <memory>
 
 class Accounts;
-class ChatList;
 class Link;
 class Settings;
 class VideoLink;
@@ -160,6 +160,9 @@ private:
         bool is(const QJsonObject &call) const;
     };
     QString state() const { return call_["state"]["state"].toString(); }
+    // A chat by the id it has now, and the one the call is with.
+    ChatKey called(const ChatKey &chat) const;
+    ChatKey with() const;
     QJsonObject chat() const;
     // Whether another call may have the screen.
     bool isFree() const { return call_.isEmpty() || step_ == Placing || step_ == Over; }

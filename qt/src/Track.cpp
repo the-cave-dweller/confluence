@@ -55,6 +55,12 @@ void Track::refresh(const QJsonObject &now)
     }
 }
 
+void Track::renamed(const ChatKey &old, const ChatKey &now)
+{
+    if (chat == old)
+        chat = now;
+}
+
 Queue::Queue(const QList<QJsonObject> &messages)
 {
     const auto first = messages.isEmpty() ? std::nullopt : Track::of(messages.first());
@@ -85,6 +91,12 @@ void Queue::take(const QJsonObject &message, const Track &current)
 void Queue::forget(const QString &message)
 {
     tracks_.removeIf([&message](const Track &t) { return t.message == message; });
+}
+
+void Queue::renamed(const ChatKey &old, const ChatKey &now)
+{
+    for (Track &track : tracks_)
+        track.renamed(old, now);
 }
 
 std::optional<Track> Queue::next()

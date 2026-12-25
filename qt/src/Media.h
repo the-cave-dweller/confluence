@@ -39,8 +39,9 @@ struct State {
 };
 
 // What to show, from the transfer of the message (empty when there is none),
-// what its content says and whether the file it names is there. A download
-// under way says more than the message; an upload says nothing about the file.
+// what its content says and whether the file it names is there. One that is
+// there can be seen, also while a better copy of it comes. A download under way
+// says more than the message; an upload says nothing about the file.
 State stateOf(const QJsonObject &transfer, const QJsonObject &content, bool exists);
 // Whether the file of a message of the user's is on its way out: until it has
 // left, a ring stands on it.

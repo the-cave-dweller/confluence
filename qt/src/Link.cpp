@@ -20,7 +20,8 @@ constexpr int PROTOCOL = 1;
 // reads, by their names in `confluence_core::ipc::feature`.
 const QStringList UNDERSTOOD{QStringLiteral("transfers"), QStringLiteral("settings"), QStringLiteral("storage"), QStringLiteral("played"),
     QStringLiteral("resend"), QStringLiteral("edit"), QStringLiteral("forward"), QStringLiteral("search"), QStringLiteral("recording"),
-    QStringLiteral("replaces"), QStringLiteral("switches"), QStringLiteral("mute"), QStringLiteral("chats"), QStringLiteral("contacts")};
+    QStringLiteral("replaces"), QStringLiteral("switches"), QStringLiteral("mute"), QStringLiteral("chats"), QStringLiteral("contacts"),
+    QStringLiteral("identity")};
 
 // The kind of reply of every request whose reply is read. One of another kind
 // would pass for an empty list or a zero.

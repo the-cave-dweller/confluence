@@ -19,7 +19,7 @@ Base.AbstractButton {
     Accessible.name: message.file + ", " + (mark.action || message.fileLine)
     // On the page of shared media its message may not be loaded.
     onClicked: (holder.list ?? Chat).touch(message.message)
-    onPressAndHold: holder.openMenu(Qt.point(pressX, pressY))
+    onPressAndHold: holder.openMenu(mapToItem(holder, pressX, pressY), message.message)
 
     background: Rectangle {
         // Around the row, inside its bubble.

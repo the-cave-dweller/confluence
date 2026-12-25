@@ -338,6 +338,45 @@ while :; do sleep 0.02; done
         QVERIFY(recorder().held());
     }
 
+    void itGoesOnInARenamedChat()
+    {
+        p_->chats.replace({chat("ana"), chat("bea")});
+        record();
+        QSignalSpy lost(&recorder(), &Recorder::toast);
+        peer_->say({{"event", "chat_renamed"}, {"account", "a"}, {"old", "ana"}, {"chat", chat("otto")}});
+        QTRY_COMPARE(p_->chat.chat(), "otto");
+        QVERIFY(recorder().active());
+        // The other one is told of as gone.
+        peer_->say({{"event", "chat_removed"}, {"account", "a"}, {"chat", "ana"}});
+        QTest::qWait(ChatList::goneMs + 100);
+        QVERIFY(recorder().active());
+        // It waits there when that is left, and is there under the next id.
+        p_->chat.show(chat("bea"));
+        peer_->say({{"event", "chat_renamed"}, {"account", "a"}, {"old", "otto"}, {"chat", chat("olaf")}});
+        QTRY_VERIFY(p_->chats.contains({"a", "olaf"}));
+        p_->chat.show(chat("olaf"));
+        QVERIFY(recorder().held());
+        recorder().send();
+        QTRY_COMPARE(peer_->asked("send_media").size(), 1);
+        QCOMPARE(peer_->asked("send_media").first()["chat"], "olaf");
+        QCOMPARE(lost.size(), 0);
+    }
+
+    // Two chats turn out to be one, which has room for one recording.
+    void ofTwoTheOneInSightStays()
+    {
+        p_->chats.replace({chat("ana"), chat("bea")});
+        record();
+        p_->chat.show(chat("bea"));
+        record();
+        QCOMPARE(files().size(), 2);
+        peer_->say({{"event", "chat_renamed"}, {"account", "a"}, {"old", "ana"}, {"chat", chat("bea")}});
+        QTRY_COMPARE(files().size(), 1);
+        QVERIFY(recorder().active());
+        recorder().discard();
+        QCOMPARE(files().size(), 0);
+    }
+
     void itGoesWithItsChatAndWithTheProgram()
     {
         p_->chats.replace({chat("ana"), chat("bea")});

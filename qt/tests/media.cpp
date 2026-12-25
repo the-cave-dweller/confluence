@@ -22,17 +22,20 @@ class MediaTest : public QObject
     static QString said(QString text) { return text.replace('.', decimalMark()); }
 
 private Q_SLOTS:
-    void whatIsShownFollowsTheTransferThenTheFileThenTheMessage()
+    void whatIsShownFollowsTheFileThenTheTransferThenTheMessage()
     {
         const QJsonObject remote = content(nullptr, "remote"), here = content("/x", "remote");
-        // A transfer wins over everything else, a path included.
-        for (const QJsonObject &one : {remote, here, content(nullptr, "gone"), content(nullptr, "failed")}) {
-            QCOMPARE(shown(transfer("waiting"), one, true), "waiting");
-            QCOMPARE(shown(transfer("running"), one, true), "downloading");
-        }
         // The file is there, whatever its message said before.
         QCOMPARE(shown({}, here, true), "here");
         QCOMPARE(shown({}, content("/x", "failed"), true), "here");
+        // What comes then is a better copy of it.
+        QCOMPARE(shown(transfer("waiting"), here, true), "here");
+        QCOMPARE(shown(transfer("running"), here, true), "here");
+        // A transfer wins over the rest, a path to nothing included.
+        for (const QJsonObject &one : {remote, here, content(nullptr, "gone"), content(nullptr, "failed")}) {
+            QCOMPARE(shown(transfer("waiting"), one, false), "waiting");
+            QCOMPARE(shown(transfer("running"), one, false), "downloading");
+        }
         QCOMPARE(shown({}, content(nullptr, "gone"), false), "gone");
         QCOMPARE(shown({}, content(nullptr, "failed"), false), "failed");
         // Never asked for, stopped by the user, or cleaned away.
@@ -174,6 +177,13 @@ private Q_SLOTS:
         QCOMPARE(rounded.size(), QSize(40, 60));
         QCOMPARE(qAlpha(rounded.pixel(0, 0)), 0);
         QCOMPARE(QColor(rounded.pixel(20, 30)), QColor(Qt::red));
+        // In an album only those of the whole are round.
+        const QImage part = drawn(pictures::coverAddress(path, 10, album::TopRight | album::BottomLeft));
+        QCOMPARE(QColor(part.pixel(0, 0)), QColor(Qt::red));
+        QCOMPARE(qAlpha(part.pixel(39, 0)), 0);
+        QCOMPARE(qAlpha(part.pixel(0, 59)), 0);
+        QCOMPARE(QColor(part.pixel(39, 59)), QColor(Qt::red));
+        QCOMPARE(QColor(drawn(pictures::coverAddress(path, 10, 0)).pixel(39, 0)), QColor(Qt::red));
         QCOMPARE(drawn(pictures::address(path, 0)).size(), QSize(40, 20));
         QCOMPARE(pictures::coverAddress({}, 3), "");
     }

@@ -36,11 +36,11 @@ QString address(const QString &path, int radius)
     return QStringLiteral("image://picture/%1/%2").arg(radius).arg(QLatin1String(path.toUtf8().toHex()));
 }
 
-QString coverAddress(const QString &path, int radius)
+QString coverAddress(const QString &path, int radius, int corners)
 {
     if (path.isEmpty())
         return {};
-    return QStringLiteral("image://picture/cover-%1/%2").arg(radius).arg(QLatin1String(path.toUtf8().toHex()));
+    return QStringLiteral("image://picture/cover-%1-%2/%3").arg(radius).arg(corners).arg(QLatin1String(path.toUtf8().toHex()));
 }
 
 } // namespace pictures
@@ -54,8 +54,11 @@ QImage PictureProvider::requestImage(const QString &id, QSize *size, const QSize
 {
     QString shape = id.section(QLatin1Char('/'), 0, 0);
     const bool cover = shape.startsWith(QLatin1String("cover-"));
-    if (cover)
-        shape.remove(0, 6);
+    int corners = album::Every;
+    if (cover) {
+        corners = shape.section(QLatin1Char('-'), 2).toInt();
+        shape = shape.section(QLatin1Char('-'), 1, 1);
+    }
     const int radius = shape.toInt();
     QImageReader reader(QString::fromUtf8(QByteArray::fromHex(id.section(QLatin1Char('/'), 1).toLatin1())));
     reader.setDecideFormatFromContent(true);
@@ -89,7 +92,19 @@ QImage PictureProvider::requestImage(const QString &id, QSize *size, const QSize
         painter.setRenderHint(QPainter::Antialiasing);
         QPainterPath outline;
         const qreal r = radius < 0 ? part.width() / 2.0 : radius;
-        outline.addRoundedRect(QRectF({0, 0}, QSizeF(part.size())), r, r);
+        const QRectF all({0, 0}, QSizeF(part.size()));
+        outline.setFillRule(Qt::WindingFill);
+        outline.addRoundedRect(all, r, r);
+        // The others are filled up.
+        const QSizeF square(std::min(r, all.width()), std::min(r, all.height()));
+        if (!(corners & album::TopLeft))
+            outline.addRect({all.topLeft(), square});
+        if (!(corners & album::TopRight))
+            outline.addRect({{all.width() - square.width(), 0}, square});
+        if (!(corners & album::BottomLeft))
+            outline.addRect({{0, all.height() - square.height()}, square});
+        if (!(corners & album::BottomRight))
+            outline.addRect({{all.width() - square.width(), all.height() - square.height()}, square});
         painter.setPen(Qt::NoPen);
         QBrush brush(image);
         brush.setTransform(QTransform::fromTranslate(-part.x(), -part.y()));

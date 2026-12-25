@@ -160,6 +160,28 @@ Item {
             if (stuck)
                 positionViewAtBeginning();
         }
+        // The message in the middle stays where it is when one under it gets
+        // another height: a part that joins its album late, or what an edit
+        // makes longer. Its lower edge, now and when it was last looked at.
+        property Item kept: null
+        property real keptAt: 0
+        property bool settling: false
+        readonly property real keptEdge: kept ? kept.y + kept.height : 0
+        function keep() {
+            kept = itemAt(width / 2, contentY + height / 2);
+            keptAt = keptEdge;
+        }
+        function settle() {
+            const by = kept && !stuck && !moving ? keptEdge - keptAt : 0;
+            if (by !== 0)
+                contentY = Math.max(originY, Math.min(contentY + by, originY + contentHeight - height));
+            settling = false;
+            keep();
+        }
+        onKeptEdgeChanged: {
+            settling = true;
+            Qt.callLater(view.settle);
+        }
         // Brings a message to the middle. Those on the way are only guessed at
         // until they were on screen, so it looks again.
         function goTo(row) {
@@ -183,10 +205,10 @@ Item {
         model: Chat
         // The first of the model is the newest, at the bottom.
         verticalLayoutDirection: ListView.BottomToTop
-        spacing: 6
-        // Upside down: the header is the space under the newest.
+        // Upside down: the header is the space under the newest. Each message
+        // has some above it.
         header: Item { width: 1; height: 8 }
-        footer: Item { width: 1; height: 8 }
+        footer: Item { width: 1; height: 2 }
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         cacheBuffer: 600
@@ -200,6 +222,8 @@ Item {
         onContentYChanged: {
             if (moving)
                 stuck = fromEnd < 80;
+            if (!settling)
+                keep();
             wantOlder(moving || bar.pressed);
         }
         onCountChanged: Qt.callLater(view.stay)

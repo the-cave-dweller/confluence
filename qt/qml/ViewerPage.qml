@@ -17,6 +17,8 @@ Item {
     required property int pictureWidth
     required property int pictureHeight
     required property bool animated
+    // Of the copy that is here, or of the best one there is.
+    required property string quality
     // {who, when, text}
     required property var about
     // Whether it is the one on show.
@@ -32,7 +34,8 @@ Item {
     required property bool goesUp
     readonly property bool here: fileState === "here" || goesUp
     // The file on show. It stays until the page is left, also when it is
-    // deleted meanwhile.
+    // deleted meanwhile. A better copy of a picture takes its place; a video
+    // goes on with the one that plays.
     property string held
     readonly property FilmItem film: movie.item
     readonly property bool broken: film !== null && film.trouble !== FilmItem.Trouble.None
@@ -41,9 +44,9 @@ Item {
     signal tapped()
 
     function settle() {
-        if (here)
+        if (here && !(video && current && held !== "" && !broken))
             held = path;
-        else if (!current)
+        else if (!here && !current)
             held = "";
     }
     onHereChanged: settle()

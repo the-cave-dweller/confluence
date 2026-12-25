@@ -55,7 +55,7 @@ class ChatsTest : public QObject
             return {{"reply", "chats"}, {"chats", chats_}};
         if (method == "list_calls")
             return {{"reply", "calls"}, {"calls", QJsonArray{}}};
-        if (method == "get_messages")
+        if (method == "get_messages" || method == "load_older")
             return {{"reply", "messages"}, {"messages", QJsonArray{}}, {"more", false}};
         if (method == "set_settings") {
             // Merged, as the daemon does.
@@ -119,6 +119,14 @@ class ChatsTest : public QObject
     {
         p_->link.start();
         QTRY_COMPARE(p_->chats.state(), "list");
+    }
+    // As the daemon tells that a chat has another id.
+    void rename(const char *old, QJsonObject chat)
+    {
+        peer_->say({{"event", "chat_renamed"}, {"account", chat["account"]}, {"old", old}, {"chat", chat}});
+        chat["replaces"] = old;
+        peer_->say({{"event", "chat"}, {"chat", chat}});
+        peer_->say({{"event", "chat_removed"}, {"account", chat["account"]}, {"chat", old}});
     }
 
 private Q_SLOTS:
@@ -657,6 +665,102 @@ private Q_SLOTS:
         peer_->leave();
         QTRY_VERIFY(p_->accounts.unreachable());
         QCOMPARE(p_->accounts.trouble(), "");
+    }
+
+    void aRenamedChatIsThereOnce()
+    {
+        start();
+        QCOMPARE(shown(), QStringList({"ana", "team", "rosa", "room", "noor"}));
+        p_->shell.openChat("mx", "rosa");
+        QTRY_VERIFY(!p_->chat.loading());
+        peer_->say({{"event", "typing"}, {"account", "mx"}, {"chat", "rosa"}, {"users", QJsonArray{"Rosa"}}});
+        QTRY_COMPARE(p_->chats.index(2).data(ChatList::TypingRole).toBool(), true);
+        QSignalSpy came(&p_->chats, &ChatList::rowsInserted), went(&p_->chats, &ChatList::rowsRemoved), reset(&p_->chats, &ChatList::modelReset),
+            removed(&p_->chats, &ChatList::removed), renamed(&p_->chats, &ChatList::renamed);
+        rename("rosa", chat("mx", "tia", 70, 2, "whatsapp"));
+        QTRY_COMPARE(renamed.size(), 1);
+        QTRY_COMPARE(shown(), QStringList({"ana", "team", "tia", "room", "noor"}));
+        QTest::qWait(ChatList::goneMs + 100);
+        QCOMPARE(QList({came.size(), went.size(), reset.size(), removed.size(), renamed.size()}), QList<qsizetype>({0, 0, 0, 0, 1}));
+        QCOMPARE(p_->chats.index(2).data(ChatList::TypingRole).toBool(), true);
+        QCOMPARE(p_->chat.chat(), "tia");
+        QVERIFY(p_->chats.contains({"mx", "rosa"}));
+        QCOMPARE(p_->chats.find({"mx", "rosa"})["id"].toString(), "tia");
+        // What asks for it by the old one is taken there.
+        p_->shell.openChat("wa", "ana");
+        p_->shell.openChat("mx", "rosa");
+        QCOMPARE(p_->chat.chat(), "tia");
+        // Of two that are one, the row that was there under the old id.
+        rename("ana", chat("wa", "team", 95, 1));
+        QTRY_COMPARE(shown(), QStringList({"team", "tia", "room", "noor"}));
+        QCOMPARE(went.size(), 1);
+        // One that is new has the old id: it is itself.
+        peer_->say({{"event", "chat"}, {"chat", chat("mx", "rosa", 99)}});
+        QTRY_COMPARE(shown(), QStringList({"rosa", "team", "tia", "room", "noor"}));
+        QCOMPARE(p_->chats.calledNow({"mx", "rosa"}), ChatKey("mx", "rosa"));
+    }
+
+    // The list was made before that, or after it, and there was one already.
+    void aChatRenamedWhileTheListsComeIsNotGone()
+    {
+        start();
+        p_->shell.openChat("wa", "ana");
+        QTRY_VERIFY(!p_->chat.loading());
+        QSignalSpy closed(&p_->chat, &Conversation::closed);
+        const auto again = [&](bool older, const char *old, const char *now) {
+            peer_->leave();
+            QTRY_VERIFY(!p_->link.up());
+            waiting_ = {"list_chats"};
+            peer_->forget();
+            peer_->listen();
+            QTRY_COMPARE(peer_->asked("list_chats").size(), 1);
+            const QJsonArray before = chats_;
+            chats_[0] = chat("wa", now, 90, 1);
+            rename(old, chats_[0].toObject());
+            waiting_.clear();
+            peer_->reply(peer_->idOf("list_chats"), {{"reply", "chats"}, {"chats", older ? before : chats_}});
+            QTRY_COMPARE(shown(), QStringList({now, "team", "rosa", "room", "noor"}));
+            QTest::qWait(ChatList::goneMs + 100);
+            QCOMPARE(shown(), QStringList({now, "team", "rosa", "room", "noor"}));
+            QCOMPARE(p_->chat.chat(), now);
+            QCOMPARE(closed.size(), 0);
+        };
+        again(true, "ana", "otto");
+        again(false, "otto", "olaf");
+    }
+
+    // A search says where it found one by the id that it has.
+    void aRenamedChatIsFoundUnderItsId()
+    {
+        start();
+        p_->chats.setQuery("ros");
+        QCOMPARE(shown(), QStringList{"rosa"});
+        QJsonObject now = chat("mx", "tia", 70);
+        now["name"] = "Rosa";
+        rename("rosa", now);
+        QTRY_COMPARE(shown(), QStringList{"tia"});
+        p_->chats.setQuery("");
+        QCOMPARE(shown(), QStringList({"ana", "team", "tia", "room", "noor"}));
+    }
+
+    // What the daemon keeps quiet about is the one on screen.
+    void theFocusFollowsARenamedChat()
+    {
+        start();
+        QQuickWindow window;
+        p_->shell.setWindow(&window);
+        window.show();
+        window.requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        p_->shell.setChatShown(true);
+        p_->shell.openChat("wa", "ana");
+        const auto focus = [this] {
+            const QList<QJsonObject> asked = peer_->asked("focus");
+            return asked.isEmpty() ? QString() : asked.last()["chat"][1].toString();
+        };
+        QTRY_COMPARE(focus(), "ana");
+        rename("ana", chat("wa", "otto", 90, 1));
+        QTRY_COMPARE(focus(), "otto");
     }
 };
 

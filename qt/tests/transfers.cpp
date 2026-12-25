@@ -73,6 +73,23 @@ private Q_SLOTS:
         QCOMPARE(state("one"), "running");
     }
 
+    // Of a chat that has another id: the daemon goes on sending, and ends what
+    // came in.
+    void whatIsSentGoesOnInARenamedChat()
+    {
+        QJsonObject up = transfer("up", "running");
+        up["upload"] = true;
+        peer_->say({{"event", "transfer"}, {"transfer", up}});
+        QTRY_COMPARE(state("up"), "running");
+        transfers_->renamed({"a", "c"}, {"a", "d"});
+        QCOMPARE(state("up"), "");
+        QCOMPARE(transfers_->find("a", "d", "up")["chat"].toString(), "d");
+        QCOMPARE(state("one"), "running");
+        QVERIFY(transfers_->find("a", "d", "one").isEmpty());
+        say("one", "cancelled");
+        QTRY_COMPARE(state("one"), "");
+    }
+
     void aDaemonWithoutThemIsNotAsked()
     {
         QVERIFY(transfers_->known());

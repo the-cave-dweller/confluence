@@ -210,7 +210,7 @@ QVariantMap Storage::about() const
     QVariantMap out;
     const QJsonArray chats = usage_ ? (*usage_)["chats"].toArray() : QJsonArray();
     for (const QJsonValue &one : chats) {
-        const ChatKey key(one["account"].toString(), one["chat"].toString());
+        const ChatKey key = chats_->calledNow({one["account"].toString(), one["chat"].toString()});
         const QJsonObject chat = chats_->find(key);
         // One that is not in the list goes by what the network calls it.
         const QString name = chat["name"].toString();
@@ -248,7 +248,7 @@ qint64 Storage::takenBy(const ChatKey &key) const
 {
     const QJsonArray chats = usage_ ? (*usage_)["chats"].toArray() : QJsonArray();
     for (const QJsonValue &chat : chats)
-        if (chat["account"].toString() == key.first && chat["chat"].toString() == key.second)
+        if (chats_->calledNow({chat["account"].toString(), chat["chat"].toString()}) == chats_->calledNow(key))
             return chat["bytes"].toInteger();
     return 0;
 }
@@ -271,7 +271,7 @@ void Storage::readOn(const ChatKey &key)
         emptied(key);
         return;
     }
-    const QJsonObject request{{"method", "list_media"}, {"account", key.first}, {"chat", key.second}, {"kinds", QJsonArray()},
+    const QJsonObject request{{"method", "list_media"}, {"account", key.first}, {"chat", chats_->calledNow(key).second}, {"kinds", QJsonArray()},
         {"before", from->before ? QJsonValue(*from->before) : QJsonValue()}, {"before_id", from->id.isEmpty() ? QJsonValue() : QJsonValue(from->id)}, {"limit", Back::MEDIA}};
     link_->request(request, this, [this, key](const QJsonObject &reply, const QString &error) {
         Emptying &now = emptying_[key];
@@ -299,7 +299,7 @@ void Storage::dropNext(const ChatKey &key)
         readOn(key);
         return;
     }
-    link_->request({{"method", "drop_media"}, {"account", key.first}, {"chat", key.second}, {"message", now.messages.takeFirst()}}, this, [this, key](const QJsonObject &, const QString &error) {
+    link_->request({{"method", "drop_media"}, {"account", key.first}, {"chat", chats_->calledNow(key).second}, {"message", now.messages.takeFirst()}}, this, [this, key](const QJsonObject &, const QString &error) {
         // One still to be sent needs its file, for one.
         if (!error.isEmpty()) {
             qCInfo(LOG) << "[storage] a file stays:" << error;

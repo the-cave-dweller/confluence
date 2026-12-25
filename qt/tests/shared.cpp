@@ -167,6 +167,30 @@ private Q_SLOTS:
         QVERIFY(list.empty());
     }
 
+    // The daemon goes by the ids of those of one time, and the network by a
+    // number: a page can have ones that belong among those of the page before.
+    void picturesOfOneTimeAreInTheOrderOfTheirNetwork()
+    {
+        for (int i = 0; i < 64; ++i) {
+            QJsonObject one = media(QStringLiteral("p%1").arg(i, 3, 10, QLatin1Char('0')), "image", 1000);
+            // The first and the last by their ids stand side by side.
+            one["order"] = i < 32 ? 2 * i : 2 * (63 - i) + 1;
+            store_.append(one);
+        }
+        start();
+        MediaList list(&stage_->link, &stage_->chat, {"image"});
+        QSignalSpy paged(&list, &MediaList::paged);
+        list.start();
+        list.more();
+        QVERIFY(paged.wait());
+        list.more();
+        QVERIFY(paged.wait());
+        QCOMPARE(list.rowCount(), 64);
+        for (int row = 0; row < list.rowCount(); ++row)
+            QCOMPARE(list.items()[row].place.order, 63 - row);
+        QCOMPARE(idsOf(list).mid(60), QStringList({"p062", "p001", "p063", "p000"}));
+    }
+
     void anOlderDaemonHasNone()
     {
         store_ = {media("p", "image", 1000)};
@@ -304,6 +328,27 @@ private Q_SLOTS:
         QTRY_COMPARE(idsOf(found, Found::MessageRole), QStringList({"$sent", "w"}));
         QTest::qWait(30);
         QCOMPARE(found.rowCount(), 2);
+        Found::waitMs = 250;
+    }
+
+    // The search goes on, and does not end as when the conversation is left.
+    void whatWasFoundInARenamedChatIsLookedForAgain()
+    {
+        store_ = {words("w", "the sea", 1000)};
+        start();
+        Found::waitMs = 10;
+        Found found(&stage_->link, &stage_->chat);
+        found.setQuery("sea");
+        QTRY_COMPARE(idsOf(found, Found::MessageRole), QStringList{"w"});
+        store_[0]["id"] = "gw";
+        store_[0]["chat"] = "otto";
+        stage_->peer.say({{"event", "chat_renamed"}, {"account", "a"}, {"old", "ana"}, {"chat", Stage::chatOf("otto")}});
+        QTRY_COMPARE(idsOf(found, Found::MessageRole), QStringList{"gw"});
+        QCOMPARE(found.query(), "sea");
+        QCOMPARE(stage_->peer.asked("search_messages").last()["chat"].toString(), "otto");
+        stage_->open("bea");
+        QCOMPARE(found.query(), "");
+        QCOMPARE(found.rowCount(), 0);
         Found::waitMs = 250;
     }
 

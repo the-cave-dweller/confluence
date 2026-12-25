@@ -8,6 +8,8 @@ Row {
     id: note
     required property var message
     required property var holder
+    // Whether the time of its message stands in it.
+    property bool stamped: true
     readonly property bool voice: message.kind === "voice"
     // As the player names it.
     readonly property string name: [Chat.account, Chat.chat, message.message].join("\n")
@@ -132,16 +134,16 @@ Row {
                     if (line.held >= 0)
                         return;
                     menu = true;
-                    note.holder.openMenu(mapToItem(note.holder, mouseX, mouseY));
+                    note.holder.openMenu(mapToItem(note.holder, mouseX, mouseY), note.message.message);
                 }
             }
         }
         // The time goes under it where there is no room beside it.
         Item {
             readonly property real rest: width - (dot.visible ? dot.width + 6 : 0)
-            readonly property bool apart: Math.ceil(caption.implicitWidth) + 8 + stamp.width > rest
+            readonly property bool apart: note.stamped && Math.ceil(caption.implicitWidth) + 8 + stamp.width > rest
             width: parent.width
-            height: apart ? caption.height + stamp.height : Math.max(caption.height, stamp.height)
+            height: apart ? caption.height + stamp.height : Math.max(caption.height, note.stamped ? stamp.height : 0)
             Txt {
                 id: caption
                 objectName: "voice-line"
@@ -167,6 +169,7 @@ Row {
             }
             Stamp {
                 id: stamp
+                visible: note.stamped
                 anchors { right: parent.right; bottom: parent.bottom }
                 message: note.message
                 px: note.holder.smallPx

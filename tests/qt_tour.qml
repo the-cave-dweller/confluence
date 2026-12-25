@@ -254,6 +254,19 @@ Item {
             tap("call-voice"), wait(400), shot("19-call-dialing"), wait(2500), shot("20-call-active"),
             tap("call-hangup"), wait(500), check("call over", () => !Calls.active),
             ...callsOfTheDemo(),
+            // Photos sent together, a better copy of one, and a chat that
+            // turns out to be of somebody with a name.
+            open("wa-photos"), until(() => rowOf("demo-files-2") >= 0), wait(300), ...pages("23a-photos-", 2),
+            check("albums", () => messageOf("demo-view-1").parts.length === 4 && messageOf("demo-view-5").parts.length === 2 && messageOf("demo-files-1").parts.length === 2 && !messageOf("demo-between").joined),
+            ...tapMessage("media-tile", "demo-view-3"), until(() => viewing("demo-view-3") && page().fileState === "here"), wait(300), shot("23b-third-part"), key(Qt.Key_Escape),
+            ...goTo("demo-plain-1"), check("the usual copy", () => messageOf("demo-plain-1").quality !== "hd"), shot("23c-first-copy"), [() => { before = tour.find("messages").count; }, 10], say("/hd"), ...tapMessage("media-tile", "demo-plain-1"), until(() => viewing("demo-plain-1")),
+            until(() => messageOf("demo-plain-1").quality === "hd"), until(() => page().fileState === "here"), wait(500), check("the better one took its place", () => viewing("demo-plain-1") && tour.find("messages").count === before + 1), shot("23d-better-copy"), key(Qt.Key_Escape), ...goTo("demo-plain-1"), shot("23e-with-its-mark"),
+            say("/album"), until(() => tour.find("messages").count === before + 5 && newest().joined), wait(500), shot("23f-one-by-one"), ...leaveChat(),
+            open("wa-15550126"), until(() => count("bubble") > 0), tap("entry"), type("Hola"), wait(200), shot("23g-a-number"), say("/rename"), until(() => Chat.chat === "wa-otto"), wait(500),
+            check("still what was written", () => tour.find("entry").text === "Hola"), shot("23h-a-name"), [() => { tour.find("entry").clear(); }, 100], ...leaveChat(), check("one chat", () => listed().includes("wa-otto") && !listed().includes("wa-15550126")), shot("23i-list"),
+            // Someone whose name and messages are wider than any phone.
+            open("tg-stargazers"), until(() => count("bubble") > 0), wait(300), ...pages("23j-wide-", 2), ...leaveChat(),
+
             act("about"), shot("23-about"), closeDialog(),
 
             // The settings, with what the daemon really takes and downloads.
@@ -510,6 +523,9 @@ Item {
             required property string quoteLeads
             required property bool goesUp
             required property bool stoppable
+            required property string quality
+            required property bool joined
+            required property var parts
         }
     }
     function rowOf(message) {
@@ -797,6 +813,76 @@ Item {
 
             open("wide"), until(() => tour.find("messages").count === 14), wait(400), ...pages("c0-wide-", narrow ? 6 : 5),
             [() => { Theme.set("text_percent", 200); }, 400], ...pages("c1-large-", narrow ? 4 : 2), [() => { Theme.set("text_percent", 100); }, 300],
+        ];
+    }
+
+    // Photos: in both qualities, together, and one that gets a better copy. The
+    // chat of them gets another id, and everything goes on.
+    function photos() {
+        const own = ["local-five", "five-1", "five-2", "five-3", "five-4"];
+        const bubbles = message => { let n = 0; for (let i = 0, item; (item = tour.find("bubble", i)); ++i) n += item.message.message === message; return n; };
+        const wrote = () => tour.find("entry").text;
+        const last = () => newest().quality;
+        const album = () => { for (let row = 0; row < every.count; ++row) if (every.objectAt(row).message.startsWith("new") && !every.objectAt(row).joined) return every.objectAt(row).parts; return []; };
+        const atEnd = () => tour.find("messages").fromEnd < 1;
+        const placeOfBubble = message => tour.find("bubble", nthOf("bubble", message)).mapToItem(null, 0, 0).y;
+        const there = id => listed().filter(chat => chat === id).length;
+        let before = 0, name = "";
+        // Of what is looked at, by a pixel at most.
+        const unmoved = message => {
+            const now = placeOfBubble(message);
+            if (Math.abs(now - before) <= 1)
+                return true;
+            console.warn("[tour]", message, "went from", before, "to", now);
+            return false;
+        };
+        return [
+            until(() => count("chat-row") >= 9), [() => { App.openChat("whatsapp-1", "photos"); }, 700], until(() => rowOf("eight-1") >= 0), wait(300),
+            [() => { Chat.loadOlder(true); }, 500], until(() => rowOf("said") >= 0),
+            check("what was sent together is together", () => messageOf("four-1").parts.length === 4 && messageOf("four-4").joined && messageOf("two-1").parts.length === 2 && messageOf("eight-1").parts.length === 8),
+            check("somebody else's words part them", () => rowOf("three-1") < rowOf("between") && rowOf("between") < rowOf("two-2") && !messageOf("between").joined),
+            check("only the better one says so", () => messageOf("own-hd").quality === "hd" && messageOf("far-hd").quality === "hd" && messageOf("plain").quality !== "hd"),
+            ...pages("e0-photos-", 6),
+            // Each part by itself.
+            ...goTo("four-1"), shot("e1-four"), ...tapMessage("media-tile", "four-2"), until(() => viewOf("four-2") === "here"), ...tapMessage("media-tile", "four-3"), until(() => viewOf("four-3") === "remote"),
+            check("only that one is stopped", () => asked("cancel_transfer") === 1 && viewOf("four-4") === "failed"), wait(200), shot("e2-four-changed"),
+            ...goTo("four-3"), [() => { tour.press("media-tile", nthOf("media-tile", "four-3")); }, 1000], [() => { tour.release(); }, 400], check("its own menu", () => entries().length > 0), shot("e3-menu-of-a-part"), key(Qt.Key_Escape),
+            ...tapMessage("file-button", "paper-2"), until(() => viewOf("paper-2") === "here"), wait(200), shot("e4-files"),
+
+            // The viewer turns through it, and through all that is not in sight.
+            ...tapMessage("media-tile", "eight-3"), until(() => viewing("eight-3")), wait(300), shot("e5-third-part"),
+            key(Qt.Key_Left), check("the second one", () => viewing("eight-2")), key(Qt.Key_Left), check("the first, with its words", () => viewing("eight-1")), key(Qt.Key_Left), check("then the album before", () => viewing("both-2")),
+            [() => { tour.key(Qt.Key_Right, 0); }, 300], [() => { tour.key(Qt.Key_Right, 0); }, 300], [() => { tour.key(Qt.Key_Right, 0); }, 300], [() => { tour.key(Qt.Key_Right, 0); }, 300], check("and back", () => viewing("eight-4")), key(Qt.Key_Escape),
+            ...tapMessage("media-tile", "eight-6"), until(() => viewing("eight-6")), check("the first of those that are not in sight", () => page().current), key(Qt.Key_Right), check("they are there", () => viewing("eight-7")), wait(300), shot("e6-not-in-sight"), key(Qt.Key_Escape),
+            ...tapMessage("media-tile", "own-hd"), until(() => viewing("own-hd")), wait(300), shot("e7-better"), key(Qt.Key_Escape),
+
+            // A better copy takes the place of the first, in the same bubble.
+            [() => { tour.find("messages").toEnd(); }, 300], say("hd"), until(() => last() === "standard"), wait(300), shot("e8-first-copy"), [() => { before = count("bubble"); name = newest().message; }, 10],
+            until(() => last() === "hd"), wait(300), check("it is the same one", () => newest().message === name && count("bubble") === before && atEnd()), shot("e9-better-copy"),
+            // Those that come one by one join, at the end and above it.
+            say("album 3"), until(() => newest().kind === "image" && newest().message.startsWith("new")), wait(100), shot("ea-first-of-three"), until(() => newest().message.endsWith("-3")), wait(300),
+            check("one bubble", () => messageOf(newest().message.replace("-3", "-1")).parts.length === 3 && bubbles(newest().message.replace("-3", "-1")) === 1), check("the end is in sight", () => atEnd()), shot("eb-three"),
+            say("part"), until(() => album().length === 4), wait(300), check("the end stays in sight", () => atEnd()), shot("ec-one-more"),
+            // One that comes late, far below what is looked at.
+            say("Muy buenas"), until(() => saying("Muy buenas") !== null), say("part"), ...goTo("both-1"), [() => { before = placeOfBubble("both-1"); }, 10], check("the end is out of sight", () => !atEnd()),
+            until(() => every.count > 0 && album().length === 5), wait(300), check("nothing that is looked at moves", () => unmoved("both-1")), shot("ed-late-part"),
+
+            // Large words.
+            [() => { Theme.set("text_percent", 200); }, 400], ...pages("ee-large-", narrow ? 9 : 5), [() => { Theme.set("text_percent", 100); }, 300],
+
+            // The chat gets another id. What is written and what is in sight stay.
+            [() => { tour.find("messages").toEnd(); }, 300], ...leaveChat(), check("it is there once", () => there("photos") === 1), shot("ef-list-before"), [() => { App.openChat("whatsapp-1", "photos"); }, 700],
+            tap("entry"), type("Aún no lo he enviado"), say("rename Sierra 2026"), ...goTo("four-1"), [() => { before = placeOfBubble("four-1"); }, 10], check("not yet", () => Chat.chat === "photos"), shot("eg-before"),
+            // The service lets go of what is on its way there.
+            [() => { Chat.fetch("four-3"); }, 100], check("it is on its way", () => viewOf("four-3") === "waiting" && lastAsked("fetch_media").chat === "photos"),
+            until(() => Chat.chat === "photos+"), wait(600), check("under another name", () => Chat.name === "Sierra 2026"),
+            check("nothing moved", () => unmoved("four-1")), check("nor was lost", () => wrote() === "Aún no lo he enviado"),
+            until(() => viewOf("four-3") === "here"), check("it was asked for there", () => lastAsked("fetch_media").chat === "photos+"), shot("eh-after"),
+            key(Qt.Key_Return), until(() => saying("Aún no lo he enviado")?.status === "read"), check("it is sent there", () => lastAsked("send_text").chat === "photos+" && rows("Aún no lo he enviado") === 1),
+            // Again, while the viewer is open.
+            say("rename Sierra y mar"), ...tapMessage("media-tile", "eight-3"), until(() => viewing("eight-3")), check("still the one before", () => Chat.chat === "photos+"), until(() => Chat.chat === "photos++"), wait(600),
+            check("the same picture", () => viewing("eight-3")), shot("ei-viewer-after"), key(Qt.Key_Left), check("and those around it", () => viewing("eight-2")), key(Qt.Key_Escape),
+            ...leaveChat(), check("still once", () => there("photos") + there("photos+") === 0 && there("photos++") === 1), shot("ej-list-after"),
         ];
     }
 
@@ -1367,7 +1453,7 @@ Item {
         const scene = tour.option("SCENE");
         const motion = tour.option("MOTION");
         run([check("the motion asked for", () => !motion || Motion.choice === motion && Motion.on === (motion === "on")), scheme(tour.option("SCHEME") || "dark")]);
-        run(scene === "demo" ? demo() : scene === "calls" ? calls() : scene === "camera" ? camera() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "rows" ? list() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "trouble" ? trouble() : full());
+        run(scene === "demo" ? demo() : scene === "calls" ? calls() : scene === "camera" ? camera() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "photos" ? photos() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "rows" ? list() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "trouble" ? trouble() : full());
         run([[() => { tour.finish(0); }, 100]]);
         next.start();
     }

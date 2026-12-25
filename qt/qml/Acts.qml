@@ -33,7 +33,7 @@ QtObject {
     // Whether its conversation is still the one on screen: a notification can
     // bring another while a menu or a question is open.
     function isHere(about) {
-        return Chat.account === about.account && Chat.chat === about.chat;
+        return Chat.is(about.account, about.chat);
     }
     function act(name, about, network) {
         const id = about.message;
