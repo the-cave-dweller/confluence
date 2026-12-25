@@ -902,6 +902,9 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tokio",
+ "unicode-normalization",
+ "ureq",
+ "url",
  "zbus",
  "zip",
 ]
@@ -922,6 +925,7 @@ dependencies = [
  "mime2ext",
  "mime_guess",
  "rand 0.10.5",
+ "ruma-html",
  "rusqlite",
  "serde",
  "serde_json",
