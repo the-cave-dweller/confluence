@@ -165,6 +165,31 @@ private Q_SLOTS:
         QCOMPARE(album::together({}), QJsonObject());
     }
 
+    void severalCaptionsGoEachWithItsFile()
+    {
+        const auto picture = [](const char *caption) { return captioned(part("p", "ana", 1, "a"), caption); };
+        const auto file = [](const char *caption) { return captioned(part("f", "ana", 1, "a", "file"), caption); };
+        // One is that of all of it, wherever it came with.
+        QCOMPARE(album::captions({}, {file(""), file("Both")}), (album::Captions{{"", ""}, "Both"}));
+        QCOMPARE(album::captions({picture("Here")}, {file("")}), (album::Captions{{""}, "Here"}));
+        QCOMPARE(album::captions({picture("")}, {}), (album::Captions{{}, ""}));
+        QCOMPARE(album::captions({}, {file("One"), file(""), file("Two")}), (album::Captions{{"One", "", "Two"}, ""}));
+        QCOMPARE(album::captions({picture("Here")}, {file("One")}), (album::Captions{{"One"}, "Here"}));
+        // Those of the pictures are read where each is seen on its own.
+        QCOMPARE(album::captions({picture("One"), picture("Two")}, {}), (album::Captions{{}, "One"}));
+    }
+
+    void aReactionIsTakenBackFromThePartThatHasIt()
+    {
+        const QList<QJsonObject> parts{part("a1", "ana", 1, "a"), with(part("a2", "ana", 1, "a"), "reactions", QJsonArray{gave("👍", 1, false)}),
+            with(part("a3", "ana", 1, "a"), "reactions", QJsonArray{gave("👍", 1, true), gave("😮", 1, false)})};
+        const auto of = [&](const char *emoji) { return album::reacted(parts, emoji)["id"].toString(); };
+        QCOMPARE(of("👍"), "a3");
+        QCOMPARE(of("😮"), "a3");
+        QCOMPARE(of("🎉"), "");
+        QCOMPARE(album::reacted(parts.first(2), "👍")["id"].toString(), "a2");
+    }
+
     void thePicturesOfAnAlbumFillItAndNeverOverlap()
     {
         // Whether two places lie on each other or nearer than the gap.

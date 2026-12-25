@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 #pragma once
 #include "ChatList.h"
+#include "Links.h"
 
 #include <QObject>
+#include <QQuickItem>
 #include <QQuickWindow>
 #include <QUrl>
 #include <optional>
@@ -48,6 +50,10 @@ public:
     // Lets the user choose the program.
     Q_INVOKABLE void openWith(const QString &path);
     Q_INVOKABLE void openAddress(const QString &address);
+    // A text with links, see `links::markup`.
+    Q_INVOKABLE static QString linked(const QString &text);
+    // Has presses go through an item to what is under it.
+    Q_INVOKABLE static void letThrough(QQuickItem *item);
     Q_INVOKABLE void copy(const QString &text);
     Q_INVOKABLE QString picture(const QString &path, int radius) const;
     // `corners`: those that are round; all of them without it.
@@ -105,4 +111,5 @@ private:
     int missing_ = 0;
     bool together_ = true;
     bool chatShown_ = false, sealed_ = false;
+    links::Last last_;
 };

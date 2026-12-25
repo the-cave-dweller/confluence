@@ -4,14 +4,13 @@ import Confluence
 
 // Cut, copy and paste for a field, by right click or by holding. One that is
 // only read has no more than what copies.
-TapHandler {
+OtherTap {
     id: handler
     required property Item editor
     property bool secret: false
     // What pastes, for a field that takes more than text. It is offered even
     // when there is no text to paste.
     property var pasting: null
-    acceptedButtons: Qt.RightButton
     onTapped: point => handler.openAt(point.position)
     function openAt(position) {
         const entries = [];

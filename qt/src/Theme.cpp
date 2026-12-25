@@ -3,6 +3,7 @@
 
 #include "Log.h"
 #include "Paths.h"
+#include "Senders.h"
 #include "Texts.h"
 
 #include <QEvent>
@@ -35,6 +36,13 @@ constexpr Preset PRESETS[] = {
     {QT_TR_NOOP("Sand"), {"#986a44", "#e8d5b5", "#ffffff", "#f3eadb"}},
 };
 constexpr const char *COLOR_KEYS[] = {"accent", "bubble_mine", "bubble_theirs", "background"};
+
+// Of the names of people, on what is light and on what is dark. They are those
+// of the GTK interface.
+constexpr const char *SENDERS[2][senders::COLORS] = {
+    {"#1a5fb4", "#1b7a4f", "#8f5400", "#a51d2d", "#813d9c", "#63452c", "#0f6e7c", "#b5154f"},
+    {"#99c1f1", "#8ff0a4", "#f9d56e", "#f8a5a0", "#dc8add", "#d9b99b", "#7fd6e0", "#f7a0c0"},
+};
 
 QString file()
 {
@@ -248,6 +256,19 @@ QColor Theme::readable(const QColor &color, const QColor &on)
             if (const QColor mixed = mix(color, end, step / 10.0); contrast(mixed, on) >= 4.5)
                 return mixed;
     return ends[0];
+}
+
+QColor Theme::senderColor(int which, const QColor &ground, bool quoted)
+{
+    const bool light = lightness(ground) > 0.6;
+    const QColor color = QColor::fromString(QLatin1String(SENDERS[light ? 0 : 1][std::clamp(which, 0, senders::COLORS - 1)]));
+    const QColor name = readable(color, ground);
+    if (!quoted)
+        return name;
+    // The tint takes the ground of a quote nearer to its text. Where that would
+    // turn the name to the other side, it stays.
+    const QColor there = readable(color, mix(ground, light ? Qt::black : Qt::white, quoteTint()));
+    return contrast(there, ground) >= 4.5 ? there : name;
 }
 
 qreal Theme::messageScale() const

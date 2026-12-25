@@ -100,7 +100,15 @@ QString messages::dayText(const QDate &day)
         return text("Today");
     if (day == today.addDays(-1))
         return text("Yesterday");
-    return QLocale().toString(day, QStringLiteral("d MMMM yyyy"));
+    return dateText(day);
+}
+
+QString messages::dateText(const QDate &day)
+{
+    // The table has the order of its parts, and the words between them.
+    const QLocale locale;
+    return text("%-d %B %Y").replace(QLatin1String("%-d"), QString::number(day.day())).replace(QLatin1String("%B"), locale.monthName(day.month()))
+        .replace(QLatin1String("%Y"), QString::number(day.year()));
 }
 
 QString messages::clock(qint64 time)

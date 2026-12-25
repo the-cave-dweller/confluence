@@ -181,9 +181,29 @@ can be marked.
 - **A group that was left** keeps its messages, with a line in the place of the
   entry. What sends something asks `Chat.writes`, and the entry is disabled as
   well: one that is only out of sight keeps the keyboard.
+- **Who sent what**: the messages of one person in a row, with less than five
+  minutes from one to the next and within one day, belong together.
+  `senders::placeOf` says which place a bubble has among them (`place` of a
+  message: `single`, `first`, `middle`, `last`); an album is one bubble. In a
+  group the face of the sender is beside the last one, and comes from the
+  members that `chat_details` tells of, or is their letters. `senders::colorOf`
+  gives everybody one of eight colours by their id, and `Theme.senderColor` what
+  of it can be read on a bubble. It is that of the GTK interface.
+- **An album** has the words of all of it at its end. When several of its parts
+  have some, each file has its own under it (`album::captions`). A tap on one of
+  its reactions is about the part that has it (`album::reacted`, and `of` in the
+  reactions of a message).
 - **Links** of a text are found by `links::find`, which leaves out what the
   sentence puts after them. The tab for them on the page of what was shared has
-  one row for each message.
+  one row for each message. `Written` shows a text with its links to be tapped:
+  `links::markup` escapes all the rest. Only `http` and `https` open, and once
+  by two taps.
+- **What a link leads to** is shown under a message when the user wants that
+  (`privacy.link_previews`, off at first, as the site learns of it). The list
+  says which messages are on screen once it rests (`Chat.seen`), and `Previews`
+  has the daemon asked for the first link of each text, once while the program
+  runs. What is known stays on screen while there is no daemon. A tap opens what
+  was written, whatever the page says of itself.
 - **What waits to be sent** in each chat is its text, the message it answers,
   the one that was being changed and the recording. It is in
   `~/.local/state/confluence/drafts-qt.json`, which only the user can read,
@@ -272,9 +292,17 @@ can be marked.
   `Motion.slow`, never a number: they are zero with motion off. One without an
   end runs only while `Motion.on`.
 - A field takes the focus only when the user asked to write.
-- Text that comes from outside is always plain text (`Txt`), and wraps or is
-  cut: no message is wider than its place. The scene `media` of the screenshots
-  checks it at 360 px.
+- The other button of a mouse is `OtherTap`: to a handler of its own for it,
+  every tap of a finger is one as well.
+- A button keeps the finger that is on it. What fills much of a bubble and has
+  to leave it to those that hold, pull and scroll the message is an item with a
+  `TapHandler` (`LinkCard`).
+- `visible` of an item is false as well while something around it is out of
+  sight. An item that takes its own from that of one inside it never comes back:
+  it asks for what the other one shows (`text !== ""`).
+- Text that comes from outside is always plain text (`Txt`), but for the links
+  in a message (`Written`), and wraps or is cut: no message is wider than its
+  place. The scene `media` of the screenshots checks it at 360 px.
 - An accent that is written or drawn on a bubble is `Theme.mineAccent` or
   `Theme.theirsAccent`, and any other colour goes through `Theme.readable`:
   4.5 to 1 against what is under it, with any accent the user chooses.
@@ -323,7 +351,9 @@ the program is killed on the way to see what it finds again; `states` does the
 same with networks and a daemon that go away. The scene `details` has the page
 about a person, about a group that the user runs, about one where they are one
 of its members and about a channel, at a third size too, where it is beside the
-conversation. An error of QML in
+conversation. `bubbles` has all that is inside of one, with a finger as well as
+with a mouse, and what is asked about links; `sends` has the link and the
+messages that wait or did not leave of the demo account. An error of QML in
 the log makes a scene fail, and so does a camera that is no pattern. With
 `--motion off` the pictures are of a program that does not move. Variables of the
 program that tests set:

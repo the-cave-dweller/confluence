@@ -10,6 +10,8 @@ Row {
     required property var holder
     // Whether the time of its message stands in it.
     property bool stamped: true
+    // Whose time that is: its own, or its album.
+    property var stampOf: message
     readonly property bool voice: message.kind === "voice"
     // As the player names it.
     readonly property string name: [Chat.account, Chat.chat, message.message].join("\n")
@@ -171,7 +173,7 @@ Row {
                 id: stamp
                 visible: note.stamped
                 anchors { right: parent.right; bottom: parent.bottom }
-                message: note.message
+                message: note.stampOf
                 px: note.holder.smallPx
                 dim: note.holder.dim
                 accent: note.holder.accent
@@ -195,8 +197,8 @@ Row {
             Avatar {
                 size: 36
                 name: note.message.who
-                // Only a chat of two has the picture of the one who writes.
-                path: note.message.outgoing || note.message.sender !== "" ? "" : Chat.avatar
+                // Of one who is alone in a chat with the user it is that of the chat.
+                path: note.message.outgoing ? "" : note.message.sender !== "" ? note.message.face : Chat.avatar
             }
             Rectangle {
                 visible: note.voice

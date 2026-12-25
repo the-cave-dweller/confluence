@@ -54,6 +54,14 @@ Item {
     required property bool news
     // Whether it can be answered.
     required property bool answers
+    // Its place among those that one person sent in a row, and the picture and
+    // the colour of that person; and the colour of who is quoted.
+    required property string place
+    required property string face
+    required property int senderColor
+    required property int quoteColor
+    // What its first link leads to, if that is known.
+    required property var card
     property int most: 760
     // How far its bubble is pulled to the side.
     property real by: 0
@@ -65,6 +73,10 @@ Item {
 
     readonly property bool service: kind === "service"
     readonly property int side: Math.max(8, (width - most) / 2)
+    // Whether there is room for a face beside its bubble. It stands beside the
+    // last of those that belong together.
+    readonly property bool faced: Chat.faces && !outgoing && !service && !joined
+    readonly property int faceRoom: faced ? 32 + 6 : 0
     // Between it and the one above.
     readonly property int apart: 6
     height: joined ? 0 : apart + (heading.visible ? heading.height + 10 : 0) + (strip.visible ? strip.height + 6 : 0) + (service ? line.height + 6 : bubble.height)
@@ -72,7 +84,7 @@ Item {
     // Whether something at a point of it is there to be clicked.
     function takesClicks(point): bool {
         for (let at = row; at; ) {
-            if (at instanceof Base.AbstractButton || at instanceof MouseArea || at instanceof SeekLine)
+            if (at instanceof Base.AbstractButton || at instanceof MouseArea || at instanceof SeekLine || at instanceof LinkCard || (at instanceof Text && at.linkAt(point.x, point.y) !== ""))
                 return true;
             const under = at.childAt(point.x, point.y);
             if (under)
@@ -132,14 +144,23 @@ Item {
         anchors.bottomMargin: 3
         text: row.service ? row.body + " · " + row.time : ""
     }
+    Loader {
+        objectName: "face-place"
+        active: row.faced && (row.place === "single" || row.place === "last")
+        anchors.bottom: parent.bottom
+        x: row.side
+        transform: Translate { x: row.by }
+        sourceComponent: Avatar { objectName: "face"; size: 32; name: row.who; path: row.face }
+    }
     Bubble {
         id: bubble
         visible: !row.service && !row.joined
         anchors.bottom: parent.bottom
-        x: row.outgoing ? row.width - row.side - width : row.side
+        x: row.outgoing ? row.width - row.side - width : row.side + row.faceRoom
         transform: Translate { x: row.by }
         message: row
-        most: Math.min(520, row.width - 2 * row.side - 44)
+        // With a face the other side leaves less, so that the words keep theirs.
+        most: Math.min(520, row.width - 2 * row.side - (row.faced ? row.faceRoom + 24 : 44))
         Rectangle {
             id: light
             anchors.fill: parent

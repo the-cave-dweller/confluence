@@ -146,6 +146,18 @@ private Q_SLOTS:
         QCOMPARE(rows("notifications", facts).mid(5), QStringList({"notifications.accounts.w", "notifications.accounts.t"}));
     }
 
+    // The site learns of it: nobody is told anything before the user says so.
+    void linksArePreviewedOnlyWhenTheUserSaysSo()
+    {
+        Facts facts = all();
+        QVERIFY(!rows("privacy", facts).contains("privacy.link_previews"));
+        facts.features->append("link_previews");
+        QCOMPARE(rows("privacy", facts).last(), "privacy.link_previews");
+        QCOMPARE(pages::value("privacy.link_previews", {}), QJsonValue(false));
+        QCOMPARE(pages::value("privacy.typing", {}), QJsonValue(true));
+        QCOMPARE(pages::value("privacy.link_previews", QJsonObject{{"privacy", QJsonObject{{"link_previews", true}}}}), QJsonValue(true));
+    }
+
     void anAccountOffersWhatHelpsIt()
     {
         Facts facts = all();

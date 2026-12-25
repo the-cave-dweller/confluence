@@ -16,12 +16,20 @@ Column {
     readonly property var places: Chat.grid(several ? looks.length : 0, width, own)
     // Files stand in line with what is written.
     readonly property int inset: holder.pad - holder.edge
-    readonly property int widest: {
-        let most = several ? own : tiles.count > 0 ? tiles.itemAt(0)?.width ?? 0 : 0;
+    // How wide its pictures are, which fill the bubble: a file under them has no
+    // more, unless they are very narrow.
+    readonly property real pictured: several ? own : tiles.count > 0 ? tiles.itemAt(0)?.width ?? 0 : 0
+    readonly property int beneath: pictured > 0 ? Math.min(room, Math.max(220, pictured - 2 * inset)) : room
+    // What it asks for. Where there is no picture that says how wide it is, it
+    // goes from side to side of its bubble.
+    readonly property real wanted: {
+        let most = pictured;
         for (let i = 0; i < rows.count; ++i)
-            most = Math.max(most, (rows.itemAt(i)?.width ?? 0) + 2 * inset);
+            most = Math.max(most, (rows.itemAt(i)?.wanted ?? 0) + 2 * inset);
         return most;
     }
+    // For its files.
+    readonly property real span: width - 2 * inset
 
     readonly property color ink: holder.ink
     readonly property color accent: holder.accent
@@ -44,7 +52,7 @@ Column {
     }
 
     objectName: "album"
-    width: widest
+    width: holder.span > 0 ? holder.span : wanted
     spacing: 4
     Accessible.role: Accessible.Grouping
     Accessible.name: T.fill("Album, {} items", parts.length)
@@ -81,14 +89,33 @@ Column {
     Repeater {
         id: rows
         model: album.files.length
-        Loader {
+        Column {
             id: place
             required property int index
             readonly property var message: album.files[index] ?? album.holder.message
+            // Words under a picture do not make it wider.
+            readonly property real wanted: Math.max(part.item?.wanted ?? part.item?.width ?? 0, words.visible && album.looks.length === 0 ? words.width : 0)
+            // The time of all of them stands in the last one.
+            readonly property bool stamped: album.holder.stampInRow && index === album.files.length - 1
             x: album.inset
-            sourceComponent: message.kind === "voice" || message.kind === "audio" ? sound : file
-            Component { id: sound; VoiceNote { message: place.message; holder: album; stamped: false } }
-            Component { id: file; FileRow { message: place.message; holder: album } }
+            spacing: 4
+            Loader {
+                id: part
+                sourceComponent: place.message.kind === "voice" || place.message.kind === "audio" ? sound : file
+                Component { id: sound; VoiceNote { message: place.message; holder: album; stamped: place.stamped; stampOf: album.holder.message } }
+                Component { id: file; FileRow { message: place.message; holder: album; most: Math.min(album.beneath, 320); stamped: place.stamped ? album.holder.message : null } }
+            }
+            // Its own words, when there are several that have some.
+            Written {
+                id: words
+                objectName: "part-words"
+                visible: written !== ""
+                written: place.message.beneath ?? ""
+                width: Math.min(Math.ceil(implicitWidth), album.looks.length > 0 ? album.span : album.room)
+                color: album.ink
+                linkColor: album.accent
+                font.pixelSize: album.px
+            }
         }
     }
 }

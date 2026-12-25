@@ -17,6 +17,7 @@
 #include <QDBusMessage>
 #include <QDBusPendingCallWatcher>
 #include <QDBusUnixFileDescriptor>
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFile>
@@ -36,6 +37,11 @@ Shell::Shell(Link *link, Accounts *accounts, Settings *settings, ChatList *chats
     connect(link, &Link::upChanged, this, [this](bool up) {
         if (up)
             refresh();
+    });
+    // Without the daemon they are not known, and what they said last holds.
+    connect(settings, &Settings::changed, chat, [chat, settings] {
+        if (settings->known())
+            chat->wantPreviews(settings->raw()["privacy"]["link_previews"].toBool());
     });
     connect(link, &Link::overdue, this, [this] {
         qCWarning(LOG) << "[app] the daemon leaves" << missing_ << "of its lists without an answer";
@@ -265,8 +271,8 @@ QString Shell::keepingFolder() const
 void Shell::openAddress(const QString &address)
 {
     const QUrl url(address);
-    // It comes from a server: only the web is opened.
-    if (url.scheme() != QLatin1String("https") && url.scheme() != QLatin1String("http"))
+    // It comes from a server: only the web is opened, and once by two taps.
+    if ((url.scheme() != QLatin1String("https") && url.scheme() != QLatin1String("http")) || !last_.opens(address, QDateTime::currentMSecsSinceEpoch()))
         return;
     if (sealed_) {
         qCInfo(LOG) << "[app] would open" << address;
@@ -274,6 +280,16 @@ void Shell::openAddress(const QString &address)
         qCWarning(LOG) << "[app] no program opens a link";
         Q_EMIT toast(text("Could not open the link"));
     }
+}
+
+QString Shell::linked(const QString &text)
+{
+    return links::markup(text);
+}
+
+void Shell::letThrough(QQuickItem *item)
+{
+    item->setAcceptedMouseButtons(Qt::NoButton);
 }
 
 void Shell::copy(const QString &text)

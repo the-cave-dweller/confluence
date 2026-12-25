@@ -536,6 +536,12 @@ Item {
             required property string quality
             required property bool joined
             required property var parts
+            required property string place
+            required property string face
+            required property int senderColor
+            required property int quoteColor
+            required property var card
+            required property var reactions
         }
     }
     function rowOf(message) {
@@ -546,13 +552,21 @@ Item {
     }
     // One that gets its id on the way is asked for by a function.
     function idOf(message) { return typeof message === "function" ? message() : message; }
+    // The row a message is seen in: a part of an album is in that of the first
+    // of them.
+    function holdingRow(message) {
+        let row = rowOf(message);
+        while (row >= 0 && every.objectAt(row).joined)
+            ++row;
+        return row;
+    }
     // Twice: rows that come into being on the way have their height a frame
     // later, and move what is above them.
     function goTo(message) {
         const go = () => {
             const view = tour.find("messages");
             view.stuck = false;
-            view.positionViewAtIndex(rowOf(idOf(message)), ListView.Center);
+            view.positionViewAtIndex(holdingRow(idOf(message)), ListView.Center);
         };
         return [[go, 150], [go, 150]];
     }
@@ -587,7 +601,7 @@ Item {
     function pages(name, many) {
         const out = [[() => { const view = tour.find("messages"); view.stuck = false; view.positionViewAtBeginning(); }, 300]];
         for (let i = 0; i < many; ++i)
-            out.push(shot(name + String.fromCharCode(97 + i)), noOverflow(name + " " + i), [() => {
+            out.push(shot(name + String.fromCharCode(97 + i)), noOverflow(name + " " + i), check("files say how large they are: " + name + " " + i, () => filesSay(0)), [() => {
                 const view = tour.find("messages");
                 view.contentY = Math.max(view.originY, view.contentY - view.height * 0.85);
             }, 300]);
@@ -605,6 +619,19 @@ Item {
                 console.warn("[tour]", found.join("\n"));
             return found.length === 0;
         });
+    }
+
+    // Whether there are so many files at least, and each has the line under its
+    // name that says what it is or how its download goes.
+    function filesSay(least) {
+        const lines = [];
+        for (let n = 0, item; (item = tour.find("file-button", n)); ++n)
+            if (item.message.fileLine !== "")
+                lines.push(item.message.file);
+        const seen = count("file-line");
+        if (seen !== lines.length || lines.length < least)
+            console.warn("[tour]", seen, "lines under", lines.length, "files:", lines.join(", "));
+        return seen === lines.length && lines.length >= least;
     }
 
     // The menu of a message, held under a finger, and one of its entries.
@@ -857,7 +884,7 @@ Item {
             ...goTo("four-1"), shot("e1-four"), ...tapMessage("media-tile", "four-2"), until(() => viewOf("four-2") === "here"), ...tapMessage("media-tile", "four-3"), until(() => viewOf("four-3") === "remote"),
             check("only that one is stopped", () => asked("cancel_transfer") === 1 && viewOf("four-4") === "failed"), wait(200), shot("e2-four-changed"),
             ...goTo("four-3"), [() => { tour.press("media-tile", nthOf("media-tile", "four-3")); }, 1000], [() => { tour.release(); }, 400], check("its own menu", () => entries().length > 0), shot("e3-menu-of-a-part"), key(Qt.Key_Escape),
-            ...tapMessage("file-button", "paper-2"), until(() => viewOf("paper-2") === "here"), wait(200), shot("e4-files"),
+            ...tapMessage("file-button", "paper-2"), until(() => viewOf("paper-2") === "here"), wait(200), check("each file says how large it is", () => filesSay(3)), shot("e4-files"),
 
             // The viewer turns through it, and through all that is not in sight.
             ...tapMessage("media-tile", "eight-3"), until(() => viewing("eight-3")), wait(300), shot("e5-third-part"),
@@ -893,6 +920,132 @@ Item {
             say("rename Sierra y mar"), ...tapMessage("media-tile", "eight-3"), until(() => viewing("eight-3")), check("still the one before", () => Chat.chat === "photos+"), until(() => Chat.chat === "photos++"), wait(600),
             check("the same picture", () => viewing("eight-3")), shot("ei-viewer-after"), key(Qt.Key_Left), check("and those around it", () => viewing("eight-2")), key(Qt.Key_Escape),
             ...leaveChat(), check("still once", () => there("photos") + there("photos+") === 0 && there("photos++") === 1), shot("ej-list-after"),
+        ];
+    }
+
+    // The nth of the links in what a message says, at its middle as seen from
+    // the middle of that text.
+    function linkSpot(message, link) {
+        const text = tour.find("words", nthOf("words", message));
+        for (let y = 4; y < text.height; y += 4)
+            for (let x = 2; x < text.width; x += 4)
+                if (text.linkAt(x, y) === link)
+                    return Qt.point(x + 12 - text.width / 2, y + 4 - text.height / 2);
+        console.warn("[tour] there is no", link, "in", text.text);
+        return null;
+    }
+    function toLink(message, link) { return [...goTo(message), [() => { const at = linkSpot(message, link); tour.off(at.x, at.y); }, 10]]; }
+    // What went to the browser so far, which is not there.
+    function opened(link) { return tour.read(tour.option("SAID")).split('would open "' + link + '"').length - 1; }
+    function openedAll() { return tour.read(tour.option("SAID")).split("would open ").length - 1; }
+    // The face beside a message, if it has one.
+    function faceOf(message) {
+        for (let n = 0, item; (item = tour.find("face", n)); ++n)
+            if (item.parent.parent.message === message)
+                return item;
+        return null;
+    }
+
+    // What is inside a bubble: who it is from, what it quotes, its files with
+    // their words, what others gave it, and where its links lead.
+    function bubbles() {
+        const lake = "https://example.org/lago?dia=sábado&hora=8";
+        const places = ids => ids.map(id => messageOf(id).place).join(" ");
+        const words = message => tour.find("words", nthOf("words", message));
+        const bubble = message => tour.find("bubble", nthOf("bubble", message));
+        const ownerOf = item => { while (item && item.message?.message === undefined) item = item.parent; return item?.message.message ?? ""; };
+        const pills = message => { const out = []; for (let n = 0, item; (item = tour.find("reaction", n)); ++n) if (ownerOf(item) === message) out.push(n); return out; };
+        const mine = (message, emoji) => messageOf(message).reactions.some(one => one.emoji === emoji && one.mine);
+        const tapPill = (message, nth) => [...goTo(message), [() => { tour.tap("reaction", pills(message)[nth]); }, 400]];
+        const below = message => bubble(message).mapToItem(null, 0, 0).y;
+        let before = 0, apart = 0;
+        return [
+            until(() => count("chat-row") >= 8), pickChat("lake", true), lift(), wait(500), check("a finger opens a chat, and not its menu", () => Chat.chat === "lake" && entries().length === 0), until(() => rowOf("l1") >= 0), until(() => messageOf("l1").face !== ""), wait(300),
+            // Which belong together, and whose face is beside the last of them.
+            check("groups", () => places(["l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9"]) === "first middle last single first last first last single"),
+            check("a pause and an album", () => places(["l11", "l12", "views-1", "papers-1", "l18"]) === "last first first last single"),
+            check("one colour for each", () => messageOf("l1").senderColor === messageOf("l3").senderColor && messageOf("l1").senderColor !== messageOf("l4").senderColor && messageOf("l7").senderColor === -1),
+            ...goTo("l2"), check("one face for a group", () => !faceOf("l1") && !faceOf("l2") && faceOf("l3") && !faceOf("l7")),
+            check("beside its bubble, at the bottom", () => { const face = faceOf("l3"), at = face.mapToItem(bubble("l3"), 0, 0); return at.x + face.width === -6 && at.y + face.height === bubble("l3").height && face.path !== ""; }),
+            check("the others leave room for it", () => bubble("l1").mapToItem(null, 0, 0).x === bubble("l3").mapToItem(null, 0, 0).x),
+            check("what looks like markup is a text", () => words("l2").text === messageOf("l2").body && words("l2").textFormat === Text.PlainText && words("l3").textFormat === Text.StyledText), shot("g0-faces"),
+            ...goTo("l6"), shot("g1-reactions"), check("a picture without a face has the letters", () => faceOf("l6").path === ""),
+            ...goTo("l7"), check("the colour of who is quoted", () => messageOf("l7").quoteColor === messageOf("l5").senderColor && messageOf("l10").quoteColor === -1), shot("g2-quotes"),
+            ...goTo("l12"), check("also of one that is not here", () => messageOf("l12").quoteColor === messageOf("l10").senderColor), shot("g3-quote-from-afar"),
+            ...goTo("l15"), check("a file says how large it is", () => filesSay(1)), shot("g4-files"),
+            // Also when the conversation was out of sight meanwhile.
+            ...leaveChat(), pickChat("lake"), until(() => rowOf("l15") >= 0), ...goTo("l15"), wait(300), check("and still does", () => filesSay(1)), shot("g4b-files-again"),
+            ...goTo("papers-1"), check("each with its words", () => count("part-words") >= 2), shot("g5-albums"),
+            ...pages("g6-lake-", 7),
+
+            // A link opens, once; what is around it does not.
+            ...toLink("l3", lake), [() => { tour.tap("words", nthOf("words", "l3")); }, 300], check("the link as it was written", () => opened(lake) === 1),
+            wait(700), ...toLink("l3", "http://example.org/plano"), [() => { const at = linkSpot("l3", "http://example.org/plano"); tour.tap("words", nthOf("words", "l3")); tour.off(at.x, at.y); tour.tap("words", nthOf("words", "l3")); }, 600],
+            check("two taps open it once", () => opened("http://example.org/plano") === 1 && Chat.reply.id === undefined),
+            // With a finger, which can also stay on it, pull it or scroll.
+            wait(700), ...toLink("l3", lake), [() => { tour.pull("words", 0, 0, nthOf("words", "l3")); }, 250], lift(), check("a finger opens it, and nothing else", () => opened(lake) === 2 && entries().length === 0),
+            wait(700), ...toLink("l3", lake), [() => { tour.pull("words", 0, 0, nthOf("words", "l3")); }, 1200], lift(), check("one that stays gets the menu", () => entries().length > 0 && opened(lake) === 2), key(Qt.Key_Escape),
+            ...toLink("l3", lake), [() => { tour.pull("words", 100, 0, nthOf("words", "l3")); }, 300], check("it goes along, with its face", () => bubble("l3").mapToItem(faceOf("l3"), 0, 0).x === 38), shot("g7-pulled"), lift(),
+            check("pulling answers it", () => Chat.reply.id === "l3" && opened(lake) === 2), [() => { Chat.replyTo(""); }, 200],
+            ...toLink("l3", lake), [() => { tour.pull("words", 0, 60, nthOf("words", "l3")); }, 300], lift(), check("scrolling opens nothing", () => opened(lake) === 2),
+            ...goTo("l2"), [() => { before = openedAll(); tour.tap("words", nthOf("words", "l2")); }, 300], check("nor what is no link", () => openedAll() === before),
+
+            // A tap on what others gave.
+            ...tapPill("l4", 0), until(() => mine("l4", "👍")), check("the one before went", () => !mine("l4", "❤️") && messageOf("l4").reactions.length === 1), wait(100), shot("g8-reacted"),
+            ...tapPill("l4", 0), until(() => !mine("l4", "👍")), check("and it is taken back", () => lastAsked("react").emoji === "" && messageOf("l4").reactions[0].count === 2),
+            ...tapPill("views-1", 0), check("the part that has it", () => lastAsked("react").message === "views-2"),
+            ...tapPill("papers-1", 0), check("and so in one of files", () => lastAsked("react").message === "papers-3" && lastAsked("react").emoji === "👍"),
+            ...goTo("l6"), check("large enough for a finger, and none over another", () => { const all = pills("l6").map(n => tour.find("reaction", n)); return all.length === 8 && all.every(one => one.containmentMask.height >= 44); }),
+
+            // Where links lead: only once the user wants to know.
+            ...goTo("l3"), wait(400), check("nobody was asked", () => asked("link_preview") === 0 && count("link-card") === 0),
+            act("settings"), until(() => Settings.known), ...turnTo("privacy"), reveal("privacy.link_previews"), shot("g9-privacy"), check("off at first", () => rowOn("privacy.link_previews").on === false),
+            tap("privacy.link_previews"), wait(200), check("on", () => Settings.value("privacy.link_previews") === true && changed("privacy.link_previews", true)), closeAll(),
+            until(() => (messageOf("l3").card?.title ?? "") !== ""), wait(400), check("as it was written, once", () => lastAsked("link_preview").url === lake && tour.find("link-card", nthOf("link-card", "l3")) !== null), ...goTo("l3"), shot("ga-link-card"), noOverflow("a link card"),
+            wait(700), [() => { before = opened(lake); tour.tap("link-card", nthOf("link-card", "l3")); }, 300], check("a tap on it opens what was written", () => opened(lake) === before + 1),
+            wait(700), [() => { tour.pull("link-card", 0, 70, nthOf("link-card", "l3")); }, 300], lift(), ...goTo("l3"), [() => { tour.pull("link-card", 100, 0, nthOf("link-card", "l3")); }, 300], lift(),
+            check("neither scrolling nor pulling does", () => opened(lake) === before + 1 && Chat.reply.id === "l3"), [() => { Chat.replyTo(""); }, 200],
+            ...goTo("l3"), [() => { tour.pull("link-card", 0, 0, nthOf("link-card", "l3")); }, 1200], lift(), check("it has the menu of its message", () => entries().length > 0 && opened(lake) === before + 1), key(Qt.Key_Escape),
+            // One that a page covers is not on screen.
+            ...chatMenu(), pick("Search in this chat"), ...goTo("l11"), wait(600), check("not while something is over it", () => asked("link_preview") === 1 && lastAsked("link_preview").url === lake), tap("chat-back"),
+            ...goTo("l11"), until(() => (messageOf("l11").card?.title ?? "") !== ""), wait(300), shot("gb-small-card"),
+            // What is known is not asked for again, nor what nothing came of.
+            ...goTo("l3"), wait(600), ...goTo("l11"), wait(600), [() => { before = asked("link_preview"); }, 10], ...goTo("l3"), wait(600), ...goTo("l11"), wait(600), check("each once", () => asked("link_preview") === before && before === 2),
+            // The one of a caption is not shown.
+            ...goTo("l6"), wait(600), check("only that of a text", () => asked("link_preview") === before && !messageOf("l6").card),
+            act("settings-page", "privacy"), wait(200), tap("privacy.link_previews"), wait(200), closeAll(), ...goTo("l3"), check("they go with the setting", () => count("link-card") === 0 && !messageOf("l3").card),
+            act("settings-page", "privacy"), wait(200), tap("privacy.link_previews"), wait(200), closeAll(), ...goTo("l3"), until(() => count("link-card") > 0), check("and come back without a question", () => asked("link_preview") === before),
+            [() => { tour.find("messages").toEnd(); }, 500], shot("gc-end"),
+
+            // Large words.
+            [() => { Theme.set("text_percent", 200); }, 400], ...pages("gd-large-", narrow ? 14 : 8), [() => { Theme.set("text_percent", 100); }, 300],
+
+            // A service that goes away takes no card with it.
+            ...goTo("l3"), [() => { apart = below("l4") - below("l3"); root.reloads = 0; Chat.sendText("restart"); }, 10], until(() => !Settings.known), ...goTo("l3"),
+            check("nothing moves without it", () => count("link-card") > 0 && below("l4") - below("l3") === apart), shot("gd2-without-the-service"), until(() => root.reloads === 1 && Settings.known), wait(600), ...goTo("l3"),
+            check("nor is it asked for them again", () => count("link-card") > 0 && asked("link_preview") === before),
+
+            // In a channel nobody has a face.
+            ...leaveChat(), [() => { App.openChat("telegram-1", "refuge"); }, 700], until(() => rowOf("r2") >= 0), check("no faces", () => !Chat.faces && count("face") === 0 && count("sender") > 0), wait(700), shot("ge-channel"),
+            check("known from the other chat", () => asked("link_preview") === before + 1),
+        ];
+    }
+
+    // The same with the demo account: a link that is told of, and what waits.
+    function sends() {
+        const open = chat => [() => { App.openChat("demo-1", chat); }, 900];
+        return [
+            wait(900), tap("instead-action"), tap("net-demo"), until(() => count("chat-row") >= 4 && !tour.find("net-demo")), wait(1200),
+            open("luis"), until(() => rowOf("demo-link") >= 0), ...goTo("demo-link"), wait(500), check("no card", () => count("link-card") === 0), shot("h0-link"),
+            act("settings"), until(() => Settings.known), ...turnTo("privacy"), reveal("privacy.link_previews"), tap("privacy.link_previews"), wait(300), closeAll(),
+            ...goTo("demo-link"), until(() => messageOf("demo-link").card?.link === "https://example.org/"), wait(300), noOverflow("the card"), shot("h1-link-card"),
+            open("family"), until(() => !Chat.loading), wait(300), check("faces", () => Chat.faces && count("face") > 0), shot("h2-group"),
+            // One of each that is on its way, as tests/daemon_smoke.py leaves them.
+            ...leaveChat(), open("ana"), until(() => rowOf("local-demo-uploading") >= 0 && rowOf("local-demo-failed") >= 0 && rowOf("local-demo-waiting") >= 0), [() => { tour.find("messages").toEnd(); }, 500],
+            check("one failed", () => messageOf("local-demo-failed").status === "failed"), noOverflow("what waits"), shot("h3-sends"), ...goTo("local-demo-failed"), shot("h4-failed"), ...goTo("local-demo-waiting"), shot("h5-waits"),
+            ...leaveChat(), open("luis"), say("/wait 30"), until(() => newest().waits !== ""), wait(300), shot("h6-wait"),
+            // The account of a chat that waits goes on, unless it has no connection.
+            ...leaveChat(), open("family"), say("/offline 20"), until(() => Chat.detail === T.of("Offline") && newest().waits === T.of("Waiting for connection")), say("Luego os cuento"), until(() => newest().body === "Luego os cuento"), wait(300), shot("h7-offline"),
         ];
     }
 
@@ -1011,14 +1164,16 @@ Item {
     }
     // How many of them have a part.
     function having(name) { return chatRows().filter(row => has(row, name)).length; }
-    function pickChat(id) {
+    // `finger`: it is still down after it.
+    function pickChat(id, finger) {
+        const pick = n => { if (finger) tour.pull("chat-row", 0, 0, n); else tour.tap("chat-row", n); };
         return [() => {
             const row = chatRows().find(row => row.chat === id);
             for (let n = 0, item; (item = tour.find("chat-row", n)); ++n)
                 if (item === row)
-                    return void tour.tap("chat-row", n);
+                    return void pick(n);
             return false;
-        }, 700];
+        }, finger ? 250 : 700];
     }
     // Whether the chosen one is in sight, with what follows it beside it.
     function inSight(name, id) {
@@ -1741,7 +1896,7 @@ Item {
         const scene = tour.option("SCENE");
         const motion = tour.option("MOTION");
         run([check("the motion asked for", () => !motion || Motion.choice === motion && Motion.on === (motion === "on")), scheme(tour.option("SCHEME") || "dark")]);
-        run(scene === "demo" ? demo() : scene === "calls" ? calls() : scene === "camera" ? camera() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "conversation" ? conversation() : scene === "states" ? states() : scene === "details" ? details() : scene === "photos" ? photos() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "rows" ? list() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "trouble" ? trouble() : full());
+        run(scene === "demo" ? demo() : scene === "calls" ? calls() : scene === "camera" ? camera() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "conversation" ? conversation() : scene === "states" ? states() : scene === "details" ? details() : scene === "photos" ? photos() : scene === "bubbles" ? bubbles() : scene === "sends" ? sends() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "rows" ? list() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "trouble" ? trouble() : full());
         run([[() => { tour.finish(0); }, 100]]);
         next.start();
     }

@@ -98,6 +98,14 @@ With FAKE_PHOTOS=1 there is "Fotos del viaje", with photos of every quality and
 albums of two and up to eight parts: of files, of both, with a file in every
 state, and one that did not leave as a whole.
 
+With FAKE_BUBBLES=1 there is "Excursión al lago", where five people with and
+without a picture write one after the other: texts with links and with what
+looks like markup, every kind of file, albums with a caption for each part,
+quotes, also of what is not loaded, and reactions, one of them a picture of the
+network and one a text. "Avisos del refugio" is a channel. What a link leads to
+is told of those that say `lago` or `sendero`; of `solo` there is a site and
+nothing more, and nothing at all of the others.
+
 With FAKE_PEOPLE=1 there are two groups more, with who is in each: "Huerto del
 barrio", which the user runs and where there are links, and "Vecinos del portal
 5", where they are one of five; and of the many of the channel three are told.
@@ -136,7 +144,7 @@ with open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8") as manifest:
 # What it implements of the optional parts of the protocol, by their names in
 # `ipc::feature`.
 FEATURES = [name for name in ("settings", "transfers", "storage", "played", "voice_guard", "resend", "edit", "forward", "search", "recording", "replaces", "switches", "caps",
-                         "mute", "chats", "chat_actions", "contacts", "identity", "details")
+                         "mute", "chats", "chat_actions", "contacts", "identity", "details", "link_previews")
             if name not in os.environ.get("FAKE_WITHOUT", "").split(",")]
 OLDER = os.environ.get("FAKE_OLDER") == "1"
 TROUBLE = os.environ.get("FAKE_TROUBLE") == "1"
@@ -144,12 +152,13 @@ NETWORKS = os.environ.get("FAKE_NETWORKS") == "1"
 STORED = os.environ.get("FAKE_STORED") == "1"
 PHOTOS = os.environ.get("FAKE_PHOTOS") == "1"
 PEOPLE = os.environ.get("FAKE_PEOPLE") == "1"
+BUBBLES = os.environ.get("FAKE_BUBBLES") == "1"
 SLOW = float(os.environ.get("FAKE_SLOW", "0"))
 # What an older daemon does not know.
 SINCE = ("list_transfers", "cancel_transfer", "get_settings", "set_settings", "network_hint", "storage_usage", "clear_storage", "mark_played",
          "drop_media", "set_chat_keep_media", "resend", "forward", "search_messages", "list_media", "reconnect_account", "set_chat_unread", "set_chat_pinned",
          "set_chat_muted", "set_chat_archived", "clear_chat", "set_blocked", "leave_chat", "delete_chat", "list_contacts", "start_chat", "create_group", "chat_details",
-         "administer")
+         "administer", "link_preview")
 # What the made-up networks can do, and what the last one cannot.
 ABLE = {"edit": True, "delete": True, "reply_media": True, "upload_progress": True, "recording": True, "pin": True, "archive": True, "mute": True,
         "delete_chat": True, "contacts": True, "new_group": True, "details": True}
@@ -201,7 +210,7 @@ def pictures(data):
     draw.ellipse((350, 650, 850, 1150), outline=(250, 200, 90), width=14)
     tall.save(os.path.join(data, "tall.jpg"))
 
-    if PHOTOS:
+    if PHOTOS or BUBBLES:
         # Each can be told from the others, whatever part of it is shown.
         for i, (size, sky, ground) in enumerate((((900, 600), (140, 190, 240), (70, 120, 60)), ((600, 900), (240, 170, 120), (90, 60, 80)), ((800, 800), (60, 70, 130), (30, 40, 60)),
                                                  ((1200, 500), (200, 220, 230), (190, 160, 110)), ((900, 600), (250, 210, 130), (150, 90, 50)), ((600, 800), (110, 160, 170), (40, 80, 90)),
@@ -229,6 +238,11 @@ def pictures(data):
     for i, color in enumerate(colors):
         face(color).save(os.path.join(data, f"sticker{i}.webp"), lossless=True)
     face((230, 170, 120)).save(os.path.join(data, "face.png"))
+    for name, color in (("ana", (110, 150, 220)), ("bruno", (210, 120, 90)), ("elena", (120, 170, 110))):
+        whole = Image.new("RGB", (160, 160), color)
+        head = face(tuple(min(255, part + 70) for part in color))
+        whole.paste(head, (0, 0), head)
+        whole.save(os.path.join(data, f"face-{name}.png"))
     frames = [face((250, 120 + 12 * i, 90), turn=i * 3) for i in range(8)]
     frames[0].save(os.path.join(data, "moving.webp"), save_all=True, append_images=frames[1:], duration=90, loop=0, lossless=True)
     subprocess.run(
@@ -310,6 +324,11 @@ class Fake:
             self.more_networks()
         if PHOTOS:
             self.chats.append(self.chat("whatsapp-1", "photos", "Fotos del viaje", "group", 0, MINUTE, "Olga: 📷 La subida al refugio"))
+        if BUBBLES:
+            self.chats += [
+                self.chat("whatsapp-1", "lake", "Excursión al lago", "group", 0, MINUTE, "Ana: ¿A qué hora salimos?"),
+                self.chat("telegram-1", "refuge", "Avisos del refugio", "channel", 0, 3 * MINUTE, "Abierto todo el puente"),
+            ]
         # Who is in a chat and what it is about, where that is known.
         self.people = {}
         if PEOPLE:
@@ -339,6 +358,9 @@ class Fake:
         self.messages[("whatsapp-1", "unsent")] = self.unsent()
         if PHOTOS:
             self.messages[("whatsapp-1", "photos")] = self.photos()
+        if BUBBLES:
+            self.messages[("whatsapp-1", "lake")] = self.lake()
+            self.messages[("telegram-1", "refuge")] = self.refuge()
         if PEOPLE:
             self.messages[("whatsapp-1", "garden")] = self.garden()
         if STORED:
@@ -396,10 +418,67 @@ class Fake:
                                      "members": [who("editor", "Redacción", "owner", "@redaccion"), who("teo", "Teo", "admin", "@teo"), who("me", "Lucía", me=True)]},
         }
 
+    def lake(self):
+        """Every kind of bubble, from several people in a group."""
+        chat = next(c for c in self.chats if c["id"] == "lake")
+        people = {"ana": "Ana", "bruno": "Bruno", "carla": "Carla Montenegro de la Fuente y Ortiz", "david": "David", "elena": "Elena"}
+        self.people[("whatsapp-1", "lake")] = {"topic": "Sábado, a las ocho", "members": [
+            {"id": "me", "name": "Lucía", "avatar": None, "admin": False, "me": True, "role": "member", "tag": None, "detail": None},
+            *({"id": id_, "name": name, "avatar": os.path.join(self.data, f"face-{id_}.png") if id_ in ("ana", "bruno", "elena") else None, "admin": False, "me": False,
+               "role": "member", "tag": None, "detail": None} for id_, name in people.items())]}
+        file = lambda name: os.path.join(self.data, name)
+        paper = lambda name, size, **more: {"type": "media", "kind": "file", "mime": "application/pdf", "file_name": name, "size": size, "path": file("file.bin"), **more}
+        voice = {"type": "media", "kind": "voice", "mime": "audio/ogg", "path": file("voice.ogg"), "duration_ms": 3000, "waveform": WAVE}
+        film = {"type": "media", "kind": "video", "mime": "video/webm", "path": file("clip.webm"), "thumbnail": file("small.jpg"), "duration_ms": 5000, "width": 480, "height": 270}
+        gave = lambda emoji, count=1, mine=False, **more: {"emoji": emoji, "count": count, "mine": mine, **more}
+        many = [gave("👍", 12, True), gave("❤️", 5), gave("😂", 3), gave("😮"), gave("🎉", 2), gave("🙏"), gave("🔥", 4), gave("👏")]
+        # {who, minutes since the one before, id, content, more}
+        rows = [
+            ("ana", 0, "l1", "¡Hola a todos!", {}),
+            ("ana", 1, "l2", "He mirado el tiempo: sol por la mañana & algo de viento por la tarde, <b>así que mejor salir pronto</b>.", {}),
+            ("ana", 1, "l3", "El sitio es este: https://example.org/lago?dia=sábado&hora=8 (con <i>aparcamiento</i>), y el plano está en http://example.org/plano.", {}),
+            ("bruno", 1, "l4", "Yo llevo la nevera", {"reactions": [gave("👍", 2), gave("❤️", 1, True)]}),
+            ("carla", 1, "l5", self.view(0), {}),
+            ("carla", 1, "l6", self.view(1, caption="Y esta es la bajada, con mucha piedra suelta. Hay otra en https://example.org/solo"), {"reactions": many}),
+            (None, 1, "l7", "¡Qué bonito! ¿Es difícil?", {"reply_to": "l5", "status": "read"}),
+            (None, 1, "l8", "Lo digo por los niños, que se cansan enseguida y luego hay que llevarlos en brazos.", {"status": "read", "reactions": [gave("😂", 2)]}),
+            ("david", 1, "l9", voice, {}),
+            ("elena", 1, "l10", "Nada difícil, lo hice el año pasado con los míos.", {"reply_to": "l8"}),
+            ("elena", 1, "l11", "Mirad esto: https://example.org/sendero", {}),
+            ("bruno", 7, "l12", "Yo también lo hice", {"reply_to": "older", "reply": {"sender_name": "Elena", "text": "¿Quién conoce el sendero de la orilla? Dicen que está cortado desde las lluvias de la primavera."}}),
+            ("bruno", 1, "l13", film, {"reactions": [gave("emoji:5368324170671202286", 3, picture=file("sticker4.webp")), gave("emoji:1"), gave("¡Muy bien hecho, de verdad!")]}),
+            (None, 1, "l14", paper("Lista de la compra.pdf", 31_000), {"status": "delivered"}),
+            ("ana", 1, "l15", paper("Mapa.pdf", 2_300_000, caption="El mapa, por si no hay cobertura"), {}),
+            (None, 1, "l16", {"type": "media", "kind": "sticker", "mime": "image/webp", "path": file("sticker2.webp"), "width": 160, "height": 160}, {"status": "delivered"}),
+            ("david", 1, "l17", {"type": "notice", "body": "David cambió la foto del grupo"}, {}),
+        ]
+        albums = [
+            ("elena", "views", [(self.view(4, caption="La orilla"), {}), (self.view(5), {"reactions": [gave("❤️", 1, True)]}), (self.view(6), {})]),
+            ("elena", "papers", [(paper("Horarios.pdf", 214_000, caption="Los del autobús de ida"), {}), (paper("Reserva.pdf", 96_000), {}),
+                                 (paper("Normas del refugio.pdf", 48_000, caption="Leedlas, están en https://example.org/normas"), {"reactions": [gave("👍")]})]),
+            (None, "both", [(self.view(2), {"status": "read"}), (paper("Presupuesto.pdf", 12_000), {"status": "read"})]),
+        ]
+        out, at = [], chat["last_ts"] - 26 * MINUTE
+        for who, wait, id_, content, more in rows:
+            at += wait * MINUTE
+            out.append(self.message(chat, id_, content, at, mine=who is None, who=people.get(who, "Lucía"), **{"sender": who or "me", **more}))
+        for who, album, parts in albums:
+            at += MINUTE
+            out += [self.message(chat, f"{album}-{i + 1}", content, at, mine=who is None, who=people.get(who, "Lucía"), album=album, order=i, **{"sender": who or "me", **more})
+                    for i, (content, more) in enumerate(parts)]
+        out.append(self.message(chat, "l18", "¿A qué hora salimos?", chat["last_ts"], who="Ana", sender="ana", reply_to="views-2"))
+        return out
+
+    def refuge(self):
+        """All of a channel comes from the same one."""
+        chat = next(c for c in self.chats if c["id"] == "refuge")
+        return [self.message(chat, f"r{i}", body, chat["last_ts"] - (2 - i) * MINUTE, reactions=[{"emoji": "👍", "count": 40 + i, "mine": False}]) for i, body in enumerate((
+            "Este fin de semana hay cena para todos.", "La fuente vuelve a tener agua.", "Abierto todo el puente. Más en https://example.org/lago"))]
+
     def garden(self):
         """Messages with links, and some that only seem to have one."""
         chat = next(c for c in self.chats if c["id"] == "garden")
-        olga, marcos = {"who": "Olga"}, {"who": "Marcos"}
+        olga, marcos = {"who": "Olga", "sender": "olga"}, {"who": "Marcos", "sender": "marcos"}
         long = "https://example.org/huerto/planos/2026/primavera/bancales-del-fondo-con-el-riego-por-goteo-y-las-medidas-de-cada-uno.pdf"
         rows = [
             ("El plano de los bancales: " + long, olga),
@@ -1401,12 +1480,31 @@ class Fake:
         sticker = next(s for s in self.stickers if s["id"] == body["sticker"])
         return self.sent(body, {"type": "media", "kind": "sticker", "mime": "image/webp", "path": sticker["path"], "width": 160, "height": 160}, reply_to=body.get("reply_to"))
 
+    def on_link_preview(self, body):
+        url, shown = body["url"], None
+        data = lambda name: os.path.join(self.data, name)
+        if "lago" in url:
+            shown = {"url": url, "site": "Turismo del valle", "title": "El lago <b>y su refugio</b> & alrededores: cómo llegar, dónde comer y qué ver en un día",
+                     "description": "Un paseo de tres horas junto al agua, con fuentes y sombra.\nApto para niños a partir de seis años, y para perros con correa. Aparcamiento gratuito a la entrada.",
+                     "image": data("view3.jpg")}
+        elif "sendero" in url:
+            shown = {"url": url, "site": None, "title": "El sendero de la orilla", "description": None, "image": None}
+        elif "solo" in url:
+            shown = {"url": url, "site": "example.org", "title": None, "description": None, "image": None}
+        return self.takes(0.4, {"reply": "link_preview", "preview": shown})
+
     def on_react(self, body):
         for message in self.messages[(body["account"], body["chat"])]:
             if message["id"] == body["message"]:
-                message["reactions"] = [r for r in message["reactions"] if not r["mine"]]
-                if body["emoji"]:
-                    message["reactions"].append({"emoji": body["emoji"], "count": 1, "mine": True})
+                # Each has one reaction at most, which is counted with those of
+                # the others.
+                left = [{**r, "count": r["count"] - r["mine"], "mine": False} for r in message["reactions"]]
+                same = next((r for r in left if r["emoji"] == body["emoji"]), None)
+                if same:
+                    same.update(count=same["count"] + 1, mine=True)
+                elif body["emoji"]:
+                    left.append({"emoji": body["emoji"], "count": 1, "mine": True})
+                message["reactions"] = [r for r in left if r["count"] > 0]
                 self.later(0.05, self.emit, "messages", account=body["account"], chat=body["chat"], messages=[message])
 
     def on_import_stickers(self, _):

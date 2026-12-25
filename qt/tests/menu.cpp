@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 #include "Media.h"
 #include "MessageMenu.h"
+#include "Messages.h"
 #include "OneFile.h"
 #include "Paths.h"
 #include "Tests.h"
@@ -138,7 +139,7 @@ private Q_SLOTS:
 
     void detailsTellTheStateTheTimeAndTheFile()
     {
-        const QString when = QLocale().toString(QDateTime::fromMSecsSinceEpoch(TIME), "d MMMM yyyy, HH:mm:ss");
+        const QString when = messages::dateText(QDateTime::fromMSecsSinceEpoch(TIME).date()) + QDateTime::fromMSecsSinceEpoch(TIME).toString(", HH:mm:ss");
         const auto state = [&](const QJsonObject &with) { return linesOf(message(with)).first().chopped(when.size() + 1); };
         QCOMPARE(linesOf(message()), QStringList{text("Sent") + '=' + when});
         QCOMPARE(state({{"status", "delivered"}}), text("Delivered"));

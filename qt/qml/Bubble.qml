@@ -24,8 +24,11 @@ Rectangle {
     // drawn is one like any other.
     function isPicture(part): bool { return part.kind === "video" || (part.kind === "image" && part.drawable); }
     readonly property bool pictured: album ? parts.some(isPicture) : isPicture(message)
-    // The time goes on the picture when there is nothing under it.
-    readonly property bool stampOnPicture: pictured && message.body === "" && message.reactions.length === 0 && parts.every(isPicture)
+    // The time goes on the picture, or in the row of the file, when nothing is
+    // written under that.
+    readonly property bool stampOnPicture: pictured && message.body === "" && parts.every(isPicture)
+    readonly property bool stampInRow: message.body === "" && (album ? !stampOnPicture && lastFile?.beneath === "" : media && !sound && !pictured && message.kind !== "sticker")
+    readonly property var lastFile: parts.filter(part => !isPicture(part)).pop()
     readonly property color ink: bare ? Theme.onBackground : mine ? Theme.onMine : Theme.onTheirs
     // What it is written on, and the accent that reads there.
     readonly property color ground: bare ? Theme.background : mine ? Theme.mine : Theme.theirs
@@ -43,11 +46,13 @@ Rectangle {
     readonly property var list: null
     // What is written under a picture or a sound does not make it wider.
     readonly property int across: (pictured || sound) && attachment.item ? attachment.width + 2 * (edge - pad) : inside
+    // What a file has at least, which takes all of its bubble.
+    readonly property real span: pictured || sound || !media ? 0 : width - 2 * edge
     readonly property int px: Math.round(Theme.fontSize * Theme.messageScale)
     readonly property int smallPx: Math.max(11, Math.round(Theme.small * Theme.messageScale))
 
-    width: Math.max(content.wanted, media ? attachment.width + 2 * edge : 0, 40 + 2 * pad)
-    height: content.y + content.height + (bare ? 2 : stampOnPicture && !problem.visible ? edge : 7)
+    width: Math.max(content.wanted, media ? (attachment.item?.wanted ?? 0) + 2 * edge : 0, 40 + 2 * pad)
+    height: content.y + content.height + (bare ? 2 : stampOnPicture && !given.active && !waits.visible && !problem.visible ? edge : 7)
     color: bare ? "transparent" : mine ? Theme.mine : Theme.theirs
     radius: Theme.radius
     bottomLeftRadius: mine ? Theme.radius : Theme.tail
@@ -73,15 +78,15 @@ Rectangle {
         acceptedButtons: Qt.LeftButton
         onLongPressed: bubble.openMenu(point.position)
     }
-    TapHandler {
-        acceptedButtons: Qt.RightButton
+    OtherTap {
         onTapped: point => bubble.openMenu(point.position)
     }
 
     Column {
         id: content
         readonly property real wanted: 2 * bubble.pad + Math.max(who.visible ? who.width : 0, quote.item?.width ?? 0,
-            words.visible ? words.width : 0, foot.visible ? foot.width : 0, problem.visible ? problem.width : 0, waits.visible ? waits.width : 0)
+            words.visible ? words.width : 0, card.item?.width ?? 0, given.item?.width ?? 0, stamp.visible ? stamp.width : 0, problem.visible ? problem.width : 0,
+            waits.visible ? waits.width : 0)
         width: parent.width
         y: bubble.bare ? 2 : bubble.pictured && !who.visible && !quote.visible ? bubble.edge : 8
         spacing: 4
@@ -92,7 +97,8 @@ Rectangle {
             x: bubble.pad
             text: bubble.message.sender
             width: Math.min(implicitWidth, bubble.across)
-            color: bubble.accent
+            objectName: "sender"
+            color: Theme.senderColor(bubble.message.senderColor, bubble.ground)
             font.pixelSize: bubble.smallPx
             font.weight: Font.Bold
             wrapMode: Text.NoWrap
@@ -107,6 +113,8 @@ Rectangle {
                 id: answered
                 readonly property bool pictured: bubble.message.quotePicture !== ""
                 readonly property int beside: pictured ? 11 + 36 + 8 : 11
+                // Of who wrote that, where it is known.
+                readonly property color tone: bubble.message.quoteColor < 0 ? bubble.accent : Theme.senderColor(bubble.message.quoteColor, bubble.ground, true)
                 objectName: "quote"
                 width: Math.min(bubble.across, Math.max(quoteWho.implicitWidth, quoteWhat.implicitWidth) + beside + 11)
                 height: Math.max(lines.height + 8, pictured ? 44 : 0)
@@ -118,10 +126,10 @@ Rectangle {
                 containmentMask: Item { y: (answered.height - height) / 2; width: answered.width; height: Math.max(44, answered.height) }
                 background: Rectangle {
                     radius: 5
-                    color: Qt.alpha(bubble.ink, answered.pressed ? 0.18 : 0.09)
+                    color: Qt.alpha(bubble.ink, answered.pressed ? 0.16 : answered.hovered ? 0.1 : Theme.quoteTint)
                     border.width: answered.visualFocus ? 2 : 0
                     border.color: bubble.accent
-                    Rectangle { width: 3; height: parent.height; radius: 1.5; color: bubble.accent }
+                    Rectangle { objectName: "quote-bar"; width: 3; height: parent.height; radius: 1.5; color: answered.tone }
                 }
                 contentItem: Item {
                     Image {
@@ -144,7 +152,8 @@ Rectangle {
                             visible: text !== ""
                             width: parent.width
                             text: bubble.message.quoteWho
-                            color: bubble.ink
+                            objectName: "quote-who"
+                            color: answered.tone
                             font.pixelSize: bubble.smallPx
                             font.weight: Font.Bold
                             wrapMode: Text.NoWrap
@@ -156,7 +165,7 @@ Rectangle {
                             text: bubble.message.quoteWhat
                             color: bubble.ink
                             font.pixelSize: bubble.smallPx
-                            wrapMode: Text.NoWrap
+                            maximumLineCount: 2
                             elide: Text.ElideRight
                         }
                     }
@@ -170,70 +179,44 @@ Rectangle {
             visible: active
             sourceComponent: Attachment { message: bubble.message; holder: bubble }
         }
-        Txt {
+        Written {
             id: words
+            objectName: "words"
+            readonly property bool own: ["deleted", "unsupported"].indexOf(bubble.message.kind) < 0
             visible: text !== ""
             x: bubble.pad
-            text: bubble.message.body
+            written: bubble.message.body
+            tappable: own
             width: Math.min(Math.ceil(implicitWidth), bubble.across)
-            color: ["deleted", "unsupported"].indexOf(bubble.message.kind) >= 0 ? bubble.dim : bubble.ink
+            color: own ? bubble.ink : bubble.dim
+            linkColor: bubble.accent
             font.pixelSize: bubble.px
             font.italic: bubble.message.kind === "deleted"
         }
-        Flow {
-            id: foot
-            // In one line, if there is room for it.
-            readonly property real whole: {
-                let sum = bubble.sound ? -spacing : stamp.width;
-                for (let i = 0; i < chips.count; ++i)
-                    sum += (chips.itemAt(i)?.width ?? 0) + spacing;
-                return sum;
-            }
-            // Under a sound the time stands beside its length.
-            visible: !bubble.stampOnPicture && (!bubble.sound || chips.count > 0)
+        Loader {
+            id: card
+            x: bubble.pad
+            active: !!bubble.message.card
+            visible: active
+            sourceComponent: LinkCard { holder: bubble }
+        }
+        Loader {
+            id: given
+            x: bubble.pad
+            active: bubble.message.reactions.length > 0
+            visible: active
+            sourceComponent: Reactions { holder: bubble }
+        }
+        Stamp {
+            id: stamp
+            // Under a sound it stands beside its length.
+            visible: !bubble.stampOnPicture && !bubble.stampInRow && !bubble.sound
             x: bubble.width - bubble.pad - width
-            width: Math.min(bubble.across, Math.ceil(whole))
-            spacing: 5
-            Repeater {
-                id: chips
-                model: bubble.message.reactions
-                Rectangle {
-                    id: given
-                    required property var modelData
-                    // One of the network's own pictures, which are not shown
-                    // here: a sign stands for it, and not its name.
-                    readonly property bool custom: modelData.emoji.startsWith("emoji:")
-                    readonly property string sign: custom ? "" : modelData.emoji
-                    objectName: custom ? "custom-reaction" : ""
-                    width: (custom ? face.width + (chip.text ? 4 : 0) : 0) + chip.width + 14
-                    height: bubble.smallPx + 9
-                    radius: height / 2
-                    color: modelData.mine ? Qt.alpha(Theme.accent, 0.45) : Qt.alpha(bubble.ink, 0.11)
-                    Accessible.role: Accessible.StaticText
-                    Accessible.name: (custom ? T.of("Custom emoji") : modelData.emoji) + (modelData.count > 1 ? " " + modelData.count : "")
-                    Icon { id: face; visible: given.custom; x: 7; anchors.verticalCenter: parent.verticalCenter; name: "emoji"; size: bubble.smallPx + 2; color: bubble.ink }
-                    Txt {
-                        id: chip
-                        x: given.width - width - 7
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: Math.min(implicitWidth, bubble.across - 14)
-                        text: [given.sign, given.modelData.count > 1 ? given.modelData.count : ""].filter(part => part !== "").join(" ")
-                        color: bubble.ink
-                        font.pixelSize: bubble.smallPx
-                        wrapMode: Text.NoWrap
-                        elide: Text.ElideRight
-                    }
-                }
-            }
-            Stamp {
-                id: stamp
-                visible: !bubble.sound
-                message: bubble.message
-                px: bubble.smallPx
-                dim: bubble.dim
-                accent: bubble.accent
-                failed: bubble.failed
-            }
+            message: bubble.message
+            px: bubble.smallPx
+            dim: bubble.dim
+            accent: bubble.accent
+            failed: bubble.failed
         }
         // What it waits for.
         Txt {

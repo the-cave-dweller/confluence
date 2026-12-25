@@ -10,7 +10,7 @@ AppDialog {
     property var trail: []
     property string page: "networks"
     readonly property var titles: ({
-        networks: T.of("Choose a protocol"), matrix: T.of("Matrix"), beeper: T.of("Beeper"), whatsapp: T.of("WhatsApp"),
+        networks: T.of("What do you want to add?"), matrix: T.of("Matrix"), beeper: T.of("Beeper"), whatsapp: T.of("WhatsApp"),
         phone: T.of("WhatsApp"), telegram: T.of("Telegram"), progress: T.of("Add account"),
     })
 

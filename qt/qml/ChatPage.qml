@@ -364,10 +364,21 @@ Item {
             if (!settling)
                 keep();
             wantOlder(moved);
+            look();
         }
-        onCountChanged: Qt.callLater(view.stay)
-        onContentHeightChanged: if (!moved) Qt.callLater(view.stay)
-        onHeightChanged: Qt.callLater(view.stay)
+        onCountChanged: {
+            Qt.callLater(view.stay);
+            look();
+        }
+        onContentHeightChanged: {
+            if (!moved)
+                Qt.callLater(view.stay);
+            look();
+        }
+        onHeightChanged: {
+            Qt.callLater(view.stay);
+            look();
+        }
         NumberAnimation {
             id: glide
             target: view
@@ -375,6 +386,30 @@ Item {
             duration: Motion.slow
             easing.type: Easing.OutCubic
             onFinished: view.toEnd()
+        }
+        // What the links on screen lead to, once the list rests: nothing is
+        // asked of those that only pass by, nor while something covers them.
+        readonly property bool looks: Chat.previews && page.over === "" && App.visible && App.chatShown && !(Ui.host?.covered ?? false)
+        onLooksChanged: look()
+        function look() {
+            if (looks)
+                resting.restart();
+        }
+        Timer {
+            id: resting
+            interval: 250
+            onTriggered: {
+                if (!view.looks)
+                    return;
+                const ids = [];
+                for (let y = view.contentY; y < view.contentY + view.height;) {
+                    const row = view.itemAt(view.width / 2, y);
+                    if (row)
+                        ids.push(row.message);
+                    y = row ? Math.max(y + 1, row.y + row.height) : y + 8;
+                }
+                Chat.seen(ids);
+            }
         }
         // Told when all of it is in its place: what is said then can move it.
         readonly property bool nearStart: contentY - originY < 200 || contentHeight <= height
@@ -470,10 +505,12 @@ Item {
             function onOpened() {
                 view.toEnd();
                 view.untouched = true;
+                view.look();
             }
             function onReloaded() {
                 view.toEnd();
                 view.untouched = false;
+                view.look();
             }
             function onCame() {
                 view.fresh = -1;

@@ -107,9 +107,8 @@ Base.Popup {
             onClicked: act.clicked()
             // A button that hears of long presses takes them for no tap.
             Component.onCompleted: if (act.holds) round.pressAndHold.connect(act.held)
-            TapHandler {
+            OtherTap {
                 enabled: act.holds
-                acceptedButtons: Qt.RightButton
                 onTapped: act.held()
             }
         }

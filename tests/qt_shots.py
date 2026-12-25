@@ -7,15 +7,19 @@ there is no display, the bus address leads nowhere and HOME is a new folder.
 Nor does it reach a real camera, microphone or sound card: it fails if a
 program of the run holds one open.
 
-    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene absent|calls|camera|conversation|demo|details|full|leave|limited|looks|media|messages|older|photos|replaced|rows|settings|states|tabs|trouble|voice]...
+    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene absent|bubbles|calls|camera|conversation|demo|details|full|leave|limited|looks|media|messages|older|photos|replaced|rows|sends|settings|states|tabs|trouble|voice]...
                               [--scheme dark|light] [--motion on|off] [--lang es_MX.UTF-8]
                               [--bin DIR] [--app BINARY] [--daemon BINARY] [--older-service]
 
-Scenes: `demo` and `conversation` use the real daemon with its demo account; the
-others use tests/qt_fake_daemon.py, which has more networks and contacts
-nothing. `conversation` goes from the header of one to its end: its menu, what
-waits to be sent, which is there again after the interface was killed, what is
-new and what has nothing; `states` is the same with networks that go away. In
+Scenes: `demo`, `conversation` and `sends` use the real daemon with its demo
+account; the others use tests/qt_fake_daemon.py, which has more networks and
+contacts nothing. `bubbles` is what is inside one: who it is from, what it
+quotes, its files with their words, what others gave it, and where its links
+lead, which is only asked for once the user wants it; `sends` is the same with
+what the demo account has, and with what waits to be sent or did not leave.
+`conversation` goes from the header of one to its end: its menu, what waits to
+be sent, which is there again after the interface was killed, what is new and
+what has nothing; `states` is the same with networks that go away. In
 `leave` things are left half done and found again; in `trouble` that daemon
 fails, goes away and comes back. `media` has files in every state, the viewer
 and messages that are too wide, and is as narrow as a phone gets, and so is
@@ -63,13 +67,13 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
-from daemon_smoke import Client, built, write_png  # noqa: E402
+from daemon_smoke import Client, built, stage_sends, write_png  # noqa: E402
 
-SCENES = ["absent", "calls", "camera", "conversation", "demo", "details", "full", "leave", "limited", "looks", "media", "messages", "older", "photos", "replaced", "rows", "settings", "states", "tabs", "trouble", "voice"]
-SIZES = {scene: ["360x720", "1100x720"] for scene in ("calls", "camera", "conversation", "limited", "media", "messages", "photos", "rows", "settings", "states", "tabs", "voice")}
+SCENES = ["absent", "bubbles", "calls", "camera", "conversation", "demo", "details", "full", "leave", "limited", "looks", "media", "messages", "older", "photos", "replaced", "rows", "sends", "settings", "states", "tabs", "trouble", "voice"]
+SIZES = {scene: ["360x720", "1100x720"] for scene in ("bubbles", "calls", "camera", "conversation", "limited", "media", "messages", "photos", "rows", "sends", "settings", "states", "tabs", "voice")}
 SIZES["details"] = ["360x720", "1100x720", "1300x720"]
 # Those with the real daemon.
-REAL = ("conversation", "demo")
+REAL = ("conversation", "demo", "sends")
 
 
 # The cameras of a phone, each with a pattern of its own.
@@ -171,10 +175,23 @@ def stop(process):
             process.wait()
 
 
-def fill_library(socket_path, home):
-    """Once the tour links the demo account, gives it a few stickers."""
+def when_linked(socket_path):
+    """A client of the daemon, once the tour links the demo account."""
     client = Client(socket_path)
     client.wait_event(lambda e: e["event"] == "account" and e["account"]["state"]["state"] == "online", timeout=60)
+    return client
+
+
+def leave_sends(socket_path):
+    """Messages that wait or did not leave, for longer than the tour takes."""
+    client = when_linked(socket_path)
+    time.sleep(1)
+    stage_sends(client, 240)
+
+
+def fill_library(socket_path, home):
+    """Gives the demo account a few stickers."""
+    client = when_linked(socket_path)
     account = client.call("list_accounts")["accounts"][0]["id"]
     time.sleep(1)
     client.call("save_sticker", account=account, chat="family", message="demo-sticker")
@@ -207,6 +224,8 @@ def run(options, scene, size):
             env["FAKE_STORED"] = "1"
         if scene == "photos":
             env["FAKE_PHOTOS"] = "1"
+        if scene == "bubbles":
+            env["FAKE_BUBBLES"] = "1"
         if scene == "limited":
             env["FAKE_WITHOUT"] = "switches,storage,caps,chat_actions"
         if scene in ("details", "limited"):
@@ -239,7 +258,8 @@ def run(options, scene, size):
                 raise RuntimeError("the daemon did not start, see " + out + "/daemon.log")
             time.sleep(0.1)
         if scene in REAL:
-            threading.Thread(target=fill_library, args=(socket_path, home), daemon=True).start()
+            fills, given = (leave_sends, (socket_path,)) if scene == "sends" else (fill_library, (socket_path, home))
+            threading.Thread(target=fills, args=given, daemon=True).start()
             if "transfers" in features(socket_path) and not options.older_service:
                 del env["CONFLUENCE_KEEP_SERVICE"]
 
@@ -267,6 +287,7 @@ def run(options, scene, size):
             "CONFLUENCE_QT_TOUR_PLASMA": os.path.join(env["XDG_CONFIG_HOME"], "kdeglobals"),
             "CONFLUENCE_QT_TOUR_PHOTO": os.path.join(data, "photo.jpg"),
             "CONFLUENCE_QT_TOUR_LOG": os.path.join(out, "daemon.log"),
+            "CONFLUENCE_QT_TOUR_SAID": os.path.join(out, "app.log"),
             "CONFLUENCE_QT_TOUR_WANTED": wanted,
             "CONFLUENCE_QT_TOUR_KILL": end,
             "CONFLUENCE_QT_TOUR_DRAFTS": os.path.join(home, ".local", "state", "confluence", "drafts-qt.json"),

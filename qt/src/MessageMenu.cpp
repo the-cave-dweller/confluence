@@ -188,7 +188,7 @@ QList<menu::Line> menu::details(const QJsonObject &message)
     else
         state = text("Sent");
     const QDateTime when = QDateTime::fromMSecsSinceEpoch(message["ts"].toInteger());
-    QList<Line> out{{state, QLocale().toString(when, QStringLiteral("d MMMM yyyy, HH:mm:ss"))}};
+    QList<Line> out{{state, messages::dateText(when.date()) + QStringLiteral(", ") + when.toString(QStringLiteral("HH:mm:ss"))}};
     if (messages::isMedia(message)) {
         const QJsonObject content = message["content"].toObject();
         if (const QString name = content["file_name"].toString(); !name.isEmpty())

@@ -8,6 +8,8 @@ Loader {
     id: attachment
     required property var message
     required property var holder
+    // The width it asks for, where it has more.
+    readonly property real wanted: item?.wanted ?? item?.width ?? 0
 
     sourceComponent: holder.album ? album : message.kind === "sticker" ? sticker : holder.pictured ? tile
         : message.kind === "voice" || message.kind === "audio" ? sound : file
@@ -30,6 +32,6 @@ Loader {
     }
     Component {
         id: file
-        FileRow { message: attachment.message; holder: attachment.holder }
+        FileRow { message: attachment.message; holder: attachment.holder; stamped: attachment.holder.stampInRow ? attachment.message : null }
     }
 }

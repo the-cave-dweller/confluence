@@ -33,6 +33,10 @@ MediaList::MediaList(Link *link, Conversation *chat, const QStringList &kinds, Q
     , kinds_(kinds)
 {
     connect(link, &Link::event, this, &MediaList::hear);
+    connect(chat, &Conversation::detailsChanged, this, [this] {
+        if (!items_.isEmpty())
+            Q_EMIT dataChanged(index(0), index(int(items_.size()) - 1), {Conversation::FaceRole});
+    });
     connect(chat, &Conversation::fileChanged, this, [this](const QString &message) {
         if (message.isEmpty() && !items_.isEmpty())
             Q_EMIT dataChanged(index(0), index(int(items_.size()) - 1));

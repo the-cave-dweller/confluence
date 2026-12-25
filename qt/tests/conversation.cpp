@@ -2575,6 +2575,175 @@ private Q_SLOTS:
         QCOMPARE(peer_->asked("chat_details").size(), 2);
     }
 
+    // Who sent what in a group: a place among theirs, a face and a colour.
+    void whatOthersSendInAGroupSaysWhoItIsFrom()
+    {
+        const auto from = [](const char *id, const char *sender, const char *name, qint64 time) {
+            QJsonObject out = message(id, time);
+            out["sender"] = sender;
+            out["sender_name"] = name;
+            return out;
+        };
+        const auto place = [this](const char *id) { return shows(id, Conversation::PlaceRole).toString(); };
+        greetAs({"settings", "identity", "details"});
+        accounts_->replace({QJsonObject{{"id", "a"}, {"protocol", "whatsapp"}, {"label", "a"}, {"state", QJsonObject{{"state", "online"}}}, {"features", QJsonObject{{"details", true}}}}});
+        QTemporaryDir folder;
+        const QString face = folder.filePath("face.png");
+        instead_["chat_details"] = {{"reply", "chat_details"}, {"details", QJsonObject{{"account", "a"}, {"chat", "ana"}, {"members",
+            QJsonArray{QJsonObject{{"id", "me"}, {"name", "Luis"}, {"me", true}}, QJsonObject{{"id", "@ana"}, {"name", "Ana"}, {"avatar", face}}, QJsonObject{{"id", "@luis"}, {"name", "Luis"}},
+                QJsonObject{{"id", "@olga"}, {"name", "Olga"}}}}}}};
+        QJsonObject answer = from("m4", "@luis", "Luis", 4000), own = from("m5", "me", "", 5000), lost = from("m6", "me", "", 6000);
+        answer["reply_to"] = "m1";
+        own["outgoing"] = true;
+        own["reply_to"] = "m5";
+        lost["outgoing"] = true;
+        lost["reply_to"] = "gone";
+        lost["reply"] = QJsonObject{{"sender_name", "Olga"}, {"text", "Hello"}};
+        store_ = {from("m1", "@ana", "Ana", 1000), from("m2", "@ana", "Ana", 2000), from("m3", "@ana", "Ana", 3000), answer, own, lost};
+        QJsonObject group = chat("ana");
+        group["kind"] = "group";
+        chat_->show(group);
+        QVERIFY(chat_->faces());
+        QTRY_COMPARE(chat_->rowCount(), 6);
+        QCOMPARE(place("m1"), "first");
+        QCOMPARE(place("m2"), "middle");
+        QCOMPARE(place("m3"), "last");
+        QCOMPARE(place("m4"), "single");
+        QCOMPARE(place("m6"), "last");
+        QTRY_COMPARE(shows("m3", Conversation::FaceRole).toString(), face);
+        QCOMPARE(shows("m4", Conversation::FaceRole).toString(), "");
+        QCOMPARE(shows("m5", Conversation::FaceRole).toString(), "");
+        QCOMPARE(shows("m1", Conversation::SenderColorRole).toInt(), senders::colorOf("@ana"));
+        QCOMPARE(shows("m5", Conversation::SenderColorRole).toInt(), -1);
+        // A quote has that of who wrote what it quotes, also when only the
+        // name is known; the user has none.
+        QCOMPARE(shows("m4", Conversation::QuoteColorRole).toInt(), senders::colorOf("@ana"));
+        QCOMPARE(shows("m5", Conversation::QuoteColorRole).toInt(), -1);
+        QCOMPARE(shows("m6", Conversation::QuoteColorRole).toInt(), senders::colorOf("@olga"));
+        QCOMPARE(shows("m1", Conversation::QuoteColorRole).toInt(), -1);
+
+        // One that comes or goes changes the places of those beside it, and
+        // they say so.
+        QSignalSpy told(chat_.get(), &QAbstractItemModel::dataChanged);
+        const auto toldPlaceOf = [&](const char *id) {
+            return std::any_of(told.begin(), told.end(), [&](const QList<QVariant> &one) {
+                const int first = one[0].toModelIndex().row(), last = one[1].toModelIndex().row();
+                for (int row = first; row <= last; ++row)
+                    if (one[2].value<QList<int>>().contains(Conversation::PlaceRole) && chat_->index(row).data(Conversation::IdRole).toString() == QLatin1String(id))
+                        return true;
+                return false;
+            });
+        };
+        peer_->say(reported({from("m2b", "@luis", "Luis", 2500)}));
+        QTRY_COMPARE(chat_->rowCount(), 7);
+        QCOMPARE(place("m2"), "last");
+        QCOMPARE(place("m3"), "single");
+        QVERIFY(toldPlaceOf("m2") && toldPlaceOf("m3"));
+        told.clear();
+        peer_->say({{"event", "message_removed"}, {"account", "a"}, {"chat", "ana"}, {"message", "m2b"}});
+        QTRY_COMPARE(chat_->rowCount(), 6);
+        QCOMPARE(place("m2"), "middle");
+        QCOMPARE(place("m3"), "last");
+        QVERIFY(toldPlaceOf("m2") && toldPlaceOf("m3"));
+
+        // In a channel all comes from the same one.
+        group["kind"] = "channel";
+        chat_->show(group);
+        QVERIFY(!chat_->faces());
+    }
+
+    // The words of an album stand where they belong, and a tap on one of its
+    // reactions is about the part that has it.
+    void theWordsAndReactionsOfAnAlbumBelongToItsParts()
+    {
+        const auto file = [](const char *id, int order, const char *caption) {
+            QJsonObject out = part(id, order);
+            out["content"] = QJsonObject{{"type", "media"}, {"kind", "file"}, {"name", id}, {"caption", caption}};
+            return out;
+        };
+        QJsonObject second = file("f2", 1, "Two");
+        second["reactions"] = QJsonArray{QJsonObject{{"emoji", "👍"}, {"count", 2}, {"mine", true}}};
+        store_ = {file("f1", 0, "One"), second, file("f3", 2, "")};
+        open();
+        QCOMPARE(parts("f1", "beneath"), "One Two ");
+        QCOMPARE(shows("f1", Conversation::BodyRole).toString(), "");
+        const QVariantList reactions = shows("f1", Conversation::ReactionsRole).toList();
+        QCOMPARE(reactions.size(), 1);
+        QCOMPARE(reactions[0].toMap()["of"].toString(), "f2");
+        QVERIFY(reactions[0].toMap()["mine"].toBool());
+        // With one there is nothing to tell apart.
+        peer_->say(reported({file("f2", 1, "")}));
+        QTRY_COMPARE(shows("f1", Conversation::BodyRole).toString(), "One");
+        QCOMPARE(parts("f1", "beneath").trimmed(), "");
+    }
+
+    void aReactionSaysWhatATapOnItIsAbout()
+    {
+        QJsonObject one = message("m1", 1000), sending = message("local-1", 2000);
+        one["reactions"] = QJsonArray{QJsonObject{{"emoji", "👍"}, {"count", 1}, {"mine", false}}, QJsonObject{{"emoji", "emoji:7"}, {"count", 1}, {"mine", false}, {"picture", "/gone.png"}}};
+        sending["outgoing"] = true;
+        sending["status"] = "sending";
+        sending["reactions"] = QJsonArray{QJsonObject{{"emoji", "👍"}, {"count", 1}, {"mine", false}}};
+        store_ = {one, sending};
+        open();
+        const QVariantList given = shows("m1", Conversation::ReactionsRole).toList();
+        QCOMPARE(given.size(), 2);
+        QCOMPARE(given[0].toMap()["of"].toString(), "m1");
+        // The file of a picture may not be there.
+        QCOMPARE(given[1].toMap()["picture"].toString(), "");
+        QCOMPARE(shows("local-1", Conversation::ReactionsRole).toList()[0].toMap()["of"].toString(), "");
+    }
+
+    void aLinkOnScreenIsAskedForOnceAndOnlyWhenWanted()
+    {
+        const auto text = [](const char *id, qint64 time, const char *body) {
+            QJsonObject out = message(id, time);
+            out["content"] = QJsonObject{{"type", "text"}, {"body", body}};
+            return out;
+        };
+        const auto card = [this](const char *id) { return shows(id, Conversation::CardRole).toMap(); };
+        store_ = {text("m1", 1000, "See https://a.example/?x=1."), text("m2", 2000, "Again https://a.example/?x=1 and https://b.example"), text("m3", 3000, "https://c.example"), text("m4", 4000, "Hello")};
+        const QStringList all{"m1", "m2", "m3", "m4", "gone"};
+        instead_["link_preview"] = {{"reply", "link_preview"}, {"preview", QJsonObject{{"url", "https://a.example/"}, {"site", "A"}, {"title", "Two\nlines"}, {"image", "/gone.png"}}}};
+        // Not while the daemon cannot, nor while the user does not want it.
+        open();
+        chat_->wantPreviews(true);
+        QVERIFY(!chat_->previews());
+        chat_->seen(all);
+        greetAs({"settings", "identity", "link_previews"});
+        QTRY_COMPARE(chat_->rowCount(), 4);
+        chat_->wantPreviews(false);
+        QVERIFY(!chat_->previews());
+        chat_->seen(all);
+        QTest::qWait(30);
+        QCOMPARE(peer_->asked("link_preview").size(), 0);
+
+        QSignalSpy told(chat_.get(), &Conversation::previewsChanged);
+        chat_->wantPreviews(true);
+        QCOMPARE(told.size(), 1);
+        QVERIFY(chat_->previews());
+        // Only of what is on screen.
+        chat_->seen({"m2", "m4"});
+        QTRY_COMPARE(card("m1").value("title").toString(), "Two lines");
+        QCOMPARE(card("m2").value("link").toString(), "https://a.example/?x=1");
+        QCOMPARE(card("m2").value("picture").toString(), "");
+        QVERIFY(card("m3").isEmpty() && card("m4").isEmpty());
+        QCOMPARE(peer_->asked("link_preview").size(), 1);
+        QCOMPARE(peer_->asked("link_preview").first()["url"].toString(), "https://a.example/?x=1");
+        // One that tells nothing is not asked for again either.
+        instead_["link_preview"] = {{"reply", "link_preview"}, {"preview", QJsonValue()}};
+        chat_->seen(all);
+        QTRY_COMPARE(peer_->asked("link_preview").size(), 2);
+        chat_->seen(all);
+        QTest::qWait(30);
+        QCOMPARE(peer_->asked("link_preview").size(), 2);
+        QVERIFY(card("m3").isEmpty());
+        chat_->wantPreviews(false);
+        QVERIFY(card("m1").isEmpty());
+        chat_->wantPreviews(true);
+        QVERIFY(!card("m1").isEmpty());
+    }
+
     void callsAreOfferedInDirectChatsOnly()
     {
         const auto account = [](const char *id, bool calls) { return QJsonObject{{"id", id}, {"protocol", "whatsapp"}, {"calls", calls}}; };

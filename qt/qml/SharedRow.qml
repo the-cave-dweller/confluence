@@ -11,6 +11,7 @@ Item {
     required property string kind
     required property bool outgoing
     required property string sender
+    required property string face
     required property string time
     required property string status
     required property bool edited

@@ -18,6 +18,7 @@
 #include <QUrl>
 #include <QWheelEvent>
 #include <algorithm>
+#include <utility>
 
 // What Qt Test touches a window with; that library is not part of the program.
 // It is not among what Qt promises to keep, and the program goes without it.
@@ -165,7 +166,7 @@ bool Tour::aim(const QString &name, int nth)
         finish(1);
         return false;
     }
-    at_ = item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
+    at_ = item->mapToScene(QPointF(item->width() / 2, item->height() / 2) + std::exchange(off_, {}));
     if (!QRectF({0, 0}, QSizeF(window_->size())).contains(at_)) {
         qCWarning(LOG) << "[tour]" << name << nth << "is outside the window" << at_;
         shot(QStringLiteral("failed"));

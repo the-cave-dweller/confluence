@@ -18,5 +18,21 @@ struct Range {
 QList<Range> find(const QString &text);
 // What they are, each once.
 QStringList of(const QString &text);
+// A text as `Text.StyledText` reads it, with its links to be tapped. Everything
+// else shows as it was written. Empty when there is no link.
+QString markup(const QString &text);
+
+// The link that was opened last, and when, in milliseconds. Two taps in a row
+// are one.
+class Last
+{
+public:
+    // Whether a link that is tapped at `now` is to be opened.
+    bool opens(const QString &link, qint64 now);
+
+private:
+    QString link_;
+    qint64 at_ = 0;
+};
 
 } // namespace links

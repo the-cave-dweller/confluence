@@ -2,6 +2,7 @@
 #pragma once
 #include <QJsonObject>
 #include <QList>
+#include <QStringList>
 
 // Pictures or files that were sent together and share one bubble: which
 // messages those are, what the bubble says of all of them at once, and where
@@ -39,6 +40,19 @@ Run around(int row, int count, const At &at)
 // order: the first of them, with the first caption, the time of the last one and
 // what became of all of them.
 QJsonObject together(const QList<QJsonObject> &parts);
+// Where the captions of an album go: those of its files each under its own, when
+// there are several, and beneath all of it the one there is, or the first of its
+// pictures.
+struct Captions {
+    // One for each file, empty where it has none of its own.
+    QStringList own;
+    QString all;
+    bool operator==(const Captions &) const = default;
+};
+Captions captions(const QList<QJsonObject> &pictures, const QList<QJsonObject> &files);
+// The part that a tap on one of the reactions of an album is about: the one the
+// user gave it to, or else one that has it. Empty without one.
+QJsonObject reacted(const QList<QJsonObject> &parts, const QString &emoji);
 // How far they got: as far as the one that got least.
 QString worst(const QList<QJsonObject> &parts);
 

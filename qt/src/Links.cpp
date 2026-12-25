@@ -37,6 +37,64 @@ QStringView bare(QStringView link)
     return link;
 }
 
+// A tap on the same link within this time belongs to the one before.
+constexpr qint64 AGAIN_MS = 700;
+
+// The spaces that keep what is beside them in one line, as in a large number.
+constexpr QStringView FIXED = u"\u00a0\u2007\u202f";
+
+// How many common spaces take about as much room as this one.
+int spacesIn(char16_t space)
+{
+    switch (space) {
+    case 0x2001:
+    case 0x2003:
+    case 0x3000:
+        return 4;
+    case 0x2000:
+    case 0x2002:
+        return 2;
+    default:
+        return 1;
+    }
+}
+
+// A piece of a text that is no markup. What this kind of markup takes for one
+// space, or for none, is written out; a line may go on in another one at the
+// last of several.
+QString escaped(QStringView text, qsizetype from, qsizetype to)
+{
+    const auto isBreak = [](char16_t c) { return c == u'\r' || c == u'\n' || c == 0x2028 || c == 0x2029; };
+    QString out;
+    out.reserve(to - from);
+    for (qsizetype i = from; i < to; ++i) {
+        const char16_t c = text[i].unicode();
+        if (c == u'<')
+            out += QLatin1String("&lt;");
+        else if (c == u'>')
+            out += QLatin1String("&gt;");
+        else if (c == u'&')
+            out += QLatin1String("&amp;");
+        else if (c == u'"')
+            out += QLatin1String("&quot;");
+        else if (c == u'\r' && i + 1 < text.size() && text[i + 1] == u'\n')
+            continue;
+        else if (isBreak(c))
+            out += QLatin1String("<br>");
+        else if (c == u'\t')
+            out += QLatin1String("&nbsp;&nbsp;&nbsp;&nbsp;");
+        else if (text[i].isSpace()) {
+            const int before = spacesIn(c) - 1;
+            for (int n = 0; n < before; ++n)
+                out += QLatin1String("&nbsp;");
+            const bool begins = before == 0 && (i == 0 || isBreak(text[i - 1].unicode()));
+            out += !FIXED.contains(text[i]) && !begins && i + 1 < text.size() && !text[i + 1].isSpace() ? QLatin1String(" ") : QLatin1String("&nbsp;");
+        } else
+            out += text[i];
+    }
+    return out;
+}
+
 // The link that begins where `text` does, if one does.
 QStringView atStart(QStringView text)
 {
@@ -68,6 +126,28 @@ QList<links::Range> links::find(const QString &text)
         at += link.size() - 1;
     }
     return found;
+}
+
+QString links::markup(const QString &text)
+{
+    QString out;
+    qsizetype from = 0;
+    const QList<Range> found = find(text);
+    for (const Range &one : found) {
+        // The address is taken as it is, and has nothing that could end it.
+        out += escaped(text, from, one.at) + QStringLiteral("<a href=\"%1\">%2</a>").arg(text.sliced(one.at, one.length), escaped(text, one.at, one.at + one.length));
+        from = one.at + one.length;
+    }
+    return found.isEmpty() ? QString() : out + escaped(text, from, text.size());
+}
+
+bool links::Last::opens(const QString &link, qint64 now)
+{
+    if (link == link_ && now - at_ < AGAIN_MS)
+        return false;
+    link_ = link;
+    at_ = now;
+    return true;
 }
 
 QStringList links::of(const QString &text)

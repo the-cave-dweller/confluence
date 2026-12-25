@@ -2,6 +2,7 @@
 #include "Theme.h"
 
 #include "Paths.h"
+#include "Senders.h"
 #include "Tests.h"
 
 #include <QFile>
@@ -129,6 +130,34 @@ private Q_SLOTS:
                     QVERIFY2(ratio >= 4.5, (QByteArray(scheme) + ' ' + accent + ' ' + ink + ' ' + QByteArray::number(ratio)).constData());
                 }
             }
+        }
+    }
+
+    void namesHaveColoursThatReadWhereverTheyStand()
+    {
+        const auto reads = [this](const QByteArray &where) {
+            for (const char *on : {"mine", "theirs", "background"}) {
+                const QColor ground = color(on);
+                for (int n = 0; n < senders::COLORS; ++n) {
+                    const QColor name = Theme::senderColor(n, ground), quoted = Theme::senderColor(n, ground, true);
+                    QVERIFY2(contrast(name, ground) >= 4.5 && contrast(quoted, ground) >= 4.5, (where + ' ' + on + ' ' + QByteArray::number(n)).constData());
+                }
+            }
+        };
+        for (const char *scheme : {"light", "dark"}) {
+            theme_->set("scheme", scheme);
+            for (const char *preset : {"System", "Ocean", "Forest", "Sunset", "Grape", "Rose", "Sand"}) {
+                theme_->applyPreset(preset);
+                reads(QByteArray(scheme) + ' ' + preset);
+            }
+        }
+        // On a plain bubble they are the ones that were chosen.
+        const char *light[] = {"#1a5fb4", "#1b7a4f", "#8f5400", "#a51d2d", "#813d9c", "#63452c", "#0f6e7c", "#b5154f"};
+        const char *dark[] = {"#99c1f1", "#8ff0a4", "#f9d56e", "#f8a5a0", "#dc8add", "#d9b99b", "#7fd6e0", "#f7a0c0"};
+        for (int n = 0; n < senders::COLORS; ++n) {
+            QCOMPARE(Theme::senderColor(n, Qt::white).name(), light[n]);
+            QCOMPARE(Theme::senderColor(n, Qt::white, true).name(), light[n]);
+            QCOMPARE(Theme::senderColor(n, QColor("#36363a")).name(), dark[n]);
         }
     }
 

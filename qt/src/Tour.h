@@ -24,6 +24,8 @@ public:
     // The visible item with this objectName, the `nth` of them.
     Q_INVOKABLE QQuickItem *find(const QString &name, int nth = 0) const;
     Q_INVOKABLE bool tap(const QString &name, int nth = 0);
+    // The next press goes so far from the middle of its item.
+    Q_INVOKABLE void off(int x, int y) { off_ = QPointF(x, y); }
     // With the other button of the mouse.
     Q_INVOKABLE bool tapOther(const QString &name, int nth = 0);
     Q_INVOKABLE bool press(const QString &name, int nth = 0);
@@ -62,12 +64,13 @@ public:
 private:
     void mouse(QEvent::Type type, Qt::MouseButton button, Qt::MouseButtons buttons);
     void touch(QEventPoint::State state);
-    // Takes the hand to the middle of an item. Without it the run ends.
+    // Takes the hand to the middle of an item, or as far from it as `off` said.
+    // Without the item the run ends.
     bool aim(const QString &name, int nth);
     bool carry(const QString &name, std::unique_ptr<QMimeData> data);
     QQuickWindow *window_;
     QDir out_;
-    QPointF at_;
+    QPointF at_, off_;
     // When the last event of the mouse happened: what tells a tap from two.
     quint64 time_ = 0;
     // What `carry` has.

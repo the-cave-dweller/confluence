@@ -55,6 +55,8 @@ class Theme : public QObject
     // Sizes of text, in pixels, from the font of the desktop.
     Q_PROPERTY(int fontSize MEMBER fontSize_ NOTIFY changed)
     Q_PROPERTY(int small MEMBER small_ NOTIFY changed)
+    // How much of its text's colour a quote has over the bubble it is in.
+    Q_PROPERTY(qreal quoteTint READ quoteTint CONSTANT)
     // The settings themselves, by the names of the file; unset ones are
     // missing.
     Q_PROPERTY(QVariantMap look READ look NOTIFY changed)
@@ -71,6 +73,7 @@ public:
     bool networkEdge() const { return look_["network_mark"].toString() == QLatin1String("edge"); }
     // Off for anything that is no answer to it.
     bool compact() const { return look_["compact"].toBool(); }
+    static constexpr qreal quoteTint() { return 0.07; }
     QVariantMap look() const;
     QVariantList presets() const;
 
@@ -85,6 +88,9 @@ public:
     // `color`, as little changed as possible, so that it reads as text on
     // `on`: taken towards white on a dark ground, towards black on a light one.
     Q_INVOKABLE static QColor readable(const QColor &color, const QColor &on);
+    // One of the colours for the names of people, see `senders::colorOf`, as it
+    // reads on the ground of a bubble, or in a quote on that.
+    Q_INVOKABLE static QColor senderColor(int which, const QColor &ground, bool quoted = false);
 
 Q_SIGNALS:
     void changed();

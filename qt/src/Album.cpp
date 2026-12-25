@@ -87,6 +87,37 @@ QJsonObject album::together(const QList<QJsonObject> &parts)
     return whole;
 }
 
+album::Captions album::captions(const QList<QJsonObject> &pictures, const QList<QJsonObject> &files)
+{
+    const auto of = [](const QList<QJsonObject> &parts) {
+        QStringList out;
+        for (const QJsonObject &part : parts)
+            out.append(messages::bodyOf(part));
+        return out;
+    };
+    const auto written = [](const QStringList &texts) {
+        QStringList out = texts;
+        out.removeAll(QString());
+        return out;
+    };
+    const QStringList own = of(files), above = written(of(pictures)), all = above + written(own);
+    if (all.size() > 1)
+        return {own, above.value(0)};
+    return {QStringList(files.size(), QString()), all.value(0)};
+}
+
+QJsonObject album::reacted(const QList<QJsonObject> &parts, const QString &emoji)
+{
+    for (const bool mine : {true, false})
+        for (const QJsonObject &part : parts) {
+            const QJsonArray reactions = part["reactions"].toArray();
+            for (const QJsonValue &one : reactions)
+                if (one["emoji"].toString() == emoji && (one["mine"].toBool() || !mine))
+                    return part;
+        }
+    return {};
+}
+
 QList<album::Cell> album::layout(int n, int width, int own)
 {
     const int base = std::min(width, own);

@@ -112,9 +112,8 @@ ListRow {
             color: row.muted ? Qt.alpha(Theme.text, 0.45) : Theme.accent
         }
     }
-    TapHandler {
+    OtherTap {
         parent: row
-        acceptedButtons: Qt.RightButton
         onTapped: point => ChatMenu.open(row, row.account, row.chat, point.position)
     }
 }

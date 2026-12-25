@@ -4,16 +4,21 @@ import QtQuick.Templates as Base
 import Confluence
 
 // A file in a conversation: what it is, its name and its size, or how its
-// download goes.
+// download goes, and the time where nothing is written under it.
 Base.AbstractButton {
     id: row
     required property var message
     required property var holder
-    readonly property int most: Math.min(holder.room, 320)
+    property int most: Math.min(holder.room, 320)
     readonly property int beside: 44 + 12
+    // The message whose time stands in it, if any: its own, or its album.
+    property var stamped: null
+    readonly property real wanted: Math.min(most, beside + Math.ceil(Math.max(Math.min(name.implicitWidth, most - beside), line.implicitWidth + (stamped ? 8 + stamp.width : 0))))
 
     objectName: "file-button"
-    width: Math.min(most, beside + Math.ceil(Math.max(Math.min(name.implicitWidth, most - beside), line.implicitWidth)))
+    // From side to side of its bubble, which is as wide as this asks for at
+    // least.
+    width: holder.span > 0 ? holder.span : wanted
     height: Math.max(48, words.height)
     padding: 0
     Accessible.name: message.file + ", " + (mark.action || message.fileLine)
@@ -77,16 +82,36 @@ Base.AbstractButton {
                 maximumLineCount: 2
                 elide: Text.ElideRight
             }
-            Txt {
-                id: line
-                objectName: "file-line"
-                visible: text !== ""
+            // The time goes under it where there is no room beside it.
+            Item {
+                // `line.visible` would say no while the page is out of sight,
+                // and so keep the line, which is inside, there for good.
+                readonly property bool told: line.text !== ""
+                readonly property bool apart: row.stamped !== null && told && Math.ceil(line.implicitWidth) + 8 + stamp.width > width
+                visible: told || row.stamped !== null
                 width: parent.width
-                text: row.message.fileLine
-                color: row.holder.dim
-                font.pixelSize: row.holder.smallPx
-                wrapMode: Text.NoWrap
-                elide: Text.ElideRight
+                height: apart ? line.height + stamp.height : Math.max(told ? line.height : 0, row.stamped ? stamp.height : 0)
+                Txt {
+                    id: line
+                    objectName: "file-line"
+                    visible: text !== ""
+                    width: Math.min(Math.ceil(implicitWidth), parent.width)
+                    text: row.message.fileLine
+                    color: row.holder.dim
+                    font.pixelSize: row.holder.smallPx
+                    wrapMode: Text.NoWrap
+                    elide: Text.ElideRight
+                }
+                Stamp {
+                    id: stamp
+                    visible: row.stamped !== null
+                    anchors { right: parent.right; bottom: parent.bottom }
+                    message: row.stamped ?? row.message
+                    px: row.holder.smallPx
+                    dim: row.holder.dim
+                    accent: row.holder.accent
+                    failed: row.holder.failed
+                }
             }
         }
     }

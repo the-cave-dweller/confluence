@@ -22,9 +22,8 @@ ActionRow {
     focusPolicy: able ? Qt.StrongFocus : Qt.NoFocus
     onClicked: menuWanted(undefined)
     lead: Component { Avatar { size: 40; name: row.face; path: row.avatar } }
-    TapHandler {
+    OtherTap {
         enabled: row.tappable
-        acceptedButtons: Qt.RightButton
         onTapped: point => row.menuWanted(point.position)
     }
     Rectangle {

@@ -14,6 +14,7 @@
 
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QFileInfo>
 #include <QImageReader>
 #include <QPointer>
 #include <QThreadPool>
@@ -38,7 +39,7 @@ constexpr int NOTICE_MS = 4000;
 // The roles that change with the file of a message.
 const QList<int> FILE_ROLES{Conversation::ViewRole, Conversation::PercentRole, Conversation::NoteRole, Conversation::FileLineRole,
     Conversation::CaptionRole, Conversation::StoppableRole, Conversation::PartsRole};
-const QList<int> QUOTE_ROLES{Conversation::QuoteWhoRole, Conversation::QuoteWhatRole, Conversation::QuotePictureRole, Conversation::QuoteLeadsRole};
+const QList<int> QUOTE_ROLES{Conversation::QuoteWhoRole, Conversation::QuoteWhatRole, Conversation::QuotePictureRole, Conversation::QuoteLeadsRole, Conversation::QuoteColorRole};
 // What the row of an album says of all of it, and all that changes with who
 // shares a bubble.
 const QList<int> ALBUM_ROLES = QList<int>{Conversation::BodyRole, Conversation::TimeRole, Conversation::StatusRole, Conversation::EditedRole,
@@ -50,7 +51,15 @@ const QList<int> PART_ROLES{Conversation::IdRole, Conversation::KindRole, Conver
     Conversation::PercentRole, Conversation::NoteRole, Conversation::FileLineRole, Conversation::FileIconRole, Conversation::DrawableRole,
     Conversation::AnimatedRole, Conversation::WidthRole, Conversation::HeightRole, Conversation::FileRole, Conversation::LengthRole, Conversation::WaveformRole,
     Conversation::CaptionRole, Conversation::WhoRole, Conversation::UnheardRole, Conversation::PlayedRole, Conversation::RetryRole, Conversation::UploadRole,
-    Conversation::StoppableRole, Conversation::QualityRole};
+    Conversation::StoppableRole, Conversation::QualityRole, Conversation::FaceRole};
+
+// Whether a message is a picture to look at, as `Bubble.isPicture`: one that
+// cannot be drawn is a file.
+bool isPicture(const Conversation::Item &item)
+{
+    const QString kind = kindOf(item.message);
+    return kind == QLatin1String("video") || (kind == QLatin1String("image") && item.drawable);
+}
 
 // Whether two messages are one, which got another id with its conversation.
 bool isSame(const QJsonObject &a, const QJsonObject &b)
@@ -142,6 +151,8 @@ Conversation::Conversation(Link *link, Accounts *accounts, ChatList *chats, Tran
             close();
     });
     connect(accounts, &Accounts::changed, this, &Conversation::headerChanged);
+    connect(link, &Link::greeted, this, &Conversation::previewsChanged);
+    connect(link, &Link::upChanged, this, &Conversation::previewsChanged);
     connect(link, &Link::event, this, [this](const QJsonObject &event) {
         // Files of any conversation were deleted.
         if (event["event"].toString() == QLatin1String("media_removed"))
@@ -250,7 +261,8 @@ QHash<int, QByteArray> Conversation::roleNames() const
         {AnimatedRole, "animated"}, {WidthRole, "pictureWidth"}, {HeightRole, "pictureHeight"}, {FileRole, "file"}, {LengthRole, "length"},
         {WaveformRole, "waveform"}, {CaptionRole, "caption"}, {WhoRole, "who"}, {UnheardRole, "unheard"}, {PlayedRole, "played"},
         {ProblemRole, "problem"}, {RetryRole, "retry"}, {WaitRole, "waits"}, {UploadRole, "goesUp"}, {StoppableRole, "stoppable"},
-        {QualityRole, "quality"}, {PartsRole, "parts"}, {JoinedRole, "joined"}, {NewsRole, "news"}, {MenuRole, "hasMenu"}, {AnswerRole, "answers"}};
+        {QualityRole, "quality"}, {PartsRole, "parts"}, {JoinedRole, "joined"}, {NewsRole, "news"}, {MenuRole, "hasMenu"}, {AnswerRole, "answers"},
+        {PlaceRole, "place"}, {FaceRole, "face"}, {SenderColorRole, "senderColor"}, {QuoteColorRole, "quoteColor"}, {CardRole, "card"}};
 }
 
 QVariant Conversation::data(const QModelIndex &index, int role) const
@@ -265,6 +277,8 @@ QVariant Conversation::data(const QModelIndex &index, int role) const
     }
     if (role == NewsRole)
         return !marked_.isEmpty() && shownAt(marked_) == row;
+    if (role == PlaceRole)
+        return senders::name(senders::placeOf(runOf(row), int(items_.size()), [this](int at) -> const QJsonObject & { return items_[at].message; }));
     if (!GROUP_ROLES.contains(role))
         return look(items_[row], role);
     const album::Run run = runOf(row);
@@ -274,21 +288,26 @@ QVariant Conversation::data(const QModelIndex &index, int role) const
         return role == PartsRole ? QVariantList() : look(items_[row], role);
     if (role == PartsRole) {
         static const QHash<int, QByteArray> names = roleNames();
+        QStringList own = captionsOf(run).own;
         QVariantList parts;
         for (int at = run.last; at >= run.first; --at) {
             QVariantMap part;
             for (const int one : PART_ROLES)
                 part.insert(QString::fromLatin1(names[one]), look(items_[at], one));
+            // The words that stand under it.
+            part.insert(QStringLiteral("beneath"), isPicture(items_[at]) ? QString() : own.takeFirst());
             parts.append(part);
         }
         return parts;
     }
+    if (role == BodyRole)
+        return captionsOf(run).all;
     const QList<QJsonObject> parts = partsOf(run);
     if (role == RetryRole)
         return std::any_of(parts.begin(), parts.end(), [this](const QJsonObject &part) { return messages::canRetry(part, link_->has(QStringLiteral("resend"))); });
     Item whole;
     whole.message = album::together(parts);
-    return look(whole, role);
+    return role == ReactionsRole ? reactionsOf(whole.message["reactions"].toArray(), parts) : look(whole, role);
 }
 
 album::Run Conversation::runOf(int row) const
@@ -302,6 +321,53 @@ QList<QJsonObject> Conversation::partsOf(const album::Run &run) const
     for (int at = run.last; at >= run.first; --at)
         parts.append(items_[at].message);
     return parts;
+}
+
+album::Captions Conversation::captionsOf(const album::Run &run) const
+{
+    QList<QJsonObject> pictures, files;
+    for (int at = run.last; at >= run.first; --at)
+        (isPicture(items_[at]) ? pictures : files).append(items_[at].message);
+    return album::captions(pictures, files);
+}
+
+QVariantList Conversation::reactionsOf(const QJsonArray &reactions, const QList<QJsonObject> &parts)
+{
+    QVariantList out;
+    for (const QJsonValue &one : reactions) {
+        QVariantMap reaction = one.toObject().toVariantMap();
+        // One of the network's own pictures may have been cleaned away.
+        const QString picture = reaction.value(QStringLiteral("picture")).toString();
+        reaction.insert(QStringLiteral("picture"), QFileInfo(picture).isFile() ? picture : QString());
+        const QJsonObject of = album::reacted(parts, one["emoji"].toString());
+        reaction.insert(QStringLiteral("of"), menu::canReact(of) ? of["id"].toString() : QString());
+        out.append(reaction);
+    }
+    return out;
+}
+
+QString Conversation::senderNamed(const QString &name) const
+{
+    if (name.isEmpty())
+        return {};
+    for (const Item &item : items_)
+        if (!item.message["outgoing"].toBool() && item.message["sender_name"].toString() == name)
+            return item.message["sender"].toString();
+    const QJsonArray members = details_["members"].toArray();
+    for (const QJsonValue &member : members)
+        if (!member["me"].toBool() && member["name"].toString() == name)
+            return member["id"].toString();
+    return {};
+}
+
+std::optional<QString> Conversation::quotedSender(const QJsonObject &message) const
+{
+    if (const int at = find(message["reply_to"].toString()); at >= 0) {
+        const QJsonObject &quoted = items_[at].message;
+        return quoted["outgoing"].toBool() ? std::nullopt : std::optional(quoted["sender"].toString());
+    }
+    const QString sender = senderNamed(message["reply"]["sender_name"].toString());
+    return sender.isEmpty() ? std::nullopt : std::optional(sender);
 }
 
 QVariantMap Conversation::grid(int pictures, int width, int own) const
@@ -337,7 +403,7 @@ QVariant Conversation::look(const Item &item, int role) const
     case EditedRole:
         return m["edited"].toBool();
     case ReactionsRole:
-        return m["reactions"].toVariant();
+        return reactionsOf(m["reactions"].toArray(), {m});
     case QuotedRole:
         return !m["reply_to"].toString().isEmpty();
     case QuoteWhoRole:
@@ -409,6 +475,19 @@ QVariant Conversation::look(const Item &item, int role) const
         return kindOf(m) != QLatin1String("deleted") && kindOf(m) != QLatin1String("service");
     case AnswerRole:
         return writes() && menu::canReply(m);
+    case FaceRole:
+        return m["outgoing"].toBool() ? QString() : faces_.value(m["sender"].toString());
+    case SenderColorRole:
+        return m["outgoing"].toBool() ? -1 : senders::colorOf(m["sender"].toString());
+    case QuoteColorRole: {
+        const std::optional<QString> sender = m["reply_to"].toString().isEmpty() ? std::nullopt : quotedSender(m);
+        return sender ? senders::colorOf(*sender) : -1;
+    }
+    case CardRole:
+        if (const Card *card = previews_.cardOf(m))
+            return QVariantMap{{"link", Previews::linkOf(m)}, {"site", card->site}, {"title", card->title}, {"description", card->description},
+                {"picture", QFileInfo(card->picture).isFile() ? card->picture : QString()}, {"width", card->size.width()}, {"height", card->size.height()}};
+        return {};
     }
     return {};
 }
@@ -431,13 +510,75 @@ void Conversation::askDetails()
         if (inquiry != inquiry_ || !is(of))
             return;
         if (error.isEmpty()) {
-            details_ = answer["details"].toObject();
+            setDetails(answer["details"].toObject());
             Q_EMIT headerChanged();
             Q_EMIT detailsChanged();
         } else if (details_.isEmpty()) {
             Q_EMIT detailsFailed(error);
         }
     });
+}
+
+void Conversation::setDetails(const QJsonObject &details)
+{
+    details_ = details;
+    faces_.clear();
+    const QJsonArray members = details["members"].toArray();
+    for (const QJsonValue &member : members)
+        if (const QString face = member["avatar"].toString(); !face.isEmpty())
+            faces_.insert(member["id"].toString(), face);
+    // Who somebody is that is quoted may only be known now.
+    if (!items_.isEmpty())
+        Q_EMIT dataChanged(index(0), index(int(items_.size()) - 1), {FaceRole, QuoteColorRole, PartsRole});
+}
+
+bool Conversation::previews() const
+{
+    return previews_.areWanted() && link_->has(QStringLiteral("link_previews"));
+}
+
+void Conversation::wantPreviews(bool wanted)
+{
+    if (!previews_.want(wanted))
+        return;
+    for (int row = 0; row < items_.size(); ++row)
+        if (previews_.known(items_[row].message))
+            changedAt(row, {CardRole});
+    Q_EMIT previewsChanged();
+}
+
+void Conversation::seen(const QStringList &messages)
+{
+    if (!previews())
+        return;
+    QList<QJsonObject> all;
+    for (const QString &id : messages)
+        if (const int at = find(id); at >= 0)
+            all.append(items_[at].message);
+    const QStringList links = previews_.ask(all);
+    for (const QString &link : links)
+        link_->request({{"method", "link_preview"}, {"url", link}}, this, [this, link](const QJsonObject &answer, const QString &error) {
+            if (!error.isEmpty())
+                qCInfo(LOG) << "[chat] asking what a link looks like:" << error;
+            else if (answer["preview"].isObject())
+                cameOf(link, answer["preview"].toObject());
+        });
+}
+
+// What the daemon found out of a link.
+void Conversation::cameOf(const QString &link, const QJsonObject &preview)
+{
+    const auto line = [&preview](const char *what) { return messages::oneLine(preview[QLatin1String(what)].toString()); };
+    Card card{line("site"), line("title"), line("description"), preview["image"].toString(), {}};
+    // Its size is known before it is shown, so that nothing moves twice.
+    card.size = card.picture.isEmpty() ? QSize() : pictures::size(card.picture);
+    if (card.size.isEmpty())
+        card.picture.clear();
+    if (!previews_.came(link, card))
+        return;
+    for (int row = 0; row < items_.size(); ++row)
+        if (Previews::linkOf(items_[row].message) == link)
+            changedAt(row, {CardRole});
 }
 
 bool Conversation::calls() const
@@ -522,6 +663,10 @@ void Conversation::regroup(int row)
         Q_EMIT dataChanged(index(run.first), index(run.last), GROUP_ROLES);
         at = run.last;
     }
+    if (items_.isEmpty())
+        return;
+    const int end = int(items_.size()) - 1;
+    Q_EMIT dataChanged(index(runOf(std::clamp(row - 1, 0, end)).first), index(runOf(std::clamp(row + 1, 0, end)).last), {PlaceRole});
 }
 
 // How it stands with the file of a message changed.
@@ -681,10 +826,19 @@ void Conversation::put(const QJsonObject &message, const rows::Way &way)
             Q_EMIT replyChanged();
         }
     }
-    // Replies already here can quote it now.
-    for (int i = 0; i < items_.size(); ++i)
-        if (const QString answered = items_.at(i).message["reply_to"].toString(); answered == id || (answered == before && !answered.isEmpty()))
+    // Replies already here can quote it now. Of others it may tell who that is
+    // that they quote.
+    const QString who = message["outgoing"].toBool() ? QString() : message["sender_name"].toString();
+    for (int i = 0; i < items_.size(); ++i) {
+        const QJsonObject &one = items_.at(i).message;
+        const QString answered = one["reply_to"].toString();
+        if (answered.isEmpty())
+            continue;
+        if (answered == id || answered == before)
             changedAt(i, QUOTE_ROLES);
+        else if (!who.isEmpty() && one["reply"]["sender_name"].toString() == who)
+            changedAt(i, {QuoteColorRole});
+    }
     if (const auto wait = messages::waitOf(message, QDateTime::currentMSecsSinceEpoch()); wait && wait->seconds > 0 && !countdown_.isActive())
         countdown_.start();
     if (editing_ && isIt(editing_->message)) {
@@ -756,6 +910,7 @@ void Conversation::leave()
     returned_.clear();
     returning_.clear();
     details_ = {};
+    faces_.clear();
     ++inquiry_;
     marked_.clear();
     unread_ = fruitless_ = 0;

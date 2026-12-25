@@ -52,6 +52,8 @@ class ShellTest : public QObject
             return {{"reply", "calls"}, {"calls", calls_}};
         if (method == "get_messages" || method == "load_older")
             return {{"reply", "messages"}, {"messages", method == "load_older" ? QJsonArray{} : messages_}, {"more", false}};
+        if (method == "link_preview")
+            return {{"reply", "link_preview"}, {"preview", QJsonObject{{"url", "https://a.example"}, {"title", "A page"}}}};
         return {{"reply", "ok"}};
     }
     int unreadShown() const { return p_->chats.index(0).data(ChatList::UnreadRole).toInt(); }
@@ -391,6 +393,46 @@ private Q_SLOTS:
         QCOMPARE(reloaded.size(), 1);
         QCOMPARE(opened.size(), 0);
         QVERIFY(!p_->calls.active());
+    }
+
+    void whatLinksLeadToStaysWhileTheDaemonIsAway()
+    {
+        const auto wanted = [](bool wanted) { return QJsonObject{{"reply", "settings"}, {"settings", QJsonObject{{"privacy", QJsonObject{{"link_previews", wanted}}}}}, {"status", QJsonObject{}}}; };
+        const auto title = [this] { return p_->chat.index(0).data(Conversation::CardRole).toMap().value("title").toString(); };
+        messages_ = {QJsonObject{{"account", "a"}, {"chat", "ana"}, {"id", "m"}, {"ts", 1}, {"content", QJsonObject{{"type", "text"}, {"body", "https://a.example"}}}}};
+        peer_->hello["features"] = QJsonArray{"transfers", "settings", "link_previews"};
+        peer_->settings = wanted(true);
+        p_->link.start();
+        p_->shell.openChat("a", "ana");
+        QTRY_COMPARE(p_->chat.rowCount(), 1);
+        QTRY_VERIFY(p_->chat.previews());
+        p_->chat.seen({"m"});
+        QTRY_COMPARE(title(), "A page");
+
+        // Nobody turned them off: the settings are only out of reach.
+        QSignalSpy told(&p_->chat, &Conversation::previewsChanged);
+        peer_->leave();
+        QTRY_VERIFY(!p_->link.up());
+        QCOMPARE(title(), "A page");
+        // There is nobody to ask about the others, and what shows them hears it.
+        QVERIFY(!p_->chat.previews());
+        QCOMPARE(told.size(), 1);
+
+        peer_->listen();
+        QTRY_VERIFY_WITH_TIMEOUT(p_->settings.known(), 10'000);
+        QVERIFY(p_->chat.previews());
+        QTRY_COMPARE(p_->chat.rowCount(), 1);
+        QCOMPARE(title(), "A page");
+        QCOMPARE(peer_->asked("link_preview").size(), 1);
+
+        // With another interface they were, meanwhile.
+        peer_->leave();
+        QTRY_VERIFY(!p_->link.up());
+        peer_->settings = wanted(false);
+        peer_->listen();
+        QTRY_VERIFY_WITH_TIMEOUT(p_->settings.known(), 10'000);
+        QVERIFY(!p_->chat.previews());
+        QCOMPARE(title(), "");
     }
 
     void aCallThatIsStillThereComesBack()

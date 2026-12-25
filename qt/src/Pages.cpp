@@ -13,6 +13,7 @@ namespace {
 const QString GENERAL = QStringLiteral("general"), NOTIFICATIONS = QStringLiteral("notifications"), MEDIA = QStringLiteral("media"),
               STORAGE = QStringLiteral("storage"), PRIVACY = QStringLiteral("privacy"), APPEARANCE = QStringLiteral("appearance"),
               ACCOUNTS = QStringLiteral("accounts");
+const QString LINK_PREVIEWS = QStringLiteral("privacy.link_previews");
 
 using pages::Facts;
 using pages::Line;
@@ -122,6 +123,8 @@ QList<Line> privacy(const Facts &facts)
     // The only network that tells it apart.
     if (facts.has("switches") && (facts.everyRow || hasAccountOf("whatsapp", facts)))
         lines.append(plain(QStringLiteral("privacy.online")));
+    if (facts.has("link_previews"))
+        lines.append(plain(LINK_PREVIEWS));
     return lines;
 }
 
@@ -244,7 +247,8 @@ QJsonValue value(const QString &row, const QJsonObject &settings)
     const QStringList path = Settings::parts(row);
     for (const QString &key : path)
         at = at[key];
-    return at.isUndefined() || at.isNull() ? QJsonValue(true) : at;
+    // The only one that is off until the user turns it on.
+    return at.isUndefined() || at.isNull() ? QJsonValue(row != LINK_PREVIEWS) : at;
 }
 
 bool connects(const QString &account, const QJsonObject &settings)

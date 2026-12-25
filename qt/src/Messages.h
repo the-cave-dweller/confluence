@@ -26,6 +26,8 @@ QString oneLine(const QString &text);
 
 QDate dayOf(qint64 time);
 QString dayText(const QDate &day);
+// 3 December 2026
+QString dateText(const QDate &day);
 // 09:41
 QString clock(qint64 time);
 // Today, 09:41

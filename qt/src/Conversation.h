@@ -8,6 +8,8 @@
 #include "MessageMenu.h"
 #include "Paging.h"
 #include "Places.h"
+#include "Previews.h"
+#include "Senders.h"
 
 #include <QAbstractListModel>
 #include <QSet>
@@ -58,6 +60,11 @@ class Conversation : public QAbstractListModel
     Q_PROPERTY(bool keepMedia READ keepMedia NOTIFY headerChanged)
     // Whether something can be written in it: not in a group that was left.
     Q_PROPERTY(bool writes READ writes NOTIFY headerChanged)
+    // Whether what others sent has their faces beside it. In a channel all comes
+    // from the same one, which the header shows.
+    Q_PROPERTY(bool faces READ faces NOTIFY headerChanged)
+    // Whether the links on screen are to be told of: see `seen`.
+    Q_PROPERTY(bool previews READ previews NOTIFY previewsChanged)
     // {id, who, what, message} of the message being replied to, the last as it
     // was told of; or empty.
     Q_PROPERTY(QVariantMap reply READ reply NOTIFY replyChanged)
@@ -101,6 +108,15 @@ public:
         NewsRole,
         // Whether it has a menu, and whether it can be answered.
         MenuRole, AnswerRole,
+        // Its place among the bubbles that one person sent one after the other:
+        // `single`, `first`, `middle` or `last`. The picture of that person, if
+        // the network tells, and the number of their colour, which is -1 for
+        // the user. The same number of who wrote what it answers, as far as
+        // that is known.
+        PlaceRole, FaceRole, SenderColorRole, QuoteColorRole,
+        // {link, site, title, description, picture, width, height}: what the
+        // first link in it leads to, once that is known and wanted.
+        CardRole,
     };
 
     // A message as it is shown.
@@ -150,6 +166,13 @@ public:
     bool keepable() const;
     bool keepMedia() const { return chat_["keep_media"].toBool(); }
     bool writes() const { return !hasLeft(chat_); }
+    bool faces() const { return chat_["kind"].toString() == QLatin1String("group"); }
+    bool previews() const;
+    // Whether the user wants to see what links lead to. The sites learn of it.
+    void wantPreviews(bool wanted);
+    // These messages are on screen, and the list rests: the daemon is asked for
+    // what is not known of their links.
+    Q_INVOKABLE void seen(const QStringList &messages);
     const QJsonObject &raw() const { return chat_; }
     // What the daemon answers to `chat_details` for it, and empty before that.
     const QJsonObject &details() const { return details_; }
@@ -314,6 +337,7 @@ Q_SIGNALS:
     void renumbered(const QJsonObject &event);
     void headerChanged();
     void detailsChanged();
+    void previewsChanged();
     // Nothing is known of who is there, and the daemon does not say.
     void detailsFailed(const QString &error);
     // The user is not in the group any more.
@@ -399,6 +423,20 @@ private:
         // How many more it may be.
         int left;
     };
+    // What a message says of its reactions, each with the message that a tap on
+    // it is about, if that can have one.
+    static QVariantList reactionsOf(const QJsonArray &reactions, const QList<QJsonObject> &parts);
+    // The captions of an album, by where they go.
+    album::Captions captionsOf(const album::Run &run) const;
+    // It is known who is there, or nobody is any more.
+    void setDetails(const QJsonObject &details);
+    // What messages call somebody of this name, as far as they wrote here or are
+    // known to be in the chat; empty otherwise.
+    QString senderNamed(const QString &name) const;
+    // What messages call who wrote the one that this one answers. Nothing when
+    // that is the user, or nobody knows.
+    std::optional<QString> quotedSender(const QJsonObject &message) const;
+    void cameOf(const QString &link, const QJsonObject &preview);
     int find(const QString &id) const;
     // The row that shows a message, which is that of its album; -1 without one.
     int shownAt(const QString &id) const;
@@ -445,7 +483,8 @@ private:
     album::Run runOf(int row) const;
     QList<QJsonObject> partsOf(const album::Run &run) const;
     // A message came to a row, left it or is another now: it may join the ones
-    // beside it, or have parted them.
+    // beside it, or have parted them. That goes for a bubble as well as for what
+    // one person sent in a row.
     void regroup(int row);
     void setLoading(bool loading);
     void lookFor();
@@ -521,9 +560,13 @@ private:
     // it had when it was opened. Up to there none that comes is a new one.
     qint64 known_ = 0;
     // What the network says of who is there, once it did, and which question it
-    // answers: the last one says how it is now.
+    // answers: the last one says how it is now. And the files of their pictures,
+    // by what messages call them.
     QJsonObject details_;
     int inquiry_ = 0;
+    QHash<QString, QString> faces_;
+    // Of the links of every conversation.
+    Previews previews_;
     // What the daemon reports while the newest messages are on their way.
     QList<QJsonObject> early_;
     // Texts that were not sent, of conversations that were left meanwhile.
