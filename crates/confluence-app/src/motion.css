@@ -68,7 +68,7 @@
 .call-button {
   transition: transform 90ms ease-out, background-color 120ms ease-out;
 }
-.composer button.circular:active,
+.composer button.circular:active:not(.held),
 .sticker-cell:active,
 .reaction-pick:active,
 .call-button:active {

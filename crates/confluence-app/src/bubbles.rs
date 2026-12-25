@@ -11,6 +11,7 @@ use confluence_core::ipc::feature;
 use confluence_core::model::*;
 
 use crate::album;
+use crate::appearance::Manner;
 use crate::audio::Player;
 use crate::client::Client;
 use crate::fit::{Ended, Fit, Lies, Size, Snug, Wrap};
@@ -578,6 +579,19 @@ struct Quote {
     leads: bool,
 }
 
+/// The files that show what a message is, the best one first.
+fn pictures_of(m: &Message) -> Vec<String> {
+    let Content::Media(media) = &m.content else { return Vec::new() };
+    let drawn = matches!(media.kind, MediaKind::Image | MediaKind::Sticker);
+    let refused = media.path.as_deref().is_some_and(pictures::is_refused);
+    media.thumbnail.iter().chain(media.path.iter().filter(|_| drawn && !refused)).cloned().collect()
+}
+
+/// The picture of a message as a quote has it, if it has one.
+pub fn small_picture_of(m: &Message) -> Option<gtk::Widget> {
+    small_picture(&pictures_of(m), QUOTE_SIDE)
+}
+
 /// What to show of the message that `m` answers: `quoted` when it is loaded,
 /// or else what `m` itself knows of it.
 fn quote_of(m: &Message, quoted: Option<&Message>) -> Quote {
@@ -585,15 +599,7 @@ fn quote_of(m: &Message, quoted: Option<&Message>) -> Quote {
     let part = m.reply.as_ref().and_then(|reply| reply.quote.clone()).filter(|part| !part.is_empty());
     if let Some(q) = quoted {
         let who = if q.outgoing { tr("You").to_string() } else { q.sender_name.clone() };
-        let pictures = match &q.content {
-            Content::Media(media) => {
-                let drawn = matches!(media.kind, MediaKind::Image | MediaKind::Sticker);
-                let refused = media.path.as_deref().is_some_and(pictures::is_refused);
-                media.thumbnail.iter().chain(media.path.iter().filter(|_| drawn && !refused)).cloned().collect()
-            }
-            _ => Vec::new(),
-        };
-        return Quote { who, what: part.unwrap_or_else(|| summary(q)), pictures, leads: true };
+        return Quote { who, what: part.unwrap_or_else(|| summary(q)), pictures: pictures_of(q), leads: true };
     }
     match &m.reply {
         Some(reply) => {
@@ -678,6 +684,12 @@ pub struct QuoteColor {
 }
 
 impl QuoteColor {
+    /// `name` stands in `quote`, which has the bar.
+    pub fn new(quote: &gtk::Box, name: &gtk::Label) -> QuoteColor {
+        name.add_css_class("accent");
+        QuoteColor { quote: quote.clone(), name: name.clone(), class: RefCell::default() }
+    }
+
     /// Gives it the colour of who that is, by what messages call them. Without
     /// anybody it has that of the theme.
     pub fn is_of(&self, sender: Option<&str>) {
@@ -703,19 +715,18 @@ impl QuoteColor {
     }
 }
 
-/// The message that `m` answers, over its own text. A tap goes there.
-fn quote_box(ctx: &Context, m: &Message, id: &str, quoted: &Quoted) -> (gtk::Widget, Option<QuoteColor>) {
-    let shown = quote_of(m, quoted.message);
+/// Shows a quote. `sender` is what messages call who wrote that, unless it is
+/// the user.
+fn show_quote(shown: &Quote, sender: Option<&str>) -> (gtk::Box, Option<QuoteColor>) {
     let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
     text.set_valign(gtk::Align::Center);
     let quote = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     quote.add_css_class("quote");
     let color = (!shown.who.is_empty()).then(|| {
         let name = short_label(&shown.who, "caption-heading", 1);
-        name.add_css_class("accent");
         text.append(&name);
-        let color = QuoteColor { quote: quote.clone(), name, class: RefCell::default() };
-        color.is_of(quoted.sender.as_deref());
+        let color = QuoteColor::new(&quote, &name);
+        color.is_of(sender);
         color
     });
     // What it answers may have many lines.
@@ -724,6 +735,13 @@ fn quote_box(ctx: &Context, m: &Message, id: &str, quoted: &Quoted) -> (gtk::Wid
         quote.append(&picture);
     }
     quote.append(&text);
+    (quote, color)
+}
+
+/// The message that `m` answers, over its own text. A tap goes there.
+fn quote_box(ctx: &Context, m: &Message, id: &str, quoted: &Quoted) -> (gtk::Widget, Option<QuoteColor>) {
+    let shown = quote_of(m, quoted.message);
+    let (quote, color) = show_quote(&shown, quoted.sender.as_deref());
     if shown.leads {
         quote.set_cursor_from_name(Some("pointer"));
         let tap = gtk::GestureClick::new();
@@ -944,6 +962,48 @@ fn beside_face(bubble: gtk::Widget) -> Shown {
     Shown { widget: row.upcast(), face: Some(face), quote: None, group: None }
 }
 
+/// Who sent a message, over it.
+fn name_label(m: &Message) -> gtk::Label {
+    let name = gtk::Label::new(Some(&m.sender_name));
+    name.set_xalign(0.0);
+    name.set_ellipsize(pango::EllipsizeMode::End);
+    name.set_max_width_chars(LINE_CHARS);
+    name.add_css_class("sender-name");
+    name.add_css_class("caption-heading");
+    name.add_css_class(&senders::class_of(&m.sender));
+    name
+}
+
+/// A bubble that only shows what they look like: with a text or a voice message,
+/// and the text that it answers. It is of no conversation, and nothing in it does
+/// anything.
+pub fn sample(m: &Message, quoted: Option<&Message>, place: Place, manner: Manner) -> gtk::Widget {
+    let bubble = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    for class in ["bubble", if m.outgoing { "mine" } else { "theirs" }, place.class()] {
+        bubble.add_css_class(class);
+    }
+    if !m.outgoing && place.begins() {
+        bubble.append(&name_label(m));
+    }
+    if let Some(q) = quoted {
+        bubble.append(&show_quote(&quote_of(m, Some(q)), (!q.outgoing).then_some(q.sender.as_str())).0);
+    }
+    let stamp = stamp(m);
+    stamp.show(shows(place, manner.times, m.status, m.status));
+    let body = match &m.content {
+        Content::Media(media) => voice_widget::sample(media, &stamp.whole),
+        content => ended(text_label(&content.preview()), Some(&stamp.whole)),
+    };
+    bubble.append(&body);
+    let held: gtk::Widget = Snug::new(&bubble).upcast();
+    if !manner.tails {
+        return held;
+    }
+    let tail = Tailed::new(&held, m.outgoing, false);
+    tail.show_tail(place.ends());
+    tail.upcast()
+}
+
 /// Builds what shows a message, or the album of several. `quoted` is the
 /// message it replies to.
 pub fn build(parts: &[&Message], ctx: &Rc<Context>, quoted: &Quoted) -> Shown {
@@ -1008,13 +1068,7 @@ pub fn build(parts: &[&Message], ctx: &Rc<Context>, quoted: &Quoted) -> Shown {
     }
 
     let name = (ctx.group && !m.outgoing && !m.sender_name.is_empty()).then(|| {
-        let name = gtk::Label::new(Some(&m.sender_name));
-        name.set_xalign(0.0);
-        name.set_ellipsize(pango::EllipsizeMode::End);
-        name.set_max_width_chars(LINE_CHARS);
-        name.add_css_class("sender-name");
-        name.add_css_class("caption-heading");
-        name.add_css_class(&senders::class_of(&m.sender));
+        let name = name_label(m);
         bubble.append(&name);
         name
     });

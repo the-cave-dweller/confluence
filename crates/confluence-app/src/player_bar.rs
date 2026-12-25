@@ -99,7 +99,7 @@ pub fn build(player: &Rc<Player>, open: impl Fn(Key) + 'static) -> gtk::Revealer
     let weak = Rc::downgrade(player);
     go.connect_clicked(move |_| {
         let track = weak.upgrade().and_then(|player| player.state().track);
-        if let Some(track) = track.filter(|t| !t.key.2.is_empty()) {
+        if let Some(track) = track.filter(|t| !t.is_take()) {
             open(track.key);
         }
     });
@@ -107,9 +107,11 @@ pub fn build(player: &Rc<Player>, open: impl Fn(Key) + 'static) -> gtk::Revealer
     let (weak, play) = (root.downgrade(), play.clone());
     player.listen(move |state| {
         let Some(root) = weak.upgrade() else { return false };
-        root.set_reveal_child(state.track.is_some());
+        // A recording that was not sent has its own row, where it is.
+        let track = state.track.as_ref().filter(|track| !track.is_take());
+        root.set_reveal_child(track.is_some());
         // On its way out it keeps what it said.
-        if let Some(track) = &state.track {
+        if let Some(track) = track {
             motion::swap_icon(&play, if state.playing { "media-playback-pause-symbolic" } else { "media-playback-start-symbolic" });
             play.set_tooltip_text(Some(tr(if state.playing { "Pause" } else { "Play" })));
             name.set_text(&title(track));

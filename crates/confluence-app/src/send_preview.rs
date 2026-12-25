@@ -217,7 +217,7 @@ pub fn show(
     let words = gtk::Entry::new();
     words.set_placeholder_text(Some(tr("Add a caption…")));
     words.set_hexpand(true);
-    let go = gtk::Button::from_icon_name("mail-send-symbolic");
+    let go = gtk::Button::from_icon_name("confluence-send-symbolic");
     go.set_tooltip_text(Some(tr("Send")));
     go.add_css_class("circular");
     go.add_css_class("suggested-action");

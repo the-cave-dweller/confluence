@@ -201,6 +201,8 @@ mod imp {
         pub lies: Cell<Lies>,
         /// The width it asks for at most, unless it is 0.
         pub most: Cell<i32>,
+        /// The first one makes room for the others.
+        pub yields: Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -234,13 +236,17 @@ mod imp {
         /// Each child with its width, the natural one where there is `room`
         /// for that, and its height then.
         fn sizes(&self, room: i32) -> Vec<(gtk::Widget, i32, i32)> {
-            let measured = |child: gtk::Widget| {
-                let (least, natural, ..) = child.measure(gtk::Orientation::Horizontal, -1);
-                let width = natural.min(room).max(least);
+            let children = self.children();
+            let needs: Vec<_> = children.iter().map(|child| child.measure(gtk::Orientation::Horizontal, -1)).collect();
+            let mut widths: Vec<i32> = needs.iter().map(|(least, natural, ..)| (*natural).min(room).max(*least)).collect();
+            if self.yields.get() && !widths.is_empty() {
+                widths[0] = super::first_width(&widths, needs[0].0, self.gap.get(), room);
+            }
+            let measured = |(child, width): (gtk::Widget, i32)| {
                 let height = child.measure(gtk::Orientation::Vertical, width).1;
                 (child, width, height)
             };
-            self.children().into_iter().map(measured).collect()
+            children.into_iter().zip(widths).map(measured).collect()
         }
     }
 
@@ -484,6 +490,13 @@ fn lines(widths: &[i32], gap: i32, room: i32) -> Vec<std::ops::Range<usize>> {
     out
 }
 
+/// The width of the first of these when it makes room for the others beside it.
+/// It keeps its own where they do not fit even next to the `least` of it.
+fn first_width(widths: &[i32], least: i32, gap: i32, room: i32) -> i32 {
+    let left = widths[1..].iter().fold(room, |left, width| left.saturating_sub(*width).saturating_sub(gap));
+    if left < least { widths[0] } else { widths[0].min(left) }
+}
+
 /// Room between a text and what stands at the end of its last line.
 const BEFORE_END: i32 = 8;
 
@@ -591,6 +604,13 @@ impl Wrap {
         self.queue_resize();
     }
 
+    /// Has the first one become narrower, as far as it can, before the others go
+    /// on in another line.
+    pub fn first_yields(&self) {
+        self.imp().yields.set(true);
+        self.queue_resize();
+    }
+
     pub fn append(&self, child: &impl IsA<gtk::Widget>) {
         child.set_parent(self);
     }
@@ -675,6 +695,21 @@ mod tests {
         assert_eq!(size.height(own * 2), tall);
         assert_eq!(size.height(own / 2), tall / 2);
         assert!(size.width().0 < 200);
+    }
+
+    #[test]
+    fn the_first_of_a_row_makes_room_for_the_others() {
+        // All of them fit as they are.
+        assert_eq!(first_width(&[210, 120], 160, 8, 350), 210);
+        assert_eq!(first_width(&[210, 120], 160, 8, i32::MAX), 210);
+        assert_eq!(first_width(&[210], 160, 8, 350), 210);
+        // Only next to a narrower one, down to the least of it.
+        assert_eq!(first_width(&[210, 120], 160, 8, 310), 182);
+        assert_eq!(first_width(&[210, 120], 160, 8, 288), 160);
+        assert_eq!(first_width(&[210, 60, 60], 160, 8, 310), 174);
+        // Not even so: they are in another line, and it needs not give way.
+        assert_eq!(first_width(&[210, 120], 160, 8, 287), 210);
+        assert_eq!(lines(&[210, 120], 8, 287), [0..1, 1..2]);
     }
 
     #[test]

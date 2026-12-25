@@ -117,6 +117,8 @@ pub enum Row {
     Autostart,
     /// The camera that video calls start with.
     Camera,
+    /// Whether Enter sends what is written.
+    EnterSends,
     Notify,
     Preview,
     Sound,
@@ -165,6 +167,7 @@ impl Row {
             Row::Background => vec!["service", "background"],
             Row::Autostart => vec!["service", "autostart"],
             Row::Camera => vec!["calls", "camera"],
+            Row::EnterSends => vec!["composer", "enter_sends"],
             Row::Notify => vec!["notifications", "enabled"],
             Row::Preview => vec!["notifications", "preview"],
             Row::Sound => vec!["notifications", "sound"],
@@ -299,8 +302,9 @@ impl Facts<'_> {
             let ends = (!settings.service.background).then(|| tr("Needs \"Stay connected with the window closed\""));
             lines.extend([Line::plain(Row::Background), Line::unless(Row::Autostart, ends)]);
         }
-        // This program sees to it by itself, and the service only keeps it.
+        // This program sees to both by itself, and the service only keeps them.
         lines.push(Line::unless(Row::Camera, (self.cameras == Some(0)).then(|| tr("No camera found"))));
+        lines.push(Line::plain(Row::EnterSends));
         lines
     }
 
@@ -470,7 +474,7 @@ mod tests {
         let features: Vec<String> = names.iter().map(|name| name.to_string()).collect();
         let facts = Facts { features: Some(&features), settings: Some(&settings), accounts: &accounts, usage: None, cameras: None, every_row: true };
         assert_eq!(facts.pages(), [Page::General, Page::Media, Page::Storage, Page::Privacy, Page::Appearance, Page::Accounts]);
-        assert_eq!(rows(&lines(Page::General, names, &settings, &accounts)), [Row::Camera]);
+        assert_eq!(rows(&lines(Page::General, names, &settings, &accounts)), [Row::Camera, Row::EnterSends]);
         assert!(!rows(&lines(Page::Media, names, &settings, &accounts)).contains(&Row::ImportStickers));
         assert_eq!(rows(&lines(Page::Privacy, names, &settings, &accounts)), [Row::ReadReceipts, Row::Typing, Row::Played]);
         let ids = ["matrix-1", "telegram-1", "whatsapp-1"].map(|id| Row::Account(id.into()));
@@ -485,7 +489,8 @@ mod tests {
     fn every_page_has_its_rows_in_order() {
         let (settings, accounts) = (Settings::default(), two());
         let of = |page| rows(&lines(page, &EVERY, &settings, &accounts));
-        assert_eq!(of(Page::General), [Row::Background, Row::Autostart, Row::Camera]);
+        assert_eq!(of(Page::General), [Row::Background, Row::Autostart, Row::Camera, Row::EnterSends]);
+        assert_eq!(Row::EnterSends.value(&json!(settings)), json!("auto"));
         let (first, second) = (Row::Notifies("matrix-1".into()), Row::Notifies("telegram-1".into()));
         assert_eq!(of(Page::Notifications), [Row::Notify, Row::Preview, Row::Sound, Row::Groups, Row::Calls, first, second]);
         // One account needs no switch of its own.

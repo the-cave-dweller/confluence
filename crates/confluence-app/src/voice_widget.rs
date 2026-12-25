@@ -24,6 +24,28 @@ const BARS: (i32, i32) = (98, 240);
 const BARS_HEIGHT: i32 = 28;
 const FACE: i32 = 36;
 
+/// What one looks like, smaller and in one line. It plays nothing.
+pub fn sample(media: &Media, stamp: &gtk::Widget) -> gtk::Widget {
+    let button = gtk::Button::from_icon_name("media-playback-start-symbolic");
+    for class in ["circular", "voice-button"] {
+        button.add_css_class(class);
+    }
+    button.set_valign(gtk::Align::Center);
+    button.set_focusable(false);
+    let line = SeekLine::new(Shape::Bars(media.waveform.clone()));
+    line.set(0.4);
+    let bars = Fit::new(&line.area, Size::Line { least: 28, most: 78, height: BARS_HEIGHT });
+    let length = gtk::Label::new(media.duration_ms.map(duration).as_deref());
+    length.add_css_class("caption");
+    length.add_css_class("numeric");
+    stamp.set_valign(gtk::Align::Center);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    for part in [button.upcast_ref::<gtk::Widget>(), bars.upcast_ref(), length.upcast_ref(), stamp] {
+        row.append(part);
+    }
+    row.upcast()
+}
+
 /// What the button does and shows, and what stands under the bars.
 struct Voice {
     ctx: Rc<Context>,

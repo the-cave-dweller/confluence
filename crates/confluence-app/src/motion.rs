@@ -431,7 +431,7 @@ struct Levels {
     last: Instant,
 }
 
-const LEVELS: usize = 60;
+const LEVELS: usize = 40;
 /// A sample is taken this often.
 const SAMPLE_MS: f64 = 100.0;
 // The look of a bar, as in the player: 3 wide, 2 apart, 4 to 26 tall.
@@ -497,9 +497,14 @@ impl LiveBars {
 
     /// Clears the bars and has them move.
     pub fn start(&self) {
-        self.stop();
         self.levels.borrow_mut().samples.clear();
         self.area.queue_draw();
+        self.go_on();
+    }
+
+    /// Has them move again after they rested.
+    pub fn go_on(&self) {
+        self.stop();
         if is_on() {
             let id = self.area.add_tick_callback(|area, _| {
                 area.queue_draw();

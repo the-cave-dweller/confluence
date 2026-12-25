@@ -858,9 +858,37 @@ const ES: &[(&str, &str)] = &[
     ("Drawn", "Dibujada"),
     ("Time on each message", "Hora en cada mensaje"),
     ("Solid", "Sólido"),
+    // Writing, recording and how it looks
+    ("Slide up to lock", "Desliza hacia arriba para bloquear"),
+    ("Slide to cancel", "Desliza para cancelar"),
+    ("Recording cancelled", "Grabación cancelada"),
+    ("Pause recording", "Pausar la grabación"),
+    ("Resume recording", "Seguir grabando"),
+    ("Listen before sending", "Escuchar antes de enviar"),
+    ("Writing", "Escritura"),
+    ("Enter sends the message", "Intro envía el mensaje"),
+    ("Automatic", "Automático"),
+    ("Emoji", "Emoji"),
+    ("Smileys", "Caritas"),
+    ("People", "Personas"),
+    ("Animals and nature", "Animales y naturaleza"),
+    ("Food and drink", "Comida y bebida"),
+    ("Travel and places", "Viajes y lugares"),
+    ("Activities", "Actividades"),
+    ("Objects", "Objetos"),
+    ("Symbols", "Símbolos"),
+    ("Flags", "Banderas"),
+    ("Dim the picture", "Oscurecer la imagen"),
+    ("Needs a background picture", "Requiere una imagen de fondo"),
+    ("Restore everything", "Restablecer todo"),
+    ("Are you coming on Saturday?", "¿Vienes el sábado?"),
+    ("Yes! What should I bring?", "¡Sí! ¿Qué llevo?"),
+    ("Cake!", "¡Tarta!"),
+    ("Restore the look to its defaults?", "¿Restablecer la apariencia a sus valores iniciales?"),
 ];
 
-fn spanish() -> bool {
+/// Whether the interface is in Spanish.
+pub fn spanish() -> bool {
     static SPANISH: OnceLock<bool> = OnceLock::new();
     *SPANISH.get_or_init(|| {
         ["LC_ALL", "LC_MESSAGES", "LANG"]

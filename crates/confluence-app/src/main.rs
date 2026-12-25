@@ -19,6 +19,7 @@ mod client;
 mod clip;
 mod contacts;
 mod details;
+mod emoji;
 mod empty_state;
 mod fit;
 mod forward;

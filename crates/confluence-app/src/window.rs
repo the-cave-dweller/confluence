@@ -1637,6 +1637,7 @@ impl MainWindow {
         self.player.settings(&settings.playback);
         self.call_screen.settings(&settings.calls);
         self.chat_view.want_previews(settings.privacy.link_previews);
+        self.chat_view.enter_sends(settings.composer.enter_sends);
         *self.kept.borrow_mut() = Some(Choice::remembered(&settings.interface));
         *self.told.borrow_mut() = Some((settings, status));
         if changed {

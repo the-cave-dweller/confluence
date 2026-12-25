@@ -80,12 +80,12 @@ SAMPLES = ("m-photo", "m-voice-1", "m-voice-2", "m-video", "m-song")
 # end of the conversation, and the place of the button or the picture then.
 PLACES = {
     "narrow": {
-        "m-photo": (12, 166, 377), "m-voice-1": (12, 46, 549), "m-video": (6, 166, 320), "m-song": (6, 46, 475),
-        "m-flaky": (0, 100, 408), "m-big": (0, 166, 544),
+        "m-photo": (12, 166, 387), "m-voice-1": (12, 46, 559), "m-video": (6, 166, 330), "m-song": (6, 46, 485),
+        "m-flaky": (0, 100, 418), "m-big": (0, 166, 554),
     },
     "wide": {
-        "m-photo": (12, 524, 246), "m-voice-1": (12, 394, 424), "m-video": (6, 524, 222), "m-song": (6, 394, 386),
-        "m-flaky": (0, 440, 352), "m-big": (0, 524, 496),
+        "m-photo": (12, 524, 256), "m-voice-1": (12, 394, 434), "m-video": (6, 524, 232), "m-song": (6, 394, 396),
+        "m-flaky": (0, 440, 362), "m-big": (0, 524, 506),
     },
 }
 # The bar of the player takes this height, and the button of the speed comes
@@ -97,16 +97,16 @@ SPEED = {"narrow": 270, "wide": 298}
 DAY_ROW = 39
 # The middle of the sticker of the chat `family` while it is the last message:
 # from the left edge, at the same two sizes, and up from the bottom edge.
-STICKER = {"narrow": (115, 170), "wide": (463, 170)}
+STICKER = {"narrow": (115, 160), "wide": (463, 160)}
 # The quotes in two messages of the chat `ana` as it opens: the first one's
 # original is some pages up, the other's never comes.
 QUOTES = {
-    "narrow": {"I would go back there today": (210, 268), "And that evening we missed it": (120, 443)},
-    "wide": {"I would go back there today": (870, 241), "And that evening we missed it": (470, 403)},
+    "narrow": {"I would go back there today": (210, 278), "And that evening we missed it": (120, 453)},
+    "wide": {"I would go back there today": (870, 251), "And that evening we missed it": (470, 413)},
 }
 # The last message when it is a line of the other side, and the line of ours
 # above it: from the left edge, and up from the bottom edge.
-THEIRS = {"narrow": (60, 103), "wide": (400, 103)}
+THEIRS = {"narrow": (60, 93), "wide": (400, 93)}
 # The row of tabs of the chat list: how far up from the bottom edge it is, or
 # down from the top one, and where its buttons are. The toggles are where they
 # come to once the row is scrolled to its end. An account is in the row below.
@@ -114,12 +114,12 @@ TABS = {
     "narrow": {"row": -28, "whatsapp": 185, "unread": 276, "groups": 353, "accounts": -28, "second": 270, "show all": (190, 464)},
     "wide": {"row": 70, "whatsapp": 185, "unread": 171, "groups": 247, "accounts": 108, "second": 240, "show all": (145, 500)},
 }
-MINE = {"narrow": (340, 143), "wide": (990, 143)}
+MINE = {"narrow": (340, 133), "wide": (990, 133)}
 # The entries of the menu of the open conversation, and one of the page with for
 # how long.
 CHAT_MENU = {
     "narrow": {
-        "search": (250, 88), "media": (250, 132), "mute": (250, 176), "details": (250, 264), "appearance": (250, 308), "a week": (250, 132),
+        "search": (250, 92), "media": (250, 136), "mute": (250, 180), "details": (250, 268), "appearance": (250, 312), "a week": (250, 136),
     },
     "wide": {
         "search": (950, 82), "media": (950, 114), "mute": (950, 146), "details": (950, 210), "appearance": (950, 242), "a week": (950, 114),
@@ -130,11 +130,11 @@ CHAT_MENU = {
 # those of the sheet that adds people.
 DETAILS = {
     "narrow": {
-        "head": (120, 28), "middle": 200, "rename": (235, 186), "rename again": (260, 186), "describe": (346, 304), "media": 383, "mute": 438, "keep": (346, 492),
+        "head": (120, 28), "middle": 200, "rename": (235, 196), "rename again": (260, 196), "describe": (346, 314), "media": 393, "mute": 448, "keep": (346, 502),
         "add": 312, "leave": 661, "remove": 379,
-        "search members": (200, 293), "last member": 508, "media of a person": 381, "links": (346, 70),
-        "accept": (321, 383), "yes": (266, 422),
-        "field": (200, 215), "do add": (200, 725), "invite": (150, 270),
+        "search members": (200, 303), "last member": 508, "media of a person": 391, "links": (346, 80),
+        "accept": (321, 393), "yes": (266, 422),
+        "field": (200, 225), "do add": (200, 725), "invite": (150, 280),
     },
     "wide": {
         "head": (330, 28), "middle": 550, "rename": (585, 200), "rename again": (610, 200), "describe": (735, 305), "media": 379, "mute": 433, "keep": (729, 488),
@@ -144,14 +144,30 @@ DETAILS = {
         "field": (550, 120), "do add": (550, 635), "invite": (500, 160),
     },
 }
-# The button beside the entry, which is also the one that sends a recording.
-RECORD = {"narrow": (372, 728), "wide": (1004, 688)}
+# The buttons of the composer, up from the bottom edge: the one beside the entry,
+# which records and sends, what opens the panel, what attaches a file, and in
+# place of the entry those of a recording.
+RECORD = {"narrow": (370, 730), "wide": (997, 690)}
+COMPOSER = {
+    "narrow": {"panel": 28, "attach": 308, "pause": 314, "discard": 28, "listen": 76},
+    "wide": {"panel": 379, "attach": 942, "pause": 943, "discard": 380, "listen": 428},
+}
+# The panel that this opens, up from the bottom edge: its first tab, the first emoji
+# in it, its search, and the button that opened it.
+PANEL = {
+    "narrow": {"emoji": 29, "tabs": 203, "first": 30, "grid": 110, "search": 326, "top": 249, "closes": 300},
+    "wide": {"emoji": 379, "tabs": 198, "first": 380, "grid": 110, "search": 964, "top": 234, "closes": 280},
+}
+# The button of a voice message of ours that is the last one, up from the bottom.
+VOICE = {"narrow": (82, 107), "wide": (686, 112)}
+# The buttons of the header that call, from the right edge.
+HEADER = {"narrow": {"video": 137, "voice": 87}, "wide": {"video": 108, "voice": 68}}
 # The chat with the albums, some turns of the wheel up from its end: a photo of
 # its own, and the third picture of the album of four under it. Then the quote in
 # the answer to that one, at the end.
 PHOTOS = {
-    "narrow": {"turns": 6, "photo": (150, 300), "third": (80, 645), "quote": (330, 575)},
-    "wide": {"turns": 6, "photo": (524, 140), "third": (440, 560), "quote": (950, 535)},
+    "narrow": {"turns": 6, "photo": (150, 312), "third": (80, 657), "quote": (330, 585)},
+    "wide": {"turns": 6, "photo": (524, 154), "third": (440, 574), "quote": (950, 545)},
 }
 # The chat list: the middle of its first row and how far apart they are, and
 # the only result of a search. Then the tick of a question about a direct chat,
@@ -159,8 +175,8 @@ PHOTOS = {
 # button that makes one, while nothing is written under it.
 LIST = {
     "narrow": {
-        "first": 93, "pitch": 74, "result": (150, 174), "tick": (212, 399),
-        "field": (200, 215), "new group": (200, 273), "create": (330, 725),
+        "first": 103, "pitch": 74, "result": (150, 184), "tick": (212, 399),
+        "field": (200, 225), "new group": (200, 283), "create": (330, 725),
     },
     "wide": {
         "first": 133, "pitch": 66, "result": (150, 174), "tick": (540, 379),
@@ -185,19 +201,29 @@ MPRIS = "org.mpris.MediaPlayer2.confluence"
 # that begins a text, the picture of its card, and the first reaction. And the
 # switch of the previews, from the upper one.
 BUBBLES = {
-    "narrow": {"link": (80, 121), "card": (120, 190), "reaction": (47, 129), "previews": (345, 480)},
-    "wide": {"link": (420, 104), "card": (460, 190), "reaction": (395, 128), "previews": (885, 405)},
+    "narrow": {"link": (80, 111), "card": (120, 180), "reaction": (47, 119), "previews": (345, 490)},
+    "wide": {"link": (420, 94), "card": (460, 180), "reaction": (395, 118), "previews": (885, 405)},
 }
-# The page about the look: two of its themes, and some turns of the wheel down
-# the rows for the pattern, the tails and the time, with what is chosen in them.
+# The page about the look: how light it is and two of its themes, the last one with
+# their row at its end. Then, some turns of the wheel down, the rows for how dark the
+# picture is and for the pattern, further down those for the tails and the time, and
+# the one that is the last. And the answer to what that one asks. The messages on top
+# are between two corners. A few turns down: what marks two themes, what takes a
+# colour back, and the buttons that show them.
 LOOK = {
     "narrow": {
-        "System": (62, 369), "Solid": (337, 440), "time": (341, 715),
-        "pattern": (250, 432), "doodles": (330, 549), "tails": (250, 660), "drawn": (330, 615),
+        "System": (62, 603), "Solid": (333, 603), "dark": (343, 456), "as the system": (257, 456),
+        "dim": (221, 451), "pattern": (250, 506), "doodles": (320, 623), "tails": (250, 525), "drawn": (320, 606), "time": (341, 580),
+        "restore": (200, 700), "yes": (195, 384), "preview": (17, 183, 383, 363),
+        "System is worn": (79, 425), "Ocean is worn": (175, 425), "no accent": (297, 573), "no own": (297, 628),
+        "own": (344, 628), "background": (344, 738),
     },
     "wide": {
-        "System": (478, 295), "Solid": (860, 367), "time": (886, 640),
-        "pattern": (670, 357), "doodles": (882, 474), "tails": (670, 585), "drawn": (888, 666),
+        "System": (457, 517), "Solid": (873, 517), "dark": (888, 371), "as the system": (822, 371),
+        "dim": (715, 355), "pattern": (670, 410), "doodles": (882, 527), "tails": (670, 429), "drawn": (882, 510), "time": (886, 484),
+        "restore": (670, 625), "yes": (550, 363), "preview": (416, 98, 923, 278),
+        "System is worn": (478, 337), "Ocean is worn": (574, 337), "no accent": (837, 485), "no own": (837, 540),
+        "own": (884, 540), "background": (884, 650),
     },
 }
 # The ready-made themes as they are saved when they are chosen in the light: accent,
@@ -581,6 +607,10 @@ def main():
         bottom of a phone, and a card in the middle of a wide window."""
         up = 84 if width < 700 else (height - 680) // 2 + 80
         return width // 2 + CALL_BUTTONS[of][name], height - up
+
+    def header_button(name):
+        """Calls who the conversation is with."""
+        click(width - HEADER["narrow" if narrow else "wide"][name], 24)
 
     def call_button(of, name, button="1"):
         click(*place_of(of, name), button)
@@ -1000,7 +1030,7 @@ def main():
             xdo("mouseup", "1")
             shot("63d-held")
             escape()
-            click(150, 74)  # the field
+            click(150, 84 if narrow else 74)  # the field
             # What was found follows its message: an edit, then a deletion for
             # everyone. Only the program is told of them, and once the service
             # has nothing more to say of that message: its file is here.
@@ -1025,7 +1055,7 @@ def main():
 
             click(150, place["first"])
             shot("64-archive")
-            click(150, 93, "3")
+            click(150, 103 if narrow else 93, "3")
             shot("64b-menu-in-the-archive")
             escape()
             escape()
@@ -1228,7 +1258,7 @@ def main():
         xdo("type", "--delay", "20", "Hola, probando")
         shot("04-typed")
         known = held_by("ana")
-        xdo("key", "Return")
+        xdo("key", "ctrl+Return")
         client.wait_event(lambda e: e["event"] == "typing" and e["chat"] == "ana" and e["users"])
         time.sleep(0.2)
         shot("05-typing")
@@ -1250,7 +1280,7 @@ def main():
         assert client.call("import_stickers", path=pack)["count"] == len(colours)
 
         if narrow:
-            click(68, height - 32)  # the sticker button
+            click(28, height - 28)  # the sticker button
             time.sleep(1)
             shot("06b-stickers")
             # Holding a sticker shows it large and sends nothing.
@@ -1268,18 +1298,20 @@ def main():
             shot("06c-sticker-sent")
             sent = [m for key, m in held_by("ana").items() if key not in before]
             assert len(sent) == 1 and sent[0]["outgoing"], "a tap on a sticker did not send it"
-            click(170, height - 194)  # the imported pack's tab
+            click(200, height - 203)  # the imported pack's tab
             shot("06d-pack")
-            click(332, height - 230)  # the search button of the panel
+            click(326, height - 249)  # the search button of the panel
             xdo("type", "--delay", "20", "colo")
             time.sleep(0.8)
             shot("06e-search")
-            click(68, height - 270)  # the sticker button again closes the panel
+            click(326, height - 249)
+            time.sleep(0.4)
+            click(28, height - 300)  # the button at the same place closes the panel
 
         # Video call button in the conversation header. With one camera there
         # is nothing to change it for.
         assert camera_log() == ([], 0), "a camera was opened without a call"
-        click(width - 108, 24)
+        header_button("video")
         time.sleep(0.5)
         shot("07-calling")
         if not args.older_service:
@@ -1343,15 +1375,16 @@ def main():
 
         # The settings: where their dialog starts, and in it the middle of a
         # row and the control at its end. Down from there everything is at the
-        # same place on a phone and beside the index.
-        settings_top = height - 645 if narrow else (height - 640) // 2
+        # same place on a phone and beside the index, but for the end of a page
+        # that goes on out of sight.
+        settings_top = height - 635 if narrow else (height - 640) // 2
         row_middle, row_end = (150, width - 43) if narrow else (width // 2 + 50, width // 2 + 335)
 
         def settings_page(name):
             action("settings-page", f"'{name}'")
 
-        def press(x, down):
-            click(x, settings_top + down)
+        def press(x, down, at_end=False):
+            click(x, settings_top + down - (10 if narrow and at_end else 0))
 
         def to_the_end():
             """Down to the end of a page, from its margin: over a number the
@@ -1368,6 +1401,7 @@ def main():
 
         # Appearance.
         action("appearance")
+        time.sleep(0.5)
         shot("14-appearance")
         to_the_end()
         shot("14b-motion")
@@ -1434,7 +1468,7 @@ def main():
             shot("16-voice-playing")
             assert sample("m-voice-1")["played"] and not sample("m-voice-2")["played"], "the first voice message does not play"
             if narrow:
-                click(24, 70)  # back to the list, under the bar of the player
+                click(24, 74)  # back to the list, under the bar of the player
                 shot("17-voice-list")
                 open_chat("media")
             until("the second voice message plays", lambda: sample("m-voice-2")["played"])
@@ -1505,13 +1539,18 @@ def main():
         def newer(before, outgoing):
             return [m for k, m in held_by("ana").items() if k not in before and m["outgoing"] == outgoing]
 
+        def send():
+            """Has what is written leave, from the keyboard. On a phone Enter
+            alone begins a new line."""
+            xdo("key", "ctrl+Return" if narrow else "Return")
+
         def say(text):
             """Sends a text and waits for the answer. There is one bubble for
             it the whole time, whatever the service tells first."""
             holds = lambda: [int(n) for n in logged(r"the list holds (\d+) messages")]
             write(text)
             before, told, held = held_by("ana"), len(holds()), holds()[-1]
-            xdo("key", "Return")
+            send()
             until("the answer came", lambda: newer(before, False))
             time.sleep(0.5)
             assert holds()[told:] == [held + 1, held + 2], f"from {held}, {text!r} made it {holds()[told:]}"
@@ -1535,22 +1574,22 @@ def main():
             pick(at, 2)
             xdo("type", "--delay", "15", " que si")
             shot("32-editing")
-            xdo("key", "Return")
+            send()
             until("it was edited", lambda: any(m["edited"] and m["content"]["body"] == "Claro que si" for m in held_by("ana").values()))
 
             # One that is not sent, not at the second time either, and goes.
             before = held_by("ana")
             write("/fail")
-            xdo("key", "Return")
+            send()
             until("it failed", lambda: any(m["status"] == "failed" for m in newer(before, True)))
             time.sleep(0.5)
             shot("34-failed")
-            click(width - 120 if narrow else 940, height - 126)
+            click(width - 120 if narrow else 940, height - 116)
             assert relay.requests("resend"), "a touch did not try again"
             until("it failed again", lambda: any(m["status"] == "failed" for m in newer(before, True)))
             time.sleep(0.5)
             # Low enough for the menu to open above, as the others do.
-            at = menu_of({"narrow": (360, 176), "wide": (990, 158)})
+            at = menu_of({"narrow": (360, 166), "wide": (990, 148)})
             shot("34b-failed-menu")
             pick(at, 0)
             until("it is gone", lambda: not newer(before, True))
@@ -1578,7 +1617,7 @@ def main():
             relay.tell("messages", account=account, chat="luis", messages=waits)
             time.sleep(1)
             shot("35-waiting")
-            menu_of({"narrow": (360, 140), "wide": (990, 140)})
+            menu_of({"narrow": (360, 130), "wide": (990, 130)})
             shot("35b-waiting-menu")
             xdo("key", "Escape")
             time.sleep(0.6)
@@ -1590,13 +1629,13 @@ def main():
             told = {**row, "id": "told-1", "status": "sent", "content": {"type": "text", "body": "Casi"}}
             relay.tell("messages", account=account, chat="luis", messages=[told])
             time.sleep(1)
-            pick(menu_of({"narrow": (360, 103), "wide": (990, 103)}), 2)
+            pick(menu_of({"narrow": (360, 93), "wide": (990, 93)}), 2)
             xdo("type", "--delay", "15", " todo")
             time.sleep(0.3)
             relay.tell("messages", account=account, chat="luis", messages=[{**told, "content": {"type": "deleted"}}])
             shot("32b-deleted-while-editing")
             edits = len(relay.requests("edit_message"))
-            xdo("key", "Return")
+            send()
             until("it left as a message", lambda: relay.requests("send_text")[-1]["body"] == "Casi todo")
             assert len(relay.requests("edit_message")) == edits, "it changed a message that is deleted"
             relay.tell("message_removed", account=account, chat="luis", message="told-1")
@@ -1605,8 +1644,8 @@ def main():
             folder = os.path.join(home, "pictures")
             os.makedirs(folder)
             write_png(os.path.join(folder, "sunset.png"), 640, 400, (220, 120, 60, 255))
-            click(pane + (24 if narrow else 91), height - 32)
-            click(*((120, height - 156) if narrow else (pane + 140, 559)))
+            click(COMPOSER["narrow" if narrow else "wide"]["attach"], height - 28)
+            click(*((120, height - 165) if narrow else (955, 544)))
             time.sleep(1)
             xdo("type", "--delay", "15", folder + "/")
             time.sleep(0.5)
@@ -1634,11 +1673,12 @@ def main():
                 xdo("key", "ctrl+v")
                 time.sleep(1)
                 shot(name)
-                xdo("key", "Return")
                 if len(what) == 1:
+                    send()
                     until("the link left", lambda: relay.requests("send_text")[texts:])
                     assert relay.requests("send_text")[-1]["body"] == "Lee " + link, relay.requests("send_text")[-1]
                 else:
+                    xdo("key", "Return")
                     until("the pasted picture left", lambda: relay.requests("send_media")[media:])
                     assert relay.requests("send_media")[-1]["media"]["kind"] == "image"
                     assert len(relay.requests("send_text")) == texts, "the address left as well"
@@ -1654,7 +1694,7 @@ def main():
             time.sleep(1)
             shot("38-search")
             went = arrivals()
-            click(middle, 90)
+            click(middle, 100 if narrow else 90)
             until("it went to what was found", lambda: arrivals() > went)
             glance("38b-found")
 
@@ -1667,6 +1707,208 @@ def main():
             shot("33-forward")
             click(width // 2, (height - 560 if narrow else (height - 560) // 2) + 130)
             until("it was forwarded", lambda: any(m["content"].get("body") == "Claro que si" for m in held_by("sg-noor").values()))
+
+        def the_composer():
+            """What a message is written with: the entry, what is answered over it,
+            the emoji, what Enter does, and a recording from the finger on the
+            button to the bubble."""
+            kind = "narrow" if narrow else "wide"
+            place, (at, up) = COMPOSER[kind], RECORD[kind]
+            row = height - 28
+            media = lambda: relay.requests("send_media")
+            texts = lambda: [asked["body"] for asked in relay.requests("send_text")]
+
+            open_chat("ana")
+            shot("58-empty")
+            write("Una linea")
+            shot("58b-with-text")
+            xdo("key", "ctrl+a")
+            for n in range(9):
+                xdo("type", "--delay", "10", f"Linea {n + 1}, que sigue un poco")
+                xdo("key", "shift+Return")
+            shot("58c-as-high-as-it-gets")
+            xdo("key", "ctrl+a", "BackSpace")
+            glance("58d-low-again")
+            time.sleep(0.5)
+            pick(menu_of(THEIRS), 4)
+            shot("58e-with-a-reply")
+            xdo("type", "--delay", "15", "Claro que si, a las ocho")
+            shot("58f-an-answer")
+            restyle(scheme="dark")
+            shot("58g-an-answer-dark")
+            restyle(scheme="system")
+            xdo("key", "ctrl+a", "BackSpace")
+            escape()
+            shot("58h-no-reply")
+
+            # Enter does what was chosen, and by itself what suits the window.
+            def enters(choice, sends):
+                client.call("set_settings", changes={"composer": {"enter_sends": choice}})
+                time.sleep(0.5)
+                before = len(texts())
+                write(f"Con {choice}")
+                xdo("key", "Return")
+                time.sleep(1)
+                assert texts()[before:] == ([f"Con {choice}"] if sends else []), (choice, texts()[before:])
+                if not sends:
+                    xdo("type", "--delay", "15", "y otra")
+                    xdo("key", "ctrl+Return")
+                    until("it was sent", lambda: texts()[before:] == [f"Con {choice}\ny otra"])
+
+            enters("on", True)
+            enters("off", False)
+            enters("auto", not narrow)
+            until("all of it was answered", lambda: not list(held_by("ana").values())[-1]["outgoing"])
+            time.sleep(1)
+
+            # The emoji, which go in the text.
+            panel = PANEL[kind]
+            write("Vale ")
+            click(place["panel"], row)
+            click(panel["emoji"], height - panel["tabs"])
+            time.sleep(0.5)
+            shot("58i-emoji")
+            click(panel["first"], height - panel["grid"])
+            click(*(panel["search"], height - panel["top"]))
+            xdo("type", "--delay", "20", "corazon")
+            time.sleep(0.8)
+            shot("58j-emoji-search")
+            click(panel["first"], height - panel["grid"])
+            shot("58k-emoji-chosen")
+            before = len(texts())
+            click(place["panel"], height - panel["closes"])
+            time.sleep(0.5)
+            write("")
+            xdo("key", "ctrl+Return")
+            until("it left", lambda: texts()[before:])
+            words = texts()[-1]
+            assert words.startswith("Vale ") and len(words) > 6 and all(ord(sign) > 0x2000 for sign in words[5:].strip()), words
+
+            # A recording, for as long as the button is held.
+            def hold(seconds):
+                xdo("mousemove", str(at), str(up), "mousedown", "1")
+                time.sleep(seconds)
+
+            def slide(across, down):
+                for _ in range(10):
+                    xdo("mousemove_relative", "--", str(across), str(down))
+                    time.sleep(0.03)
+
+            open_chat("luis")
+            time.sleep(0.5)
+            write("")
+            xdo("key", "ctrl+a", "BackSpace")  # what may be there from before
+            time.sleep(0.3)
+            before = len(media())
+            hold(1.6)
+            glance("59-held")
+            slide(-6, 0)
+            glance("59b-sliding-to-cancel")
+            slide(-6, 0)
+            glance("59c-cancelled")
+            xdo("mouseup", "1")
+            time.sleep(5)  # one thing is told after another
+            hold(0.45)
+            xdo("mouseup", "1")
+            glance("59d-too-short")
+            time.sleep(5)
+            assert len(media()) == before, media()[before:]
+            hold(1.5)
+            xdo("mouseup", "1")
+            until("what was held was sent", lambda: len(media()) == before + 1)
+            length = media()[-1]["media"]["duration_ms"]
+            assert 1200 <= length <= 2400, length
+
+            # Kept without the finger, it can wait and be heard before it leaves.
+            hold(1)
+            slide(0, -5)
+            glance("59e-on-the-way-to-the-lock")
+            slide(0, -3)
+            glance("59f-locked")
+            xdo("mouseup", "1")
+            began = time.time()
+            shot("59g-goes-on")
+            click(place["pause"], row)
+            first = time.time() - began
+            shot("59h-paused")
+            time.sleep(2)
+            glance("59i-still-paused")
+            click(place["listen"], row)
+            glance("59j-heard")
+            time.sleep(0.6)
+            shot("59k-heard-further")
+            click(place["pause"], row)
+            began = time.time()
+            shot("59l-goes-on-again")
+            time.sleep(1)
+            assert len(media()) == before + 1, "it was sent before anybody said so"
+            click(at, up)
+            second = time.time() - began
+            sent = until("it was sent", lambda: media()[before + 1:])[0]["media"]
+            told = sent["duration_ms"] / 1000
+            assert sent["kind"] == "voice" and sent["waveform"], sent
+            # From the button to the lock there was a second more, and none of the
+            # wait.
+            assert first + second <= told <= first + second + 2.5, (told, first, second)
+
+            name = os.path.basename(sent["path"])
+
+            def as_sent():
+                """The recording in the conversation, once its file is there."""
+                here = [m["content"] for m in held_by("luis").values() if m["outgoing"] and m["content"].get("file_name") == name]
+                return here and here[-1]["path"]
+
+            with open(until("its file is there", as_sent), "rb") as f:
+                sound = f.read()
+            # The last page of the file says how many samples there are, at 48 kHz.
+            page = sound.rindex(b"OggS")
+            holds = int.from_bytes(sound[page + 6 : page + 14], "little") / 48_000
+            print(f"ui shots: {told:.2f} s recorded, {holds:.2f} s in the file, in {first:.1f} s and {second:.1f} s with a pause between", flush=True)
+            assert abs(holds - told) < 0.4, (holds, told)
+            time.sleep(1.5)
+            shot("59m-sent")
+            x, above = VOICE[kind]
+            click(x, height - above)
+            until("it plays", lambda: "Playing" in playing("PlaybackStatus"))
+            length = int(re.search(r"'mpris:length': <int64 (\d+)>", playing("Metadata")).group(1)) / 1_000_000
+            assert abs(length - told) < 0.4, (length, told)
+            glance("59n-played")
+            until("the player ended", lambda: not playing("PlaybackStatus"), told + 10)
+
+            # A call ends a recording and keeps it, and so does one that rings.
+            click(at, up)
+            time.sleep(1.5)
+            shot("59o-from-a-tap")
+            call = ask_for("/call", "ana")
+            time.sleep(1.5)
+            shot("59p-a-call-rings")
+            do("reject", call)
+            time.sleep(2)
+            shot("59q-kept-after-it")
+            assert len(media()) == before + 2, "a call sent what was recorded"
+            click(place["discard"], row)
+            time.sleep(0.6)
+            shot("59r-discarded")
+
+            # All of it on the narrowest phone.
+            if narrow:
+                less = width - NARROWEST
+                xdo("windowsize", windows()[0], str(NARROWEST), str(height))
+                time.sleep(1)
+                write("El domingo por la tarde vamos a casa")
+                shot("59s-narrowest")
+                xdo("key", "ctrl+a", "BackSpace")
+                xdo("mousemove", str(at - less), str(up), "mousedown", "1")
+                time.sleep(1.2)
+                glance("59t-narrowest-held")
+                slide(0, -8)
+                xdo("mouseup", "1")
+                shot("59u-narrowest-locked")
+                click(place["pause"] - less, row)
+                shot("59v-narrowest-paused")
+                click(place["discard"], row)
+                xdo("windowsize", windows()[0], str(width), str(height))
+                time.sleep(1)
 
         def photos():
             """A picture and its better copy, albums and one that grows, and
@@ -1743,7 +1985,7 @@ def main():
             xdo("type", "--delay", "15", "Esta")
             shot("71e-answering-a-part")
             before = held_by("wa-photos")
-            xdo("key", "Return")
+            send()
             until("the answer came", lambda: any(k not in before and not m["outgoing"] for k, m in held_by("wa-photos").items()))
             assert relay.requests("send_text")[-1]["reply_to"] == "demo-view-3", relay.requests("send_text")[-1]
             time.sleep(0.5)
@@ -1817,7 +2059,7 @@ def main():
             shot("75-after-the-rename")
             assert relay.requests("focus")[-1]["chat"] == [account, new], relay.requests("focus")[-1]
             xdo("type", "--delay", "15", " yo")
-            xdo("key", "Return")
+            send()
             until("it left for the new one", lambda: any(m["content"].get("body") == "Hola, soy yo" for m in held_by(new).values()))
             if narrow:
                 click(24, 24)
@@ -1917,7 +2159,7 @@ def main():
             shot("78f-draft-after-a-restart")
             before = len(relay.requests("send_text"))
             click(width - 200, height - 32)
-            xdo("key", "Return")
+            send()
             until("it was sent", lambda: relay.requests("send_text")[before:])
             sent = relay.requests("send_text")[-1]
             assert (sent["body"], sent["reply_to"]) == ("Llevo el postre", answered), sent
@@ -1949,7 +2191,7 @@ def main():
             relay.tell("messages", account=account, chat="luis", messages=[{**told, "content": {"type": "deleted"}}])
             shot("78h-answered-one-deleted")
             relay.tell("message_removed", account=account, chat="luis", message="told-2")
-            xdo("key", "Return")
+            send()
             until("it left", lambda: relay.requests("send_text")[-1]["body"] == "Vale")
             assert not relay.requests("send_text")[-1].get("reply_to"), relay.requests("send_text")[-1]
             click(width - 28, 28)
@@ -2004,7 +2246,7 @@ def main():
             client.call("send_text", account=account, chat="wa-marta", body="Y otra")
             until("the answer came", lambda: len(held_by("wa-marta")) >= before + 2)
             shot("80b-one-came")
-            click(width - 34, height - 98)
+            click(width - 34, height - 88)
             shot("80c-at-the-end")
 
             # Slow, failed and empty.
@@ -2018,7 +2260,7 @@ def main():
             time.sleep(1)
             shot("81b-failed")
             tries = len(relay.requests("load_older"))
-            click(middle, 84)
+            click(middle, 94 if narrow else 84)
             until("it was tried again", lambda: len(relay.requests("load_older")) > tries)
             shot("81c-failed-again")
             if not any(sticker["favorite"] for sticker in client.call("list_stickers")["stickers"]):
@@ -2234,45 +2476,143 @@ def main():
             shot("92k-days")
             takes_back("luis", days)
 
+        def far(one, other):
+            """Whether two lines of a screen differ. A picture or a letter is not
+            drawn the same to the last bit each time."""
+            return one != other and any(abs(x - y) > 24 for x, y in zip(one, other))
+
+        def differ(a, b):
+            return sum(map(far, a, b)) > 3
+
         def choose_a_look():
             """The same choices as in the pictures of it, from their page."""
             place = LOOK["narrow" if narrow else "wide"]
 
+            def look():
+                with open(os.path.join(env["XDG_CONFIG_HOME"], "confluence", "appearance.json")) as f:
+                    return json.load(f)
+
             def saved(**what):
                 """Whether that is what was chosen, as it is kept."""
-                with open(os.path.join(env["XDG_CONFIG_HOME"], "confluence", "appearance.json")) as f:
-                    look = json.load(f)
-                return all(look.get(name) == value for name, value in what.items())
+                kept = look()
+                return all(kept.get(name) == value for name, value in what.items())
 
+            def preview(less=0):
+                """The messages on top, in a window with so much less room."""
+                left, top, right, bottom = place["preview"]
+                _, lines = xwd2png.read(os.path.join(fbdir, "Xvfb_screen0"))
+                return [line[3 * left : 3 * (right - less)] for line in lines[top:bottom]]
+
+            def color(name):
+                x, y = place[name]
+                _, lines = xwd2png.read(os.path.join(fbdir, "Xvfb_screen0"))
+                return "#" + lines[y][3 * x : 3 * x + 3].hex()
+
+            def larger(name, less=0):
+                """The messages on top hold a larger text too. Under the last of
+                them there is nothing but what is behind them."""
+                for percent in (110, 130, 200):
+                    restyle(text_percent=percent)
+                    shot(f"14c-{name}-{percent}")
+                    under = [line[3 * 14 : -3 * 14] for line in preview(less)[-5:-1]]
+                    behind = under[-1][:3] * (len(under[-1]) // 3)
+                    assert not any(far(line, behind) for line in under), f"with a text of {percent} % a message hangs out of its bubble"
+                restyle(text_percent=0)
+
+            restyle(of_another_version="kept")
             action("appearance")
+            click(*place["dark"])
+            until("the scheme was saved", lambda: saved(scheme="dark"))
+            shot("14c-dark")
+            click(*place["as the system"])
+            until("the scheme was saved", lambda: saved(scheme="system"))
+            larger("text")
+            if narrow:
+                xdo("windowsize", windows()[0], str(NARROWEST), str(height))
+                time.sleep(1)
+                larger("narrowest", width - NARROWEST)
+                xdo("windowsize", windows()[0], str(width), str(height))
+                time.sleep(1)
+
+            # What a colour is taken back from is not worn any more, and the others
+            # are shown as they are then.
+            accent, mine, theirs, behind = THEMES["Ocean"]
+            restyle(preset="Ocean", accent=accent, bubble_mine=mine, bubble_theirs=theirs, background=behind)
+            wheel("5", 4)
+            shot("14c-a-theme")
+            shown = [color(name) for name in ("Ocean is worn", "own", "background")]
+            assert shown == [accent, mine, behind], shown
+            click(*place["no own"])
+            until("the colour went", lambda: saved(preset=None, accent=accent, bubble_mine=None, background=behind))
+            shot("14c-no-theme")
+            assert accent not in (color("Ocean is worn"), color("System is worn")), "a theme is marked that is not worn"
+            restyle(preset=None, accent="#c01c28", bubble_mine=None, bubble_theirs=None, background=None)
+            shot("14c-an-accent")
+            red = [color(name) for name in ("own", "background")]
+            click(*place["no accent"])
+            until("the accent went", lambda: saved(preset=None, accent=None))
+            shot("14c-no-accent")
+            blue = [color(name) for name in ("own", "background")]
+            reddish = lambda color: int(color[1:3], 16) > int(color[5:7], 16)
+            assert all(map(reddish, red)) and not any(map(reddish, blue)), f"the buttons do not show the colours in use: {red}, {blue}"
+            assert color("System is worn") != color("Ocean is worn"), "nothing marks the theme that is worn"
+            wheel("4", 12)
+            x, y = place["System"]
+            xdo("mousemove", str(x), str(y), "click", "--repeat", "12", "--delay", "20", "7")
+            time.sleep(1)
             click(*place["Solid"])
             until("the theme was saved", lambda: saved(preset="Solid", accent=None, bubble_mine="#3077cd", bubble_theirs=None))
             shot("14c-theme-chosen")
-            wheel("5", 6)
+            wheel("5", 12)
             shot("14d-messages")
-            for row, before, after in (("pattern", "dots", "doodles"), ("tails", "corner", "drawn")):
+            for row, before, after, turns in (("pattern", "dots", "doodles", 0), ("tails", "corner", "drawn", 5)):
                 assert saved(**{row: before}), f"the {row} is not what it was"
+                if turns:
+                    wheel("5", turns)
+                corners = preview()
                 click(*place[row])
                 shot(f"14e-{row}")
                 click(*place[after])
                 until(f"the {row} was saved", lambda: saved(**{row: after}))
+            shot("14e-tails-drawn")
+            drawn = preview()
+            assert differ(corners, drawn), "the messages on top have no tails"
             click(*place["time"])
-            until("the time was saved", lambda: saved(time_always=True, preset="Solid"))
+            until("the time was saved", lambda: saved(time_always=True, preset="Solid", text_percent=0, radius=None))
             shot("14f-all-chosen")
+            assert differ(drawn, preview()), "the messages on top do not have their time"
             leave_settings()
             open_chat("family")
             shot("92l-all-chosen")
+
+            # A picture can be made darker, and there is no pattern on it.
             restyle(wallpaper=os.path.join(home, "wall.png"))
             action("appearance")
-            wheel("5", 6)
+            wheel("5", 12)
             shot("14g-with-a-picture")
+            click(*place["dim"])
+            until("it is darker", lambda: 25 <= look()["dim"] <= 50 and look()["dim"] % 5 == 0)
+            shot("14h-darker")
+
+            # All of it goes back, once the user is sure, and what only another
+            # version knows stays.
+            wheel("5", 60)
+            before = look()
+            click(*place["restore"])
+            shot("14i-ask-to-restore")
+            escape()
+            assert look() == before, "it was restored without a yes"
+            click(*place["restore"])
+            click(*place["yes"])
+            until("it is as it was", lambda: saved(preset=None, wallpaper=None, bubble_mine=None))
+            shot("14j-restored")
+            first = {
+                "scheme": "system", "accent": None, "bubble_mine": None, "bubble_theirs": None, "background": None, "wallpaper": None, "dim": 0,
+                "pattern": "dots", "preset": None, "text_percent": 0, "radius": None, "tails": "corner", "time_always": False, "compact": False,
+                "network_mark": "badge", "motion": "system", "media_motion": None,
+            }
+            assert look() == {**first, "of_another_version": "kept"}, look()
             leave_settings()
-            restyle(wallpaper=None)
-            action("appearance")
-            click(*place["System"])
-            until("the theme went", lambda: saved(preset=None, bubble_mine=None))
-            leave_settings()
-            restyle(pattern="dots", tails="corner", time_always=False)
 
         def the_bubbles():
             """What is in the bubbles: faces and names in their colours, what
@@ -2354,12 +2694,6 @@ def main():
                     time.sleep(0.4)
                 _, lines = xwd2png.read(os.path.join(fbdir, "Xvfb_screen0"))
                 return [line[3 * (pane + left) : 3 * (width - 20)] for line in lines[60 : height - 90]]
-
-            def differ(a, b):
-                """Whether two screens do. A picture or a letter is not drawn
-                the same to the last bit each time."""
-                far = lambda one, other: one != other and any(abs(x - y) > 24 for x, y in zip(one, other))
-                return sum(map(far, a, b)) > 3
 
             known = threading.Event()
 
@@ -2512,7 +2846,7 @@ def main():
 
             pulls(*link)
             shot("98d-pulled-from-a-link")
-            answers_none = (width - 32 if narrow else 1000, height - 96)
+            answers_none = (width - 32 if narrow else 1000, height - 86)
             click(*answers_none)
             assert len(opens()) == 2, "holding or pulling a message opened its link"
 
@@ -3000,7 +3334,7 @@ def main():
             shot("21b-both-connections")
             to_the_end()
             shot("21c-stickers")
-            press(row_end, 589)
+            press(row_end, 589, True)
             shot("21d-sync-question")
             xdo("key", "Tab", "Return")
             until("the sync is on", lambda: client.call("sticker_sync_status")["status"]["enabled"])
@@ -3028,7 +3362,7 @@ def main():
             settings_page("storage")
             to_the_end()
             pictures = 196  # the row of the pictures, now that the end is in sight
-            press(row_end, pictures)
+            press(row_end, pictures, True)
             xdo("key", "Down", "Down", "Down", "Return")  # from never to a week
             time.sleep(0.8)
             shot("22b-delete-confirm")
@@ -3040,10 +3374,10 @@ def main():
 
             # The conversation with the fewest files, the last one.
             fewest = usage()["chats"][-1]
-            press(row_middle, 589)
+            press(row_middle, 589, True)
             to_the_end()
             shot("22d-by-conversation")
-            press(row_middle, 589)
+            press(row_middle, 589, True)
             shot("22e-delete-its-files")
             xdo("key", "Tab", "Return")
             until("its files are gone", lambda: all(chat["chat"] != fewest["chat"] for chat in usage()["chats"]))
@@ -3083,7 +3417,7 @@ def main():
             press(row_middle, row(3))
             shot("47d-account-paused")
             to_the_end()
-            press(200 if narrow else width // 2 + 118, 594 if narrow else 589)
+            press(200 if narrow else width // 2 + 118, 594 if narrow else 589, True)
             shot("47e-remove-account")
             xdo("key", "Tab", "Return")
             until("it is gone", lambda: all(a["id"] != paused for a in client.call("list_accounts")["accounts"]))
@@ -3242,7 +3576,7 @@ def main():
             # One that was chosen, and stays chosen after a flip.
             chosen = {"camera": "test.back2", "last_camera": None, "rotation": {"test.back2": None}}
             client.call("set_settings", changes={"calls": chosen})
-            click(width - 108, 24)
+            header_button("video")
             call = until("the call began", calls)[0]["id"]
             pictures("test.back2", call)
             assert settings()["last_camera"] == "test.back2", "the camera a call started with is not the last one used"
@@ -3255,7 +3589,7 @@ def main():
 
             # That one is not there any more. Two are enough for the button.
             with_cameras(*CAMERAS[:2])
-            click(width - 108, 24)
+            header_button("video")
             call = until("the call began", calls)[0]["id"]
             pictures("test.front", call)
             shot("53-two-cameras")
@@ -3275,7 +3609,7 @@ def main():
 
             # One that does not start: the one before goes on.
             with_cameras(CAMERAS[0], {**CAMERAS[1], "id": "test.broken", "source": "videotestsrc num-buffers=0"})
-            click(width - 108, 24)
+            header_button("video")
             call = until("the call began", calls)[0]["id"]
             pictures("test.front", call)
             before = len(sent())
@@ -3292,7 +3626,7 @@ def main():
             desk = [{"id": id, "name": id, "source": source} for id, source in (
                 ("test.dead", "videotestsrc num-buffers=0"), ("test.desk", "videotestsrc is-live=true pattern=smpte"))]
             with_cameras(*desk)
-            click(width - 108, 24)
+            header_button("video")
             call = until("the call began", calls)[0]["id"]
             until("it did not start", lambda: logged(r"camera test\.dead"))
             time.sleep(1)
@@ -3305,7 +3639,7 @@ def main():
             # One that stops by itself is off, and is tried again when it is
             # turned on.
             with_cameras({**CAMERAS[0], "id": "test.short", "source": "videotestsrc is-live=true num-buffers=120"})
-            click(width - 108, 24)
+            header_button("video")
             call = until("the call began", calls)[0]["id"]
             until("it stopped", lambda: logged("the camera stopped"))
             until("it is off", lambda: not calls()[0]["camera_on"])
@@ -3401,7 +3735,7 @@ def main():
             write_png(face, 200, 200, (40, 120, 90, 255))
             relay.tell("chat", chat={**next(c for c in client.call("list_chats")["chats"] if c["id"] == "ana"), "avatar": face})
             time.sleep(0.5)
-            click(width - 68, 24)
+            header_button("voice")
             call = until("the call began", calls)[0]["id"]
             until("the call-audio service was found", lambda: logged("call-audio service answers"))
             time.sleep(1)
@@ -3487,13 +3821,14 @@ def main():
             sticker_of_an_older_service()
             open_chat("luis")
             open_chat("ana")
-            menu_of({"narrow": (320, 170), "wide": (400, 120)})  # on the phone, a sticker of ours
+            menu_of({"narrow": (320, 160), "wide": (400, 110)})  # on the phone, a sticker of ours
             shot("31-message-menu")
             xdo("key", "Escape")
             time.sleep(0.6)
         else:
             show_media()
             talk()
+            the_composer()
             photos()
             renamed()
             the_conversation()

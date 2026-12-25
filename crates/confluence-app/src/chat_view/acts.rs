@@ -224,7 +224,7 @@ impl ChatView {
     /// before. Returns the message that was being changed.
     pub(super) fn stop_edit(&self) -> Option<Message> {
         let editing = self.state.borrow_mut().editing.take()?;
-        self.reply_bar.set_visible(false);
+        self.reply_bar.hide();
         self.fill_entry(&editing.before);
         self.dress_action();
         Some(editing.message)

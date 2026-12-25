@@ -44,12 +44,15 @@ fn microphone(named: Option<String>) -> String {
 }
 
 /// Mono 48 kHz Opus at voice bitrate is what both WhatsApp and the Matrix
-/// voice-message convention expect.
+/// voice-message convention expect. What is recorded goes in the file ten times
+/// a second and at once: one that is paused can be played as far as it got,
+/// without coming to an end.
 fn recording_pipeline(source: &str) -> String {
     format!(
         "{source} ! audioconvert ! audioresample \
              ! audio/x-raw,format=S16LE,rate=48000,channels=1 ! tee name=t \
-             t. ! queue ! opusenc bitrate=24000 audio-type=voice ! oggmux ! filesink name=out \
+             t. ! queue ! opusenc bitrate=24000 audio-type=voice ! oggmux max-delay=100000000 max-page-delay=100000000 \
+             ! filesink name=out buffer-mode=unbuffered \
              t. ! queue leaky=downstream ! appsink name=meter sync=false"
     )
 }
@@ -134,10 +137,42 @@ pub struct Recording {
     pub waveform: Vec<u8>,
 }
 
+/// How long something was recorded, without the times it was paused.
+#[derive(Clone, Copy, Debug)]
+struct Clock {
+    /// Up to the last pause.
+    before: Duration,
+    /// When it went on, unless it is paused.
+    since: Option<Instant>,
+}
+
+impl Clock {
+    fn start(now: Instant) -> Clock {
+        Clock { before: Duration::ZERO, since: Some(now) }
+    }
+
+    fn elapsed(&self, now: Instant) -> Duration {
+        self.before + self.since.map_or(Duration::ZERO, |since| now.saturating_duration_since(since))
+    }
+
+    fn pause(&mut self, now: Instant) {
+        self.before = self.elapsed(now);
+        self.since = None;
+    }
+
+    fn resume(&mut self, now: Instant) {
+        self.since.get_or_insert(now);
+    }
+
+    fn is_paused(&self) -> bool {
+        self.since.is_none()
+    }
+}
+
 pub struct Recorder {
     pipeline: gst::Pipeline,
     levels: Arc<Mutex<Vec<u8>>>,
-    started: Instant,
+    clock: Clock,
     path: PathBuf,
 }
 
@@ -189,11 +224,37 @@ impl Recorder {
         );
 
         pipeline.set_state(gst::State::Playing).context("starting the microphone")?;
-        Ok(Recorder { pipeline, levels, started: Instant::now(), path })
+        Ok(Recorder { pipeline, levels, clock: Clock::start(Instant::now()), path })
     }
 
+    /// How long it recorded so far.
     pub fn elapsed(&self) -> Duration {
-        self.started.elapsed()
+        self.clock.elapsed(Instant::now())
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.clock.is_paused()
+    }
+
+    /// Rests, and keeps what it has. The microphone is not heard meanwhile.
+    pub fn pause(&mut self) -> Result<()> {
+        self.pipeline.set_state(gst::State::Paused).context("pausing the microphone")?;
+        self.clock.pause(Instant::now());
+        Ok(())
+    }
+
+    /// Goes on in the same file.
+    pub fn resume(&mut self) -> Result<()> {
+        self.pipeline.set_state(gst::State::Playing).context("starting the microphone again")?;
+        self.clock.resume(Instant::now());
+        Ok(())
+    }
+
+    /// What it recorded so far. While it is paused its file can be played, up to
+    /// a tenth of a second from its end.
+    pub fn so_far(&self) -> Recording {
+        let levels = self.levels.lock().map(|l| l.clone()).unwrap_or_default();
+        Recording { path: self.path.clone(), duration_ms: self.elapsed().as_millis() as u64, waveform: waveform(&levels) }
     }
 
     /// Loudness right now, 0–100, for the recording indicator.
@@ -208,9 +269,14 @@ impl Recorder {
             self.cancel();
             return Ok(None);
         }
-        let duration_ms = self.started.elapsed().as_millis() as u64;
-        // The muxer writes its last page on end of stream; wait for it.
+        let recorded = self.so_far();
+        // The muxer writes its last page on end of stream; wait for it. A
+        // pipeline that rests lets it through once it goes on, and records
+        // nothing more.
         self.pipeline.send_event(gst::event::Eos::new());
+        if self.is_paused() {
+            let _ = self.pipeline.set_state(gst::State::Playing);
+        }
         if let Some(bus) = self.pipeline.bus() {
             let _ = bus.timed_pop_filtered(
                 gst::ClockTime::from_seconds(3),
@@ -218,14 +284,13 @@ impl Recorder {
             );
         }
         let _ = self.pipeline.set_state(gst::State::Null);
-        let levels = self.levels.lock().map(|l| l.clone()).unwrap_or_default();
         let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
         if size == 0 {
             let _ = std::fs::remove_file(&self.path);
             return Err(anyhow!("nothing was recorded"));
         }
         let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
-        Ok(Some(Recording { path: self.path.clone(), duration_ms, waveform: waveform(&levels) }))
+        Ok(Some(recorded))
     }
 
     pub fn cancel(self) {
@@ -272,6 +337,28 @@ impl Track {
             ts: m.ts,
             gone: media.state == MediaState::Gone,
         })
+    }
+
+    /// A recording that was not sent yet, to be heard before that. It is of no
+    /// message, and nothing that arrives is played after it.
+    pub fn take(recording: &Path, duration_ms: u64) -> Track {
+        Track {
+            key: Key::default(),
+            path: Some(recording.to_string_lossy().into_owned()),
+            kind: MediaKind::Voice,
+            title: String::new(),
+            file_name: None,
+            duration_ms,
+            outgoing: true,
+            unheard: false,
+            ts: Timestamp::MAX,
+            gone: false,
+        }
+    }
+
+    /// Whether it is one of those.
+    pub fn is_take(&self) -> bool {
+        self.key.2.is_empty()
     }
 
     fn is_here(&self) -> bool {
@@ -396,6 +483,11 @@ impl PlayState {
     /// Whether this message is the one loaded.
     pub fn is(&self, key: &Key) -> bool {
         self.track.as_ref().is_some_and(|t| t.key == *key)
+    }
+
+    /// Whether a recording that was not sent yet is loaded.
+    pub fn is_take(&self) -> bool {
+        self.track.as_ref().is_some_and(Track::is_take)
     }
 
     /// How far it is, 0 to 1.
@@ -1110,6 +1202,48 @@ mod tests {
         assert!(too_short(Duration::from_millis(699)));
         assert!(!too_short(Duration::from_millis(700)));
         assert!(!too_short(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_pause_is_no_part_of_a_recording() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut clock = Clock::start(start);
+        assert_eq!((clock.elapsed(at(2000)), clock.is_paused()), (Duration::from_millis(2000), false));
+        clock.pause(at(2000));
+        assert_eq!((clock.elapsed(at(9000)), clock.is_paused()), (Duration::from_millis(2000), true));
+        // Once more changes nothing.
+        clock.pause(at(9500));
+        clock.resume(at(10_000));
+        clock.resume(at(10_500));
+        assert_eq!((clock.elapsed(at(11_000)), clock.is_paused()), (Duration::from_millis(3000), false));
+        clock.pause(at(11_000));
+        clock.resume(at(60_000));
+        assert_eq!(clock.elapsed(at(60_250)), Duration::from_millis(3250));
+        // A slip of the finger is one of what was recorded.
+        let mut slip = Clock::start(start);
+        slip.pause(at(400));
+        assert!(too_short(slip.elapsed(at(30_000))));
+    }
+
+    #[test]
+    fn a_recording_is_written_as_it_comes() {
+        // The one that is paused is played from its file.
+        let pipeline = recording_pipeline("audiotestsrc");
+        assert!(pipeline.contains("oggmux max-delay=100000000 max-page-delay=100000000 "), "{pipeline}");
+        assert!(pipeline.contains("filesink name=out buffer-mode=unbuffered "), "{pipeline}");
+    }
+
+    #[test]
+    fn nothing_follows_a_recording_that_is_heard_before_it_is_sent() {
+        let take = Track::take(Path::new("/nowhere/voice.ogg"), 4200);
+        assert!(take.is_take() && !take.unheard && !take.is_here());
+        assert_eq!((take.label(), take.duration_ms), (tr("Voice message").to_string(), 4200));
+        assert!(!Track::of(&message("one", 1, MediaKind::Voice)).unwrap().is_take());
+        // A voice message that comes meanwhile waits for its own time.
+        let mut queue = Queue::default();
+        queue.take_in(&message("new", i64::MAX - 1, MediaKind::Voice), &take);
+        assert!(queue.is_empty() && queue.0.is_empty());
     }
 
     #[test]

@@ -740,20 +740,75 @@ button.person-chip {
 .composer {
   padding: 6px;
 }
-.composer-entry {
-  border-radius: 20px;
+.composer-pill {
+  min-height: 44px;
+  border-radius: 22px;
   background-color: @card_bg_color;
+  box-shadow: 0 1px 2px alpha(black, 0.1);
+}
+.composer button.side {
+  min-width: 40px;
+  min-height: 44px;
+  padding: 0;
+}
+.composer button.action {
+  min-width: 48px;
+  min-height: 48px;
+  padding: 0;
+}
+/* A finger is on it: it is seen around it, and takes no more room. */
+.composer button.action.held {
+  transform: scale(1.17);
 }
 .composer-entry textview,
 .composer-entry textview text {
   background: none;
 }
+/* They would go on outside of the round corners. */
+.composer-entry undershoot {
+  background: none;
+  box-shadow: none;
+}
 .reply-bar {
-  padding: 2px 2px 2px 10px;
+  padding: 4px 0 0 14px;
+}
+.reply-bar .about {
+  min-height: 36px;
+  padding-left: 8px;
   border-left: 3px solid @accent_color;
 }
+.reply-bar button {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+}
+.record-row {
+  min-height: 44px;
+  padding-right: 4px;
+}
 .recording-dot {
-  font-size: 0.8em;
+  min-width: 8px;
+  min-height: 8px;
+  border-radius: 4px;
+  background-color: @error_color;
+}
+.record-row button.resume {
+  color: @error_color;
+}
+.record-bars {
+  color: @accent_color;
+}
+.slide-hint {
+  padding-right: 6px;
+}
+/* Its lock is over the middle of the button that is held. */
+.lock-chip {
+  margin: 0 6px 8px 6px;
+  padding: 8px 16px 8px 14px;
+  border-radius: 9999px;
+  color: @window_fg_color;
+  background-color: @popover_bg_color;
+  box-shadow: 0 1px 4px alpha(black, 0.25);
 }
 
 /* Calls */
@@ -855,6 +910,22 @@ button.call-back {
   min-height: 0;
 }
 
+/* Emoji to write with */
+.emoji-groups button {
+  min-width: 0;
+}
+.emoji-grid {
+  background: none;
+}
+.emoji-grid > child {
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+  border-radius: 10px;
+}
+.emoji-grid .emoji {
+  font-size: 1.7em;
+}
 .sticker-badge {
   opacity: 0.75;
   padding: 1px;
@@ -862,17 +933,63 @@ button.call-back {
   background-color: alpha(@window_bg_color, 0.7);
 }
 
-.theme-swatch {
-  border-radius: 18px;
-  box-shadow: inset 0 0 0 1px alpha(currentColor, 0.15);
+/* The page about the look: a few messages over it, and small conversations for
+ * the themes */
+.over-look {
+  padding: 12px 12px 6px 12px;
 }
-
-.theme-swatch.solid {
+.look-preview {
+  border-radius: 12px;
+  box-shadow: inset 0 0 0 1px alpha(currentColor, 0.08);
+}
+.look-preview .service-line {
+  margin: 0;
+  padding: 3px 12px;
+}
+.look-preview .bubble {
+  padding: 5px 10px;
+}
+.look-preview button.voice-button {
+  min-width: 30px;
+  min-height: 30px;
+}
+button.theme-mini,
+button.theme-mini:checked {
+  padding: 4px 6px;
+  background: none;
+  font-weight: normal;
+}
+.mini-chat {
+  margin: 4px;
+  border-radius: 12px;
+  box-shadow: 0 0 0 1px alpha(currentColor, 0.15);
+}
+button.theme-mini:hover .mini-chat {
+  box-shadow: 0 0 0 1px alpha(currentColor, 0.4);
+}
+button.theme-mini:checked .mini-chat {
+  box-shadow: 0 0 0 2px @accent_bg_color;
+}
+.mini-check {
+  min-width: 20px;
+  min-height: 20px;
+  margin: 8px;
+  border-radius: 10px;
+  color: @accent_fg_color;
   background-color: @accent_bg_color;
+  -gtk-icon-size: 12px;
 }
-
-.theme-swatch.system {
-  background-image: linear-gradient(135deg, @accent_bg_color 50%, @card_bg_color 50%);
+.scale-row {
+  padding: 10px 12px 4px 12px;
+}
+.scale-row scale {
+  padding-left: 0;
+  padding-right: 0;
+}
+.narrow .schemes button {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
 }
 
 button.sticker-pick {
@@ -926,8 +1043,24 @@ row.account-row {
   background-color: currentColor;
 }
 
+/* On a phone, what a finger touches is as large as its tip. A button with words
+ * is wide enough, and those of the window are the theme's. */
 window.narrow popover.menu modelbutton {
   min-height: 44px;
+}
+window.narrow headerbar button:not(.text-button):not(.pill):not(.titlebutton),
+window.narrow .composer button.flat {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+}
+window.narrow headerbar windowcontrols button {
+  min-width: 24px;
+  min-height: 24px;
+}
+/* Nine of them, on the narrowest one. */
+window.narrow .composer .emoji-groups button {
+  min-width: 0;
 }
 
 /* The header of a conversation, where a tap on it opens the page about the chat.

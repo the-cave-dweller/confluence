@@ -5,6 +5,8 @@
 //! Everything left unset follows the system: its light or dark preference
 //! and, where the toolkit knows it, its accent colour.
 
+mod page;
+
 use std::cell::{Cell, RefCell};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
@@ -82,6 +84,14 @@ pub struct Manner {
     pub times: bool,
 }
 
+/// How dark a background picture can be made, in percent.
+pub const MOST_DIM: u32 = 60;
+
+/// Nothing for anything that is no percentage.
+fn read_dim<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?.as_u64().unwrap_or_default().min(MOST_DIM.into()) as u32)
+}
+
 /// A switch, off for anything that is no answer to it.
 fn read_switch<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     Ok(serde_json::Value::deserialize(d)?.as_bool().unwrap_or_default())
@@ -102,6 +112,9 @@ pub struct Appearance {
     pub background: Option<String>,
     /// Picture drawn behind the conversation.
     pub wallpaper: Option<String>,
+    /// How much darker that is, in percent.
+    #[serde(deserialize_with = "read_dim")]
+    pub dim: u32,
     /// What is behind it while there is no picture.
     pub pattern: Pattern,
     /// Text size of messages, in percent; zero keeps the default.
@@ -262,6 +275,26 @@ impl Appearance {
         look = look.worn(dark, system_accent);
         look.preset = look.preset.filter(|name| name != "System");
         look
+    }
+
+    /// Nothing chosen any more, except for what is only known elsewhere.
+    fn restored(&self) -> Appearance {
+        Appearance { other: self.other.clone(), ..Appearance::default() }
+    }
+
+    /// The ready-made theme that is worn, if it is one.
+    fn theme_name(&self) -> Option<&str> {
+        self.preset.as_deref().or((self.colors() == [None; 4]).then_some("System"))
+    }
+
+    /// The colours that are on show: accent, own bubble, others' bubble and
+    /// background.
+    fn used(&self, dark: bool, system_accent: (u8, u8, u8)) -> [(u8, u8, u8); 4] {
+        // A picture is over the colour.
+        let look = Appearance { wallpaper: None, ..self.clone() };
+        let on = grounds(&look, dark, system_accent);
+        let accent = look.accent.as_deref().and_then(parse).unwrap_or(system_accent);
+        [accent, on.mine, on.theirs, on.behind.unwrap_or(accent)]
     }
 
     /// The same choices with one colour changed. That is no ready-made theme
@@ -470,6 +503,12 @@ fn sender_css(look: &Appearance, dark: bool, system_accent: (u8, u8, u8)) -> Str
             );
         }
     }
+    // Over the field, which is a card, there is who is answered.
+    let card = if dark { mix((0x22, 0x22, 0x26), (255, 255, 255), 0.08) } else { (255, 255, 255) };
+    for (n, color) in SENDERS[usize::from(dark)].into_iter().enumerate() {
+        let color = hex(readable(color, card));
+        out += &format!(".reply-bar label.sender-{n} {{ color: {color}; }}\n.reply-bar .about.sender-{n} {{ border-left-color: {color}; }}\n");
+    }
     out
 }
 
@@ -624,8 +663,10 @@ pub fn css(look: &Appearance, dark: bool, system_accent: (u8, u8, u8)) -> String
     if let Some(uri) = wallpaper {
         // The address goes inside a quoted string.
         let uri = uri.replace('\\', "\\\\").replace('"', "\\\"");
+        let dim = format!("alpha(black, {})", f64::from(look.dim.min(MOST_DIM)) / 100.0);
+        let dim = if look.dim > 0 { format!("linear-gradient({dim}, {dim}), ") } else { String::new() };
         out += &format!(
-            ".chat-background {{ background-image: url(\"{uri}\"); background-size: cover; background-position: center; }}\n"
+            ".chat-background {{ background-image: {dim}url(\"{uri}\"); background-size: cover; background-position: center; }}\n"
         );
         // Lines that stand on the picture get a ground of their own, and the
         // time of a sticker has that of its bubble.
@@ -723,6 +764,8 @@ impl Theme {
             manager.connect_notify_local(Some(ACCENT), move |_, _| {
                 if let Some(theme) = weak.upgrade() {
                     theme.apply();
+                    // Colours nobody chose come from it.
+                    theme.show_again();
                 }
             });
         }
@@ -848,16 +891,27 @@ impl Theme {
         }
     }
 
+    /// The same, for what more of the page follows from than where it was chosen:
+    /// the other colours, the theme that is worn, the messages on top.
+    fn choose(&self, change: impl FnOnce(&mut Appearance)) {
+        // Showing it again in the middle of that would end it too early.
+        if self.filling.get() {
+            return;
+        }
+        self.change(change);
+        self.show_again();
+    }
+
     /// A colour row: a colour button and a button that goes back to the
-    /// default. Returns the row and a function that shows a value in it.
+    /// default. Returns the row and a function that shows a value in it. `at` is
+    /// its place among the colours that one can choose.
     fn color_row(
         self: &Rc<Self>,
         title: &str,
         subtitle: &str,
+        at: usize,
         get: fn(&Appearance) -> &Option<String>,
         set: fn(&mut Appearance, Option<String>),
-        // Named colour of the theme shown while nothing is chosen.
-        fallback: &'static str,
     ) -> (adw::ActionRow, Rc<dyn Fn()>) {
         let row = adw::ActionRow::new();
         row.set_title(title);
@@ -876,40 +930,30 @@ impl Theme {
             let (row, button, reset) = (row.downgrade(), button.downgrade(), reset.downgrade());
             Rc::new(move || {
                 let (Some(row), Some(button), Some(reset)) = (row.upgrade(), button.upgrade(), reset.upgrade()) else { return };
-                let value = get(&theme.worn()).clone();
+                let look = theme.worn();
+                let value = get(&look).clone();
+                let (dark, accent) = seen();
+                // Also while nothing was chosen it is the one that is seen.
+                let (r, g, b) = look.used(dark, accent)[at];
+                let part = |v: u8| f32::from(v) / 255.0;
                 theme.filling.set(true);
-                #[allow(deprecated)]
-                let shown = match value.as_deref().and_then(|c| gdk::RGBA::parse(c).ok()) {
-                    Some(rgba) => Some(rgba),
-                    // The theme's own colour, as the widgets resolve it.
-                    None => row.style_context().lookup_color(fallback),
-                };
-                if let Some(rgba) = shown {
-                    button.set_rgba(&rgba);
-                }
+                button.set_rgba(&gdk::RGBA::new(part(r), part(g), part(b), 1.0));
                 theme.filling.set(false);
                 reset.set_visible(value.is_some());
                 row.set_subtitle(if value.is_some() { "" } else { &subtitle });
             })
         };
-        let (theme, shown) = (self.clone(), show.clone());
+        let theme = self.clone();
         button.connect_rgba_notify(move |b| {
-            // Filled in by the program, not picked by the user.
-            if theme.filling.get() {
-                return;
-            }
+            // Not when it is filled in by the program.
             let color = hex(bytes(b.rgba()));
             let (dark, accent) = seen();
-            theme.change(|look| *look = look.recolored(dark, accent, |look| set(look, Some(color))));
-            if !theme.filling.get() {
-                shown();
-            }
+            theme.choose(|look| *look = look.recolored(dark, accent, |look| set(look, Some(color))));
         });
-        let (theme, shown) = (self.clone(), show.clone());
+        let theme = self.clone();
         reset.connect_clicked(move |_| {
             let (dark, accent) = seen();
-            theme.change(|look| *look = look.recolored(dark, accent, |look| set(look, None)));
-            shown();
+            theme.choose(|look| *look = look.recolored(dark, accent, |look| set(look, None)));
         });
         show();
         (row, show)
@@ -1019,254 +1063,6 @@ impl Theme {
         group.add(&compact);
         (group, show)
     }
-
-    /// The page of the settings with all of it. It follows the choices for as
-    /// long as it is there.
-    pub fn page(self: &Rc<Self>) -> adw::PreferencesPage {
-        let page = adw::PreferencesPage::new();
-        page.set_title(tr("Appearance"));
-        page.set_icon_name(Some("applications-graphics-symbolic"));
-
-        // Light or dark.
-        let scheme_group = adw::PreferencesGroup::new();
-        scheme_group.set_title(tr("Theme"));
-        let scheme = adw::ComboRow::new();
-        scheme.set_title(tr("Light or dark"));
-        scheme.set_model(Some(&gtk::StringList::new(&[tr("Follow the system"), tr("Light"), tr("Dark")])));
-        let theme = self.clone();
-        scheme.connect_selected_notify(move |row| {
-            let chosen = match row.selected() {
-                1 => Scheme::Light,
-                2 => Scheme::Dark,
-                _ => Scheme::System,
-            };
-            theme.change(|look| look.scheme = chosen);
-        });
-        scheme_group.add(&scheme);
-
-        // Colours.
-        let colors = adw::PreferencesGroup::new();
-        colors.set_title(tr("Colours"));
-        let rows = [
-            self.color_row(tr("Accent colour"), tr("The system's"), |l| &l.accent, |l, v| l.accent = v, "accent_bg_color"),
-            self.color_row(tr("My bubbles"), tr("From the accent colour"), |l| &l.bubble_mine, |l, v| l.bubble_mine = v, "accent_bg_color"),
-            self.color_row(tr("Bubbles I receive"), tr("From the theme"), |l| &l.bubble_theirs, |l, v| l.bubble_theirs = v, "card_bg_color"),
-            self.color_row(tr("Chat background"), tr("From the theme"), |l| &l.background, |l, v| l.background = v, "window_bg_color"),
-        ];
-        let refresh: Vec<Rc<dyn Fn()>> = rows.iter().map(|(_, show)| show.clone()).collect();
-        for (row, _) in &rows {
-            colors.add(row);
-        }
-
-        // Background picture.
-        let wallpaper = adw::ActionRow::new();
-        // Its subtitle is the name of a file, which is not markup.
-        wallpaper.set_use_markup(false);
-        wallpaper.set_title(tr("Background picture"));
-        let choose = gtk::Button::with_label(tr("Choose…"));
-        choose.set_valign(gtk::Align::Center);
-        let clear = gtk::Button::from_icon_name("edit-undo-symbolic");
-        clear.set_tooltip_text(Some(tr("Back to the default")));
-        clear.set_valign(gtk::Align::Center);
-        clear.add_css_class("flat");
-        wallpaper.add_suffix(&clear);
-        wallpaper.add_suffix(&choose);
-        let pattern = adw::ComboRow::new();
-        pattern.set_title(tr("Pattern"));
-        pattern.set_model(Some(&gtk::StringList::new(&[tr("No pattern"), tr("Dots"), tr("Doodles")])));
-        let show_wallpaper: Rc<dyn Fn()> = {
-            let (theme, row, clear, pattern) = (self.clone(), wallpaper.downgrade(), clear.downgrade(), pattern.downgrade());
-            Rc::new(move || {
-                let (Some(row), Some(clear), Some(pattern)) = (row.upgrade(), clear.upgrade(), pattern.upgrade()) else { return };
-                let path = theme.look.borrow().wallpaper.clone();
-                clear.set_visible(path.is_some());
-                let name = path.as_deref().and_then(|p| std::path::Path::new(p).file_name()).map(|n| n.to_string_lossy().into_owned());
-                row.set_subtitle(name.as_deref().unwrap_or(tr("None")));
-                // The picture is over it.
-                pattern.set_sensitive(path.is_none());
-                pattern.set_subtitle(if path.is_some() { tr("Not used with a background picture") } else { "" });
-            })
-        };
-        show_wallpaper();
-        let (theme, shown, anchor) = (self.clone(), show_wallpaper.clone(), page.downgrade());
-        choose.connect_clicked(move |_| {
-            let filter = gtk::FileFilter::new();
-            filter.set_name(Some(tr("Pictures")));
-            filter.add_mime_type("image/*");
-            let filters = gio::ListStore::new::<gtk::FileFilter>();
-            filters.append(&filter);
-            let picker = gtk::FileDialog::new();
-            picker.set_filters(Some(&filters));
-            let window = anchor.upgrade().and_then(|page| page.root()).and_downcast::<gtk::Window>();
-            let (theme, shown) = (theme.clone(), shown.clone());
-            picker.open(window.as_ref(), gio::Cancellable::NONE, move |result| {
-                if let Some(path) = result.ok().and_then(|f| f.path()) {
-                    theme.change(|look| look.wallpaper = Some(path.to_string_lossy().into_owned()));
-                    shown();
-                }
-            });
-        });
-        let (theme, shown) = (self.clone(), show_wallpaper.clone());
-        clear.connect_clicked(move |_| {
-            theme.change(|look| look.wallpaper = None);
-            shown();
-        });
-        colors.add(&wallpaper);
-        let theme = self.clone();
-        pattern.connect_selected_notify(move |row| {
-            let chosen = match row.selected() {
-                0 => Pattern::None,
-                1 => Pattern::Dots,
-                _ => Pattern::Doodles,
-            };
-            theme.change(|look| look.pattern = chosen);
-        });
-        colors.add(&pattern);
-
-        // Ready-made combinations.
-        let presets = adw::PreferencesGroup::new();
-        presets.set_title(tr("Ready-made themes"));
-        let swatches = gtk::FlowBox::new();
-        swatches.set_selection_mode(gtk::SelectionMode::None);
-        swatches.set_max_children_per_line(4);
-        swatches.set_min_children_per_line(3);
-        swatches.set_homogeneous(true);
-        for (name, preset) in &PRESETS {
-            let button = gtk::Button::new();
-            let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
-            let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            dot.set_size_request(36, 36);
-            dot.set_halign(gtk::Align::Center);
-            dot.add_css_class("theme-swatch");
-            if let Colors::Sets { accent, .. } = preset {
-                // Each swatch carries its own colour.
-                let own = gtk::CssProvider::new();
-                own.load_from_string(&format!(".theme-swatch {{ background-color: {accent}; }}"));
-                #[allow(deprecated)]
-                dot.style_context().add_provider(&own, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
-            } else {
-                dot.add_css_class(if matches!(preset, Colors::Solid) { "solid" } else { "system" });
-            }
-            content.append(&dot);
-            let label = gtk::Label::new(Some(tr(name)));
-            label.add_css_class("caption");
-            content.append(&label);
-            button.set_child(Some(&content));
-            button.add_css_class("flat");
-            let (theme, refresh, shown) = (self.clone(), refresh.clone(), show_wallpaper.clone());
-            button.connect_clicked(move |_| {
-                let (dark, accent) = seen();
-                theme.change(|look| *look = look.dressed(name, dark, accent));
-                for show in &refresh {
-                    show();
-                }
-                shown();
-            });
-            swatches.insert(&button, -1);
-        }
-        presets.add(&swatches);
-
-        // Messages.
-        let messages = adw::PreferencesGroup::new();
-        messages.set_title(tr("Messages"));
-        let text = adw::SpinRow::with_range(70.0, 200.0, 5.0);
-        text.set_title(tr("Text size"));
-        // Its text has a sign that is no digit.
-        text.set_numeric(false);
-        text.connect_output(|row| {
-            row.set_text(&format!("{} %", row.value().round()));
-            true
-        });
-        // What is no number changes nothing.
-        text.connect_input(|row| Some(Ok(percent(&row.text()).unwrap_or(row.value()))));
-        let theme = self.clone();
-        text.connect_value_notify(move |row| {
-            let value = row.value().round() as u32;
-            theme.change(|look| look.text_percent = if value == 100 { 0 } else { value });
-        });
-        messages.add(&text);
-        let radius = adw::SpinRow::with_range(0.0, 28.0, 1.0);
-        radius.set_title(tr("Bubble corners"));
-        let theme = self.clone();
-        radius.connect_value_notify(move |row| {
-            let value = row.value().round() as u32;
-            theme.change(|look| look.radius = if value == RADIUS { None } else { Some(value) });
-        });
-        messages.add(&radius);
-        let tails = adw::ComboRow::new();
-        tails.set_title(tr("Bubble tails"));
-        tails.set_model(Some(&gtk::StringList::new(&[tr("Corner"), tr("Drawn")])));
-        let theme = self.clone();
-        tails.connect_selected_notify(move |row| {
-            let chosen = if row.selected() == 1 { Tails::Drawn } else { Tails::Corner };
-            theme.change(|look| look.tails = chosen);
-        });
-        messages.add(&tails);
-        let times = adw::SwitchRow::new();
-        times.set_title(tr("Time on each message"));
-        let theme = self.clone();
-        times.connect_active_notify(move |row| {
-            let chosen = row.is_active();
-            theme.change(|look| look.time_always = chosen);
-        });
-        messages.add(&times);
-        let (chat_list, show_chat_list) = self.chat_list_group();
-        let (motion, show_motion) = self.motion_group();
-
-        // The choices, in every control.
-        let theme = self.clone();
-        let fill: Rc<dyn Fn()> = Rc::new(move || {
-            let look = theme.look.borrow().clone();
-            theme.filling.set(true);
-            scheme.set_selected(match look.scheme {
-                Scheme::System => 0,
-                Scheme::Light => 1,
-                Scheme::Dark => 2,
-            });
-            text.set_value(if look.text_percent == 0 { 100.0 } else { look.text_percent as f64 });
-            radius.set_value(look.radius.unwrap_or(RADIUS) as f64);
-            tails.set_selected(match look.tails {
-                Tails::Corner => 0,
-                Tails::Drawn => 1,
-            });
-            times.set_active(look.time_always);
-            pattern.set_selected(match look.pattern {
-                Pattern::None => 0,
-                Pattern::Dots => 1,
-                Pattern::Doodles => 2,
-            });
-            theme.filling.set(false);
-            for show in &refresh {
-                show();
-            }
-            show_wallpaper();
-            show_chat_list();
-            show_motion();
-        });
-        fill();
-        let (weak, own) = (Rc::downgrade(self), Rc::downgrade(&fill));
-        *self.refresh.borrow_mut() = Some(fill);
-        page.connect_destroy(move |_| {
-            // Another page may have taken its place already.
-            let Some((theme, own)) = weak.upgrade().zip(own.upgrade()) else { return };
-            if theme.refresh.borrow().as_ref().is_some_and(|other| Rc::ptr_eq(other, &own)) {
-                theme.refresh.take();
-            }
-        });
-
-        page.add(&scheme_group);
-        page.add(&presets);
-        page.add(&colors);
-        page.add(&messages);
-        page.add(&chat_list);
-        page.add(&motion);
-        page
-    }
-}
-
-/// The number somebody wrote for a percentage, with or without its sign.
-fn percent(written: &str) -> Option<f64> {
-    written.replace('%', "").trim().replace(',', ".").parse::<f64>().ok().filter(|value| value.is_finite())
 }
 
 #[cfg(test)]
@@ -1419,9 +1215,66 @@ mod tests {
     }
 
     #[test]
-    fn a_percentage_is_read_as_it_is_written() {
-        assert_eq!(["100 %", "105%", " 90 ", "87,5 %"].map(percent), [Some(100.0), Some(105.0), Some(90.0), Some(87.5)]);
-        assert_eq!(["", "%", "big", "1 0", "inf", "nan"].map(percent), [None; 6]);
+    fn the_buttons_have_the_colours_in_use() {
+        for (dark, window) in [(false, (0xfa, 0xfa, 0xfb)), (true, (0x22, 0x22, 0x26))] {
+            // Nothing chosen: the bubbles of the user have a part of the accent.
+            let plain = Appearance { pattern: Pattern::None, ..Appearance::default() };
+            let [accent, mine, _, behind] = plain.used(dark, BLUE);
+            assert_eq!((accent, mine, behind), (BLUE, mix(window, BLUE, 0.24), window));
+            // Of the one that was chosen.
+            let red = Appearance { accent: Some("#c01c28".into()), ..plain };
+            assert_eq!(red.used(dark, BLUE)[..2], [(0xc0, 0x1c, 0x28), mix(window, (0xc0, 0x1c, 0x28), 0.24)]);
+        }
+        // What was chosen is what it is.
+        let look = Appearance::default().dressed("Ocean", false, BLUE);
+        assert_eq!(look.used(false, BLUE).map(hex), ["#1c71d8", "#d0e3fa", "#ffffff", "#e8f0fa"]);
+    }
+
+    #[test]
+    fn a_picture_is_dimmed() {
+        let of = |look: Appearance| css(&look, false);
+        let picture = Appearance { wallpaper: Some("/a b.jpg".into()), ..Appearance::default() };
+        assert!(of(picture.clone()).contains(".chat-background { background-image: url(\"file:///a%20b.jpg\");"));
+        let dimmed = of(Appearance { dim: 35, ..picture });
+        let layers = "background-image: linear-gradient(alpha(black, 0.35), alpha(black, 0.35)), url(\"file:///a%20b.jpg\");";
+        assert!(dimmed.contains(layers), "{dimmed}");
+        // There is nothing to dim without one.
+        assert_eq!(of(Appearance { dim: 35, ..Appearance::default() }), of(Appearance::default()));
+        // As much of it as there may be, whoever wrote it.
+        let read = |text: &str| serde_json::from_str::<Appearance>(text).unwrap().dim;
+        assert_eq!([r#"{"dim":20}"#, r#"{"dim":200}"#, r#"{"dim":-3}"#, r#"{"dim":"much"}"#, "{}"].map(read), [20, MOST_DIM, 0, 0, 0]);
+    }
+
+    #[test]
+    fn everything_goes_back_to_what_it_was() {
+        let text = r##"{"scheme":"dark","preset":"Ocean","accent":"#1c71d8","bubble_mine":"#1a5fb4","bubble_theirs":"#263a52",
+            "background":"#101a26","wallpaper":"/a.jpg","dim":30,"pattern":"doodles","text_percent":130,"radius":4,"tails":"drawn",
+            "time_always":true,"motion":"off","media_motion":"never","network_mark":"edge","compact":true,"of_a_newer_one":[1,2]}"##;
+        let look: Appearance = serde_json::from_str(text).unwrap();
+        let all = serde_json::to_value(&look).unwrap();
+        let first = serde_json::to_value(Appearance::default()).unwrap();
+        // Every key was another, so that none can be forgotten here.
+        for (key, value) in first.as_object().unwrap() {
+            assert_ne!(all.get(key), Some(value), "{key}");
+        }
+        let restored = look.restored();
+        assert_eq!(Appearance { other: Default::default(), ..restored.clone() }, Appearance::default());
+        // What is not known here is no matter of this program.
+        assert_eq!(serde_json::to_value(&restored).unwrap()["of_a_newer_one"], serde_json::json!([1, 2]));
+        assert_eq!(restored.theme_name(), Some("System"));
+    }
+
+    #[test]
+    fn the_theme_that_is_worn_is_marked() {
+        assert_eq!(Appearance::default().theme_name(), Some("System"));
+        for (name, _) in &PRESETS {
+            for dark in [true, false] {
+                assert_eq!(Appearance::default().dressed(name, dark, BLUE).theme_name(), Some(*name));
+            }
+        }
+        // With a colour of its own it is none of them.
+        let look = Appearance::default().dressed("Forest", false, BLUE).recolored(false, BLUE, |look| look.accent = Some("#000000".into()));
+        assert_eq!(look.theme_name(), None);
     }
 
     #[test]
@@ -1448,10 +1301,13 @@ mod tests {
                 }
             }
         }
-        // On the plain bubbles they are what they were chosen to be.
+        // On the plain bubbles they are what they were chosen to be, and so
+        // they are over the field.
         for (dark, colors) in [(false, SENDERS[0]), (true, SENDERS[1])] {
             let sheet = sender_css(&Appearance::default(), dark, BLUE);
             for (n, color) in colors.into_iter().enumerate() {
+                assert_eq!(written(&sheet, &format!(".reply-bar label.sender-{n}")), Some(color));
+                assert_eq!(written(&sheet, &format!(".reply-bar .about.sender-{n}")), Some(color));
                 assert_eq!(written(&sheet, &format!(".bubble.theirs label.sender-{n}")), Some(color));
             }
         }

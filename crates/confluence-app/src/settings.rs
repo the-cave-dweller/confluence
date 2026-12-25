@@ -512,7 +512,7 @@ impl Dialog {
                 Page::Media => self.media(),
                 Page::Storage => self.storage(),
                 Page::Privacy => self.privacy(),
-                Page::Appearance => self.theme.page(),
+                Page::Appearance => return self.show_page(&framed(page.title(), &self.theme.page())),
                 Page::Accounts => self.accounts_page(),
             }
             .upcast(),

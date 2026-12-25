@@ -4,7 +4,6 @@
 use std::time::{Duration, Instant};
 
 use gtk::glib;
-use gtk::prelude::*;
 use confluence_core::ipc::{Reply, Request};
 use confluence_core::model::*;
 
@@ -47,6 +46,7 @@ impl ChatView {
     /// The chat on screen is left: what is in the entry stays with it, and so
     /// does a recording that waits.
     pub(super) fn keep_draft(&self) {
+        self.stop_hearing();
         let left = self.draft_now();
         {
             let mut st = self.state.borrow_mut();
@@ -55,8 +55,8 @@ impl ChatView {
                 st.drafts.put(key, left);
             }
         }
-        self.reply_bar.set_visible(false);
-        self.composer.set_visible_child_name("text");
+        self.reply_bar.hide();
+        self.show_recording();
     }
 
     /// Takes up what was being answered or changed, or was recorded. The focus

@@ -3,13 +3,16 @@
 mod acts;
 mod adding;
 mod aside;
+mod composer;
 mod drafts;
 mod faces;
 pub mod head;
+mod hold;
 mod keeping;
 mod linked;
 mod menu;
 mod places;
+mod recording;
 mod rows;
 mod swipe;
 
@@ -27,7 +30,7 @@ use confluence_core::paths::state_dir;
 
 use crate::album;
 use crate::appearance::Manner;
-use crate::audio::{self, Player, Queue, Recorder, Recording, Track};
+use crate::audio::{self, Player, Queue, Recorder, Track};
 use crate::bubbles::{self, Action, Grouped, QuoteColor, Quoted};
 use crate::chat_menu::{self, Span};
 use crate::chat_search::ChatSearch;
@@ -43,9 +46,11 @@ use crate::viewer::{self, Viewer};
 use crate::{fit, links, motion, pictures, stage};
 
 use aside::{Aside, OnChat, OnChoice};
+use composer::ReplyBar;
 use drafts::Drafts;
 use head::Head;
 use places::{NEAR_START, Places};
+use recording::RecordRow;
 use rows::{Hunt, PAGE, Put, Way};
 
 /// Distance from the bottom, in pixels, within which new messages keep the
@@ -62,13 +67,8 @@ const RETRY_LIMIT: Duration = Duration::from_secs(60);
 /// How often such a page is asked for again by itself. Every try may reach
 /// the network, or the user's phone: it is not asked without end.
 const RETRY_TRIES: u32 = 5;
-/// Longest voice message: at this length a recording stops by itself.
-const RECORDING_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// Holds what waits to be sent, in the folder with the state of the programs.
 const DRAFTS: &str = "drafts-gtk.json";
-/// How often the others are told that a voice message is being recorded: what
-/// they show of it goes by itself after a few seconds.
-const RECORDING_NOTICE: Duration = Duration::from_secs(4);
 
 /// A message whose text is being changed in the entry.
 struct Editing {
@@ -318,11 +318,11 @@ pub struct ChatView {
     /// left.
     bottom: adw::Clamp,
     left: gtk::Label,
-    record_dot: gtk::Label,
-    record_time: gtk::Label,
-    record_level: gtk::LevelBar,
-    reply_bar: gtk::Box,
-    reply_label: gtk::Label,
+    record: RecordRow,
+    reply_bar: ReplyBar,
+    attach: gtk::Button,
+    /// Whether Enter sends, as the user wants it.
+    enter: Cell<EnterSends>,
     sticker_toggle: gtk::ToggleButton,
     sticker_reveal: gtk::Revealer,
     stickers: Rc<StickerPanel>,
@@ -479,81 +479,58 @@ impl ChatView {
         framed.add_overlay(&drop_frame);
         toasts.set_child(Some(&framed));
 
-        // Composer: reply bar on top, then either the text row or the recorder.
-        let reply_label = gtk::Label::new(None);
-        reply_label.set_xalign(0.0);
-        reply_label.set_hexpand(true);
-        reply_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        reply_label.add_css_class("caption");
-        let reply_close = gtk::Button::from_icon_name("window-close-symbolic");
-        reply_close.add_css_class("flat");
-        reply_close.set_tooltip_text(Some(tr("Cancel")));
-        let reply_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        reply_bar.add_css_class("reply-bar");
-        reply_bar.append(&reply_label);
-        reply_bar.append(&reply_close);
-        reply_bar.set_visible(false);
-
-        let attach = icon_button("mail-attachment-symbolic", tr("Attach a file"));
-        attach.add_css_class("flat");
-        let entry = gtk::TextView::new();
-        entry.set_wrap_mode(gtk::WrapMode::WordChar);
-        entry.set_accepts_tab(false);
-        entry.set_top_margin(8);
-        entry.set_bottom_margin(8);
-        entry.set_left_margin(10);
-        entry.set_right_margin(10);
-        entry.set_tooltip_text(Some(tr("Message")));
-        let entry_scroll = gtk::ScrolledWindow::new();
-        entry_scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
-        entry_scroll.set_propagate_natural_height(true);
-        entry_scroll.set_max_content_height(140);
-        entry_scroll.set_hexpand(true);
-        entry_scroll.set_child(Some(&entry));
-        entry_scroll.add_css_class("composer-entry");
-        let action = icon_button("audio-input-microphone-symbolic", tr("Record a voice message"));
-        action.add_css_class("circular");
-        action.add_css_class("suggested-action");
+        // The composer: a field in one piece, with what is answered on top and
+        // either the text or the recorder under it, and at its right the button
+        // that records and sends. That one stays where it is while the rest
+        // changes: a finger may be on it.
+        let reply_bar = ReplyBar::new();
         let sticker_toggle = gtk::ToggleButton::new();
         sticker_toggle.set_icon_name("confluence-sticker-symbolic");
         sticker_toggle.set_tooltip_text(Some(tr("Stickers")));
-        sticker_toggle.set_valign(gtk::Align::End);
-        sticker_toggle.add_css_class("flat");
-        let text_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        text_row.append(&attach);
+        composer::side(&sticker_toggle);
+        let (field, entry) = composer::field();
+        let attach = icon_button("mail-attachment-symbolic", tr("Attach a file"));
+        composer::side(&attach);
+        let text_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         text_row.append(&sticker_toggle);
-        text_row.append(&entry_scroll);
-        text_row.append(&action);
-
-        let discard = icon_button("user-trash-symbolic", tr("Discard recording"));
-        discard.add_css_class("flat");
-        let dot = gtk::Label::new(Some("●"));
-        dot.add_css_class("error");
-        dot.add_css_class("recording-dot");
-        let record_time = gtk::Label::new(Some("0:00"));
-        record_time.add_css_class("numeric");
-        let record_level = gtk::LevelBar::for_interval(0.0, 100.0);
-        record_level.set_hexpand(true);
-        record_level.set_valign(gtk::Align::Center);
-        let record_send = icon_button("mail-send-symbolic", tr("Send recording"));
-        record_send.add_css_class("circular");
-        record_send.add_css_class("suggested-action");
-        let record_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        record_row.set_valign(gtk::Align::Center);
-        record_row.append(&discard);
-        record_row.append(&dot);
-        record_row.append(&record_time);
-        record_row.append(&record_level);
-        record_row.append(&record_send);
+        text_row.append(&field);
+        text_row.append(&attach);
+        let record = RecordRow::new();
 
         let composer = gtk::Stack::new();
         composer.set_vhomogeneous(false);
+        composer.set_hhomogeneous(false);
+        composer.set_transition_type(gtk::StackTransitionType::Crossfade);
+        composer.set_transition_duration(motion::QUICK);
+        composer.set_valign(gtk::Align::End);
         composer.add_named(&text_row, Some("text"));
-        composer.add_named(&record_row, Some("record"));
+        composer.add_named(&record.root, Some("record"));
+        let pill = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        pill.add_css_class("composer-pill");
+        pill.set_hexpand(true);
+        pill.set_valign(gtk::Align::End);
+        pill.append(&reply_bar.root);
+        pill.append(&composer);
+        let action = icon_button("audio-input-microphone-symbolic", tr("Record a voice message"));
+        for class in ["circular", "suggested-action", "action"] {
+            action.add_css_class(class);
+        }
+        action.set_focus_on_click(false);
+        let holder = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        holder.set_valign(gtk::Align::End);
+        holder.append(&action);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        row.append(&pill);
+        row.append(&holder);
+        let lock = adw::Clamp::new();
+        lock.set_maximum_size(760);
+        lock.set_child(Some(&record.lock));
+        lock.set_valign(gtk::Align::End);
+        lock.set_can_target(false);
+        over.add_overlay(&lock);
         let bottom = gtk::Box::new(gtk::Orientation::Vertical, 4);
         bottom.add_css_class("composer");
-        bottom.append(&reply_bar);
-        bottom.append(&composer);
+        bottom.append(&row);
         let sticker_reveal = gtk::Revealer::new();
         sticker_reveal.set_transition_type(gtk::RevealerTransitionType::SlideUp);
         sticker_reveal.set_transition_duration(motion::NORMAL);
@@ -627,6 +604,14 @@ impl ChatView {
                         view.send_sticker(sticker);
                     }
                 }),
+                {
+                    let target = pick_target.clone();
+                    move |emoji| {
+                        if let Some(view) = target.borrow().upgrade() {
+                            view.write_emoji(emoji);
+                        }
+                    }
+                },
             );
             (panel, pick_target)
         };
@@ -680,11 +665,10 @@ impl ChatView {
             composer,
             bottom: bottom_clamp,
             left,
-            record_dot: dot,
-            record_time,
-            record_level,
+            record,
             reply_bar,
-            reply_label,
+            attach,
+            enter: Cell::default(),
             sticker_toggle,
             sticker_reveal,
             stickers,
@@ -725,6 +709,7 @@ impl ChatView {
             let Some(this) = weak.upgrade() else { return };
             let open = toggle.is_active();
             this.sticker_reveal.set_reveal_child(open);
+            toggle.set_icon_name(if open { "input-keyboard-symbolic" } else { "confluence-sticker-symbolic" });
             if open {
                 this.stickers.ensure_loaded();
                 // Takes the focus off the entry so an on-screen keyboard
@@ -732,15 +717,27 @@ impl ChatView {
                 toggle.grab_focus();
             }
         });
+        // Only when it is the user who goes back to the keyboard.
+        let weak = this.me.clone();
+        this.sticker_toggle.connect_clicked(move |toggle| {
+            if let Some(this) = weak.upgrade().filter(|_| !toggle.is_active()) {
+                this.go_to_entry();
+            }
+        });
         let weak = this.me.clone();
         this.action.connect_clicked(move |_| {
             let Some(this) = weak.upgrade() else { return };
-            if this.state.borrow().editing.is_some() || !this.text().trim().is_empty() {
+            if this.recording_look().is_some() {
+                this.stop_recording(true);
+            } else if this.state.borrow().editing.is_some() || !this.text().trim().is_empty() {
                 this.send_text();
             } else {
+                // From the keyboard: a finger or a mouse holds it.
                 this.start_recording();
             }
         });
+        this.listen_to_holding(&holder);
+        this.listen_to_recorder();
         let weak = this.me.clone();
         this.entry.buffer().connect_changed(move |_| {
             if let Some(this) = weak.upgrade() {
@@ -750,17 +747,13 @@ impl ChatView {
         let keys = gtk::EventControllerKey::new();
         let weak = this.me.clone();
         keys.connect_key_pressed(move |_, key, _, modifiers| {
+            let Some(this) = weak.upgrade() else { return glib::Propagation::Proceed };
             let enter = key == gdk::Key::Return || key == gdk::Key::KP_Enter;
-            // Shift+Enter keeps its meaning of a new line.
-            if enter && !modifiers.contains(gdk::ModifierType::SHIFT_MASK) {
-                if let Some(this) = weak.upgrade() {
-                    this.send_text();
-                }
+            if enter && composer::enter_sends(this.enter.get(), fit::is_wide(), modifiers) {
+                this.send_text();
                 return glib::Propagation::Stop;
             }
-            if key == gdk::Key::Escape
-                && let Some(this) = weak.upgrade().filter(|this| this.reply_bar.is_visible())
-            {
+            if key == gdk::Key::Escape && this.reply_bar.is_shown() {
                 this.leave_bar();
                 return glib::Propagation::Stop;
             }
@@ -769,14 +762,14 @@ impl ChatView {
         this.entry.add_controller(keys);
 
         let weak = this.me.clone();
-        attach.connect_clicked(move |button| {
+        this.attach.connect_clicked(move |button| {
             if let Some(this) = weak.upgrade() {
                 this.attach(button);
             }
         });
         this.take_files();
         let weak = this.me.clone();
-        reply_close.connect_clicked(move |_| {
+        this.reply_bar.close.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
                 this.leave_bar();
             }
@@ -843,17 +836,15 @@ impl ChatView {
             }
         });
         this.listen_to_swipes();
+        // While the messages are being laid out nothing else can change.
         let weak = this.me.clone();
-        discard.connect_clicked(move |_| {
-            if let Some(this) = weak.upgrade() {
-                this.stop_recording(false);
-            }
-        });
-        let weak = this.me.clone();
-        record_send.connect_clicked(move |_| {
-            if let Some(this) = weak.upgrade() {
-                this.stop_recording(true);
-            }
+        this.scroller.hadjustment().connect_page_size_notify(move |_| {
+            let weak = weak.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(this) = weak.upgrade() {
+                    this.dress_attach();
+                }
+            });
         });
         for (button, video) in [(&this.call_voice, false), (&this.call_video, true)] {
             let weak = this.me.clone();
@@ -1493,28 +1484,6 @@ impl ChatView {
         self.write_drafts();
     }
 
-    /// Ends a recording under way and keeps it in the recorder row. Called
-    /// when the conversation is left or goes out of sight, when a call takes
-    /// the microphone and at the longest length: nothing keeps recording
-    /// unseen or without end, and nothing recorded is lost either.
-    pub fn finish_recording(&self) {
-        let Some(recorder) = self.state.borrow_mut().recorder.take() else { return };
-        self.end_recording_notice();
-        match recorder.finish() {
-            Ok(Some(recording)) => self.hold_recording(voice(recording)),
-            Ok(None) => self.too_short(),
-            Err(e) => {
-                log::warn!("[audio] recording: {e:#}");
-                self.composer.set_visible_child_name("text");
-            }
-        }
-    }
-
-    fn too_short(&self) {
-        self.composer.set_visible_child_name("text");
-        (self.toast)(tr("Recording too short").to_string());
-    }
-
     pub fn update_header(&self, chat: &Chat) {
         if !self.is_current(&chat.account, &chat.id) {
             return;
@@ -1962,25 +1931,43 @@ impl ChatView {
         self.filling.set(false);
     }
 
-    /// The button beside the entry: it records, sends or changes a message.
+    /// The button beside the field: it records, sends or changes a message.
     fn dress_action(&self) {
+        let recording = self.recording_look();
         let empty = self.text().trim().is_empty();
         let editing = self.state.borrow().editing.is_some();
-        let (icon, tip) = if editing {
-            ("object-select-symbolic", tr("Edit"))
-        } else if empty {
-            ("audio-input-microphone-symbolic", tr("Record a voice message"))
-        } else {
-            ("mail-send-symbolic", tr("Send"))
+        let microphone = ("audio-input-microphone-symbolic", tr("Record a voice message"));
+        let send = "confluence-send-symbolic";
+        let (icon, tip) = match recording {
+            // It is the same one for as long as a finger is on it.
+            Some(recording::Look::Held) => microphone,
+            Some(_) => (send, tr("Send recording")),
+            None if editing => ("object-select-symbolic", tr("Edit")),
+            None if empty => microphone,
+            None => (send, tr("Send")),
         };
-        self.action.set_icon_name(icon);
-        self.action.set_tooltip_text(Some(tip));
+        motion::swap_icon(&self.action, icon);
+        let held = recording == Some(recording::Look::Held);
+        // It would lie over what tells where the finger can go.
+        self.action.set_tooltip_text((!held).then_some(tip));
+        if held {
+            self.action.add_css_class("held");
+        } else {
+            self.action.remove_css_class("held");
+        }
         // A message cannot be changed into nothing.
-        self.action.set_sensitive(!(editing && empty));
+        self.action.set_sensitive(recording.is_some() || !(editing && empty));
+    }
+
+    /// The button that attaches goes where the text needs its room.
+    fn dress_attach(&self) {
+        let written = self.entry.buffer().char_count() > 0;
+        self.attach.set_visible(composer::shows_attach(written, self.scroller.width()));
     }
 
     fn text_changed(&self) {
         self.dress_action();
+        self.dress_attach();
         self.note_draft();
         if self.text().trim().is_empty() {
             self.stop_typing();
@@ -2002,11 +1989,10 @@ impl ChatView {
         }
     }
 
-    /// Shows over the entry what is done with it: a title and the text of the
-    /// message it is about.
+    /// Shows over the entry what is done with it: a title and the message it is
+    /// about.
     fn show_bar(&self, title: &str, about: &Message) {
-        self.reply_label.set_text(&format!("{title}\n{}", bubbles::one_line(&bubbles::summary(about))));
-        self.reply_bar.set_visible(true);
+        self.reply_bar.show(title, about, (!about.outgoing).then_some(about.sender.as_str()));
     }
 
     /// The same for a message that is answered.
@@ -2022,10 +2008,28 @@ impl ChatView {
         }
     }
 
+    /// Puts an emoji where the user writes. The keyboard of a phone stays away.
+    fn write_emoji(&self, emoji: &str) {
+        if self.composer.visible_child_name().as_deref() != Some("text") {
+            return;
+        }
+        let buffer = self.entry.buffer();
+        buffer.begin_user_action();
+        buffer.delete_selection(true, true);
+        buffer.insert_at_cursor(emoji);
+        buffer.end_user_action();
+        self.entry.scroll_mark_onscreen(&buffer.get_insert());
+    }
+
     /// Leaves the message that is answered, or the one that is changed.
     fn leave_bar(&self) {
         self.stop_edit();
         self.set_reply(None);
+    }
+
+    /// Whether Enter sends, as the user wants it.
+    pub fn enter_sends(&self, choice: EnterSends) {
+        self.enter.set(choice);
     }
 
     fn set_reply(&self, message: Option<Message>) {
@@ -2035,7 +2039,7 @@ impl ChatView {
                 self.show_reply(m);
                 self.go_to_entry();
             }
-            None => self.reply_bar.set_visible(false),
+            None => self.reply_bar.hide(),
         }
         self.state.borrow_mut().reply_to = message;
         self.note_draft();
@@ -2044,7 +2048,7 @@ impl ChatView {
     /// The message that is answered, for what is sent now. The bar goes.
     fn take_reply(&self) -> Option<Message> {
         let replied = self.state.borrow_mut().reply_to.take()?;
-        self.reply_bar.set_visible(false);
+        self.reply_bar.hide();
         self.note_draft();
         Some(replied)
     }
@@ -2159,18 +2163,6 @@ impl ChatView {
         });
     }
 
-    /// Keeps a finished recording in the recorder row, where it can be sent
-    /// or discarded.
-    fn hold_recording(&self, media: OutgoingMedia) {
-        // The dot tells of a microphone that is open.
-        self.record_dot.set_visible(false);
-        self.record_time.set_text(&bubbles::duration(media.duration_ms.unwrap_or(0)));
-        self.record_level.set_value(0.0);
-        self.composer.set_visible_child_name("record");
-        self.state.borrow_mut().unsent = Some(media);
-        self.note_draft();
-    }
-
     fn send_sticker(&self, sticker: String) {
         let Some((account, chat)) = self.key() else { return };
         let replied = self.take_reply();
@@ -2186,119 +2178,6 @@ impl ChatView {
                 this.reply_again(&(account, chat), replied);
             }
         });
-    }
-
-    fn start_recording(&self) {
-        let Some((account, _)) = self.key() else { return };
-        {
-            let st = self.state.borrow();
-            if st.recorder.is_some() || st.unsent.is_some() {
-                return;
-            }
-        }
-        if !audio::can_record() {
-            (self.toast)(tr("Voice messages need the GStreamer Opus plugin (gstreamer1.0-plugins-base).").to_string());
-            return;
-        }
-        // Playback would leak into the recording.
-        self.player.pause();
-        match Recorder::start(&account) {
-            Ok(recorder) => {
-                self.state.borrow_mut().recorder = Some(recorder);
-                self.record_dot.set_visible(true);
-                self.record_time.set_text("0:00");
-                self.record_level.set_value(0.0);
-                self.composer.set_visible_child_name("record");
-                self.tell_recording();
-                let weak = self.me.clone();
-                glib::timeout_add_local(Duration::from_millis(100), move || {
-                    let Some(this) = weak.upgrade() else { return glib::ControlFlow::Break };
-                    let shown = this.state.borrow().recorder.as_ref().map(|r| (r.elapsed(), r.level()));
-                    let Some((elapsed, level)) = shown else { return glib::ControlFlow::Break };
-                    if elapsed >= RECORDING_LIMIT {
-                        this.finish_recording();
-                        return glib::ControlFlow::Break;
-                    }
-                    this.record_time.set_text(&bubbles::duration(elapsed.as_millis() as u64));
-                    this.record_level.set_value(level as f64);
-                    this.tell_recording();
-                    glib::ControlFlow::Continue
-                });
-            }
-            Err(e) => {
-                log::warn!("[audio] recording: {e:#}");
-                (self.toast)(tr("Could not record audio").to_string());
-            }
-        }
-    }
-
-    /// Tells the others in the chat, every few seconds, that a voice message
-    /// is being recorded, where the network has that.
-    fn tell_recording(&self) {
-        let Some((account, chat)) = self.key() else { return };
-        if !self.client.has(feature::RECORDING) || !self.features(&account).recording {
-            return;
-        }
-        {
-            let mut st = self.state.borrow_mut();
-            if st.recording_told.as_ref().is_some_and(|(_, at)| at.elapsed() < RECORDING_NOTICE) {
-                return;
-            }
-            st.recording_told = Some(((account.clone(), chat.clone()), Instant::now()));
-        }
-        self.client.send(Request::Typing { account, chat, active: true, voice: true });
-    }
-
-    fn end_recording_notice(&self) {
-        let told = self.state.borrow_mut().recording_told.take();
-        if let Some(((account, chat), _)) = told {
-            self.client.send(Request::Typing { account, chat, active: false, voice: true });
-        }
-    }
-
-    /// Ends the recording, sending it or throwing it away. The same goes
-    /// for a finished one that waits in the recorder row.
-    fn stop_recording(&self, send: bool) {
-        let (recorder, unsent) = {
-            let mut st = self.state.borrow_mut();
-            (st.recorder.take(), st.unsent.take())
-        };
-        self.end_recording_notice();
-        self.composer.set_visible_child_name("text");
-        if let Some(media) = unsent {
-            self.note_draft();
-            if send {
-                self.send_voice(media);
-            } else {
-                drafts::throw_away(&media);
-            }
-        }
-        let Some(recorder) = recorder else { return };
-        if !send {
-            recorder.cancel();
-            return;
-        }
-        match recorder.finish() {
-            Ok(Some(recording)) => self.send_voice(voice(recording)),
-            Ok(None) => self.too_short(),
-            Err(e) => {
-                log::warn!("[audio] recording: {e:#}");
-                (self.toast)(tr("Could not record audio").to_string());
-            }
-        }
-    }
-}
-
-/// A finished recording as the voice message to send.
-fn voice(recording: Recording) -> OutgoingMedia {
-    OutgoingMedia {
-        kind: MediaKind::Voice,
-        path: recording.path.to_string_lossy().into_owned(),
-        mime: Some("audio/ogg; codecs=opus".into()),
-        caption: None,
-        duration_ms: Some(recording.duration_ms),
-        waveform: recording.waveform,
-        ..Default::default()
     }
 }
 

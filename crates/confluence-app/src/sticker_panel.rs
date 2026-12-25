@@ -1,6 +1,6 @@
-//! The sticker panel under the composer. The library lives in the daemon
-//! and is shared by every account; here it is browsed by the network each
-//! sticker comes from, by category and pack, or searched.
+//! The panel under the composer, with emoji and stickers. The library of these
+//! lives in the daemon and is shared by every account; here it is browsed by
+//! the network each sticker comes from, by category and pack, or searched.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -12,6 +12,7 @@ use confluence_core::ipc::{Reply, Request};
 use confluence_core::model::{Account, Protocol, Sticker};
 
 use crate::client::Client;
+use crate::emoji::EmojiGrid;
 use crate::i18n::{tr, trf};
 use crate::toasts::Toast;
 use crate::{motion, network, pictures, stage};
@@ -48,6 +49,7 @@ enum Source {
 
 #[derive(Clone, PartialEq)]
 enum Tab {
+    Emoji,
     Recent,
     Favorites,
     Everything,
@@ -76,6 +78,7 @@ pub struct StickerPanel {
     second_row: gtk::Stack,
     search: gtk::SearchEntry,
     grid: gtk::FlowBox,
+    emoji: Rc<EmojiGrid>,
     pages: gtk::Stack,
     empty: gtk::Label,
     client: Client,
@@ -133,10 +136,15 @@ fn in_source(sticker: &Sticker, source: &Source) -> bool {
 }
 
 impl StickerPanel {
-    /// `on_pick` receives the id of the sticker to send.
-    pub fn new(client: Client, toast: Toast, on_pick: Rc<dyn Fn(String)>) -> Rc<StickerPanel> {
+    /// `on_pick` receives the id of the sticker to send, and `on_emoji` the
+    /// emoji to write.
+    pub fn new(client: Client, toast: Toast, on_pick: Rc<dyn Fn(String)>, on_emoji: impl Fn(&str) + 'static) -> Rc<StickerPanel> {
         let sources = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        sources.set_hexpand(true);
+        // There may be more networks than fit on a phone.
+        let source_scroll = gtk::ScrolledWindow::new();
+        source_scroll.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
+        source_scroll.set_hexpand(true);
+        source_scroll.set_child(Some(&sources));
 
         let search_toggle = gtk::ToggleButton::new();
         search_toggle.set_icon_name("system-search-symbolic");
@@ -157,7 +165,7 @@ impl StickerPanel {
         import.set_popover(Some(&import_menu));
 
         let first_row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        first_row.append(&sources);
+        first_row.append(&source_scroll);
         first_row.append(&search_toggle);
         first_row.append(&import);
 
@@ -195,6 +203,8 @@ impl StickerPanel {
         let pages = gtk::Stack::new();
         pages.add_named(&grid_scroll, Some("grid"));
         pages.add_named(&empty, Some("empty"));
+        let emoji = EmojiGrid::new(on_emoji);
+        pages.add_named(&emoji.root, Some("emoji"));
         pages.set_height_request(GRID_HEIGHT);
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 2);
@@ -210,6 +220,7 @@ impl StickerPanel {
             second_row,
             search,
             grid,
+            emoji,
             pages,
             empty,
             client,
@@ -374,7 +385,7 @@ impl StickerPanel {
             // The daemon lists the most recently used first.
             Tab::Recent => view.into_iter().filter(|s| s.last_used > 0).take(RECENT_LIMIT).collect(),
             Tab::Favorites => view.into_iter().filter(|s| s.favorite).collect(),
-            Tab::Everything => view,
+            Tab::Everything | Tab::Emoji => view,
             Tab::Mood(mood) => view.into_iter().filter(|s| in_mood(s, mood)).collect(),
             Tab::Pack(name) => view.into_iter().filter(|s| s.pack.as_ref() == Some(&name)).collect(),
         }
@@ -419,6 +430,8 @@ impl StickerPanel {
                         let mut st = this.state.borrow_mut();
                         st.source = Some(target.clone());
                         st.source_chosen = true;
+                        // No emoji is of a network: these are its stickers.
+                        st.tab.take_if(|tab| *tab == Tab::Emoji);
                     }
                     this.rebuild_tabs();
                 }
@@ -455,6 +468,8 @@ impl StickerPanel {
                     Tab::Recent
                 } else if view.iter().any(|s| s.favorite) {
                     Tab::Favorites
+                } else if view.is_empty() {
+                    Tab::Emoji
                 } else {
                     Tab::Everything
                 });
@@ -486,6 +501,7 @@ impl StickerPanel {
             group.get_or_insert(button);
         };
         for (icon, tip, target) in [
+            ("face-smile-symbolic", tr("Emoji"), Tab::Emoji),
             ("document-open-recent-symbolic", tr("Recent"), Tab::Recent),
             ("starred-symbolic", tr("Favourites"), Tab::Favorites),
             ("view-grid-symbolic", tr("All stickers"), Tab::Everything),
@@ -512,6 +528,11 @@ impl StickerPanel {
         }
         while let Some(child) = self.grid.first_child() {
             self.grid.remove(&child);
+        }
+        if self.state.borrow().tab == Some(Tab::Emoji) {
+            self.emoji.look_for(&self.state.borrow().query);
+            self.pages.set_visible_child_name("emoji");
+            return;
         }
         let stickers = self.shown();
         if stickers.is_empty() {
@@ -644,7 +665,7 @@ impl StickerPanel {
             column.append(&caption);
         }
 
-        let send = flat_entry("mail-send-symbolic", tr("Send"));
+        let send = flat_entry("confluence-send-symbolic", tr("Send"));
         // The popover owns its buttons: holding it from them would keep it,
         // the picture and its animation alive after it closed.
         let (on_pick, pop, id) = (self.on_pick.clone(), popover.downgrade(), sticker.id.clone());

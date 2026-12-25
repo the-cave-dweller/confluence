@@ -41,6 +41,15 @@ fn camera_choices(there: Option<&[Camera]>, chosen: &Value) -> Choices {
     choices
 }
 
+/// When Enter sends. By itself that is where there is a keyboard to write with.
+fn enter_choices(_: &Value) -> Choices {
+    vec![
+        (json!("auto"), tr("Automatic").to_string()),
+        (json!("on"), tr("Always").to_string()),
+        (json!("off"), tr("Never").to_string()),
+    ]
+}
+
 /// A page to put groups in.
 pub fn empty(page: Page) -> adw::PreferencesPage {
     let sheet = adw::PreferencesPage::new();
@@ -73,6 +82,9 @@ impl Dialog {
         });
         calls.add(&camera);
         page.add(&calls);
+        let writing = self.group(tr("Writing"), &[Row::EnterSends]);
+        writing.add(&self.choice(Row::EnterSends, tr("Enter sends the message"), enter_choices));
+        page.add(&writing);
         // Once, when the page is there to be seen.
         let (weak, looked) = (self.me.clone(), Rc::new(Cell::new(false)));
         page.connect_map(move |page| {
