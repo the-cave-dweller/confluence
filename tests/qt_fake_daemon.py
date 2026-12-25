@@ -9,7 +9,13 @@ message, the steps of a sign-in, and calls with video.
 
 Used by tests/qt_shots.py. Words that make it do things, sent as a text:
 
-    call, video   a contact calls back
+    call, video   a contact calls back; with a name after it, somebody with
+                  that name who is in no chat
+    connecting    the call that was placed is about to begin
+    answer        and is answered
+    unheard       nothing is heard of the other side for three seconds
+    end REASON    the last call ends for that reason
+    lost          the first of the calls there are loses its connection
     odd           the answer is of a kind no interface knows
     cut           a contact calls, and once that is answered the daemon goes
                   away for two seconds; meanwhile the call ends and a message
@@ -49,8 +55,12 @@ one named Informe.pdf fails the first time. "Mensajes anchos" has whatever
 could make a bubble wider than the screen. "Notas de voz" has voice messages
 and sounds in every state from both sides, and at its end four to play one
 after another: one that is here, one that is gone, one to fetch and another
-that is here. Four seconds into a video call the
-contact turns the phone on its side.
+that is here.
+
+Four seconds into a video call the contact turns the phone on its side. Every
+three seconds a key picture is asked for. Of what the camera sends, the log has
+each key picture with how many others came since the last one, and in the end
+how many packets of each kind there were.
 
 A setting that is not what it was made for is refused, and `storage.max_mb`
 is always. An account that is paused goes offline, and connects again when it
@@ -126,6 +136,7 @@ SETTINGS = {
     "service": {"background": True, "autostart": True},
     "stickers": {"import": True, "grouping": "pack"},
     "accounts": {"connect": {}},
+    "calls": {"camera": "last", "rotation": {}},
 }
 WAVE = [int(20 + 75 * abs(math.sin(i / 3.1) * math.cos(i / 9))) for i in range(64)]
 
@@ -215,6 +226,7 @@ class Fake:
         self.flow = 0
         self.login = None
         self.calls = {}
+        self.placed = 0
         self.sync = {"enabled": False, "running": False, "copied": 0, "failed": 0,
                      "pending": [{"network": "telegram", "count": 6}, {"network": "matrix", "count": 8}]}
         self.accounts = [
@@ -924,8 +936,19 @@ class Fake:
             return {"reply": "error", "message": "WhatsApp is not connected"}
         if word == "odd":
             return {"reply": "something_new", "unknown_field": 1}
-        if word in ("call", "video"):
-            self.later(0.5, self.ring, body, word == "video")
+        if word.split(" ")[0] in ("call", "video"):
+            self.later(0.5, self.ring, body, word.startswith("video"), name=word.partition(" ")[2])
+        elif word == "connecting":
+            self.later(0.1, self.goes_on, state={"state": "connecting"})
+        elif word == "answer":
+            self.later(0.1, self.begins)
+        elif word == "unheard":
+            self.later(0.1, self.goes_on, reconnecting=True)
+            self.later(3, self.goes_on, reconnecting=False)
+        elif word.startswith("end "):
+            self.later(0.1, self.ends, word.partition(" ")[2])
+        elif word == "lost":
+            self.later(0.1, self.ends, "connection_lost", 0)
         elif word == "cut":
             self.later(2, self.ring, body, False, cut=True)
         elif word == "newer":
@@ -1078,24 +1101,44 @@ class Fake:
 
     # Calls.
 
-    def ring(self, body, video, cut=False):
-        chat = self.find_chat(body)
-        call = {"id": f"call{len(self.calls)}", "account": chat["account"], "chat": chat["id"], "peer_name": "Marta Gil", "video": video,
-                "outgoing": False, "state": {"state": "ringing"}, "started_ts": 0, "muted": False, "camera_on": video, "video_socket": None}
+    def call(self, chat, name, **more):
+        self.placed += 1
+        call = {"id": f"call{self.placed}", "account": chat["account"], "chat": chat["id"], "peer_name": name, "started_ts": 0, "muted": False,
+                "camera_on": more["video"], "video_socket": None, "reconnecting": False, "ended": None, **more}
         self.calls[call["id"]] = call
+        return call
+
+    def ring(self, body, video, cut=False, name=""):
+        chat = {"account": body["account"], "id": "nobody"} if name else self.find_chat(body)
+        call = self.call(chat, name or "Marta Gil", video=video, outgoing=False, state={"state": "ringing"})
         self.cut = call["id"] if cut else None
         self.emit("call", call=call)
+
+    def goes_on(self, **what):
+        """Something of the last call changes."""
+        if self.calls:
+            call = list(self.calls.values())[-1]
+            call.update(what)
+            self.emit("call", call=dict(call))
+
+    def begins(self):
+        call = list(self.calls.values())[-1]
+        self.goes_on(state={"state": "active"}, started_ts=int(time.time() * 1000), video_socket=self.serve_video(call["id"]) if call["video"] else None)
+
+    def ends(self, reason, which=-1):
+        call = self.calls.pop(list(self.calls)[which])
+        self.emit("call", call={**call, "state": {"state": "ended", "reason": reason}, "ended": reason})
 
     def on_call(self, body):
         action = body["action"]
         if action["action"] == "start":
             chat = self.find_chat({"account": body["account"], "chat": action["chat"]})
-            call = {"id": f"call{len(self.calls)}", "account": chat["account"], "chat": chat["id"], "peer_name": chat["name"], "video": action["video"],
-                    "outgoing": True, "state": {"state": "dialing"}, "started_ts": 0, "muted": False, "camera_on": action["video"], "video_socket": None}
-            self.calls[call["id"]] = call
+            call = self.call(chat, chat["name"], video=action["video"], outgoing=True, state={"state": "dialing"})
             self.later(0.05, self.emit, "call", call=dict(call))
             return {"reply": "call", "call": call["id"]}
-        call = self.calls[action["call"]]
+        call = self.calls.get(action["call"])
+        if not call:
+            return {"reply": "error", "message": "That call is over"}
         if action["action"] == "accept":
             call.update(state={"state": "active"}, started_ts=int(time.time() * 1000))
             if call["video"]:
@@ -1107,7 +1150,7 @@ class Fake:
         elif action["action"] == "camera":
             call["camera_on"] = action["enabled"]
         else:
-            call["state"] = {"state": "ended", "reason": ""}
+            call.update(state={"state": "ended", "reason": "hangup"}, ended="hangup")
             self.calls.pop(call["id"])
         self.later(0.05, self.emit, "call", call=dict(call))
 
@@ -1123,6 +1166,7 @@ class Fake:
             got = {}
 
             def drain():
+                others = 0
                 while True:
                     header = client.recv(13, socket.MSG_WAITALL)
                     if len(header) < 13:
@@ -1130,8 +1174,11 @@ class Fake:
                     kind, _, size = struct.unpack(">BQI", header)
                     if size:
                         client.recv(size, socket.MSG_WAITALL)
-                    if kind not in got:
-                        print(f"fake daemon: first packet of kind {kind}, {size} bytes", flush=True)
+                    if kind == 1:
+                        print(f"fake daemon: key picture of {size} bytes after {others} others", flush=True)
+                    elif kind not in got or kind != 0:
+                        print(f"fake daemon: packet of kind {kind}, {size} bytes", flush=True)
+                    others = 0 if kind == 1 else others + 1
                     got[kind] = got.get(kind, 0) + 1
 
             threading.Thread(target=drain, daemon=True).start()
@@ -1144,6 +1191,8 @@ class Fake:
                         client.sendall(struct.pack(">BQI", 99, 0, 3) + b"new")
                     elif i == 60:
                         client.sendall(struct.pack(">BQI", 4, 0, 1) + b"\1")
+                    if i % 45 == 30:
+                        client.sendall(struct.pack(">BQI", 2, 0, 0))
                     unit = units[i % len(units)]
                     key = b"\0\0\1\x65" in unit or b"\0\0\1\x25" in unit
                     client.sendall(struct.pack(">BQI", 1 if key else 0, i * 66, len(unit)) + unit)

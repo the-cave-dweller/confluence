@@ -18,18 +18,21 @@ when that changes. `-DBUILD_TESTING=OFF` leaves the tests out.
 
 On Debian:
 
-- To build: `cmake ninja-build g++ python3 qt6-base-dev qt6-declarative-dev
-  qt6-svg-dev qt6-multimedia-dev`.
+- To build: `cmake ninja-build g++ pkg-config python3 qt6-base-dev
+  qt6-declarative-dev qt6-svg-dev qt6-multimedia-dev libgstreamer1.0-dev
+  libgstreamer-plugins-base1.0-dev`.
 - To run, besides the libraries it is linked to: `qml6-module-qtquick
   qml6-module-qtquick-templates qml6-module-qtquick-dialogs
   qml6-module-qtqml-models qml6-module-qtqml-workerscript`, with
   `qt6-image-formats-plugins` for WebP and `qt6-svg-plugins` for SVG
   wallpapers. Videos and sound need a backend of Qt Multimedia with its
   decoders. Whether the connection is metered comes from a network information
-  plugin of Qt Base; without one the daemon finds out by itself. Recording a
-  voice message and the pictures of calls use `gst-launch-1.0`, and
-  `gst-inspect-1.0` tells whether there is what a recording needs (`opusenc` and
-  `oggmux`, of the base plugins):
+  plugin of Qt Base; without one the daemon finds out by itself. The camera of a
+  call is a GStreamer pipeline in the program, with `x264enc` or `openh264enc`,
+  or an encoder of the hardware; those of a phone come through PipeWire, with
+  `gstreamer1.0-pipewire`. Recording a voice message and decoding what the other
+  side of a call sends use `gst-launch-1.0`, and `gst-inspect-1.0` tells whether
+  there is what a recording needs (`opusenc` and `oggmux`, of the base plugins):
   `gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
   gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav`.
   With `xdg-desktop-portal` the user chooses which application opens a file;
@@ -73,6 +76,19 @@ player to the system as `org.mpris.MediaPlayer2.confluence` while something is
 loaded, for the media keys and the lock screen. `Background` hides the window
 instead of closing it while something plays, and ends the program after it;
 paused, it waits ten minutes.
+
+`Calls` is the call on screen, `CallState` its rules in plain functions: how
+long it still says why it ended, and when it can be placed again. One that comes
+during another waits for its turn and is not declined. Its screen can be left,
+and then `CallBar.qml` is there. `Speaker` asks the service that moves the sound
+of a phone, `org.mobian_project.CallAudio`, where there is one. `Cameras` lists
+the cameras and says which one is used, by plain functions as well: the one
+chosen in the settings, or the last one; a tap goes to the other side. `Sight`
+does that for a call, with the turns of each camera, and `Capture` has the
+pipeline: opening, changing and closing a camera happen on a thread of its own.
+`VideoLink` takes its pictures to the daemon and brings those of the other side.
+The names of the cameras in the settings are the same in the GTK interface. A
+camera is open only while its call is on screen.
 
 `qml/` holds the screens, drawn over `QtQuick.Templates` with the colours of
 `Theme`. `Ui` lets any screen ask for a question, a menu or a file. File
@@ -216,19 +232,22 @@ stays (`older`) or gives way to the real one (`replaced`). The scene `tabs` has
 accounts of many networks and then of one, and in `absent` there is no daemon at
 first. The scene `settings` goes through every page of the settings, changes
 what is on them and looks at what the daemon was sent; in `limited` the daemon
-has settings but neither the switches nor the storage. The scene `voice` has
+has settings but neither the switches nor the storage, nor is there a camera.
+The scene `calls` has two cameras, calls that come and are placed, one during
+another, and what they end with, `camera` has one camera, and the demo account
+of `demo` sends back what three cameras gave. The scene `voice` has
 voice messages in every state, the player and its bar, and `messages` has the
 menu, what is sent, what does not leave and what is looked for. An error of QML in
-the log makes a scene fail. With `--motion off` the pictures are of a program
-that does not move. Variables of the program that tests set:
+the log makes a scene fail, and so does a camera that is no pattern. With
+`--motion off` the pictures are of a program that does not move. Variables of the
+program that tests set:
 
-- `CONFLUENCE_MICROPHONE` and `CONFLUENCE_CAMERA`: the GStreamer element to
-  record from.
+- `CONFLUENCE_MICROPHONE`: the GStreamer element to record from.
+- `CONFLUENCE_CAMERAS`: the cameras there are, instead of those of the system,
+  as a JSON array of `{"id", "name", "facing", "source"}`, with `facing` as
+  `front`, `back` or nothing and `source` a GStreamer element. `[]` is none.
+  `CONFLUENCE_CAMERA`, the element of a single one, goes before it. With either
+  the system is never asked for its cameras.
 - `CONFLUENCE_AUDIO_SINK`: with any value, no sound device is opened to play.
 - `CONFLUENCE_KEEP_SERVICE=1`: the daemon is neither started when it is not
   there nor replaced when it is an older one.
-
-## Not there yet
-
-- When the other side of a call asks for a key picture, none is made at once;
-  there is one every two seconds.

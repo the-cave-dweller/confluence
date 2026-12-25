@@ -59,9 +59,10 @@ public:
     Q_INVOKABLE QString clock(qint64 ms) const;
 
 public Q_SLOTS:
-    // Shows a chat because the daemon or a notification says so. Nothing
-    // changes under the screen of a call with that chat: it is only to bring
-    // the window up, and the conversation below stays the one it was.
+    // Shows a chat because the daemon or a notification says so. While a call
+    // of that chat rings it is only to bring the window up, and the
+    // conversation below stays the one it was; an older daemon does the same for
+    // one that was answered. The screen of any other call is left for the chat.
     void bringChat(const QString &account, const QString &chat);
     // One of the actions of the program, by its name in the GTK interface.
     // `settings-page` is told which one.

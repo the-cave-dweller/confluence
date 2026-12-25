@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
 """Checks the Qt interface on a session bus of its own: one instance, start
-as a service, activation, opening a chat, the end after idling, and what plays
-on with the window closed, which the media keys of the system then rule.
+as a service, activation, opening a chat, the end after idling, what plays on
+with the window closed, which the media keys of the system then rule, and the
+loudspeaker of a call, where the system has a service for it.
 
 The bus is private: it listens in a throwaway folder, knows no service files,
 so it cannot start anything, and has no display in its environment.
 
-    python3 tests/qt_bus.py [--app BINARY]
+    python3 tests/qt_bus.py [--app BINARY] [--out DIR]
+
+--out is where the pictures of the call go.
+
+Needs python-gobject, for the stand-in of that service, and what
+tests/qt_shots.py needs.
 """
 
+import argparse
 import os
 import subprocess
 import sys
@@ -73,10 +80,87 @@ Item {
     }
 }
 """
+# The service of a phone that takes the sound of a call to the earpiece or to
+# the loudspeaker.
+CALL_AUDIO = """
+from gi.repository import Gio, GLib
+
+NAME, PATH = "org.mobian_project.CallAudio", "/org/mobian_project/CallAudio"
+INTERFACE = '''<node><interface name="org.mobian_project.CallAudio">
+<method name="EnableSpeaker"><arg name="enable" type="b" direction="in"/><arg name="success" type="b" direction="out"/></method>
+<property name="SpeakerState" type="u" access="read"/>
+</interface></node>'''
+state = 0
+
+
+def call(bus, sender, path, interface, method, parameters, invocation):
+    global state
+    state = int(parameters.unpack()[0])
+    print(method, state, flush=True)
+    changed = GLib.Variant("(sa{sv}as)", (NAME, {"SpeakerState": GLib.Variant("u", state)}, []))
+    bus.emit_signal(None, PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged", changed)
+    invocation.return_value(GLib.Variant("(b)", (True,)))
+
+
+bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+bus.register_object(PATH, Gio.DBusNodeInfo.new_for_xml(INTERFACE).interfaces[0], call, lambda *_: GLib.Variant("u", state), None)
+Gio.bus_own_name_on_connection(bus, NAME, Gio.BusNameOwnerFlags.NONE, lambda *_: print("there", flush=True), None)
+GLib.MainLoop().run()
+"""
+# Run inside the interface: a call, first without that service, then with it,
+# and until it goes away.
+CALLER = """import QtQuick
+import Confluence
+Item {
+    property int step: 0
+    function next(what) {
+        console.warn("call: " + what);
+        ++step;
+    }
+    Component.onCompleted: tour.resize(360, 720)
+    Timer {
+        interval: 200
+        running: true
+        repeat: true
+        onTriggered: {
+            if (step === 0 && App.visible) {
+                App.openChat("whatsapp-1", "marta");
+                step = Chat.chat === "marta" && tour.find("call-voice") && tour.tap("call-voice") ? 1 : 0;
+            } else if (step === 1 && Calls.shown) {
+                next("no loudspeaker " + !Calls.hasSpeaker + " " + !tour.find("call-speaker"));
+                Calls.hangUp();
+            } else if (step === 2 && !Calls.active && tour.read(tour.option("WANTED")) !== "") {
+                tour.tap("call-video");
+                step = 3;
+            } else if (step === 3 && Calls.hasSpeaker) {
+                step = 4;
+            } else if (step === 4) {
+                tour.shot("speaker");
+                next("there is one, and it is off " + !Calls.speakerOn);
+                tour.tap("call-speaker");
+            } else if (step === 5 && Calls.speakerOn) {
+                step = 6;
+            } else if (step === 6) {
+                tour.shot("speaker-on");
+                next("it is on");
+            } else if (step === 7 && !Calls.hasSpeaker) {
+                next("it went away " + !tour.find("call-speaker"));
+                Calls.hangUp();
+            } else if (step === 8 && !Calls.active) {
+                tour.finish(0);
+            }
+        }
+    }
+}
+"""
 
 
 def main():
-    app = sys.argv[2] if len(sys.argv) > 2 else os.path.join(ROOT, "qt", "build", "confluence-qt")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--app", default=os.path.join(ROOT, "qt", "build", "confluence-qt"))
+    parser.add_argument("--out")
+    options = parser.parse_args()
+    app = options.app
     home = tempfile.mkdtemp(prefix="confluence-qt-", dir="/var/tmp")
     processes = []
     try:
@@ -143,6 +227,7 @@ def main():
         print("a service nobody asks for a window ends on its own")
 
         play_on(app, env, home, processes, log)
+        loudspeaker(app, env, home, processes, options.out)
         return 0
     finally:
         for process in reversed(processes):
@@ -250,6 +335,37 @@ def play_on(app, env, home, processes, log):
                    env=env, check=True, stdout=subprocess.DEVNULL, timeout=10)
     assert playing.wait(timeout=10) == 0
     print("raised, it stays when nothing plays any more")
+
+
+def loudspeaker(app, env, home, processes, out):
+    """The sound of a call goes where the user wants it, on a phone that can."""
+    out = os.path.abspath(out or os.path.join(home, "pictures"))
+    os.makedirs(out, exist_ok=True)
+    script, wanted, log = (os.path.join(home, name) for name in ("caller.qml", "speaker-wanted", "caller.log"))
+    with open(script, "w") as f:
+        f.write(CALLER)
+
+    def said():
+        with open(log) as f:
+            return f.read()
+
+    with open(log, "w") as f:
+        program = subprocess.Popen([app], env={**env, "CONFLUENCE_QT_TOUR": script, "CONFLUENCE_QT_TOUR_OUT": out, "CONFLUENCE_QT_TOUR_WANTED": wanted}, stdout=f, stderr=f)
+    processes.append(program)
+    wait(lambda: "call: no loudspeaker true true" in said())
+    phone = subprocess.Popen([sys.executable, "-c", CALL_AUDIO], env=env, stdout=subprocess.PIPE, text=True)
+    processes.append(phone)
+    assert phone.stdout.readline() == "there\n"
+    with open(wanted, "w") as f:
+        f.write("yes")
+    wait(lambda: "call: there is one, and it is off true" in said())
+    assert phone.stdout.readline() == "EnableSpeaker 1\n"
+    wait(lambda: "call: it is on" in said())
+    phone.terminate()
+    phone.wait(timeout=10)
+    wait(lambda: "call: it went away true" in said())
+    assert program.wait(timeout=10) == 0
+    print("a call has a button for the loudspeaker while the system has a service for it")
 
 
 def wait(check, seconds=30):

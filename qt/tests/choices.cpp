@@ -48,6 +48,25 @@ private Q_SLOTS:
         QCOMPARE(choices::sizeName(0), text("No limit"));
     }
 
+    void aChosenCameraKeepsItsPlaceWhenItIsGone()
+    {
+        using choices::Way;
+        const auto camera = [](const char *id) { return Camera{id, QStringLiteral("The %1").arg(QLatin1String(id)), Camera::Back, {}, nullptr, false}; };
+        const QList<Camera> there{camera("front"), camera("back")};
+        const Way last{"last", text("Last used")}, gone{"usb.1", textWith("{} (not connected)", "usb.1")};
+        const QList<Way> all{last, {"front", "The front"}, {"back", "The back"}};
+        QCOMPARE(choices::cameras(there, "last"), all);
+        QCOMPARE(choices::cameras(there, "back"), all);
+        QCOMPARE(choices::cameras(there, "usb.1"), all + QList<Way>{gone});
+        QCOMPARE(choices::cameras(QList<Camera>(), "usb.1"), QList<Way>({last, gone}));
+        QCOMPARE(choices::cameras(QList<Camera>(), "last"), QList<Way>({last}));
+        // Nobody chose one yet.
+        QCOMPARE(choices::cameras(there, QJsonValue::Undefined), all);
+        // Nothing is said of it before they were looked for.
+        QCOMPARE(choices::cameras({}, "usb.1"), QList<Way>({last, {"usb.1", "…"}}));
+        QCOMPARE(choices::cameras({}, "last"), QList<Way>({last}));
+    }
+
     void theOthers()
     {
         const QList<choices::Way> groups = choices::of("notifications.groups", "all");

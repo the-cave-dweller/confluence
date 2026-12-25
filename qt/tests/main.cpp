@@ -27,6 +27,9 @@ int main(int argc, char **argv)
     qputenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent");
     qputenv("CONFLUENCE_KEEP_SERVICE", "1");
     qputenv("CONFLUENCE_AUDIO_SINK", "fakesink sync=true");
+    // No cameras, unless a test gives some: the system is never asked.
+    qunsetenv("CONFLUENCE_CAMERA");
+    qputenv("CONFLUENCE_CAMERAS", "[]");
     const QGuiApplication app(argc, argv);
 
     QStringList arguments = QCoreApplication::arguments();

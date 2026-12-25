@@ -49,7 +49,8 @@ QtObject {
         host.asker.start({ title: title, text: text, ways: ways });
     }
     // `entries`: [{text, icon, run, checked, danger}], next to an item or at a
-    // point of it. One with `entries` of its own shows those instead. `more`:
+    // point of it. One with `entries` of its own shows those instead, and one
+    // that `stays` leaves the menu open. `more`:
     // `sheet`, at the foot of a narrow window; `reactions`, {mine, run(emoji)},
     // a row of them on top; `message`, the one it is about.
     function menu(item, entries, position, more) {

@@ -17,6 +17,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Widgets Qml Quick Network DBus Svg Multimedia)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+# The camera of a video call.
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(GST REQUIRED IMPORTED_TARGET gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0)
 qt_standard_project_setup(REQUIRES 6.8)
 include(GNUInstallDirs)
 
@@ -52,7 +55,7 @@ target_compile_definitions(confluence-parts PUBLIC CONFLUENCE_VERSION="${CONFLUE
 target_compile_options(confluence-parts PUBLIC -Wall -Wextra)
 target_include_directories(confluence-parts PUBLIC src)
 target_link_libraries(confluence-parts PUBLIC Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Qml Qt6::Quick
-    Qt6::Network Qt6::DBus Qt6::Svg Qt6::Multimedia)
+    Qt6::Network Qt6::DBus Qt6::Svg Qt6::Multimedia PkgConfig::GST)
 
 qt_add_executable(confluence-qt src/main.cpp)
 target_link_libraries(confluence-qt PRIVATE confluence-parts)
@@ -87,6 +90,8 @@ if(BUILD_TESTING)
     qt_add_resources(confluence-qt-tests test-texts PREFIX / FILES "${TEXTS}")
     qt_add_resources(confluence-qt-tests test-emoji PREFIX / FILES emoji.txt)
     target_link_libraries(confluence-qt-tests PRIVATE confluence-parts Qt6::Test)
+    pkg_get_variable(GST_PLUGINS gstreamer-1.0 pluginsdir)
+    target_compile_definitions(confluence-qt-tests PRIVATE CONFLUENCE_GST_PLUGINS="${GST_PLUGINS}")
     list(REMOVE_ITEM TESTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/main.cpp")
     foreach(file IN LISTS TESTS)
         get_filename_component(name "${file}" NAME_WE)

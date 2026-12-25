@@ -8,17 +8,21 @@ ActionRow {
     // [{value, title}]
     property var ways: []
     property var value
+    readonly property string chosenTitle: ways.find(way => way.value === value)?.title ?? ""
+    // It is too long to stand beside the title: it goes under it.
+    property bool below: false
     signal chosen(value: var)
 
     tappable: true
     Accessible.role: Accessible.ComboBox
-    Accessible.description: [shown.text, subtitle].filter(text => text !== "").join(", ")
+    Accessible.description: [below ? "" : chosenTitle, subtitle].filter(text => text !== "").join(", ")
     onClicked: Ui.menu(arrow, ways.map(way => ({ text: way.title, checked: way.value === value, run: () => row.chosen(way.value) })))
     Txt {
         id: shown
         width: Math.min(implicitWidth, row.width * 0.5)
         anchors.verticalCenter: parent.verticalCenter
-        text: row.ways.find(way => way.value === row.value)?.title ?? ""
+        visible: !row.below
+        text: row.chosenTitle
         color: Theme.dim
         opacity: row.greyed ? 0.6 : 1
         horizontalAlignment: Text.AlignRight

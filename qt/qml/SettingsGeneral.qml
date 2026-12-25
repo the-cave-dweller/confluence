@@ -4,8 +4,20 @@ import Confluence
 
 Scroller {
     Group {
+        visible: Preferences.rows["service.background"] !== undefined
         title: T.of("Background")
         SwitchRow { setting: "service.background"; title: T.of("Stay connected with the window closed"); about: T.of("Needed to be notified of new messages") }
         SwitchRow { setting: "service.autostart"; title: T.of("Start when the session starts") }
+    }
+    Group {
+        title: T.of("Calls")
+        PickRow { setting: "calls.camera"; title: T.of("Camera for video calls"); below: true }
+    }
+    // Where another page takes the place of this one right away, nobody needs
+    // to know them.
+    Timer {
+        interval: 150
+        running: true
+        onTriggered: Preferences.lookForCameras()
     }
 }

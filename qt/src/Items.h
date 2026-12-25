@@ -67,16 +67,23 @@ class VideoItem : public QQuickPaintedItem
 {
     Q_OBJECT
     Q_PROPERTY(bool local MEMBER local_ NOTIFY localChanged)
+    Q_PROPERTY(qreal radius MEMBER radius_ NOTIFY radiusChanged)
+    // Whether the pictures are higher than wide.
+    Q_PROPERTY(bool upright READ upright NOTIFY uprightChanged)
 public:
     explicit VideoItem(QQuickItem *parent = nullptr);
+    bool upright() const { return picture_.height() > picture_.width(); }
     static void setCalls(Calls *calls) { calls_ = calls; }
     void paint(QPainter *painter) override;
 Q_SIGNALS:
     void localChanged();
+    void radiusChanged();
+    void uprightChanged();
 
 private:
     void take(bool local, const QImage &picture);
     static inline Calls *calls_ = nullptr;
     QImage picture_;
     bool local_ = false;
+    qreal radius_ = 0;
 };

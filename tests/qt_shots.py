@@ -7,7 +7,7 @@ there is no display, the bus address leads nowhere and HOME is a new folder.
 Nor does it reach a real camera, microphone or sound card: it fails if a
 program of the run holds one open.
 
-    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene absent|demo|full|leave|limited|looks|media|messages|older|replaced|settings|tabs|trouble|voice]...
+    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene absent|calls|camera|demo|full|leave|limited|looks|media|messages|older|replaced|settings|tabs|trouble|voice]...
                               [--scheme dark|light] [--motion on|off] [--lang es_MX.UTF-8]
                               [--bin DIR] [--app BINARY] [--daemon BINARY] [--older-service]
 
@@ -23,7 +23,11 @@ interface puts the real one in its place. `tabs` is the list of chats with
 accounts of many networks, and then with one; in `absent` there is no daemon
 until the user tries again, and then it takes its time. `settings` goes
 through every page of the settings and changes what is on them; in `limited`
-the daemon has settings but neither the switches nor the storage.
+the daemon has settings but neither the switches nor the storage, and there is
+no camera. `calls` is a phone with two cameras: calls that come and go, one more
+during another, and how they end. In `camera` there is one. In `demo` there are
+three. All of them are patterns: it fails if anything else was opened, or the
+system was asked for its cameras.
 
 --motion starts the interface with that choice for the animations; without it
 they follow the system, which says nothing here. `looks` makes its own choices.
@@ -54,9 +58,17 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 from daemon_smoke import Client, built, write_png  # noqa: E402
 
-SCENES = ["absent", "demo", "full", "leave", "limited", "looks", "media", "messages", "older", "replaced", "settings", "tabs", "trouble", "voice"]
-SIZES = {scene: ["360x720", "1100x720"] for scene in ("limited", "media", "messages", "settings", "tabs", "voice")}
+SCENES = ["absent", "calls", "camera", "demo", "full", "leave", "limited", "looks", "media", "messages", "older", "replaced", "settings", "tabs", "trouble", "voice"]
+SIZES = {scene: ["360x720", "1100x720"] for scene in ("calls", "camera", "limited", "media", "messages", "settings", "tabs", "voice")}
 
+
+# The cameras of a phone, each with a pattern of its own.
+CAMERAS = [
+    {"id": id_, "name": name, "facing": facing, "source": f"videotestsrc is-live=true pattern={pattern}"}
+    for id_, name, facing, pattern in (("test.front", "Front Camera", "front", "ball"), ("test.back", "Back Camera 1", "back", "smpte"), ("test.back2", "Back Camera 2", "back", "snow"))
+]
+# How many of them each scene has. One where nothing is said.
+MANY = {"demo": 3, "calls": 2, "settings": 2, "limited": 0}
 
 # Plugins of GStreamer that look for cameras and sound cards as soon as they
 # are loaded, and those that play into one or record from it.
@@ -94,7 +106,7 @@ def environment(home, lang):
         "CONFLUENCE_LOG": "info",
         # No real microphone, camera or sound card.
         "CONFLUENCE_MICROPHONE": "audiotestsrc is-live=true wave=pink-noise volume=0.3",
-        "CONFLUENCE_CAMERA": "videotestsrc is-live=true pattern=ball",
+        "CONFLUENCE_CAMERAS": json.dumps(CAMERAS[:1]),
         "CONFLUENCE_AUDIO_SINK": "fakesink sync=true",
         "GST_PLUGIN_SYSTEM_PATH_1_0": plugins(home),
         # The daemon that is there is the one to talk to.
@@ -174,6 +186,7 @@ def run(options, scene, size):
     code = 1
     try:
         env = environment(home, options.lang)
+        env["CONFLUENCE_CAMERAS"] = json.dumps(CAMERAS[:MANY.get(scene, 1)])
         if scene == "trouble":
             env["FAKE_TROUBLE"] = "1"
         if scene in ("older", "replaced"):
@@ -243,7 +256,8 @@ def run(options, scene, size):
         with open(os.path.join(out, "app.log"), "w") as log:
             app = subprocess.Popen([options.app], env=app_env, stdout=log, stderr=log, stdin=subprocess.DEVNULL)
         processes.append(app)
-        deadline = time.time() + 180
+        # The demo account takes its time to call and to answer.
+        deadline = time.time() + (300 if scene == "demo" else 180)
         held = set()
         while app.poll() is None:
             if time.time() > deadline:
@@ -290,6 +304,16 @@ def run(options, scene, size):
     # The interface goes on after these, without what it was doing.
     if re.search(r"^qrc:.*(TypeError|ReferenceError|Binding loop|Unable to assign)", log, re.M):
         print("the interface has errors of its own")
+        code = code or 1
+    started = re.findall(r"camera on: (.*)", log)
+    if "asking the system for its cameras" in log or any("(videotestsrc is-live=true " not in line for line in started):
+        print("it went for a real camera")
+        code = code or 1
+    if len(started) != log.count("camera off"):
+        print("a camera was left on")
+        code = code or 1
+    if scene in ("calls", "camera", "demo") and not started:
+        print("no camera was used")
         code = code or 1
     print(f"{scene} {size} {options.scheme}: exit {code}, {len([n for n in os.listdir(out) if n.endswith('.png')])} screenshots in {out}")
     if log:

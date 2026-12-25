@@ -14,7 +14,7 @@ class PagesTest : public QObject
     // A daemon that can do it all, with one account of the demonstration.
     static Facts all(const QJsonObject &settings = set("playback", {{"speed", 100}}))
     {
-        return {QStringList{"settings", "switches", "storage", "played"}, settings, QJsonArray{account("demo-1", "demo")}, std::nullopt, false};
+        return {QStringList{"settings", "switches", "storage", "played"}, settings, QJsonArray{account("demo-1", "demo")}, std::nullopt, false, std::nullopt};
     }
     static QStringList names(const QList<Line> &lines)
     {
@@ -68,7 +68,8 @@ private Q_SLOTS:
         Facts facts = all();
         facts.features = QStringList{"settings", "storage"};
         facts.accounts = {account("a", "whatsapp"), account("b", "telegram")};
-        QCOMPARE(offered(facts), QStringList({"media", "storage", "privacy", "appearance", "accounts"}));
+        QCOMPARE(offered(facts), QStringList({"general", "media", "storage", "privacy", "appearance", "accounts"}));
+        QCOMPARE(rows("general", facts), QStringList("calls.camera"));
         QVERIFY(!rows("media", facts).contains("stickers.import"));
         QVERIFY(rows("media", facts).contains("stickers.sync"));
         QCOMPARE(rows("privacy", facts), QStringList({"privacy.read_receipts", "privacy.typing"}));
@@ -82,7 +83,7 @@ private Q_SLOTS:
     {
         const Facts facts = all();
         QCOMPARE(offered(facts), ids());
-        QCOMPARE(rows("general", facts), QStringList({"service.background", "service.autostart"}));
+        QCOMPARE(rows("general", facts), QStringList({"service.background", "service.autostart", "calls.camera"}));
         QCOMPARE(rows("notifications", facts), QStringList({"notifications.enabled", "notifications.preview", "notifications.sound", "notifications.groups", "notifications.calls"}));
         QStringList media;
         for (const char *net : {"unmetered", "metered"}) {
@@ -109,6 +110,13 @@ private Q_SLOTS:
         const Facts closed = all(set("service", {{"background", false}}));
         QCOMPARE(row("general", "service.autostart", closed), (Line{"service.autostart", text("Needs \"Stay connected with the window closed\""), true}));
         QCOMPARE(row("general", "service.background", closed), (Line{"service.background", {}, false}));
+        // Not before the cameras were looked for.
+        Facts looked = all();
+        QCOMPARE(row("general", "calls.camera", looked), (Line{"calls.camera", {}, false}));
+        looked.cameras = 0;
+        QCOMPARE(row("general", "calls.camera", looked), (Line{"calls.camera", text("No camera found"), true}));
+        looked.cameras = 1;
+        QCOMPARE(row("general", "calls.camera", looked), (Line{"calls.camera", {}, false}));
         // It still works while there is a window.
         QCOMPARE(row("notifications", "notifications.enabled", closed), (Line{"notifications.enabled", text("Only while the window is open"), false}));
         QVERIFY(!row("notifications", "notifications.preview", closed).greyed);

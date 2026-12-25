@@ -10,7 +10,7 @@ ValueRow {
 
     objectName: setting
     visible: line !== undefined
-    subtitle: line?.note ?? ""
+    subtitle: line?.note || (below ? chosenTitle : "")
     greyed: line?.greyed ?? false
     ways: line?.ways ?? []
     value: line?.value

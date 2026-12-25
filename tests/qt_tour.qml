@@ -47,6 +47,134 @@ Item {
     function scheme(name) { return [() => { Theme.set("scheme", name); }, 250]; }
     function leaveChat() { return narrow ? [tap("chat-back")] : []; }
 
+    // Calls. The pictures that came from the other side so far.
+    property int pictures: 0
+    Connections {
+        target: Calls
+        function onRemotePicture() { ++root.pictures; }
+    }
+    function say(text) { return [() => { Chat.sendText(text); }, 300]; }
+    // A camera is on, and pictures go on coming back.
+    function filmed(id) {
+        let since = 0;
+        return [until(() => Calls.camera === id && !Calls.changing && Calls.seesOwn), [() => { since = root.pictures; }, 300], until(() => root.pictures > since + 5), check("the call goes on with " + id, () => Calls.phase === "going" && Calls.camera === id && Calls.seesRemote)];
+    }
+    // The other button of a mouse does the same as a finger that stays.
+    function tapOther(name) { return [() => { tour.tapOther(name); }, 500]; }
+    function inside(...names) {
+        return check("the buttons are on the window: " + names.join(), () => {
+            let end = -1;
+            for (const name of names) {
+                const item = tour.find(name), x = item?.mapToItem(null, 0, 0).x ?? -1;
+                if (x < end || x + item.width > item.Window.width)
+                    return false;
+                end = x + item.width;
+            }
+            return true;
+        });
+    }
+
+    // With three cameras, and what is sent comes back.
+    function callsOfTheDemo() {
+        const over = (word, english, name) => [say("/call " + word), until(() => Calls.phase === "over"), wait(200), shot(name), check(word, () => Calls.status === T.of(english) && !Calls.again), until(() => Calls.phase === "")];
+        return [
+            tap("call-video"), ...filmed("test.front"), shot("21-video"), inside("call-mute", "call-camera", "call-flip", "call-hangup"),
+            tap("call-flip"), ...filmed("test.back"), until(() => Settings.value("calls.last_camera") === "test.back"), shot("21a-back"),
+            // The third one is only in the menu.
+            tap("call-flip"), ...filmed("test.front"), ...hold("call-flip"), offers("every camera", ["Front Camera", "Back Camera 1", "Back Camera 2", "Rotate picture"]), shot("21b-cameras"),
+            pick("Back Camera 2"), ...filmed("test.back2"), shot("21c-third"),
+            // Half a turn takes two, and the menu stays for them.
+            tapOther("call-flip"), pick("Rotate picture"), until(() => Settings.value("calls.rotation.test.back2") === 1), check("it stays", () => entries().length === 4), shot("21d-turned"), key(Qt.Key_Escape),
+            check("Escape is for the menu", () => entries().length === 0 && Calls.shown), ...filmed("test.back2"), until(() => tour.find("call-remote").upright), check("both are upright", () => tour.find("call-own").upright), shot("21e-turned"),
+            // From the front it goes to the one of the back that was used last.
+            tap("call-flip"), ...filmed("test.front"), tap("call-flip"), ...filmed("test.back2"), check("a flip is no choice", () => Settings.value("calls.camera") === "last"),
+            tap("call-camera"), until(() => !Calls.cameraOn && !Calls.seesOwn), wait(200), shot("21f-off"), tap("call-camera"), ...filmed("test.back2"),
+            tap("call-hangup"), until(() => Calls.phase === ""),
+
+            ...over("busy", "Busy", "22-busy"), ...over("declined", "Declined", "22a-declined"), ...over("missed", "No answer", "22b-missed"), ...over("failed", "The call failed", "22c-failed"),
+            ...over("elsewhere", "Answered on another device", "22d-elsewhere"), ...over("noaudio", "Could not use the microphone or the speaker", "22e-no-audio"),
+            say("/call lost"), until(() => Calls.phase === "over"), wait(3500), check("it stays, to call again", () => Calls.status === T.of("Connection lost") && Calls.again), shot("22f-lost"),
+            tap("call-again"), check("at once", () => Calls.status === T.of("Calling…")), until(() => Calls.status.includes(":")), tap("call-hangup"), until(() => Calls.phase === ""),
+            say("/call reconnecting"), until(() => Calls.status === T.of("Reconnecting…")), wait(200), shot("22g-reconnecting"), until(() => Calls.status.includes(":")), tap("call-hangup"), until(() => Calls.phase === ""),
+            say("/call connecting"), until(() => Calls.status === T.of("Connecting…")), wait(500), check("not yet", () => !Calls.again), shot("22h-connecting"), until(() => Calls.again), wait(200), shot("22i-call-again"),
+            tap("call-again"), until(() => Calls.status.includes(":")), tap("call-hangup"), until(() => Calls.phase === ""), wait(3000),
+        ];
+    }
+
+    // The daemon's log: what came of the camera, and what was asked.
+    function daemonLog() { return tour.read(tour.option("LOG")); }
+    function keyPictures() { return daemonLog().split("key picture of").length - 1; }
+    function callActions() { return daemonLog().split("\n").filter(line => line.includes('"method": "call"')).map(line => JSON.parse(line.slice(line.indexOf("{"))).action.action); }
+
+    // A phone with two cameras.
+    function calls() {
+        const marta = [() => { App.openChat("whatsapp-1", "marta"); }, 700];
+        const bar = () => tour.find("call-bar"), words = () => tour.find("call-back")?.text ?? "";
+        const gone = until(() => Calls.phase === "");
+        let keys = 0, sent = 0;
+        return [
+            until(() => count("chat-row") >= 6), marta, wait(300),
+            // One that rings can only be answered or declined.
+            say("call"), until(() => Calls.phase === "ringing"), wait(300), shot("k0-ringing"), inside("call-decline", "call-accept"),
+            check("as far from one another as it gets", () => tour.find("call-accept").mapToItem(tour.find("call-decline"), 0, 0).x > 140), key(Qt.Key_Escape), check("it still rings", () => Calls.phase === "ringing" && Calls.shown),
+            tap("call-accept"), until(() => Calls.phase === "going"), wait(1200), shot("k1-voice"), check("nothing to see", () => count("call-camera") + count("call-flip") + count("call-speaker") === 0), inside("call-mute", "call-hangup"),
+            tap("call-mute"), until(() => Calls.muted), shot("k1a-muted"),
+
+            // Left without hanging up. One more call waits for this one.
+            tap("call-leave"), wait(400), check("the bar is there", () => !Calls.shown && bar() && words().startsWith(T.of("Call with {} · {}").split("{}")[0] + "Marta Gil")), check("large enough", () => bar().height >= 44 && fingers("call-bar-mute") && fingers("call-bar-hangup")), shot("k2-bar"),
+            check("nothing is under it", () => tour.find("send").mapToItem(null, 0, 0).y > 0 && tour.find("chat-menu").mapToItem(null, 0, 0).y >= bar().height),
+            tap("call-bar-mute"), until(() => !Calls.muted), say("call Nuria"), wait(1200), check("nothing happens for it", () => !Calls.shown && Calls.name === "Marta Gil"), shot("k2a-another"),
+            check("it was not declined", () => !callActions().includes("reject")), [() => { App.openChat("whatsapp-1", "voices"); }, 800], [() => { Player.play("q1-here-theirs"); }, 700],
+            check("a voice message can be heard, and each bar has its place", () => Player.playing && tour.find("player-bar").mapToItem(null, 0, 0).y === bar().height), shot("k2b-both-bars"), tap("bar-close"), marta,
+            tap("call-back"), wait(300), check("back", () => Calls.shown && Calls.name === "Marta Gil"), key(Qt.Key_Escape), check("and away with a key", () => !Calls.shown && Calls.phase === "going"),
+            tap("call-bar-hangup"), until(() => Calls.name === "Nuria"), check("now it is her turn", () => Calls.phase === "ringing" && Calls.shown), wait(200), shot("k3-her-turn"), tap("call-decline"), gone,
+            check("one was declined", () => callActions().filter(action => action === "reject").length === 1), wait(400), check("the bar has gone", () => !bar()),
+            // The first one is lost while another rings: that one can be answered at once.
+            say("call"), until(() => Calls.phase === "ringing"), tap("call-accept"), until(() => Calls.phase === "going"), say("call Nuria"), wait(800), say("lost"), until(() => Calls.name === "Nuria"),
+            check("she has the screen", () => Calls.phase === "ringing" && Calls.shown), shot("k3a-lost-and-next"), say("end missed"), until(() => Calls.phase === "over"), check("she gave up", () => Calls.status === T.of("Missed call")), gone,
+
+            // With pictures.
+            say("video"), until(() => Calls.phase === "ringing"), wait(300), shot("k4-video-rings"), check("no camera before it is answered", () => !Calls.seesOwn && Calls.camera === ""),
+            tap("call-accept"), ...filmed("test.front"), wait(600), shot("k5-video"), inside("call-mute", "call-camera", "call-flip", "call-hangup"),
+            [() => { keys = keyPictures(); }, 10], tap("call-flip"), until(() => keyPictures() > keys), ...filmed("test.back"), shot("k5a-back"),
+            check("only the last one used is kept", () => changed("calls.last_camera", "test.back") && changes().length === 2), until(() => tour.find("call-remote").upright), wait(200), shot("k5b-it-turned"),
+            ...hold("call-flip"), offers("both, and the turns", ["Front Camera", "Back Camera 1", "Rotate picture"]), pick("Front Camera"), ...filmed("test.front"),
+            // Nobody is filmed in passing.
+            tap("call-leave"), until(() => !Calls.seesOwn), wait(300), check("the other side is told", () => callActions().pop() === "camera" && daemonLog().includes("packet of kind 3")), shot("k6-video-left"),
+            tap("call-back"), ...filmed("test.front"), shot("k6a-back-again"),
+            // A window without its call would leave nothing to end it with.
+            tap("call-leave"), [() => { tour.close(); }, 500], check("closed, it shows the call", () => App.visible && Calls.shown), ...filmed("test.front"),
+            // It ends with the menu open.
+            ...hold("call-flip"), say("end missed"), until(() => Calls.phase === "over"), wait(300), check("the menu goes with it", () => entries().length === 0 && Calls.status === T.of("Missed video call")), shot("k7-missed"), tap("call-close"), gone,
+
+            // One that is placed.
+            tap("call-video"), until(() => Calls.status === T.of("Calling…")), wait(300), shot("k8-calling"), say("answer"), ...filmed("test.front"), say("unheard"), until(() => Calls.status === T.of("Reconnecting…")), wait(200), shot("k8a-reconnecting"),
+            check("what is there stays", () => Calls.seesRemote && Calls.seesOwn), until(() => Calls.status.includes(":")), tap("call-leave"), say("end connection_lost"), until(() => Calls.phase === "over"), wait(300), check("it comes back to say so", () => Calls.shown && Calls.again), shot("k8b-lost"),
+            [() => { sent = callActions().length; }, 10], tap("call-again"), until(() => callActions().length > sent), check("with pictures, as before", () => callActions().pop() === "start" && Calls.video), wait(300), say("connecting"), until(() => Calls.status === T.of("Connecting…")), until(() => Calls.again), wait(200), shot("k8c-stuck"),
+            tap("call-again"), until(() => callActions().slice(-2).join() === "hangup,start"), wait(300), say("end busy"), until(() => Calls.phase === "over"), check("busy", () => Calls.status === T.of("Busy")), wait(300), shot("k8d-busy"), gone,
+            // Given up before there is news of it, it is hung up all the same.
+            tap("call-voice"), until(() => Calls.phase === "going"), say("end connection_lost"), until(() => Calls.again), [() => { Calls.callAgain(); Calls.hangUp(); }, 800],
+            check("it does not come back", () => Calls.phase === "" && callActions().slice(-2).join() === "start,hangup"),
+            // With the picture of who it is.
+            [() => { App.openChat("whatsapp-1", "voices"); }, 800], tap("call-voice"), until(() => Calls.phase === "going"), wait(400), check("it has a face", () => Calls.face !== "" && tour.find("call-face").path === Calls.face), shot("k8e-face"), tap("call-hangup"), gone, marta,
+            // On the narrowest window all of them fit.
+            ...(narrow ? [[() => { tour.resize(300, 560); }, 300], say("video"), until(() => Calls.phase === "ringing"), wait(300), shot("k9-narrowest-rings"), inside("call-decline", "call-accept"), tap("call-accept"), ...filmed("test.front"), wait(300), shot("k9a-narrowest"),
+                inside("call-mute", "call-camera", "call-flip", "call-hangup"), tap("call-hangup"), gone] : []),
+        ];
+    }
+
+    // One camera.
+    function camera() {
+        return [
+            until(() => count("chat-row") >= 6), [() => { App.openChat("whatsapp-1", "marta"); }, 700], say("video"), until(() => Calls.phase === "ringing"), tap("call-accept"), ...filmed("test.front"),
+            check("nothing to change it for", () => count("call-flip") === 0), inside("call-mute", "call-camera", "call-hangup"), shot("o0-one"),
+            ...hold("call-camera"), offers("only the turns", ["Rotate picture"]), check("a long press is no tap", () => Calls.cameraOn), shot("o1-turn"), pick("Rotate picture"), ...filmed("test.front"), check("upright", () => tour.find("call-own").upright), shot("o2-turned"),
+            pick("Rotate picture"), ...filmed("test.front"), check("half a turn", () => Settings.value("calls.rotation.test.front") === 2 && !tour.find("call-own").upright), key(Qt.Key_Escape),
+            tapOther("call-camera"), offers("with a mouse, too", ["Rotate picture"]), key(Qt.Key_Escape), tap("call-camera"), until(() => !Calls.cameraOn && !Calls.seesOwn),
+            tapOther("call-camera"), check("nothing to turn", () => entries().length === 0), wait(200), shot("o3-off"), tap("call-hangup"), until(() => Calls.phase === ""),
+        ];
+    }
+
     // The real daemon with its demo account. Nothing here starts a sign-in on
     // a network: only the pages are opened.
     function demo() {
@@ -114,12 +242,13 @@ Item {
             act("stickers"), wait(300), tap("manager-cell", 1), tap("manager-cell", 2), shot("18-manager"), closeDialog(),
             tap("call-voice"), wait(400), shot("19-call-dialing"), wait(2500), shot("20-call-active"),
             tap("call-hangup"), wait(500), check("call over", () => !Calls.active),
+            ...callsOfTheDemo(),
             act("about"), shot("23-about"), closeDialog(),
 
             // The settings, with what the daemon really takes and downloads.
             act("settings"), until(() => Preferences.about.storage.summary !== ""), shot("24-settings"),
             check("every page", () => Preferences.pages.join() === "general,notifications,media,storage,privacy,appearance,accounts"),
-            ...turnTo("general"), shot("24a-general"),
+            ...turnTo("general"), shot("24a-general"), check("the camera of calls is as it was", () => Settings.value("calls.camera") === "last"),
             // Off and on again in the same row, with nothing started anew.
             ...turnTo("notifications"), tap("notifications.enabled"), wait(400), check("off", () => Settings.value("notifications.enabled") === false && Preferences.rows["notifications.sound"].greyed), shot("24b-notifications-off"),
             tap("notifications.enabled"), wait(400), check("and on", () => Settings.value("notifications.enabled") === true && !Preferences.rows["notifications.sound"].greyed), shot("24c-notifications"),
@@ -207,6 +336,9 @@ Item {
             tap("service.autostart"), check("it cannot be touched", () => changes().length === 1),
             ...turnTo("notifications"), check("only while the window is open", () => rowOn("notifications.enabled").note === T.of("Only while the window is open") && !rowOn("notifications.enabled").greyed), shot("s3-notifications"),
             ...turnTo("general"), tap("service.background"), wait(300), wants("service.background", true), check("it can again", () => !rowOn("service.autostart").greyed), tap("service.autostart"), wait(300), wants("service.autostart", false), tap("service.autostart"), wait(300), wants("service.autostart", true),
+            check("as it is at first", () => shownSubtitle("calls.camera") === T.of("Last used")), tap("calls.camera"), offers("both cameras", ["Last used", "Front Camera", "Back Camera 1"]), shot("s2a-cameras"), pick("Back Camera 1"), wait(300), wants("calls.camera", "test.back"), shot("s2b-camera"),
+            // It was unplugged since.
+            [() => { Settings.set("calls.camera", "usb.1"); }, 400], check("it keeps its place", () => shownSubtitle("calls.camera") === T.fill("{} (not connected)", "usb.1")), shot("s2c-gone"), tap("calls.camera"), offers("with the others", ["Last used", "Front Camera", "Back Camera 1", T.fill("{} (not connected)", "usb.1")]), key(Qt.Key_Escape), [() => { Settings.set("calls.camera", "last"); }, 300],
 
             ...turnTo("notifications"), tap("notifications.enabled"), wait(300), wants("notifications.enabled", false),
             greyed("Message notifications are off", "notifications.preview", "notifications.sound", "notifications.groups", "notifications.accounts.whatsapp-1"), check("not the calls", () => !rowOn("notifications.calls").greyed), shot("s3a-off"),
@@ -283,11 +415,12 @@ Item {
     function limited() {
         return [
             until(() => count("chat-row") >= 6), act("settings"), until(() => Settings.known), wait(300), shot("t0-index"),
-            check("only the pages with something in them", () => Preferences.pages.join() === "media,privacy,appearance,accounts" && ["general", "notifications", "storage"].every(page => count("page-" + page) === 0)),
+            check("only the pages with something in them", () => Preferences.pages.join() === "general,media,privacy,appearance,accounts" && ["notifications", "storage"].every(page => count("page-" + page) === 0)),
+            ...turnTo("general"), until(() => rowOn("calls.camera")?.greyed), wait(200), shot("t0a-general"), check("only the calls, and there is no camera", () => count("service.background") === 0 && shownSubtitle("calls.camera") === T.of("No camera found")),
             ...turnTo("media"), reveal("sync-toggle"), shot("t1-media"), check("nor the rows", () => count("stickers.import") === 0 && count("playback.continue_next") === 1),
             ...turnTo("privacy"), shot("t2-privacy"), check("two of them", () => count("privacy.read_receipts") + count("privacy.typing") + count("privacy.played") === 3 && count("privacy.online") === 0),
             ...turnTo("accounts"), shot("t3-accounts"), tap("account"), wait(300), shot("t4-account"), check("it can be removed", () => count("remove-account") === 1 && count("reconnect") === 0), closeAll(),
-            act("settings-page", "general"), check("a page that is not there leads to the list", () => count("page-media") === 1), closeAll(),
+            act("settings-page", "storage"), check("a page that is not there leads to the list", () => count("page-media") === 1), closeAll(),
         ];
     }
     property int sentBefore: 0
@@ -342,7 +475,7 @@ Item {
             [() => { SignIn.cancel(); }, 100], tap("dialog-back"), tap("dialog-back"), tap("dialog-back"), closeDialogIfAny(),
             tap("attach"), tap("menu-entry", 1), wait(600), check("the file dialog opens", () => Ui.host.files.item !== null), [() => { Ui.host.files.item.close(); }, 400],
             act("accounts"), shot("63-accounts"), tap("account", 0), wait(300), reveal("remove-account"), tap("remove-account"), shot("64-remove"), tap("ask-cancel"), closeAll(),
-            tap("entry"), type("video"), key(Qt.Key_Return), until(() => Calls.ringing), wait(300), shot("65-ringing"),
+            tap("entry"), type("video"), key(Qt.Key_Return), until(() => Calls.phase === "ringing"), wait(300), shot("65-ringing"),
             tap("call-accept"), wait(2500), shot("66-video"), tap("call-mute"), shot("67-muted"),
             wait(2500), shot("67b-turned"), tap("call-hangup"), wait(500),
             check("call over", () => !Calls.active),
@@ -953,9 +1086,9 @@ Item {
             tap("record-send"), until(() => last().kind === "voice"), wait(400), check("and is sent from there", () => !Recorder.held), shot("93-recording-sent"),
 
             // A call that rings ends it, too.
-            tap("send"), wait(400), [() => { Chat.sendText("call"); }, 50], until(() => Calls.ringing), wait(300),
+            tap("send"), wait(400), [() => { Chat.sendText("call"); }, 50], until(() => Calls.phase === "ringing"), wait(300),
             check("nothing records in a call", () => Recorder.held && !Recorder.active), shot("94-ringing"),
-            tap("call-hangup"), until(() => !Calls.active), wait(300), shot("95-after-the-call"),
+            tap("call-decline"), until(() => !Calls.active), wait(300), shot("95-after-the-call"),
             // What was said about the call is over the last message for a while.
             tap("record-discard"), check("thrown away", () => !Recorder.held), wait(3000),
 
@@ -1032,7 +1165,7 @@ Item {
 
             // The daemon goes away in a call, while something is being written.
             type("cut"), key(Qt.Key_Return), type(written), [() => { root.openings = 0; }, 10],
-            until(() => Calls.ringing), tap("call-accept"), wait(900), check("the call is on", () => Calls.active && !Calls.ringing), shot("86-call"),
+            until(() => Calls.phase === "ringing"), tap("call-accept"), wait(900), check("the call is on", () => Calls.active && Calls.phase === "going"), shot("86-call"),
             until(() => !Calls.active), wait(300), shot("87-gone"),
             check("the daemon is out of reach", () => Accounts.notice === T.of("Background service not reachable")),
             until(() => tour.find("bubble", -1).message.message === "missed"), wait(300), shot("88-back"),
@@ -1091,7 +1224,7 @@ Item {
         const scene = tour.option("SCENE");
         const motion = tour.option("MOTION");
         run([check("the motion asked for", () => !motion || Motion.choice === motion && Motion.on === (motion === "on")), scheme(tour.option("SCHEME") || "dark")]);
-        run(scene === "demo" ? demo() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "trouble" ? trouble() : full());
+        run(scene === "demo" ? demo() : scene === "calls" ? calls() : scene === "camera" ? camera() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "trouble" ? trouble() : full());
         run([[() => { tour.finish(0); }, 100]]);
         next.start();
     }

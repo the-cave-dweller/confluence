@@ -46,6 +46,10 @@ Base.Popup {
     }
     onHeightChanged: settle()
     function pick(entry) {
+        if (entry.stays) {
+            entry.run();
+            return;
+        }
         if (entry.entries) {
             held = y;
             inner = entry.entries;

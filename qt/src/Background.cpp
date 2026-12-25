@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 #include "Background.h"
 
+#include "Calls.h"
 #include "Log.h"
 #include "Player.h"
 
@@ -16,10 +17,11 @@ Background::Unseen Background::unseen(const PlayState &state)
     return !state.track ? Unseen::Ends : state.playing ? Unseen::Stays : Unseen::Waits;
 }
 
-Background::Background(QWindow *window, Player *player, QObject *parent)
+Background::Background(QWindow *window, Player *player, Calls *calls, QObject *parent)
     : QObject(parent)
     , window_(window)
     , player_(player)
+    , calls_(calls)
 {
     patience_.setSingleShot(true);
     patience_.setInterval(PAUSED_MS);
@@ -36,7 +38,13 @@ Background::Background(QWindow *window, Player *player, QObject *parent)
 
 bool Background::eventFilter(QObject *object, QEvent *event)
 {
-    if (object != window_ || event->type() != QEvent::Close || unseen(player_->state()) != Unseen::Stays)
+    if (object != window_ || event->type() != QEvent::Close)
+        return false;
+    if (calls_->keepsWindow()) {
+        event->ignore();
+        return true;
+    }
+    if (unseen(player_->state()) != Unseen::Stays)
         return false;
     qCInfo(LOG) << "[app] the window is closed and playing goes on";
     event->ignore();

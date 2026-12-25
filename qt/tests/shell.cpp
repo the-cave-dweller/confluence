@@ -229,7 +229,7 @@ private Q_SLOTS:
         QVERIFY(p_->calls.active());
         QVERIFY(!p_->calls.ringing());
         QCOMPARE(toasts.size(), 0);
-        // The first one would be declined, as a second call is.
+        // The first one would wait for the screen, and have it after this one.
         QTest::qWait(50);
         QCOMPARE(peer_->asked("call").size(), 0);
     }
@@ -338,17 +338,18 @@ private Q_SLOTS:
     }
 
     // The daemon asks for the chat of who calls only to bring the window up.
-    void theChatUnderACallStaysTheOneItWas()
+    void theChatUnderACallThatRingsStaysTheOneItWas()
     {
         chats_ = {chat("ana"), chat("bea")};
+        peer_->hello["features"] = QJsonArray{"settings", "switches"};
         p_->link.start();
         QTRY_COMPARE(p_->chats.rowCount(), 2);
         p_->shell.openChat("a", "bea");
         peer_->say({{"event", "call"}, {"call", call("ringing")}});
         QTRY_VERIFY(p_->calls.active());
-        QVERIFY(p_->calls.isFor("a", "ana"));
-        QVERIFY(!p_->calls.isFor("a", "bea"));
-        QVERIFY(!p_->calls.isFor("b", "ana"));
+        QVERIFY(p_->calls.staysFor("a", "ana"));
+        QVERIFY(!p_->calls.staysFor("a", "bea"));
+        QVERIFY(!p_->calls.staysFor("b", "ana"));
         QSignalSpy events(&p_->link, &Link::event);
         peer_->say({{"event", "open_chat"}, {"account", "a"}, {"chat", "ana"}});
         QTRY_COMPARE(events.size(), 1);
@@ -361,10 +362,50 @@ private Q_SLOTS:
         // Of any other chat it is the usual thing, also during a call.
         peer_->say({{"event", "open_chat"}, {"account", "a"}, {"chat", "bea"}});
         QTRY_COMPARE(p_->chat.chat(), "bea");
+        QVERIFY(p_->calls.shown());
+        // Once it was answered its screen is left for the conversation.
+        peer_->say({{"event", "call"}, {"call", call("active")}});
+        QTRY_VERIFY(!p_->calls.ringing());
+        peer_->say({{"event", "open_chat"}, {"account", "a"}, {"chat", "ana"}});
+        QTRY_COMPARE(p_->chat.chat(), "ana");
+        QVERIFY(!p_->calls.shown());
+        QVERIFY(p_->calls.active());
         peer_->say({{"event", "call"}, {"call", call("ended")}});
         QTRY_VERIFY(!p_->calls.active());
         peer_->say({{"event", "open_chat"}, {"account", "a"}, {"chat", "ana"}});
         QTRY_COMPARE(p_->chat.chat(), "ana");
+    }
+
+    // Such a daemon has no other way to bring the window up for a call, and
+    // asks for the chat once more when it was answered on its notification.
+    void anOlderDaemonDoesNotTakeTheScreenOfACallAway()
+    {
+        chats_ = {chat("ana"), chat("bea")};
+        p_->link.start();
+        QTRY_COMPARE(p_->chats.rowCount(), 2);
+        QVERIFY(!p_->link.has("switches"));
+        p_->shell.openChat("a", "bea");
+        QSignalSpy events(&p_->link, &Link::event);
+        for (const char *state : {"ringing", "connecting", "active"}) {
+            events.clear();
+            peer_->say({{"event", "call"}, {"call", call(state)}});
+            peer_->say({{"event", "open_chat"}, {"account", "a"}, {"chat", "ana"}});
+            QTRY_COMPARE(events.size(), 2);
+            QVERIFY(p_->calls.shown());
+            QCOMPARE(p_->chat.chat(), "bea");
+        }
+        QCOMPARE(peer_->asked("call").size(), 0);
+        // The user left it: there is nothing to bring up but the chat.
+        p_->calls.leave();
+        peer_->say({{"event", "open_chat"}, {"account", "a"}, {"chat", "ana"}});
+        QTRY_COMPARE(p_->chat.chat(), "ana");
+        QVERIFY(!p_->calls.shown());
+        // That of another chat is what is asked for.
+        p_->calls.comeBack();
+        peer_->say({{"event", "open_chat"}, {"account", "a"}, {"chat", "bea"}});
+        QTRY_COMPARE(p_->chat.chat(), "bea");
+        QVERIFY(!p_->calls.shown());
+        QVERIFY(p_->calls.active());
     }
 
     // The sound and the notification of a call are the daemon's; the window

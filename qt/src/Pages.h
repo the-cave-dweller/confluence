@@ -29,6 +29,8 @@ struct Facts {
     std::optional<QJsonObject> usage;
     // Also the rows that need an account of another network. For tests.
     bool everyRow = false;
+    // How many cameras there are. Nothing until they were looked for.
+    std::optional<qsizetype> cameras = std::nullopt;
 
     bool has(const char *feature) const { return features && features->contains(QLatin1String(feature)); }
 };

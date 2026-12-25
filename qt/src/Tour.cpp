@@ -100,6 +100,25 @@ void Tour::mouse(QEvent::Type type, Qt::MouseButton button, Qt::MouseButtons but
 
 bool Tour::press(const QString &name, int nth)
 {
+    if (!aim(name, nth))
+        return false;
+    mouse(QEvent::MouseMove, Qt::NoButton, Qt::NoButton);
+    mouse(QEvent::MouseButtonPress, Qt::LeftButton, Qt::LeftButton);
+    return true;
+}
+
+bool Tour::tapOther(const QString &name, int nth)
+{
+    if (!aim(name, nth))
+        return false;
+    mouse(QEvent::MouseMove, Qt::NoButton, Qt::NoButton);
+    mouse(QEvent::MouseButtonPress, Qt::RightButton, Qt::RightButton);
+    mouse(QEvent::MouseButtonRelease, Qt::RightButton, Qt::NoButton);
+    return true;
+}
+
+bool Tour::aim(const QString &name, int nth)
+{
     QQuickItem *item = find(name, nth);
     if (!item) {
         qCWarning(LOG) << "[tour] there is no" << name << nth;
@@ -114,8 +133,6 @@ bool Tour::press(const QString &name, int nth)
         finish(1);
         return false;
     }
-    mouse(QEvent::MouseMove, Qt::NoButton, Qt::NoButton);
-    mouse(QEvent::MouseButtonPress, Qt::LeftButton, Qt::LeftButton);
     return true;
 }
 

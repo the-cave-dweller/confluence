@@ -76,7 +76,7 @@ void Settings::show()
 
 QStringList Settings::parts(const QString &name)
 {
-    for (const QLatin1String each : {QLatin1String("notifications.accounts."), QLatin1String("accounts.connect.")})
+    for (const QLatin1String each : {QLatin1String("notifications.accounts."), QLatin1String("accounts.connect."), QLatin1String("calls.rotation.")})
         if (name.startsWith(each))
             return each.toString().chopped(1).split(QLatin1Char('.')) << name.sliced(each.size());
     return name.split(QLatin1Char('.'));

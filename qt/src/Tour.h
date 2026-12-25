@@ -23,6 +23,8 @@ public:
     // The visible item with this objectName, the `nth` of them.
     Q_INVOKABLE QQuickItem *find(const QString &name, int nth = 0) const;
     Q_INVOKABLE bool tap(const QString &name, int nth = 0);
+    // With the other button of the mouse.
+    Q_INVOKABLE bool tapOther(const QString &name, int nth = 0);
     Q_INVOKABLE bool press(const QString &name, int nth = 0);
     Q_INVOKABLE void release();
     // The system takes the finger away, as for a gesture of its own.
@@ -54,6 +56,8 @@ public:
 
 private:
     void mouse(QEvent::Type type, Qt::MouseButton button, Qt::MouseButtons buttons);
+    // Takes the hand to the middle of an item. Without it the run ends.
+    bool aim(const QString &name, int nth);
     bool carry(const QString &name, std::unique_ptr<QMimeData> data);
     QQuickWindow *window_;
     QDir out_;

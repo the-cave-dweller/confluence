@@ -75,11 +75,7 @@ Player::Player(Link *link, Conversation *chat, Settings *settings, Calls *calls,
     });
     // A call that rings or starts, and a recording, are not to be mixed with
     // what plays.
-    connect(calls, &Calls::changed, this, [this, calls, was = false]() mutable {
-        if (calls->active() && !was)
-            pause();
-        was = calls->active();
-    });
+    connect(calls, &Calls::begins, this, &Player::pause);
     connect(recorder, &Recorder::activeChanged, this, [this, recorder] {
         if (recorder->active())
             pause();

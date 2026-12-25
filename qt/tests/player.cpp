@@ -677,10 +677,17 @@ private Q_SLOTS:
         };
         call("ringing");
         QTRY_VERIFY(!player().playing());
-        // It stays so when the call is over, and one that goes on does not
-        // hold back what the user wants to hear.
-        call("active");
+        // So does one that is answered. It stays so when the call is over, and
+        // one that goes on does not hold back what the user wants to hear.
         player().resume();
+        QVERIFY(player().playing());
+        call("active");
+        QTRY_VERIFY(!player().playing());
+        player().resume();
+        QSignalSpy told(&p_->calls, &Calls::changed);
+        call("active");
+        QTRY_VERIFY(!told.isEmpty());
+        QVERIFY(player().playing());
         call("ended");
         QTRY_VERIFY(!p_->calls.active());
         QVERIFY(player().playing());

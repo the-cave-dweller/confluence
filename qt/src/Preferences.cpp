@@ -62,7 +62,7 @@ Preferences::Preferences(Link *link, Accounts *accounts, Settings *settings, Sto
 pages::Facts Preferences::facts() const
 {
     static const bool everyRow = qgetenv("CONFLUENCE_SHOW_ALL_ROWS") == "1";
-    return {link_->features(), settings_->raw(), accounts_->raw(), storage_->usage(), everyRow};
+    return {link_->features(), settings_->raw(), accounts_->raw(), storage_->usage(), everyRow, cameras_ ? std::optional(cameras_->size()) : std::nullopt};
 }
 
 const Preferences::Shown &Preferences::shown() const
@@ -95,7 +95,8 @@ QVariantMap Preferences::row(const pages::Line &line, const QJsonObject &setting
         out.insert(QStringLiteral("summary"), pages::ruleSummary(value.toObject()));
         return out;
     }
-    const QList<choices::Way> ways = choices::of(line.row, value);
+    const bool ofCamera = line.row == QLatin1String("calls.camera");
+    const QList<choices::Way> ways = ofCamera ? choices::cameras(cameras_, value) : choices::of(line.row, value);
     if (ways.isEmpty()) {
         out.insert(QStringLiteral("on"), value.toBool());
         return out;
@@ -103,7 +104,8 @@ QVariantMap Preferences::row(const pages::Line &line, const QJsonObject &setting
     QVariantList all;
     for (const choices::Way &way : ways)
         all.append(QVariantMap{{"value", way.value.toVariant()}, {"title", way.title}});
-    out.insert(QStringLiteral("value"), value.toVariant());
+    // Nobody chose a camera yet.
+    out.insert(QStringLiteral("value"), ofCamera ? value.toString(QStringLiteral("last")) : value.toVariant());
     out.insert(QStringLiteral("ways"), all);
     return out;
 }
@@ -151,6 +153,17 @@ void Preferences::askForCalls(const std::function<void(bool none)> &done)
         // Whoever asked later knows better.
         if (turn == turn_)
             done(error.isEmpty() && reply["calls"].toArray().isEmpty());
+    });
+}
+
+void Preferences::lookForCameras()
+{
+    cameras::list(this, [this](const QList<Camera> &cameras) {
+        if (cameras_ == cameras)
+            return;
+        cameras_ = cameras;
+        shown_.reset();
+        Q_EMIT changed();
     });
 }
 

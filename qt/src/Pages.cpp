@@ -57,10 +57,14 @@ Line notifies(const QString &account, const QJsonObject &settings)
 
 QList<Line> general(const Facts &facts)
 {
-    if (!facts.has("switches"))
-        return {};
-    const QString ends = isOn("service.background", facts.settings) ? QString() : text("Needs \"Stay connected with the window closed\"");
-    return {plain(QStringLiteral("service.background")), unless(QStringLiteral("service.autostart"), ends)};
+    QList<Line> lines;
+    if (facts.has("switches")) {
+        const QString ends = isOn("service.background", facts.settings) ? QString() : text("Needs \"Stay connected with the window closed\"");
+        lines = {plain(QStringLiteral("service.background")), unless(QStringLiteral("service.autostart"), ends)};
+    }
+    // This program sees to it by itself, and the daemon only keeps it.
+    lines.append(unless(QStringLiteral("calls.camera"), facts.cameras == 0 ? text("No camera found") : QString()));
+    return lines;
 }
 
 QList<Line> notifications(const Facts &facts)

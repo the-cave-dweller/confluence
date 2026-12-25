@@ -4,6 +4,7 @@
 #include "Calls.h"
 
 #include <QPainter>
+#include <QPainterPath>
 #include <cmath>
 
 DashesItem::DashesItem(QQuickItem *parent)
@@ -85,18 +86,30 @@ void VideoItem::take(bool local, const QImage &picture)
 {
     if (local != local_)
         return;
+    const bool was = upright();
     picture_ = picture;
+    if (upright() != was)
+        Q_EMIT uprightChanged();
     update();
 }
 
 void VideoItem::paint(QPainter *painter)
 {
-    painter->fillRect(boundingRect(), Qt::black);
+    painter->setRenderHints(QPainter::SmoothPixmapTransform | QPainter::Antialiasing);
+    painter->setPen(Qt::NoPen);
+    painter->setBrush(Qt::black);
+    painter->drawRoundedRect(boundingRect(), radius_, radius_);
     if (picture_.isNull())
         return;
     // The small one fills its corner; the large one shows whole.
     const QSizeF fit = QSizeF(picture_.size()).scaled(size(), local_ ? Qt::KeepAspectRatioByExpanding : Qt::KeepAspectRatio);
-    painter->setRenderHint(QPainter::SmoothPixmapTransform);
-    painter->setClipRect(boundingRect());
-    painter->drawImage(QRectF(QPointF((width() - fit.width()) / 2, (height() - fit.height()) / 2), fit), picture_);
+    const QPointF at((width() - fit.width()) / 2, (height() - fit.height()) / 2);
+    QBrush brush(picture_);
+    brush.setTransform(QTransform::fromTranslate(at.x(), at.y()).scale(fit.width() / picture_.width(), fit.height() / picture_.height()));
+    painter->setBrush(brush);
+    // The corners are those of the item, not of what is in it.
+    QPainterPath around, seen;
+    around.addRoundedRect(boundingRect(), radius_, radius_);
+    seen.addRect(QRectF(at, fit));
+    painter->drawPath(around.intersected(seen));
 }

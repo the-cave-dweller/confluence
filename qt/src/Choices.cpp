@@ -116,6 +116,17 @@ QString agedName(const QString &row)
     return text("Files");
 }
 
+QList<Way> cameras(const std::optional<QList<Camera>> &there, const QJsonValue &now)
+{
+    const QString last = QStringLiteral("last"), chosen = now.toString(last);
+    QList<Way> out{{last, text("Last used")}};
+    for (const Camera &camera : there.value_or(QList<Camera>()))
+        out.append({camera.id, camera.name});
+    if (std::none_of(out.begin(), out.end(), [&](const Way &way) { return way.value == chosen; }))
+        out.append({chosen, there ? textWith("{} (not connected)", chosen) : QStringLiteral("…")});
+    return out;
+}
+
 QList<Way> of(const QString &row, const QJsonValue &now)
 {
     if (row == QLatin1String("notifications.groups"))

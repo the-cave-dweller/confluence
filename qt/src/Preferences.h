@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 #pragma once
+#include "Cameras.h"
 #include "Pages.h"
 
 #include <QObject>
@@ -46,6 +47,8 @@ public:
 
     // What a change has to ask first: {title, text}, both empty when nothing.
     Q_INVOKABLE QVariantMap question(const QString &row, const QVariant &chosen) const;
+    // Finds out which cameras there are now, for the row that chooses one.
+    Q_INVOKABLE void lookForCameras();
     // Finds out whether there is a call, for `replaceable`, and does so again
     // at whatever happens to one, until the connection ends.
     Q_INVOKABLE void lookForCalls();
@@ -76,6 +79,8 @@ private:
     Settings *settings_;
     Storage *storage_;
     mutable std::optional<Shown> shown_;
+    // Nothing until they were looked for.
+    std::optional<QList<Camera>> cameras_;
     bool replaceable_ = false, looking_ = false;
     // Counts the questions for the calls: only the last answer matters.
     int turn_ = 0;

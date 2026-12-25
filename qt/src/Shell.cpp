@@ -186,8 +186,10 @@ void Shell::show(const ChatKey &key)
 
 void Shell::bringChat(const QString &account, const QString &chat)
 {
-    if (!calls_->isFor(account, chat))
-        openChat(account, chat);
+    if (calls_->staysFor(account, chat))
+        return;
+    calls_->leave();
+    openChat(account, chat);
 }
 
 void Shell::closeChat()

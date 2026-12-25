@@ -120,7 +120,7 @@ int main(int argc, char **argv)
     Outgoing outgoing(&chat, &settings, &link);
     Library library(&link, &accounts);
     SignIn signIn(&link);
-    Calls calls(&link);
+    Calls calls(&link, &accounts, &chats, &settings);
     Recorder recorder(&chats, &chat, &calls);
     Player player(&link, &chat, &settings, &calls, &recorder);
     Shell shell(&link, &accounts, &settings, &chats, &chat, &calls);
@@ -208,7 +208,7 @@ int main(int argc, char **argv)
 
     const Mpris mpris(&player);
     QObject::connect(&mpris, &Mpris::raised, &shell, &Shell::present);
-    const Background background(window, &player);
+    const Background background(window, &player, &calls);
     QObject::connect(&background, &Background::hidden, &recorder, &Recorder::keep);
     QObject::connect(&background, &Background::over, &app, &QApplication::quit, Qt::QueuedConnection);
 

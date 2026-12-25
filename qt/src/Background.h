@@ -3,13 +3,14 @@
 #include <QObject>
 #include <QTimer>
 
+class Calls;
 class Player;
 class QWindow;
 struct PlayState;
 
 // Playing on with the window closed: the window is hidden instead, and the
 // program ends when nothing plays any more. Whoever opens the program
-// meanwhile gets the window back.
+// meanwhile gets the window back. With a call it stays.
 class Background : public QObject
 {
     Q_OBJECT
@@ -25,7 +26,7 @@ public:
     };
     static Unseen unseen(const PlayState &state);
 
-    Background(QWindow *window, Player *player, QObject *parent = nullptr);
+    Background(QWindow *window, Player *player, Calls *calls, QObject *parent = nullptr);
     bool eventFilter(QObject *object, QEvent *event) override;
 
 Q_SIGNALS:
@@ -39,6 +40,7 @@ private:
 
     QWindow *window_;
     Player *player_;
+    Calls *calls_;
     QTimer patience_;
     bool away_ = false;
 };

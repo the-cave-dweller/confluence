@@ -35,8 +35,8 @@ public:
     QVariantMap status() const { return status_.toVariantMap(); }
     // The same as they go over the wire.
     const QJsonObject &raw() const { return values_; }
-    // The parts of a name. What is kept for each account goes by its id, which
-    // may have a dot in it.
+    // The parts of a name. What is kept for each account, or each camera, goes
+    // by its id, which may have a dot in it.
     Q_INVOKABLE static QStringList parts(const QString &name);
     // Has the daemon tell them again. That is when it looks at the machine
     // once more: a converter may have been installed.

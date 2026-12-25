@@ -131,10 +131,7 @@ FocusScope {
     }
     Connections {
         target: Calls
-        function onChanged() {
-            if (Calls.active)
-                viewer.film?.pause();
-        }
+        function onBegins() { viewer.film?.pause(); }
     }
     Connections {
         target: App

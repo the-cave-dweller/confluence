@@ -241,6 +241,7 @@ private Q_SLOTS:
         QCOMPARE(Settings::parts("auto_download.metered.max_mb"), QStringList({"auto_download", "metered", "max_mb"}));
         QCOMPARE(Settings::parts("notifications.accounts.matrix-@a:b.org"), QStringList({"notifications", "accounts", "matrix-@a:b.org"}));
         QCOMPARE(Settings::parts("accounts.connect.a.b"), QStringList({"accounts", "connect", "a.b"}));
+        QCOMPARE(Settings::parts("calls.rotation.libcamera_input.camera1"), QStringList({"calls", "rotation", "libcamera_input.camera1"}));
     }
 
     void theDaemonHearsOfAMeteredConnection()

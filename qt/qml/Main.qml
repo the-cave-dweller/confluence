@@ -14,9 +14,13 @@ Base.ApplicationWindow {
     readonly property alias emojis: emojis
     // The keyboard is in a field that is not the one of the conversation.
     readonly property bool typesElsewhere: activeFocusItem?.selectedText !== undefined
-    // Where the list and the conversation begin: under the bar of the player.
-    property real below: player.shown ? player.height : 0
-    Behavior on below { NumberAnimation { duration: Motion.normal; easing.type: Easing.OutCubic } }
+    // Where the list and the conversation begin: under the bar of a call and
+    // that of the player, as far as each of them is there.
+    property real called: call.shown ? call.height : 0
+    property real played: player.shown ? player.height : 0
+    readonly property real below: called + played
+    Behavior on called { NumberAnimation { duration: Motion.normal; easing.type: Easing.OutCubic } }
+    Behavior on played { NumberAnimation { duration: Motion.normal; easing.type: Easing.OutCubic } }
     // Where short notes go when nothing covers the window.
     readonly property Item ground: App.chatShown ? conversation.ground : narrow ? list.ground : contentItem
     // Whether the user still looks at the conversation and at nothing else.
@@ -186,10 +190,20 @@ Base.ApplicationWindow {
         id: player
         width: window.width
         y: window.below - height
-        visible: y > -height
+        visible: window.played > 0
         z: 1
         enabled: shown && !viewer.active
         onWanted: (account, chat, message) => window.showMessage(account, chat, message)
+    }
+    // Over that one, which comes out from under it.
+    CallBar {
+        id: call
+        width: window.width
+        y: window.called - height
+        visible: window.called > 0
+        z: 1
+        narrow: window.narrow
+        enabled: shown && !viewer.active
     }
 
     // What it covers is disabled: a finger on a picture must not scroll the
