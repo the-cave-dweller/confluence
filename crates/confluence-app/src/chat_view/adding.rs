@@ -148,6 +148,9 @@ impl Offer {
 
 impl ChatView {
     fn to(&self) -> Option<To> {
+        if !self.writes() {
+            return None;
+        }
         let st = self.state.borrow();
         let chat = st.chat.as_ref()?;
         Some(To { key: (chat.account.clone(), chat.id.clone()), name: chat.name.clone(), reply: st.reply_to.clone() })
@@ -329,8 +332,8 @@ impl ChatView {
         let weak = self.me.clone();
         drop.connect_drag_enter(move |_, _, _, _| {
             let Some(this) = weak.upgrade() else { return gdk::DragAction::empty() };
-            let name = this.to().map(|to| to.name).unwrap_or_default();
-            this.drop_label.set_text(&trf("Drop to send to {}", &name));
+            let Some(to) = this.to() else { return gdk::DragAction::empty() };
+            this.drop_label.set_text(&trf("Drop to send to {}", &to.name));
             this.drop_frame.set_visible(true);
             gdk::DragAction::COPY
         });

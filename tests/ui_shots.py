@@ -11,6 +11,10 @@ BIN_DIR holds `confluenced` and `confluence`; without it each is the one that
 was built last, release or debug. `cargo test` builds neither: run
 `cargo build` first.
 
+The steps know where things are at 400x760, the size it has without one, and at
+1100x720. From 1200 on, as with 1300x720, only the page beside the conversation
+is tried, which the others have no room for.
+
 --older-service is for a `confluenced` made before the interface next to it:
 the interface keeps it instead of replacing it with the one installed. Such a
 service has no samples and tells nothing of its downloads; what is tried then
@@ -68,6 +72,8 @@ ROWS = (200, 260)
 # may ask for more width than that.
 NARROWEST = 360
 ROOM = 350
+# From this width on there is room for the page about a chat beside it.
+VERY_WIDE = 1200
 # The samples of the chat `media` that come by themselves.
 SAMPLES = ("m-photo", "m-voice-1", "m-voice-2", "m-video", "m-song")
 # Where they are, at 400x760 and at 1100x720: turns of the wheel up from the
@@ -112,8 +118,31 @@ MINE = {"narrow": (340, 183), "wide": (990, 179)}
 # The entries of the menu of the open conversation, and one of the page with for
 # how long.
 CHAT_MENU = {
-    "narrow": {"search": (250, 88), "media": (250, 132), "mute": (250, 176), "appearance": (250, 264), "a week": (250, 132)},
-    "wide": {"search": (950, 82), "media": (950, 114), "mute": (950, 146), "appearance": (950, 210), "a week": (950, 114)},
+    "narrow": {
+        "search": (250, 88), "media": (250, 132), "mute": (250, 176), "details": (250, 264), "appearance": (250, 308), "a week": (250, 132),
+    },
+    "wide": {
+        "search": (950, 82), "media": (950, 114), "mute": (950, 146), "details": (950, 210), "appearance": (950, 242), "a week": (950, 114),
+    },
+}
+# The page about a chat: what opens it in the header, and what is on it. The first
+# ones are those of the chat `family` as it opens, then those at its end, and then
+# those of the sheet that adds people.
+DETAILS = {
+    "narrow": {
+        "head": (120, 28), "middle": 200, "rename": (235, 186), "rename again": (260, 186), "describe": (346, 304), "media": 383, "mute": 438, "keep": (346, 492),
+        "add": 312, "leave": 661, "remove": 379,
+        "search members": (200, 293), "last member": 508, "media of a person": 381, "links": (346, 70),
+        "accept": (321, 383), "yes": (266, 422),
+        "field": (200, 215), "do add": (200, 725), "invite": (150, 270),
+    },
+    "wide": {
+        "head": (330, 28), "middle": 550, "rename": (585, 200), "rename again": (610, 200), "describe": (735, 305), "media": 379, "mute": 433, "keep": (729, 488),
+        "add": 252, "leave": 600, "remove": 358,
+        "search members": (550, 336), "last member": 448, "media of a person": 400, "links": (874, 64),
+        "accept": (705, 386), "yes": (616, 400),
+        "field": (550, 120), "do add": (550, 635), "invite": (500, 160),
+    },
 }
 # The button beside the entry, which is also the one that sends a recording.
 RECORD = {"narrow": (372, 728), "wide": (1004, 688)}
@@ -1028,6 +1057,77 @@ def main():
             client.call("remove_account", account=second)
             time.sleep(0.5)
 
+        def the_third_pane():
+            """The page about a chat beside the conversation, on a window that has
+            room for both, and where it is when the window has no more."""
+            head = (380, 28)
+            page = width - 180
+
+            def size(to):
+                xdo("windowsize", windows()[0], str(to), str(height))
+                time.sleep(1)
+
+            open_chat("family")
+            click(*head)
+            time.sleep(0.8)
+            shot("95-beside")
+            open_chat("ana")
+            shot("95b-of-another-chat")
+            click(page, 400)
+            time.sleep(1)
+            shot("95c-media-beside-it")
+            open_chat("family")
+            size(1000)
+            shot("95d-without-room")
+            click(*DETAILS["wide"]["head"])
+            time.sleep(0.8)
+            shot("95e-a-dialog")
+            size(width)
+            shot("95f-beside-again")
+
+            # It goes with the group that is left, or that is gone, and so does the
+            # sheet that adds people. It comes with the next chat.
+            def own_group():
+                group = client.call("create_group", account=account, name="Senderismo", members=["bruno", "elena"])["chat"]["id"]
+                open_chat(group)
+                return group
+
+            def add():
+                click(page, 622)
+                time.sleep(1)
+
+            group = own_group()
+            shot("95g-own-group")
+            add()
+            shot("95h-adding")
+            client.call("leave_chat", account=account, chat=group)
+            until("the group was left", lambda: chat_now(group)["membership"] == "left")
+            time.sleep(1)
+            shot("95i-left")
+            open_chat("family")
+            shot("95j-there-again")
+            group = own_group()
+            add()
+            client.call("leave_chat", account=account, chat=group, delete=True)
+            until("the group is gone", lambda: not chat_now(group))
+            time.sleep(1)
+            shot("95k-gone")
+            open_chat("family")
+            click(*head)
+            time.sleep(0.8)
+            shot("95l-closed")
+            open_chat("ana")
+            shot("95m-stays-closed")
+
+        def how_it_went():
+            client.call("hello")
+            ok = all(p.poll() is None for p in procs)
+            print("ui shots:", "ok" if ok else "A PROCESS DIED", "->", out)
+            return 0 if ok else 1
+
+        if width >= VERY_WIDE:
+            the_third_pane()
+            return how_it_went()
         if not args.older_service:
             tabs()
             the_rows()
@@ -1898,6 +1998,276 @@ def main():
                 xdo("windowsize", windows()[0], str(width), str(height))
                 time.sleep(1)
 
+        def the_details():
+            """The page about a chat: who it is or who is in it, what is done there
+            by those who run a group, the links, and a group that is left."""
+            place = DETAILS["narrow" if narrow else "wide"]
+            x = place["middle"]
+            done = lambda: relay.requests("administer")
+            asked = lambda: len(relay.requests("chat_details"))
+
+            def head():
+                click(*place["head"])
+                time.sleep(0.6)
+
+            def to_its_end():
+                xdo("mousemove", str(x), str(height // 2), "click", "--repeat", "40", "--delay", "10", "5")
+                time.sleep(0.8)
+
+            def leave(told=False):
+                """Goes back. Escape would only take away what was told."""
+                if told:
+                    time.sleep(5.5)
+                escape()
+
+            def people():
+                return client.call("chat_details", account=account, chat="family")["details"]["members"]
+
+            def role(id):
+                return next((m["role"] for m in people() if m["id"] == id), None)
+
+            def row(id=None):
+                """How far down the row of a member is at the end of the page, or
+                without one the row that adds."""
+                ids = [None] + [m["id"] for m in people()]
+                return place["add"] + 55 * (5 - len(ids[ids.index(id):]))
+
+            def on_member(id, entry):
+                """Touches an entry of the menu of a member."""
+                to_its_end()
+                y = row(id)
+                click(x, y)
+                choose((x, y + 27), entry, 3)
+
+            # A person, from the header and from the menu.
+            words = {"topic": "En el trabajo hasta las seis. Mejor por escrito."}
+            told = lambda body: body["method"] == "chat_details" and body["chat"] == "ana"
+            known = client.call("chat_details", account=account, chat="ana")["details"]
+            relay.answers = lambda body: {"reply": "chat_details", "details": {**known, **words}} if told(body) else None
+            open_chat("ana")
+            before = asked()
+            head()
+            shot("83-person")
+            assert asked() == before + 1, "opening the page does not ask who is there"
+            leave()
+            relay.answers = lambda body: None
+            open_chat("luis")
+            click(width - 28, 28)
+            click(*CHAT_MENU["narrow" if narrow else "wide"]["details"])
+            time.sleep(0.6)
+            shot("83b-from-the-menu")
+            click(x, place["mute"])
+            shot("83c-mute-for")
+            escape()
+            leave()
+
+            # A group that the user helps to run.
+            open_chat("family")
+            head()
+            shot("84-group")
+            to_its_end()
+            shot("84b-members-and-danger")
+            click(x, row("carlos"))
+            shot("84c-member-menu")
+            escape()
+            before = asked()
+            on_member("carlos", 1)
+            until("he is an admin", lambda: role("carlos") == "admin")
+            until("the page asks who is there", lambda: asked() > before)
+            shot("84d-made-admin")
+            # What the network refuses is said, and he stays what he was.
+            relay.refused["administer"] = "Only an administrator can do that"
+            on_member("carlos", 1)
+            shot("84e-refused")
+            relay.refused.clear()
+            assert role("carlos") == "admin", "it was done all the same"
+            on_member("carlos", 1)
+            until("he is none any more", lambda: role("carlos") == "member")
+            # While the service is busy the row says so.
+            relay.answers = lambda body: time.sleep(3) if body["method"] == "administer" else None
+            on_member("elena", 1)
+            glance("84f-busy")
+            relay.answers = lambda body: None
+            until("she is an admin", lambda: role("elena") == "admin")
+            on_member("elena", 1)
+            until("she is none any more", lambda: role("elena") == "member")
+
+            # To take somebody out is asked first, and to leave the question does
+            # nothing.
+            before = len(done())
+            on_member("carlos", 2)
+            shot("85-ask-to-remove")
+            escape()
+            assert len(done()) == before, "somebody was taken out without a yes"
+            on_member("carlos", 2)
+            click(x, place["remove"])
+            until("he is out", lambda: role("carlos") is None)
+            time.sleep(1)
+            shot("85b-removed")
+            assert done()[-1]["action"] == {"do": "remove", "users": ["carlos"], "delete_messages": False}, done()[-1]
+
+            # To bring people in: one who can only be invited, one whom the network
+            # refuses, and one who was there.
+            to_its_end()
+            click(x, row())
+            time.sleep(1)
+            shot("86-add")
+            click(*place["field"])
+            for name in ("vera", "petra", "carlos"):
+                look_for(name)
+                xdo("key", "Return")
+                time.sleep(0.3)
+            shot("86b-chosen")
+            click(*place["do add"])
+            until("he is there again", lambda: role("carlos") == "member")
+            time.sleep(1)
+            shot("86c-only-to-be-invited")
+            assert done()[-1]["action"]["users"] == ["vera", "petra", "carlos"], done()[-1]
+            before = asked()
+            click(*place["invite"])
+            until("she was invited", lambda: done()[-1]["action"] == {"do": "invite", "users": ["vera"]})
+            until("the page asks who is there", lambda: asked() > before)
+            shot("86d-invited")
+            leave(told=True)
+
+            # Another name and another topic, and a name that is refused.
+            leave()
+            head()
+            click(*place["rename"])
+            shot("87-rename")
+            xdo("key", "ctrl+a")
+            xdo("type", "--delay", "20", "Los de casa")
+            xdo("key", "Return")
+            until("it has another name", lambda: chat_now("family")["name"] == "Los de casa")
+            click(*place["describe"])
+            xdo("key", "ctrl+a")
+            xdo("type", "--delay", "20", "Cenas y cumples")
+            shot("87b-describe")
+            leave()  # the text, and not the page
+            shot("87c-as-it-was")
+            relay.refused["administer"] = "Only an administrator can do that"
+            click(*place["rename again"])  # beside a longer name
+            xdo("key", "ctrl+a")
+            xdo("type", "--delay", "20", "Otro nombre")
+            xdo("key", "Return")
+            shot("87d-refused")
+            relay.refused.clear()
+            assert chat_now("family")["name"] == "Los de casa"
+            client.call("administer", account=account, chat="family", action={"do": "rename", "name": "Family"})
+            shot("87e-renamed-by-another")
+
+            # What can be set, and what the service does not take.
+            time.sleep(5)  # one thing is told after another
+            relay.refused["set_chat_keep_media"] = "Connection lost"
+            click(*place["keep"])
+            shot("87f-refused")
+            relay.refused.clear()
+            assert not chat_now("family")["keep_media"]
+            click(*place["keep"])
+            until("its media are kept", lambda: chat_now("family")["keep_media"])
+            click(*place["keep"])
+            until("they are not", lambda: not chat_now("family")["keep_media"])
+            leave(told=True)
+
+            # A group where the user is one of many: nothing to change, somebody
+            # to look for, and a way to write to a member.
+            open_chat("tg-stargazers")
+            head()
+            shot("88-one-of-many")
+            xdo("mousemove", str(x), str(height // 2), "click", "--repeat", "4", "--delay", "10", "5")
+            time.sleep(0.8)
+            click(*place["search members"])
+            xdo("type", "--delay", "30", "inigo")
+            time.sleep(0.8)
+            shot("88b-search")
+            xdo("key", "ctrl+a", "BackSpace")
+            to_its_end()
+            shot("88c-not-all-of-them")
+            before = len(relay.requests("start_chat"))
+            click(x, place["last member"])
+            shot("88d-menu-of-a-member")
+            choose((x, place["last member"] + 27), 0, 1)
+            until("a conversation begins", lambda: len(relay.requests("start_chat")) > before)
+            assert relay.requests("start_chat")[-1]["contact"] == "inigo", relay.requests("start_chat")[-1]
+            time.sleep(1)
+            shot("88e-written-to")
+            client.call("delete_chat", account=account, chat="inigo", for_everyone=False)
+
+            # The links that were sent, and only what is one. None is opened here.
+            for body in ("El plano: https://example.org/plano?piso=2, y las fotos (http://example.org/fotos).", "Lo de http no era un enlace"):
+                client.call("send_text", account=account, chat="luis", body=body)
+            time.sleep(1)
+            open_chat("luis")
+            head()
+            before = len(relay.requests("search_messages"))
+            click(x, place["media of a person"])
+            time.sleep(1)
+            shot("89-media")
+            click(*place["links"])
+            time.sleep(1)
+            shot("89b-links")
+            asked_for = relay.requests("search_messages")[before:]
+            assert asked_for and all((a["query"], a["chat"]) == ("http", "luis") for a in asked_for), asked_for
+            escape()
+            time.sleep(0.6)
+            shot("89c-back")
+            if not narrow:
+                head()
+            click(x, place["media of a person"] + 165)
+            time.sleep(0.6)
+            shot("89d-search-in-it")
+            escape()
+
+            # A group of one's own, which has no topic until one is written, and
+            # which is left while its page is open.
+            group = client.call("create_group", account=account, name="Senderismo", members=["bruno", "elena"])["chat"]["id"]
+            open_chat(group)
+            head()
+            shot("90-own-group")
+            click(*place["describe"])
+            xdo("type", "--delay", "20", "Rutas cortas")
+            click(*place["accept"])
+            until("it has a topic", lambda: done()[-1]["action"] == {"do": "describe", "text": "Rutas cortas"})
+            time.sleep(0.6)
+            shot("90b-described")
+            to_its_end()
+            shot("90c-danger-of-an-own-group")
+            click(x, place["leave"] - 55)  # there is one more under it
+            shot("90d-ask-to-leave")
+            click(*place["yes"])
+            until("the group was left", lambda: chat_now(group)["membership"] == "left")
+            time.sleep(1)
+            shot("90e-left")
+            head()
+            shot("90f-page-of-a-group-that-was-left")
+            leave()
+            if narrow:
+                click(24, 24)
+            menu_on(group)
+            shot("90g-menu-of-a-group-that-was-left")
+            escape()
+            client.call("delete_chat", account=account, chat=group, for_everyone=False)
+
+            # One that is left somewhere else while people are chosen for it: the
+            # sheet goes with the page, and the header can be touched again.
+            group = client.call("create_group", account=account, name="Senderismo", members=["bruno", "elena"])["chat"]["id"]
+            open_chat(group)
+            head()
+            to_its_end()
+            click(x, place["add"])
+            time.sleep(1)
+            shot("90h-adding")
+            client.call("leave_chat", account=account, chat=group)
+            until("the group was left", lambda: chat_now(group)["membership"] == "left")
+            time.sleep(1.5)
+            shot("90i-left-while-adding")
+            before = asked()
+            head()
+            assert asked() > before, "something is still over the conversation"
+            leave()
+            client.call("delete_chat", account=account, chat=group, for_everyone=False)
+            open_chat("ana")
+
         def calls():
             return client.call("list_calls")["calls"]
 
@@ -2133,14 +2503,15 @@ def main():
 
         def settings_of_others():
             """The rows that need an account of another network, and what is
-            left with a service that knows fewer settings."""
+            left with a service that knows fewer settings, and less of what can
+            be done with a group."""
             nonlocal client
             leave_program()
             service_there = next(p for p in procs if p.args == [daemon])
             procs.remove(service_there)
             service_there.terminate()
             service_there.wait(timeout=10)
-            procs.append(subprocess.Popen([daemon], env={**env, "CONFLUENCE_HIDE_FEATURES": "switches"}))
+            procs.append(subprocess.Popen([daemon], env={**env, "CONFLUENCE_HIDE_FEATURES": "switches,caps,chat_actions"}))
             client = Client(service)
             start_program(CONFLUENCE_KEEP_SERVICE="1", CONFLUENCE_CAMERAS="[]")
             action("settings")
@@ -2154,6 +2525,14 @@ def main():
             settings_page("accounts")
             shot("48c-accounts-without-switches")
             leave_settings()
+            open_chat("family")
+            click(*DETAILS["narrow" if narrow else "wide"]["head"])
+            time.sleep(0.6)
+            shot("91-only-to-be-read")
+            xdo("mousemove", str(middle), str(height // 2), "click", "--repeat", "40", "--delay", "10", "5")
+            time.sleep(0.8)
+            shot("91b-its-end")
+            escape()
             leave_program()
             procs[-1].terminate()
             procs.pop().wait(timeout=10)
@@ -2517,6 +2896,7 @@ def main():
             photos()
             renamed()
             the_conversation()
+            the_details()
 
         # Long words, on the narrowest phone. In a group, where the sender is
         # named.
@@ -2555,10 +2935,7 @@ def main():
             the_settings()
             settings_of_others()
             the_calls()
-        client.call("hello")
-        ok = all(p.poll() is None for p in procs)
-        print("ui shots:", "ok" if ok else "A PROCESS DIED", "->", out)
-        return 0 if ok else 1
+        return how_it_went()
     finally:
         for p in reversed(procs):
             if p.poll() is None:

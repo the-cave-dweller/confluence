@@ -4,7 +4,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use gtk::prelude::*;
+use adw::prelude::*;
 use gtk::{glib, graphene};
 use confluence_core::ipc::{Request, feature};
 use confluence_core::model::*;
@@ -52,6 +52,7 @@ impl ChatView {
             file: bubbles::has_file(m),
             ours: path.is_some_and(one_file::is_ours),
             keeps: !network::linked(&self.state.borrow().accounts).is_empty(),
+            writes: self.writes(),
         }
     }
 
@@ -298,30 +299,55 @@ impl ChatView {
 
     /// Shows the media of the conversation in the place of its messages.
     pub(super) fn open_shared(&self) {
-        let Some(chat) = self.state.borrow().chat.clone() else { return };
         self.show_messages();
+        self.push_shared();
+    }
+
+    /// The same, over what is there.
+    pub(super) fn push_shared(&self) {
+        let Some(chat) = self.state.borrow().chat.clone() else { return };
         self.finish_recording();
         let weak = self.me.clone();
         let leave = move || {
             if let Some(this) = weak.upgrade() {
-                this.show_messages();
+                this.pages.pop();
             }
         };
         let (viewer, toast) = (self.viewer.clone(), self.toast.clone());
-        let page = SharedMedia::new(&self.context(), viewer, toast, (chat.account, chat.id), &chat.name, leave);
-        self.stack.add_named(&page.root, Some("media"));
-        self.stack.set_visible_child_name("media");
-        *self.shared.borrow_mut() = Some(page);
+        let media = SharedMedia::new(&self.context(), viewer, toast, (chat.account, chat.id), &chat.name, leave);
+        // What it was opened from had the focus and is out of sight, and Escape
+        // goes back only from inside of the page.
+        media.page.connect_shown(|page| {
+            if page.focus_child().is_none() {
+                page.child_focus(gtk::DirectionType::TabForward);
+            }
+        });
+        self.pages.push(&media.page);
+        *self.shared.borrow_mut() = Some(media);
     }
 
-    /// Goes back to the messages from a search or from the media.
+    /// Goes back to the messages from a search, from the media or from the page
+    /// about the chat. One that is beside them stays there.
     pub fn show_messages(&self) {
         self.stop_search();
-        let shared = self.shared.borrow_mut().take();
-        if let Some(shared) = shared {
-            self.stack.set_visible_child_name("chat");
-            self.stack.remove(&shared.root);
+        self.leave_sheet();
+        self.uncover();
+        self.pages.pop_to_page(&self.messages_page);
+    }
+
+    /// Something that covered the messages is gone.
+    pub(super) fn popped(&self, page: &adw::NavigationPage) {
+        let media = self.shared.borrow().as_ref().is_some_and(|shared| shared.page == *page);
+        if media {
+            self.shared.take();
         }
+        self.aside_popped(page);
+    }
+
+    /// Whether something can be written in the chat: not in a group that was
+    /// left.
+    pub(super) fn writes(&self) -> bool {
+        self.state.borrow().chat.as_ref().is_none_or(|chat| chat.membership != Membership::Left)
     }
 
     /// Goes to a message of the chat on screen and marks it for a moment.

@@ -50,6 +50,8 @@ const SETTINGS_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
 const BACK_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
 /// Room under the last row, so that the round button does not lie on it.
 const UNDER_ROUND: i32 = 88;
+/// From this width on the page about a chat is beside the conversation.
+const VERY_WIDE: f64 = 1200.0;
 
 /// The name of the program in the header, and under it how the connections
 /// are. Of that, the names are cut when there is no room, and never the word
@@ -659,6 +661,26 @@ impl MainWindow {
             }
         });
         this.window.add_breakpoint(narrow);
+        // Room for what there is to know of a chat, beside its conversation.
+        let very_wide = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MinWidth,
+            VERY_WIDE,
+            adw::LengthUnit::Sp,
+        ));
+        for on in [true, false] {
+            let weak = this.me.clone();
+            let turn = move |_: &adw::Breakpoint| {
+                if let Some(this) = weak.upgrade() {
+                    this.chat_view.set_very_wide(on);
+                }
+            };
+            if on {
+                very_wide.connect_apply(turn);
+            } else {
+                very_wide.connect_unapply(turn);
+            }
+        }
+        this.window.add_breakpoint(very_wide);
         this.place_tabs(true);
         this.lists.append(&this.found.root);
         this.list.append(&this.archive_row.row);
@@ -704,6 +726,18 @@ impl MainWindow {
             forward::show(&this.window, this.client.clone(), &accounts, chats, message, this.toast.clone());
         });
 
+        let weak = this.me.clone();
+        this.chat_view.on_choice(move |key, choice, toast| {
+            if let Some(this) = weak.upgrade() {
+                this.do_with(key, choice, &toast);
+            }
+        });
+        let weak = this.me.clone();
+        this.chat_view.on_chat(move |chat| {
+            if let Some(this) = weak.upgrade() {
+                this.go_to(chat);
+            }
+        });
         let weak = this.me.clone();
         this.chat_view.on_draft(move |key| {
             if let Some(this) = weak.upgrade() {
@@ -970,7 +1004,7 @@ impl MainWindow {
             &entries,
             move |choice| {
                 if let Some(this) = weak.upgrade() {
-                    this.do_with(&key, choice);
+                    this.do_with(&key, choice, &this.toast);
                 }
             },
             move || {
@@ -984,12 +1018,12 @@ impl MainWindow {
 
     /// Does what was chosen for a chat, and asks first when something would be
     /// lost. The row shows it once the service tells of it.
-    fn do_with(&self, key: &Key, choice: chat_menu::Choice) {
+    fn do_with(&self, key: &Key, choice: chat_menu::Choice, toast: &Toast) {
         // As it is by now.
         let Some(chat) = self.chats.borrow().get(key).cloned() else { return };
         let entry = match choice {
             chat_menu::Choice::Do(entry) => entry,
-            chat_menu::Choice::Mute(span) => return self.request(chat_menu::mute(span, &chat, glib::real_time() / 1000)),
+            chat_menu::Choice::Mute(span) => return self.request(chat_menu::mute(span, &chat, glib::real_time() / 1000), toast),
         };
         let question = {
             let accounts = self.accounts.borrow();
@@ -998,21 +1032,22 @@ impl MainWindow {
         };
         let Some(question) = question else {
             if let Some(request) = chat_menu::request(entry, &chat, false) {
-                self.request(request);
+                self.request(request, toast);
             }
             return;
         };
-        let weak = self.me.clone();
+        let (weak, toast) = (self.me.clone(), toast.clone());
         ask::ask(&self.window, question, move |everyone| {
             if let (Some(this), Some(request)) = (weak.upgrade(), chat_menu::request(entry, &chat, everyone)) {
-                this.request(request);
+                this.request(request, &toast);
             }
         });
     }
 
     /// Asks the service for something that shows by itself once it is done.
-    fn request(&self, request: Request) {
-        let (client, toast) = (self.client.clone(), self.toast.clone());
+    /// `toast` says why it does not do it.
+    fn request(&self, request: Request, toast: &Toast) {
+        let (client, toast) = (self.client.clone(), toast.clone());
         glib::spawn_future_local(async move {
             if let Err(e) = client.request(request).await {
                 toast(tr_dyn(&format!("{e:#}")));
@@ -1192,16 +1227,9 @@ impl MainWindow {
         };
         let weak = self.me.clone();
         let sheet = NewChat::open(&self.window, self.client.clone(), accounts, start.as_deref(), move |chat| {
-            let Some(this) = weak.upgrade() else { return };
-            let key = (chat.account.clone(), chat.id.clone());
-            // Its event may still be on its way, and is the newer one if not.
-            if !this.chats.borrow().contains_key(&key) {
-                this.upsert_chat(chat);
+            if let Some(this) = weak.upgrade() {
+                this.go_to(chat);
             }
-            this.search_bar.set_search_mode(false);
-            this.show_archive(false);
-            this.reveal(&key);
-            this.open_chat(&key);
         });
         if let Some(sheet) = &sheet {
             let weak = self.me.clone();
@@ -1212,6 +1240,19 @@ impl MainWindow {
             });
         }
         *self.new_chat.borrow_mut() = sheet;
+    }
+
+    /// Opens a conversation that was begun.
+    fn go_to(&self, chat: Chat) {
+        let key = (chat.account.clone(), chat.id.clone());
+        // Its event may still be on its way, and is the newer one if not.
+        if !self.chats.borrow().contains_key(&key) {
+            self.upsert_chat(chat);
+        }
+        self.search_bar.set_search_mode(false);
+        self.show_archive(false);
+        self.reveal(&key);
+        self.open_chat(&key);
     }
 
     fn stays(&self, key: &Key) -> bool {

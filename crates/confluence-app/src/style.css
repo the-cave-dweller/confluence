@@ -839,3 +839,49 @@ row.account-row {
 window.narrow popover.menu modelbutton {
   min-height: 44px;
 }
+
+/* The header of a conversation, where a tap on it opens the page about the chat.
+ * The picture stays where it is without the button. */
+button.chat-head {
+  min-height: 36px;
+  margin: 0 -6px;
+  padding: 2px 6px;
+  font-weight: normal;
+}
+
+/* The page about a chat */
+.details {
+  padding: 12px;
+}
+.fact {
+  padding: 10px 12px;
+}
+.details button.pencil {
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+}
+.narrow .details button.pencil {
+  min-width: 44px;
+  min-height: 44px;
+}
+.narrow .details .changing button,
+.narrow .details .changing entry {
+  min-height: 34px;
+  padding-top: 5px;
+  padding-bottom: 5px;
+}
+/* What is there to write with once a group was left */
+.left-group {
+  padding: 16px 12px;
+}
+button.shared-link {
+  min-height: 24px;
+  margin: 0 -6px;
+  padding: 4px 6px;
+  font-weight: normal;
+  color: @accent_color;
+}
+.narrow button.shared-link {
+  min-height: 36px;
+}

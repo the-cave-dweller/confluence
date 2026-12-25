@@ -1,6 +1,6 @@
 //! The header of the conversation: the picture and the name of the chat, and
 //! under it a line that is always there, so that nothing moves when it says
-//! something else.
+//! something else. A tap on it opens the page about the chat, where there is one.
 
 use std::cell::{Cell, RefCell};
 
@@ -53,8 +53,18 @@ fn through(chat: &Chat, account: &Account, accounts: &[Account], network: &str) 
     if alike > 1 { format!("{name} · {label}") } else { name }
 }
 
+/// The network of a chat, by its id, and what to say of it where there is room:
+/// its name and the account, whether that is plain to see or not.
+pub fn connection(chat: &Chat, accounts: &[Account]) -> Option<(String, String)> {
+    let account = accounts.iter().find(|a| a.id == chat.account)?;
+    let network = tabs::network_of(chat, accounts)?;
+    let (name, told) = (display_name(&network), through(chat, account, accounts, &network));
+    let told = if told == name { format!("{name} · {}", network::short_label(account, accounts)) } else { told };
+    Some((network, told))
+}
+
 /// Who is there: whether the other one is, or how many they are.
-fn presence(chat: &Chat, details: &ChatDetails) -> Option<String> {
+pub fn presence(chat: &Chat, details: &ChatDetails) -> Option<String> {
     if chat.kind != ChatKind::Direct {
         return details.member_count.filter(|count| *count > 0).map(|count| trn("1 member", "{} members", count as usize));
     }
@@ -86,7 +96,10 @@ pub fn status(activity: &str, chat: &Chat, accounts: &[Account], details: Option
 }
 
 pub struct Head {
-    pub root: gtk::Box,
+    pub root: adw::Bin,
+    /// All of it, by itself or in the button.
+    whole: gtk::Box,
+    button: gtk::Button,
     face: adw::Avatar,
     /// The file the picture came from.
     picture: RefCell<Option<String>>,
@@ -115,11 +128,35 @@ impl Head {
         lines.set_hexpand(true);
         lines.append(&name);
         lines.append(&status);
-        let root = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let whole = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        whole.append(&face);
+        whole.append(&lines);
+        let button = gtk::Button::new();
+        button.add_css_class("flat");
+        button.add_css_class("chat-head");
+        button.set_tooltip_text(Some(tr("Details")));
+        button.set_action_name(Some("chat.details"));
+        // Whoever is writing goes on writing.
+        button.set_focus_on_click(false);
+        let root = adw::Bin::new();
         root.set_hexpand(true);
-        root.append(&face);
-        root.append(&lines);
-        Head { root, face, picture: RefCell::default(), name, status, tone: Cell::new(Tone::Plain) }
+        root.set_child(Some(&whole));
+        Head { root, whole, button, face, picture: RefCell::default(), name, status, tone: Cell::new(Tone::Plain) }
+    }
+
+    /// Whether there is a page about the chat to open from here. Without one
+    /// this is no button.
+    pub fn set_opens(&self, opens: bool) {
+        if self.button.child().is_some() == opens {
+            return;
+        }
+        if opens {
+            self.root.set_child(Some(&self.button));
+            self.button.set_child(Some(&self.whole));
+        } else {
+            self.button.set_child(gtk::Widget::NONE);
+            self.root.set_child(Some(&self.whole));
+        }
     }
 
     pub fn show(&self, chat: &Chat, (status, tone): (String, Tone)) {
@@ -187,6 +224,18 @@ mod tests {
         assert_eq!(line(&whatsapp, &with(true)), bridged);
         assert_eq!(line(&whatsapp, &with(false)), tr("Offline"));
         assert_eq!(line(&own, &with(false)), "Matrix");
+    }
+
+    #[test]
+    fn where_there_is_room_the_account_is_always_told() {
+        let beeper = Account { label: "@a:beeper.com".into(), ..account("a", Protocol::Matrix) };
+        let own = chat(None, ChatKind::Direct);
+        let of = |chat: &Chat, accounts: &[Account]| connection(chat, accounts).map(|(network, text)| format!("{network}: {text}"));
+        assert_eq!(of(&own, &[account("a", Protocol::Matrix)]).as_deref(), Some("matrix: Matrix · a@example"));
+        assert_eq!(of(&own, &[account("a", Protocol::Matrix), account("b", Protocol::Matrix)]).as_deref(), Some("matrix: Matrix · a@example"));
+        let bridged = format!("whatsapp: WhatsApp · {}", trf("via {}", tr("Beeper")));
+        assert_eq!(of(&chat(Some("whatsapp"), ChatKind::Direct), &[beeper]), Some(bridged));
+        assert_eq!(of(&own, &[]), None);
     }
 
     #[test]

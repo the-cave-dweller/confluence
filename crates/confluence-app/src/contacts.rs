@@ -12,8 +12,8 @@ use confluence_core::model::*;
 
 use crate::client::Client;
 use crate::i18n::{tr, tr_dyn};
-use crate::motion;
 use crate::search::{fold, wanted};
+use crate::{fit, motion};
 
 /// The digits of a text that is a number, or a part of one, however it is
 /// written.
@@ -37,6 +37,72 @@ fn matches(contact: &Contact, wanted: &str) -> bool {
 /// address that was typed, or somebody whom a long list leaves out.
 fn beyond(known: &[Contact], found: Vec<Contact>) -> Vec<Contact> {
     found.into_iter().filter(|contact| !known.iter().any(|k| k.id == contact.id)).collect()
+}
+
+/// Whether a contact is one of those that are not to be shown, by the ids or by
+/// what else they are known by.
+fn is_left_out(contact: &Contact, out: &HashSet<String>) -> bool {
+    out.contains(&contact.id) || contact.detail.as_ref().is_some_and(|detail| out.contains(detail))
+}
+
+/// A field over a list that takes the room there is.
+pub fn over_list(search: &gtk::SearchEntry, content: &impl IsA<gtk::Widget>) -> (gtk::Box, gtk::ScrolledWindow) {
+    let above = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    above.add_css_class("toolbar");
+    above.append(search);
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
+    scroll.set_vexpand(true);
+    scroll.set_child(Some(content));
+    (above, scroll)
+}
+
+/// Those with a tick, each to be taken off with a tap.
+pub struct Chips {
+    pub root: gtk::ScrolledWindow,
+    chips: fit::Wrap,
+}
+
+impl Chips {
+    pub fn new() -> Chips {
+        let chips = fit::Wrap::new(6, fit::Lies::AtStart);
+        chips.add_css_class("person-chips");
+        let root = gtk::ScrolledWindow::new();
+        root.set_hscrollbar_policy(gtk::PolicyType::Never);
+        root.set_propagate_natural_height(true);
+        // Two lines and a part of the next, which says that there is more.
+        root.set_max_content_height(120);
+        root.set_child(Some(&chips));
+        Chips { root, chips }
+    }
+
+    /// Shows who is chosen by now.
+    pub fn show(&self, people: &Rc<People>) {
+        while let Some(chip) = self.chips.first_child() {
+            chip.unparent();
+        }
+        let chosen = people.chosen();
+        for contact in &chosen {
+            let name = gtk::Label::new(Some(&contact.name));
+            name.set_ellipsize(pango::EllipsizeMode::End);
+            name.set_max_width_chars(18);
+            let face = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            face.append(&name);
+            face.append(&gtk::Image::from_icon_name("window-close-symbolic"));
+            let chip = gtk::Button::new();
+            chip.set_child(Some(&face));
+            chip.add_css_class("person-chip");
+            chip.set_tooltip_text(Some(tr("Remove")));
+            let (weak, id) = (Rc::downgrade(people), contact.id.clone());
+            chip.connect_clicked(move |_| {
+                if let Some(people) = weak.upgrade() {
+                    people.turn(&id);
+                }
+            });
+            self.chips.append(&chip);
+        }
+        self.root.set_visible(!chosen.is_empty());
+    }
 }
 
 /// What is looked for, and how much of the answer is here.
@@ -116,6 +182,8 @@ pub struct People {
     none: gtk::Label,
     client: Client,
     ticks: bool,
+    /// Those who are not to be shown.
+    out: RefCell<HashSet<String>>,
     state: RefCell<State>,
     /// Told of the one that was chosen, and with ticks of each change.
     picked: RefCell<Option<Told>>,
@@ -150,6 +218,7 @@ impl People {
             none,
             client,
             ticks,
+            out: RefCell::default(),
             state: RefCell::default(),
             picked: RefCell::default(),
             me: me.clone(),
@@ -182,6 +251,12 @@ impl People {
 
     pub fn on_picked(&self, picked: impl Fn(&Contact) + 'static) {
         *self.picked.borrow_mut() = Some(Box::new(picked));
+    }
+
+    /// Shows none of these, by their id or by what else they are known by. To
+    /// be told before there is anybody.
+    pub fn leave_out(&self, out: HashSet<String>) {
+        *self.out.borrow_mut() = out;
     }
 
     /// Those with a tick, in the order they got it.
@@ -344,7 +419,8 @@ impl People {
     }
 
     /// `listed` is whether these are the whole list, and not what was found.
-    fn add(&self, contacts: Vec<Contact>, listed: bool) {
+    fn add(&self, mut contacts: Vec<Contact>, listed: bool) {
+        contacts.retain(|contact| !is_left_out(contact, &self.out.borrow()));
         let rows = {
             let mut st = self.state.borrow_mut();
             if !listed {

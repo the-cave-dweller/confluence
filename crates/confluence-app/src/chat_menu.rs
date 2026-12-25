@@ -102,6 +102,16 @@ pub fn entries(account: &Account, chat: &Chat, has: impl Fn(&str) -> bool) -> Ve
     .collect()
 }
 
+/// What the page about a chat has at its end: the entries that lose something,
+/// and the way back from blocking somebody. Only from a service that has them
+/// all.
+pub fn danger(account: &Account, chat: &Chat, has: impl Fn(&str) -> bool) -> Vec<Entry> {
+    if !has(feature::CHAT_ACTIONS) {
+        return Vec::new();
+    }
+    entries(account, chat, has).into_iter().filter(|entry| is_destructive(*entry) || *entry == Entry::Unblock).collect()
+}
+
 /// What to ask the service for. `Mute` needs a time, and comes as a choice of
 /// its own. `everyone` is the answer to a question that has it.
 pub fn request(entry: Entry, chat: &Chat, everyone: bool) -> Option<Request> {
@@ -126,7 +136,7 @@ pub fn mute(span: Span, chat: &Chat, now: Timestamp) -> Request {
     Request::SetChatMuted { account: chat.account.clone(), chat: chat.id.clone(), until: Some(span.until(now)), everyone: false }
 }
 
-fn icon(entry: Entry) -> &'static str {
+pub fn icon(entry: Entry) -> &'static str {
     match entry {
         Entry::Read => "mail-read-symbolic",
         Entry::Unread => "mail-unread-symbolic",
@@ -163,7 +173,7 @@ pub fn label(entry: Entry) -> &'static str {
 }
 
 /// Whether something is lost by it.
-fn is_destructive(entry: Entry) -> bool {
+pub fn is_destructive(entry: Entry) -> bool {
     matches!(
         entry,
         Entry::Clear
@@ -190,6 +200,11 @@ fn spans(pages: &gtk::Stack, choose: &Choose) -> gtk::Box {
         }
     });
     column.append(&back);
+    add_spans(&column, choose);
+    column
+}
+
+fn add_spans(column: &gtk::Box, choose: &Choose) {
     for span in Span::ALL {
         let row = sheet::row(icon(Entry::Mute), span.label());
         let choose = choose.clone();
@@ -199,7 +214,14 @@ fn spans(pages: &gtk::Stack, choose: &Choose) -> gtk::Box {
         });
         column.append(&row);
     }
-    column
+}
+
+/// Asks at `anchor` for how long to mute a chat.
+pub fn ask_span(anchor: &impl IsA<gtk::Widget>, choose: impl Fn(Choice) + 'static) {
+    let column = sheet::column();
+    let choose: Choose = Rc::new(choose);
+    add_spans(&column, &choose);
+    sheet::open(anchor, None, column.upcast_ref(), || {});
 }
 
 /// Shows entries at a point of `anchor`. `choose` is told what the user wants,

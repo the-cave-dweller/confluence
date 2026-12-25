@@ -10,7 +10,7 @@ use confluence_core::ipc::{Reply, Request, feature};
 use confluence_core::model::*;
 
 use crate::client::Client;
-use crate::contacts::People;
+use crate::contacts::{Chips, People, over_list};
 use crate::i18n::{tr, tr_dyn};
 use crate::toasts::{self, Toast};
 use crate::{fit, motion, network};
@@ -65,25 +65,12 @@ fn account_factory(choice: &gtk::DropDown, in_list: bool) -> gtk::SignalListItem
     factory
 }
 
-/// A field over a list that takes the room there is.
-fn over_list(search: &gtk::SearchEntry, content: &impl IsA<gtk::Widget>) -> (gtk::Box, gtk::ScrolledWindow) {
-    let above = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    above.add_css_class("toolbar");
-    above.append(search);
-    let scroll = gtk::ScrolledWindow::new();
-    scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
-    scroll.set_vexpand(true);
-    scroll.set_child(Some(content));
-    (above, scroll)
-}
-
 /// The page that makes a group.
 struct GroupPage {
     page: adw::NavigationPage,
     account: String,
     people: Rc<People>,
-    chips: fit::Wrap,
-    chips_scroll: gtk::ScrolledWindow,
+    chips: Chips,
     name: gtk::Entry,
     create: gtk::Button,
     /// What is missing, or why it did not work.
@@ -93,31 +80,9 @@ struct GroupPage {
 
 impl GroupPage {
     /// Shows what is chosen and what can be done with it.
-    fn refresh(self: &Rc<Self>) {
+    fn refresh(&self) {
         let chosen = self.people.chosen();
-        while let Some(chip) = self.chips.first_child() {
-            chip.unparent();
-        }
-        for contact in &chosen {
-            let name = gtk::Label::new(Some(&contact.name));
-            name.set_ellipsize(pango::EllipsizeMode::End);
-            name.set_max_width_chars(18);
-            let face = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            face.append(&name);
-            face.append(&gtk::Image::from_icon_name("window-close-symbolic"));
-            let chip = gtk::Button::new();
-            chip.set_child(Some(&face));
-            chip.add_css_class("person-chip");
-            chip.set_tooltip_text(Some(tr("Remove")));
-            let (weak, id) = (Rc::downgrade(self), contact.id.clone());
-            chip.connect_clicked(move |_| {
-                if let Some(this) = weak.upgrade() {
-                    this.people.turn(&id);
-                }
-            });
-            self.chips.append(&chip);
-        }
-        self.chips_scroll.set_visible(!chosen.is_empty());
+        self.chips.show(&self.people);
         self.create.set_sensitive(!self.busy.get() && can_create(&self.name.text(), chosen.len()));
         self.say(if chosen.is_empty() { tr("Add at least one person") } else { "" }, false);
     }
@@ -336,14 +301,7 @@ impl NewChat {
 
     fn group_page(&self, account: &str) -> Rc<GroupPage> {
         let people = People::new(self.client.clone(), true);
-        let chips = fit::Wrap::new(6, fit::Lies::AtStart);
-        chips.add_css_class("person-chips");
-        let chips_scroll = gtk::ScrolledWindow::new();
-        chips_scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
-        chips_scroll.set_propagate_natural_height(true);
-        // Two lines and a part of the next, which says that there is more.
-        chips_scroll.set_max_content_height(120);
-        chips_scroll.set_child(Some(&chips));
+        let chips = Chips::new();
         let (above, scroll) = over_list(&people.search, &people.list);
         let name = gtk::Entry::new();
         name.set_placeholder_text(Some(tr("Group name")));
@@ -364,7 +322,7 @@ impl NewChat {
         below.append(&note);
         let view = adw::ToolbarView::new();
         view.add_top_bar(&adw::HeaderBar::new());
-        view.add_top_bar(&chips_scroll);
+        view.add_top_bar(&chips.root);
         view.add_top_bar(&above);
         view.set_content(Some(&scroll));
         view.add_bottom_bar(&below);
@@ -376,7 +334,6 @@ impl NewChat {
             account: account.to_string(),
             people,
             chips,
-            chips_scroll,
             name,
             create,
             note,

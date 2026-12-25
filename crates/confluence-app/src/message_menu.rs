@@ -62,6 +62,8 @@ pub struct Gates {
     pub ours: bool,
     /// Stickers can be kept.
     pub keeps: bool,
+    /// Something can be written in the chat: not in a group that was left.
+    pub writes: bool,
 }
 
 fn is_local(m: &Message) -> bool {
@@ -132,10 +134,10 @@ pub fn entries(m: &Message, may: &Gates) -> Vec<Entry> {
     [
         (Entry::Retry, retry),
         (Entry::AsAudio, retry && voice),
-        (Entry::Reply, can_reply(m)),
+        (Entry::Reply, may.writes && can_reply(m)),
         (Entry::Copy, free && text_of(m).is_some()),
         (Entry::Forward, may.forward && !local && !m.no_forward && goes_on),
-        (Entry::Edit, may.edit && may.edits && m.outgoing && !local && matches!(m.content, Content::Text { .. })),
+        (Entry::Edit, may.writes && may.edit && may.edits && m.outgoing && !local && matches!(m.content, Content::Text { .. })),
         (Entry::SaveCopy, file),
         (Entry::OpenWith, file),
         (Entry::Keep, may.keeps && !local && leaves && is_keepable(m)),
@@ -408,6 +410,7 @@ mod tests {
         file: true,
         ours: true,
         keeps: true,
+        writes: true,
     };
 
     fn text(outgoing: bool) -> Message {
@@ -430,7 +433,9 @@ mod tests {
         assert_eq!(entries(&text(false), &ALL), [Reply, Copy, Forward, Details, Delete]);
         assert_eq!(entries(&text(true), &ALL), [Reply, Copy, Forward, Edit, Details, Delete]);
         // An older service, or one that finished none of it.
-        assert_eq!(entries(&text(true), &Gates::default()), [Reply, Copy, Details]);
+        assert_eq!(entries(&text(true), &Gates { writes: true, ..Gates::default() }), [Reply, Copy, Details]);
+        // In a group that was left there is nowhere to write.
+        assert_eq!(entries(&text(true), &Gates { writes: false, ..ALL }), [Copy, Forward, Details, Delete]);
     }
 
     #[test]

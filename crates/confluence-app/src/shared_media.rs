@@ -1,5 +1,5 @@
-//! The pictures, files and voice messages of one conversation, whether its
-//! messages are loaded or not: a page over the conversation, so that what is
+//! The pictures, files, voice messages and links of one conversation, whether
+//! its messages are loaded or not: a page over the conversation, so that what is
 //! opened from here comes over it and goes back to it.
 
 use std::cell::RefCell;
@@ -19,7 +19,7 @@ use crate::paging::{self, Back};
 use crate::toasts::Toast;
 use crate::transfers::{self, View};
 use crate::viewer::{self, Viewer};
-use crate::{media_tile, pictures, voice_widget};
+use crate::{links, media_tile, message_menu, pictures, voice_widget};
 
 /// A picture in the grid, which has at least three of them in a row on a
 /// phone, and the pixels it is kept at.
@@ -34,9 +34,14 @@ enum Kind {
     Looks,
     Files,
     Sounds,
+    Links,
 }
 
-const TABS: [Kind; 3] = [Kind::Looks, Kind::Files, Kind::Sounds];
+const TABS: [Kind; 4] = [Kind::Looks, Kind::Files, Kind::Sounds, Kind::Links];
+/// What a message with a link has in it, for the service to look for.
+const LINK: &str = "http";
+/// Lines of a message that are shown under its links.
+const LINES: i32 = 2;
 
 impl Kind {
     fn takes(self) -> Vec<MediaKind> {
@@ -44,12 +49,37 @@ impl Kind {
             Kind::Looks => vec![MediaKind::Image, MediaKind::Video],
             Kind::Files => vec![MediaKind::File],
             Kind::Sounds => vec![MediaKind::Voice, MediaKind::Audio],
+            // They are in the texts.
+            Kind::Links => Vec::new(),
         }
     }
 
     fn has(self, m: &Message) -> bool {
+        if self == Kind::Links {
+            return !links_of(m).is_empty();
+        }
         matches!(&m.content, Content::Media(media) if self.takes().contains(&media.kind))
     }
+
+    /// What brings the next page of it.
+    fn request(self, (account, chat): (String, String), before: Option<Timestamp>, before_id: Option<String>) -> Request {
+        if self == Kind::Links {
+            return Request::SearchMessages { account, chat: Some(chat), query: LINK.into(), before, before_id, limit: paging::FOUND };
+        }
+        Request::ListMedia { account, chat, kinds: self.takes(), before, before_id, limit: paging::MEDIA }
+    }
+}
+
+/// The links in what somebody wrote, also under a picture, each once.
+fn links_of(m: &Message) -> Vec<String> {
+    let text = message_menu::text_of(m).unwrap_or_default();
+    let mut found: Vec<String> = Vec::new();
+    for link in links::find(text).into_iter().map(|at| &text[at]) {
+        if !found.iter().any(|known| known == link) {
+            found.push(link.to_string());
+        }
+    }
+    found
 }
 
 /// What to do with the list of a tab, the newest message first, for a message
@@ -110,7 +140,8 @@ impl Tab {
 }
 
 pub struct SharedMedia {
-    pub root: adw::ToolbarView,
+    pub page: adw::NavigationPage,
+    root: adw::ToolbarView,
     tabs: Vec<Tab>,
     /// The account and the chat.
     place: (String, String),
@@ -212,6 +243,7 @@ impl SharedMedia {
         root.add_top_bar(&header);
         root.add_top_bar(&kinds);
         root.set_content(Some(&stack));
+        let page = adw::NavigationPage::new(&root, tr("Media"));
 
         let tabs = TABS.map(|kind| {
             let items: gtk::Widget = if kind == Kind::Looks {
@@ -245,6 +277,7 @@ impl SharedMedia {
                 Kind::Looks => (tr("Photos and videos"), "folder-pictures-symbolic"),
                 Kind::Files => (tr("Files"), "text-x-generic-symbolic"),
                 Kind::Sounds => (tr("Voice and audio"), "audio-x-generic-symbolic"),
+                Kind::Links => (tr("Links"), "insert-link-symbolic"),
             };
             none.set_icon_name(Some(icon));
             none.set_title(tr("No results"));
@@ -270,7 +303,7 @@ impl SharedMedia {
                 }),
                 ..context.clone()
             };
-            SharedMedia { root, tabs, place, context, viewer, toast, with_file: RefCell::default(), me: me.clone() }
+            SharedMedia { page, root, tabs, place, context, viewer, toast, with_file: RefCell::default(), me: me.clone() }
         });
         for (at, scroll) in scrolls.iter().enumerate() {
             // Looked at when it is scrolled, and when a page has not filled
@@ -295,8 +328,7 @@ impl SharedMedia {
     fn ask(&self, at: usize) {
         let tab = &self.tabs[at];
         let Some((before, before_id)) = tab.back.borrow_mut().ask() else { return };
-        let (account, chat) = self.place.clone();
-        let request = Request::ListMedia { account, chat, kinds: tab.kind.takes(), before, before_id, limit: paging::MEDIA };
+        let request = tab.kind.request(self.place.clone(), before, before_id);
         let (client, weak) = (self.context.client.clone(), self.me.clone());
         glib::spawn_future_local(async move {
             let reply = client.request(request).await;
@@ -305,11 +337,18 @@ impl SharedMedia {
             match reply {
                 Ok(Reply::Messages { messages, more }) => {
                     tab.back.borrow_mut().took(&messages, more);
-                    for m in messages {
+                    let before = tab.messages.borrow().len();
+                    // What was looked for may be there without being a link.
+                    for m in messages.into_iter().filter(|m| tab.kind.has(m)) {
                         this.append(tab, m);
                     }
-                    let none = tab.messages.borrow().is_empty();
-                    tab.pages.set_visible_child_name(if none { "none" } else { "items" });
+                    let (now, ended) = (tab.messages.borrow().len(), tab.back.borrow().is_ended());
+                    if now == before && !ended {
+                        // A page without any moves nothing that would ask for
+                        // the next one.
+                        return this.ask(at);
+                    }
+                    tab.pages.set_visible_child_name(if now == 0 { "none" } else { "items" });
                 }
                 Ok(_) => tab.back.borrow_mut().end(),
                 Err(e) => {
@@ -331,7 +370,66 @@ impl SharedMedia {
         tab.messages.borrow_mut().push(m);
     }
 
+    /// Who wrote a message, over what it has.
+    fn card(m: &Message, content: &[&gtk::Widget]) -> gtk::Widget {
+        let who = gtk::Label::new(Some(if m.outgoing { tr("You") } else { &m.sender_name }));
+        who.set_xalign(0.0);
+        who.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        who.add_css_class("caption-heading");
+        who.add_css_class("dim-label");
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        for class in ["bubble", "theirs", "shared-card"] {
+            card.add_css_class(class);
+        }
+        card.append(&who);
+        content.iter().for_each(|part| card.append(*part));
+        card.upcast()
+    }
+
+    /// The links of a message, each to be opened, and the message under them
+    /// where it says more.
+    fn links(&self, m: &Message, stamp: &gtk::Label) -> gtk::Widget {
+        let found = links_of(m);
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        for link in &found {
+            let text = gtk::Label::new(Some(link));
+            text.set_xalign(0.0);
+            text.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            let button = gtk::Button::new();
+            button.set_child(Some(&text));
+            // All of it, as what opens it is not to be guessed.
+            button.set_tooltip_text(Some(link));
+            for class in ["flat", "shared-link"] {
+                button.add_css_class(class);
+            }
+            let (link, toast) = (link.clone(), self.toast.clone());
+            button.connect_clicked(move |button| links::open(&link, button, &toast));
+            column.append(&button);
+        }
+        let text = message_menu::text_of(m).unwrap_or_default().trim();
+        if found.first().is_none_or(|link| link != text) {
+            let said = gtk::Label::new(Some(&text.split_whitespace().collect::<Vec<_>>().join(" ")));
+            said.set_xalign(0.0);
+            said.set_wrap(true);
+            said.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+            said.set_lines(LINES);
+            said.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            said.set_natural_wrap_mode(gtk::NaturalWrapMode::None);
+            column.append(&said);
+        }
+        stamp.set_xalign(0.0);
+        column.append(stamp);
+        Self::card(m, &[column.upcast_ref()])
+    }
+
     fn build(&self, kind: Kind, m: &Message) -> gtk::Widget {
+        let stamp = gtk::Label::new(Some(&format!("{}, {}", day_label(m.ts), clock(m.ts))));
+        stamp.add_css_class("caption");
+        stamp.add_css_class("dim-label");
+        stamp.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        if kind == Kind::Links {
+            return self.links(m, &stamp);
+        }
         if has_file(m) {
             self.with_file.borrow_mut().insert(m.id.clone());
         } else {
@@ -350,27 +448,12 @@ impl SharedMedia {
             return button.upcast();
         }
         let context = Rc::new(self.context.clone());
-        let stamp = gtk::Label::new(Some(&format!("{}, {}", day_label(m.ts), clock(m.ts))));
-        stamp.add_css_class("caption");
-        stamp.add_css_class("dim-label");
-        stamp.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let row = if kind == Kind::Sounds {
             voice_widget::build(&context, m, media, Some(stamp.upcast_ref()))
         } else {
             media_tile::file(&context, m, media, kind_name(media.kind), Some(stamp.upcast_ref()))
         };
-        let who = gtk::Label::new(Some(if m.outgoing { tr("You") } else { &m.sender_name }));
-        who.set_xalign(0.0);
-        who.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        who.add_css_class("caption-heading");
-        who.add_css_class("dim-label");
-        let card = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        for class in ["bubble", "theirs", "shared-card"] {
-            card.add_css_class(class);
-        }
-        card.append(&who);
-        card.append(&row);
-        card.upcast()
+        Self::card(m, &[&row])
     }
 
     /// The messages of a tab in the order of time.
@@ -379,8 +462,10 @@ impl SharedMedia {
         tab.map(|tab| tab.messages.borrow().iter().rev().cloned().collect()).unwrap_or_default()
     }
 
+    /// The message whose media are shown here with this id.
     fn find(&self, id: &str) -> Option<(Kind, Message)> {
-        self.tabs.iter().find_map(|tab| {
+        // The same one may have a link under its picture.
+        self.tabs.iter().filter(|tab| tab.kind != Kind::Links).find_map(|tab| {
             let m = tab.messages.borrow().iter().find(|m| m.id == id).cloned()?;
             Some((tab.kind, m))
         })
@@ -515,6 +600,22 @@ mod tests {
             assert_eq!(TABS.into_iter().find(|tab| tab.has(&m)), tab, "{kind:?}");
         }
         assert!(!Kind::Looks.has(&Message { content: Content::Deleted, ..Default::default() }));
+    }
+
+    #[test]
+    fn only_a_message_with_a_real_link_is_among_the_links() {
+        let text = |body: &str| Message { content: Content::Text { body: body.into() }, ..Default::default() };
+        assert!(Kind::Links.has(&text("Look: https://example.org/a.")));
+        for body in ["The http and https of the site", "http://", "www.example.org", ""] {
+            assert!(!Kind::Links.has(&text(body)), "{body}");
+        }
+        assert_eq!(links_of(&text("https://a.example, https://b.example and https://a.example")), ["https://a.example", "https://b.example"]);
+        // Under a picture there may be one too, and then it is in both tabs.
+        let media = Media { kind: MediaKind::Image, caption: Some("(http://c.example)".into()), ..Default::default() };
+        let m = Message { content: Content::Media(media), ..Default::default() };
+        assert_eq!(links_of(&m), ["http://c.example"]);
+        assert!(Kind::Links.has(&m) && Kind::Looks.has(&m) && !Kind::Files.has(&m));
+        assert!(!Kind::Links.has(&Message { content: Content::Deleted, ..Default::default() }));
     }
 
     #[test]

@@ -250,6 +250,8 @@ impl ChatView {
             (facts, !empty && !more)
         };
         let says = says(facts);
+        // Nobody greets in a group that was left.
+        let says = if says == Says::Empty && !self.writes() { Says::Nothing } else { says };
         if says == Says::Empty && !self.places.greeting.get_visible() {
             self.offer_greetings();
         }

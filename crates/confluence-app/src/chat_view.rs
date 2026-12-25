@@ -2,8 +2,9 @@
 
 mod acts;
 mod adding;
+mod aside;
 mod drafts;
-mod head;
+pub mod head;
 mod keeping;
 mod menu;
 mod places;
@@ -37,6 +38,7 @@ use crate::transfers::{self, Key, Transfers, View};
 use crate::viewer::{self, Viewer};
 use crate::{fit, motion, pictures, stage};
 
+use aside::{Aside, OnChat, OnChoice};
 use drafts::Drafts;
 use head::Head;
 use places::{NEAR_START, Places};
@@ -257,6 +259,13 @@ fn can_call(account: Option<&Account>, chat: &Chat) -> bool {
 
 pub struct ChatView {
     pub page: adw::NavigationPage,
+    /// The conversation, and beside it the page about the chat where there is
+    /// room for both.
+    panes: adw::OverlaySplitView,
+    side: adw::Bin,
+    /// The messages, and what is opened over them.
+    pages: adw::NavigationView,
+    messages_page: adw::NavigationPage,
     stack: gtk::Stack,
     view: adw::ToolbarView,
     header: adw::HeaderBar,
@@ -289,6 +298,10 @@ pub struct ChatView {
     entry: gtk::TextView,
     action: gtk::Button,
     composer: gtk::Stack,
+    /// All there is to write with, and what is there instead once a group was
+    /// left.
+    bottom: adw::Clamp,
+    left: gtk::Label,
     record_dot: gtk::Label,
     record_time: gtk::Label,
     record_level: gtk::LevelBar,
@@ -303,10 +316,23 @@ pub struct ChatView {
     viewer: Rc<Viewer>,
     /// The page with the media of this chat, while it is open.
     shared: RefCell<Option<Rc<SharedMedia>>>,
+    /// The page about this chat, while it is open.
+    aside: RefCell<Option<Aside>>,
+    /// What was opened from it over all the rest, for as long as it is there.
+    sheet: glib::WeakRef<adw::Dialog>,
+    /// Whether the user wants it beside the conversation, and whether the
+    /// window has room for that.
+    pane: Cell<bool>,
+    very_wide: Cell<bool>,
+    /// Counts the times that was asked who is there.
+    asked_details: Cell<u64>,
     /// Lets the user choose where to forward a message.
     on_forward: RefCell<Option<ToForward>>,
     /// Told when what waits to be sent in a chat is another.
     on_draft: RefCell<Option<OfChat>>,
+    /// Does something with the chat, and opens another one.
+    on_choice: RefCell<Option<OnChoice>>,
+    on_chat: RefCell<Option<OnChat>>,
     /// When something in the entry changed last that is in no file yet.
     changed: Cell<Option<Instant>>,
     toast: Toast,
@@ -514,6 +540,14 @@ impl ChatView {
         view.add_top_bar(&header);
         view.set_content(Some(toasts));
         view.add_bottom_bar(&bottom_clamp);
+        let left = gtk::Label::new(Some(tr("You left this group")));
+        left.set_wrap(true);
+        left.set_justify(gtk::Justification::Center);
+        left.set_visible(false);
+        for class in ["left-group", "dim-label"] {
+            left.add_css_class(class);
+        }
+        view.add_bottom_bar(&left);
 
         // Shown in the wide layout while no chat is selected.
         let placeholder = adw::ToolbarView::new();
@@ -525,15 +559,32 @@ impl ChatView {
         let stack = gtk::Stack::new();
         stack.add_named(&placeholder, Some("empty"));
         stack.add_named(&view, Some("chat"));
-        let page = adw::NavigationPage::new(&stack, tr("Chats"));
+        let messages_page = adw::NavigationPage::new(&stack, tr("Chats"));
+        let pages = adw::NavigationView::new();
+        pages.add(&messages_page);
+        let side = adw::Bin::new();
+        let panes = adw::OverlaySplitView::new();
+        panes.set_sidebar_position(gtk::PackType::End);
+        panes.set_min_sidebar_width(f64::from(aside::PANE));
+        panes.set_max_sidebar_width(f64::from(aside::PANE));
+        panes.set_sidebar_width_unit(adw::LengthUnit::Px);
+        // It comes and goes with the header, and not under the finger that pulls
+        // a message.
+        panes.set_enable_show_gesture(false);
+        panes.set_enable_hide_gesture(false);
+        panes.set_show_sidebar(false);
+        panes.set_sidebar(Some(&side));
+        panes.set_content(Some(&pages));
+        let page = adw::NavigationPage::new(&panes, tr("Chats"));
         page.set_tag(Some("chat"));
         let show_media = gio::SimpleAction::new("media", None);
         let show_search = gio::SimpleAction::new("search", None);
         let keep_media = gio::SimpleAction::new_stateful("keep-media", None, &false.to_variant());
         let mute = gio::SimpleAction::new("mute", Some(&i32::static_variant_type()));
         let unmute = gio::SimpleAction::new("unmute", None);
+        let show_details = gio::SimpleAction::new("details", None);
         let actions = gio::SimpleActionGroup::new();
-        for action in [&show_media, &show_search, &keep_media, &mute, &unmute] {
+        for action in [&show_media, &show_search, &keep_media, &mute, &unmute, &show_details] {
             actions.add_action(action);
         }
         page.insert_action_group("chat", Some(&actions));
@@ -572,6 +623,10 @@ impl ChatView {
 
         let this = Rc::new_cyclic(|me| ChatView {
             page,
+            panes,
+            side,
+            pages,
+            messages_page,
             stack,
             view,
             header,
@@ -597,6 +652,8 @@ impl ChatView {
             entry,
             action,
             composer,
+            bottom: bottom_clamp,
+            left,
             record_dot: dot,
             record_time,
             record_level,
@@ -610,8 +667,15 @@ impl ChatView {
             transfers,
             viewer,
             shared: RefCell::new(None),
+            aside: RefCell::new(None),
+            sheet: glib::WeakRef::new(),
+            pane: Cell::new(false),
+            very_wide: Cell::new(false),
+            asked_details: Cell::new(0),
             on_forward: RefCell::new(None),
             on_draft: RefCell::new(None),
+            on_choice: RefCell::new(None),
+            on_chat: RefCell::new(None),
             changed: Cell::new(None),
             toast,
             state: RefCell::new(State { drafts: Drafts::read(state_dir().join(DRAFTS)), ..Default::default() }),
@@ -709,6 +773,18 @@ impl ChatView {
         show_media.connect_activate(move |_, _| {
             if let Some(this) = weak.upgrade() {
                 this.open_shared();
+            }
+        });
+        let weak = this.me.clone();
+        show_details.connect_activate(move |_, _| {
+            if let Some(this) = weak.upgrade() {
+                this.turn_aside();
+            }
+        });
+        let weak = this.me.clone();
+        this.pages.connect_popped(move |_, page| {
+            if let Some(this) = weak.upgrade() {
+                this.popped(page);
             }
         });
         let weak = this.me.clone();
@@ -1058,8 +1134,9 @@ impl ChatView {
     }
 
     /// The window changed between phone and desktop: pictures take another
-    /// size.
+    /// size, and the page about the chat another place.
     pub fn refit(&self) {
+        self.place_aside();
         motion::each(self.list.upcast_ref(), fit::FIT, &mut |widget| widget.queue_resize());
     }
 
@@ -1110,29 +1187,10 @@ impl ChatView {
         self.prepend_from.set(None);
         self.look_at_end();
         self.calls.set(can_call(account, &chat));
+        self.renew_aside();
         self.update_header(&chat);
         self.load_newest();
-        if account.is_some_and(|account| account.features.details) {
-            self.ask_details();
-        }
-    }
-
-    /// Asks who is there. Once for every time that the chat is opened.
-    fn ask_details(&self) {
-        let Some(key) = self.key().filter(|_| self.client.has(feature::DETAILS)) else { return };
-        let (client, weak) = (self.client.clone(), self.me.clone());
-        glib::spawn_future_local(async move {
-            let request = Request::ChatDetails { account: key.0.clone(), chat: key.1.clone() };
-            match client.request(request).await {
-                Ok(Reply::ChatDetails { details }) => {
-                    let Some(this) = weak.upgrade().filter(|this| this.is_still_current(&key)) else { return };
-                    this.state.borrow_mut().details = Some(details);
-                    this.show_status();
-                }
-                Ok(_) => {}
-                Err(e) => log::info!("[ui] asking who is in the chat: {e:#}"),
-            }
-        });
+        self.ask_details();
     }
 
     /// Loads the chat on screen again from the store. After the daemon was
@@ -1141,6 +1199,7 @@ impl ChatView {
     pub fn reload(&self) {
         if self.state.borrow().chat.is_some() {
             self.load_newest();
+            self.ask_details();
         }
     }
 
@@ -1166,7 +1225,11 @@ impl ChatView {
         };
         self.load(loaded.max(PAGE), !opening);
         if self.shared.borrow().is_some() {
-            self.open_shared();
+            // The page of the chat it had goes away unseen.
+            self.pages.set_animate_transitions(false);
+            self.pages.pop();
+            self.push_shared();
+            self.pages.set_animate_transitions(true);
         }
     }
 
@@ -1344,6 +1407,7 @@ impl ChatView {
             st.early.clear();
             st.generation += 1;
         }
+        self.renew_aside();
         self.say();
         self.dress_action();
         self.write_drafts();
@@ -1375,11 +1439,30 @@ impl ChatView {
         if !self.is_current(&chat.account, &chat.id) {
             return;
         }
-        self.state.borrow_mut().chat = Some(chat.clone());
+        let before = self.state.borrow_mut().chat.replace(chat.clone());
         self.keep_media.set_state(&chat.keep_media.to_variant());
         self.dress_buttons();
-        self.page.set_title(if chat.name.is_empty() { tr("Chats") } else { &chat.name });
+        for page in [&self.page, &self.messages_page] {
+            page.set_title(if chat.name.is_empty() { tr("Chats") } else { &chat.name });
+        }
         self.show_status();
+        let writes = self.writes();
+        if !writes && self.bottom.get_visible() {
+            // What was being recorded or written waits there.
+            self.finish_recording();
+            self.sticker_toggle.set_active(false);
+        }
+        self.bottom.set_visible(writes);
+        self.left.set_visible(!writes);
+        if chat.membership != Membership::Member {
+            self.leave_sheet();
+        }
+        if before.is_some_and(|before| aside::just_left(&before, chat)) {
+            self.leave_aside();
+            // There is one less.
+            self.ask_details();
+        }
+        self.show_aside();
     }
 
     /// Shows whose chat it is, and what goes on there.
@@ -1397,7 +1480,9 @@ impl ChatView {
             button.set_visible(self.calls.get() && !searching);
         }
         let muted = self.state.borrow().chat.as_ref().is_some_and(|chat| chat.muted);
-        let offers = menu::Offers::of(muted, |feature| self.client.has(feature));
+        let details = self.has_details_page();
+        self.head.set_opens(details);
+        let offers = menu::Offers::of(muted, details, |feature| self.client.has(feature));
         // A menu that is open does not change under the finger for nothing.
         if self.offers.replace(Some(offers)) != Some(offers) {
             self.more.set_menu_model(Some(&menu::build(offers)));
@@ -1443,7 +1528,11 @@ impl ChatView {
     pub fn set_accounts(&self, accounts: &[Account]) {
         self.state.borrow_mut().accounts = accounts.to_vec();
         self.stickers.set_accounts(accounts);
+        if self.key().is_some() {
+            self.dress_buttons();
+        }
         self.show_status();
+        self.show_aside();
     }
 
     /// The sticker library changed in the daemon.

@@ -15,6 +15,8 @@ pub struct Offers {
     search: bool,
     mute: Option<Mute>,
     keep: bool,
+    /// The page about the chat.
+    details: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -24,9 +26,9 @@ enum Mute {
 }
 
 impl Offers {
-    pub fn of(muted: bool, has: impl Fn(&str) -> bool) -> Offers {
+    pub fn of(muted: bool, details: bool, has: impl Fn(&str) -> bool) -> Offers {
         let mute = if muted { Mute::NoMore } else { Mute::For };
-        Offers { search: has(feature::SEARCH), mute: has(feature::MUTE).then_some(mute), keep: has(feature::STORAGE) }
+        Offers { search: has(feature::SEARCH), mute: has(feature::MUTE).then_some(mute), keep: has(feature::STORAGE), details }
     }
 }
 
@@ -52,6 +54,9 @@ pub fn build(offers: Offers) -> gio::Menu {
     if offers.keep {
         menu.append(Some(tr("Keep the media of this conversation")), Some("chat.keep-media"));
     }
+    if offers.details {
+        menu.append(Some(tr("Details")), Some("chat.details"));
+    }
     menu.append(Some(tr("Appearance")), Some("app.appearance"));
     menu
 }
@@ -74,10 +79,10 @@ mod tests {
 
     #[test]
     fn only_what_the_service_can_do_is_in_the_menu() {
-        let all = Offers::of(false, |_| true);
-        assert_eq!(actions(all), ["chat.search", "chat.media", "3 more", "chat.keep-media", "app.appearance"]);
-        assert_eq!(actions(Offers::of(true, |_| true))[2], "chat.unmute");
-        assert_eq!(actions(Offers::of(true, |_| false)), ["app.appearance"]);
-        assert_eq!(actions(Offers::of(false, |name| name == feature::MUTE)), ["3 more", "app.appearance"]);
+        let all = Offers::of(false, true, |_| true);
+        assert_eq!(actions(all), ["chat.search", "chat.media", "3 more", "chat.keep-media", "chat.details", "app.appearance"]);
+        assert_eq!(actions(Offers::of(true, true, |_| true))[2], "chat.unmute");
+        assert_eq!(actions(Offers::of(true, false, |_| false)), ["app.appearance"]);
+        assert_eq!(actions(Offers::of(false, false, |name| name == feature::MUTE)), ["3 more", "app.appearance"]);
     }
 }
