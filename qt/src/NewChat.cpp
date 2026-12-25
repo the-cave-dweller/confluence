@@ -184,8 +184,12 @@ void People::chooseFirst()
         Q_EMIT picked(first());
 }
 
-void People::add(const QJsonArray &told, bool all)
+void People::add(const QJsonArray &answer, bool all)
 {
+    QJsonArray told;
+    for (const QJsonValue &one : answer)
+        if (const QString detail = one["detail"].toString(); !out_.contains(one["id"].toString()) && (detail.isEmpty() || !out_.contains(detail)))
+            told.append(one);
     QSet<QString> ids;
     for (const QJsonValue &one : told)
         ids.insert(one["id"].toString());
@@ -252,6 +256,12 @@ QStringList People::members() const
     for (const QJsonObject &one : chosen_)
         out.append(one["id"].toString());
     return out;
+}
+
+QString People::nameOf(const QString &contact) const
+{
+    const auto one = std::find_if(chosen_.begin(), chosen_.end(), [&contact](const QJsonObject &other) { return other["id"].toString() == contact; });
+    return one == chosen_.end() ? QString() : (*one)["name"].toString();
 }
 
 QString People::first() const

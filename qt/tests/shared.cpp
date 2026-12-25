@@ -123,6 +123,47 @@ private Q_SLOTS:
             QCOMPARE(list->rowCount(), 0);
     }
 
+    void onlyAMessageWithARealLinkIsAmongTheLinks()
+    {
+        const auto has = [](const QString &body) { return MediaList::belongs({}, words("w", body, 1)); };
+        QVERIFY(has("Look: https://example.org/a."));
+        for (const char *body : {"", "What is http?", "www.example.org"})
+            QVERIFY2(!has(body), body);
+        QCOMPARE(MediaList::linksOf(words("w", "https://a.example, https://b.example and https://a.example", 1)), QStringList({"https://a.example", "https://b.example"}));
+        const QJsonObject picture = media("p", "image", 1, {{"caption", "From http://c.example"}});
+        QCOMPARE(MediaList::linksOf(picture), QStringList{"http://c.example"});
+        QVERIFY(MediaList::belongs({}, picture) && MediaList::belongs({"image"}, picture) && !MediaList::belongs({"file"}, picture));
+        QVERIFY(!MediaList::belongs({}, {{"id", "d"}, {"content", QJsonObject{{"type", "deleted"}}}}));
+    }
+
+    // What is found for them may have none: then the next page is asked for.
+    void theLinksAreLookedForUntilThereIsOne()
+    {
+        store_.append(words("first", "See https://example.org/first", 1));
+        for (int i = 0; i < 40; ++i)
+            store_.append(words(QStringLiteral("w%1").arg(i, 2, 10, QLatin1Char('0')), "What is http?", 1000 + i));
+        start();
+        Shared shared(&stage_->link, &stage_->chat);
+        shared.open();
+        shared.links()->more();
+        QTRY_COMPARE(idsOf(*shared.links()), QStringList{"first"});
+        const QList<QJsonObject> asked = stage_->peer.asked("search_messages");
+        QCOMPARE(asked.size(), 2);
+        QCOMPARE(asked.first()["query"], "http");
+        QCOMPARE(asked.last()["before_id"], "w10");
+        const auto said = [&](int role) { return shared.links()->index(0).data(role); };
+        QCOMPARE(said(MediaList::LinksRole), QStringList{"https://example.org/first"});
+        QCOMPARE(said(MediaList::BesidesRole), "See https://example.org/first");
+        // One that says nothing else, and one that has no link any more.
+        stage_->peer.say(reported({words("next", " https://example.org/next https://example.org/other\n", 9000), words("none", "http", 9001)}));
+        QTRY_COMPARE(idsOf(*shared.links()), QStringList({"next", "first"}));
+        QCOMPARE(said(MediaList::BesidesRole), QString());
+        stage_->peer.say(reported({words("next", "Never mind", 9000)}));
+        QTRY_COMPARE(idsOf(*shared.links()), QStringList{"first"});
+        shared.close();
+        QCOMPARE(shared.links()->rowCount(), 0);
+    }
+
     void aPageOfSixtyFollowsAnother()
     {
         // Many of one time.

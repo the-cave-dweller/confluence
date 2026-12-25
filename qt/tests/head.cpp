@@ -65,6 +65,17 @@ private Q_SLOTS:
         QCOMPARE(line(own, with(false)), "Matrix");
     }
 
+    void whereThereIsRoomTheAccountIsAlwaysTold()
+    {
+        const QJsonObject own = chat("direct");
+        using head::Connection;
+        QCOMPARE(head::connection(own, {account("a", "matrix")}), Connection({"matrix", "Matrix · a@example"}));
+        QCOMPARE(head::connection(own, {account("a", "matrix"), account("b", "matrix")}), Connection({"matrix", "Matrix · a@example"}));
+        const QString bridged = "WhatsApp · " + textWith("via {}", text("Beeper"));
+        QCOMPARE(head::connection(chat("direct", "whatsapp"), {account("a", "matrix", "online", "@a:beeper.com")}), Connection({"whatsapp", bridged}));
+        QCOMPARE(head::connection(own, {}), Connection());
+    }
+
     void aGroupSaysHowManyTheyAreAndAPersonWhenTheyWereThere()
     {
         const QJsonObject group = chat("group"), direct = chat("direct");

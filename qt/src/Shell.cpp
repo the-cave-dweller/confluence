@@ -268,10 +268,12 @@ void Shell::openAddress(const QString &address)
     // It comes from a server: only the web is opened.
     if (url.scheme() != QLatin1String("https") && url.scheme() != QLatin1String("http"))
         return;
-    if (sealed_)
+    if (sealed_) {
         qCInfo(LOG) << "[app] would open" << address;
-    else
-        QDesktopServices::openUrl(url);
+    } else if (!QDesktopServices::openUrl(url)) {
+        qCWarning(LOG) << "[app] no program opens a link";
+        Q_EMIT toast(text("Could not open the link"));
+    }
 }
 
 void Shell::copy(const QString &text)

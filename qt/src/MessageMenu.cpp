@@ -55,10 +55,10 @@ QList<menu::Entry> menu::entries(const QJsonObject &message, const Gates &may)
     const std::pair<Entry, bool> all[] = {
         {Entry::Retry, retry},
         {Entry::AsAudio, retry && kind == QLatin1String("voice")},
-        {Entry::Reply, canReply(message)},
+        {Entry::Reply, may.writes && canReply(message)},
         {Entry::Copy, free && !messages::textOf(message).isEmpty()},
         {Entry::Forward, may.forward && !local && !message["no_forward"].toBool() && (leaves || (free && text))},
-        {Entry::Edit, may.edit && may.edits && message["outgoing"].toBool() && !local && text},
+        {Entry::Edit, may.writes && may.edit && may.edits && message["outgoing"].toBool() && !local && text},
         {Entry::SaveCopy, file},
         {Entry::OpenWith, file},
         {Entry::Keep, may.keeps && !local && leaves && isKeepable(message)},

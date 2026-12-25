@@ -7,7 +7,7 @@ there is no display, the bus address leads nowhere and HOME is a new folder.
 Nor does it reach a real camera, microphone or sound card: it fails if a
 program of the run holds one open.
 
-    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene absent|calls|camera|conversation|demo|full|leave|limited|looks|media|messages|older|photos|replaced|rows|settings|states|tabs|trouble|voice]...
+    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene absent|calls|camera|conversation|demo|details|full|leave|limited|looks|media|messages|older|photos|replaced|rows|settings|states|tabs|trouble|voice]...
                               [--scheme dark|light] [--motion on|off] [--lang es_MX.UTF-8]
                               [--bin DIR] [--app BINARY] [--daemon BINARY] [--older-service]
 
@@ -26,13 +26,15 @@ interface puts the real one in its place. `tabs` is the list of chats with
 accounts of many networks, and then with one; in `absent` there is no daemon
 until the user tries again, and then it takes its time. `rows` is what the rows
 of that list say and what their menu does, the archive, the search over all the
-chats, and the conversations and groups that begin there. `settings` goes
-through every page of the settings and changes what is on them; in `limited`
-the daemon has settings but neither the switches nor the storage, and there is
-no camera. `calls` is a phone with two cameras: calls that come and go, one more
-during another, and how they end. In `camera` there is one. In `demo` there are
-three. All of them are patterns: it fails if anything else was opened, or the
-system was asked for its cameras.
+chats, and the conversations and groups that begin there. `details` is the page
+about a chat, in the three places it has by the width of the window: people,
+groups the user runs and others, what is done to them, and the links. `settings`
+goes through every page of the settings and changes what is on them; in
+`limited` the daemon has settings but neither the switches nor the storage, does
+not say what a chat allows, and there is no camera. `calls` is a phone with two
+cameras: calls that come and go, one more during another, and how they end. In
+`camera` there is one. In `demo` there are three. All of them are patterns: it
+fails if anything else was opened, or the system was asked for its cameras.
 
 --motion starts the interface with that choice for the animations; without it
 they follow the system, which says nothing here. `looks` makes its own choices.
@@ -63,8 +65,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 from daemon_smoke import Client, built, write_png  # noqa: E402
 
-SCENES = ["absent", "calls", "camera", "conversation", "demo", "full", "leave", "limited", "looks", "media", "messages", "older", "photos", "replaced", "rows", "settings", "states", "tabs", "trouble", "voice"]
+SCENES = ["absent", "calls", "camera", "conversation", "demo", "details", "full", "leave", "limited", "looks", "media", "messages", "older", "photos", "replaced", "rows", "settings", "states", "tabs", "trouble", "voice"]
 SIZES = {scene: ["360x720", "1100x720"] for scene in ("calls", "camera", "conversation", "limited", "media", "messages", "photos", "rows", "settings", "states", "tabs", "voice")}
+SIZES["details"] = ["360x720", "1100x720", "1300x720"]
 # Those with the real daemon.
 REAL = ("conversation", "demo")
 
@@ -205,7 +208,9 @@ def run(options, scene, size):
         if scene == "photos":
             env["FAKE_PHOTOS"] = "1"
         if scene == "limited":
-            env["FAKE_WITHOUT"] = "switches,storage"
+            env["FAKE_WITHOUT"] = "switches,storage,caps,chat_actions"
+        if scene in ("details", "limited"):
+            env["FAKE_PEOPLE"] = "1"
         if scene == "absent":
             env.update(FAKE_KEPT="signal", FAKE_SLOW="1.5")
         if scene == "replaced":

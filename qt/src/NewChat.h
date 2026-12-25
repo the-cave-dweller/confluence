@@ -81,6 +81,8 @@ public:
     QString trouble() const { return look_.trouble; }
     QVariantList chosen() const;
     QStringList members() const;
+    // What one of those with a tick is called.
+    QString nameOf(const QString &contact) const;
     // Gives somebody a tick, or takes it off.
     Q_INVOKABLE void turn(const QString &contact);
     // Chooses the first one that is found for what is written, now or when the
@@ -91,6 +93,9 @@ public:
     // The first of them, or empty.
     QString first() const;
 
+    // Those who are never shown, from the next `show` on, by their ids or by
+    // what else they are known by.
+    void leaveOut(const QSet<QString> &out) { out_ = out; }
     // Starts over with the contacts of an account; none without one.
     void show(const QString &account);
     QString account() const { return account_; }
@@ -114,7 +119,7 @@ private:
     };
     // Asks for what is found for the query, or for the whole list.
     void ask(bool all);
-    void add(const QJsonArray &told, bool all);
+    void add(const QJsonArray &answer, bool all);
     void chooseFirst();
     void sift();
     bool isChosen(const QString &contact) const;
@@ -124,6 +129,7 @@ private:
     contacts::Look look_;
     QList<Person> people_;
     QList<QJsonObject> shown_, chosen_;
+    QSet<QString> out_;
     // Goes up with every query and every account: late answers are dropped.
     int turn_ = 0, opened_ = 0;
 };

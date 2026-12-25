@@ -3,6 +3,7 @@
 
 #include "Accounts.h"
 #include "ChatList.h"
+#include "Details.h"
 #include "Link.h"
 #include "Log.h"
 #include "Networks.h"
@@ -11,6 +12,8 @@
 #include "Texts.h"
 
 #include <QDateTime>
+#include <algorithm>
+#include <iterator>
 #include <utility>
 
 namespace {
@@ -290,7 +293,15 @@ std::optional<chatmenu::Question> chatmenu::question(Entry entry, const QJsonObj
     }
 }
 
-QStringList chatmenu::ofOpen(const QList<Entry> &chat, bool search, bool keep)
+QList<chatmenu::Entry> chatmenu::danger(const QList<Entry> &chat, const Gates &has)
+{
+    QList<Entry> out;
+    if (has.acts)
+        std::copy_if(chat.begin(), chat.end(), std::back_inserter(out), [](Entry entry) { return loses(entry) || entry == Entry::Unblock; });
+    return out;
+}
+
+QStringList chatmenu::ofOpen(const QList<Entry> &chat, bool search, bool keep, bool details)
 {
     QStringList out;
     if (search)
@@ -300,6 +311,8 @@ QStringList chatmenu::ofOpen(const QList<Entry> &chat, bool search, bool keep)
             out << name(entry);
     if (keep)
         out << QStringLiteral("keep-media");
+    if (details)
+        out << QStringLiteral("details");
     return out << QStringLiteral("appearance");
 }
 
@@ -311,13 +324,18 @@ ChatActs::ChatActs(Link *link, Accounts *accounts, ChatList *chats, QObject *par
 {
 }
 
+chatmenu::Gates ChatActs::gates() const
+{
+    const auto has = [this](const char *feature) { return link_->has(QString::fromLatin1(feature)); };
+    return {.mute = has("mute"), .chats = has("chats"), .acts = has("chat_actions")};
+}
+
 QList<chatmenu::Entry> ChatActs::entries(const QJsonObject &chat) const
 {
     const QJsonObject account = accounts_->find(chat["account"].toString());
     if (chat.isEmpty() || account.isEmpty())
         return {};
-    const auto has = [this](const char *feature) { return link_->has(QString::fromLatin1(feature)); };
-    return chatmenu::entries(account, chat, {.mute = has("mute"), .chats = has("chats"), .acts = has("chat_actions")});
+    return chatmenu::entries(account, chat, gates());
 }
 
 std::optional<chatmenu::Entry> ChatActs::find(const QJsonObject &chat, const QString &entry) const
@@ -328,11 +346,16 @@ std::optional<chatmenu::Entry> ChatActs::find(const QJsonObject &chat, const QSt
     return {};
 }
 
+QVariantMap ChatActs::rowOf(chatmenu::Entry entry)
+{
+    return {{"name", chatmenu::name(entry)}, {"text", chatmenu::label(entry)}, {"icon", chatmenu::icon(entry)}, {"danger", chatmenu::loses(entry)}};
+}
+
 QVariantList ChatActs::entriesOf(const QString &account, const QString &chat) const
 {
     QVariantList out;
     for (const chatmenu::Entry entry : entries(chats_->find({account, chat}))) {
-        QVariantMap row{{"name", chatmenu::name(entry)}, {"text", chatmenu::label(entry)}, {"icon", chatmenu::icon(entry)}, {"danger", chatmenu::loses(entry)}};
+        QVariantMap row = rowOf(entry);
         if (entry == chatmenu::Entry::Mute) {
             QVariantList spans;
             for (const chatmenu::Span span : chatmenu::SPANS)
@@ -344,9 +367,19 @@ QVariantList ChatActs::entriesOf(const QString &account, const QString &chat) co
     return out;
 }
 
+QVariantList ChatActs::dangerOf(const QString &account, const QString &chat) const
+{
+    QVariantList out;
+    for (const chatmenu::Entry entry : chatmenu::danger(entries(chats_->find({account, chat})), gates()))
+        out.append(rowOf(entry));
+    return out;
+}
+
 QStringList ChatActs::ofOpen(const QString &account, const QString &chat) const
 {
-    return chatmenu::ofOpen(entries(chats_->find({account, chat})), link_->has(QStringLiteral("search")), link_->has(QStringLiteral("storage")));
+    const auto has = [this](const QString &feature) { return link_->has(feature); };
+    return chatmenu::ofOpen(entries(chats_->find({account, chat})), has(QStringLiteral("search")), has(QStringLiteral("storage")),
+        details::offered(accounts_->find(account), has));
 }
 
 QVariantMap ChatActs::questionOf(const QString &account, const QString &chat, const QString &entry) const

@@ -52,6 +52,7 @@ const QHash<QString, QString> &answers()
         {"start_chat", "chat"},
         {"create_group", "chat"},
         {"chat_details", "chat_details"},
+        {"administer", "admin"},
     };
     return all;
 }

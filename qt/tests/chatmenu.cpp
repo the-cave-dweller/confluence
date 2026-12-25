@@ -54,11 +54,11 @@ private Q_SLOTS:
     // The menu of the open conversation.
     void onlyWhatTheServiceCanDoIsInTheMenu()
     {
-        const QStringList all{"search", "media", "mute", "keep-media", "appearance"};
-        QCOMPARE(chatmenu::ofOpen(of(chat("direct")), true, true), all);
-        QCOMPARE(chatmenu::ofOpen(of(with(chat("direct"), "muted", true)), true, true)[2], "unmute");
-        QCOMPARE(chatmenu::ofOpen({}, false, false), QStringList{"appearance"});
-        QCOMPARE(chatmenu::ofOpen(of(chat("group"), able(), {.mute = true}), false, false), QStringList({"mute", "appearance"}));
+        const QStringList all{"search", "media", "mute", "keep-media", "details", "appearance"};
+        QCOMPARE(chatmenu::ofOpen(of(chat("direct")), true, true, true), all);
+        QCOMPARE(chatmenu::ofOpen(of(with(chat("direct"), "muted", true)), true, true, true)[2], "unmute");
+        QCOMPARE(chatmenu::ofOpen({}, false, false, false), QStringList{"appearance"});
+        QCOMPARE(chatmenu::ofOpen(of(chat("group"), able(), {.mute = true}), false, false, false), QStringList({"mute", "appearance"}));
 
         // Only what the daemon says it has.
         Stage stage({"search", "mute"});
@@ -67,6 +67,18 @@ private Q_SLOTS:
         stage.peer.say({{"event", "chat"}, {"chat", chat("direct")}});
         QTRY_VERIFY(!stage.accounts.empty() && stage.chats.contains({"a", "c"}));
         QCOMPARE(acts.ofOpen("a", "c"), QStringList({"search", "media", "mute", "appearance"}));
+    }
+
+    // What the page about a chat has at its end.
+    void whatLosesSomethingIsAtTheEndOfThePage()
+    {
+        QCOMPARE(chatmenu::danger(of(chat("direct")), EVERY), Entries({Clear, Block, Delete}));
+        QCOMPARE(chatmenu::danger(of(chat("group")), EVERY), Entries({Clear, Leave, DeleteAndLeave, DeleteForEveryone}));
+        // And the way back from what cannot be found anywhere else.
+        QCOMPARE(chatmenu::danger(of(with(chat("direct"), "blocked", true)), EVERY), Entries({Clear, Unblock, Delete}));
+        QCOMPARE(chatmenu::danger(of(with(chat("group"), "membership", "left")), EVERY), Entries({Clear, Delete, DeleteForEveryone}));
+        const Gates older{.mute = true, .chats = true};
+        QCOMPARE(chatmenu::danger(of(chat("direct"), able(), older), older), Entries());
     }
 
     void theEntriesComeInTheirOrder()

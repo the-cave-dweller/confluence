@@ -2,6 +2,7 @@
 #include "MediaList.h"
 
 #include "Link.h"
+#include "Links.h"
 #include "Log.h"
 #include "Messages.h"
 #include "Texts.h"
@@ -10,6 +11,9 @@
 #include <algorithm>
 
 namespace {
+
+// What a message with a link has in it, for the daemon to look for.
+const QString LINK = QStringLiteral("http");
 
 // Where one goes in a list with the newest first. Those of one time, as the
 // pictures of an album often are, go by the number their network gave them. Of
@@ -66,9 +70,17 @@ void MediaList::more()
     if (!from)
         return;
     Q_EMIT stateChanged();
-    const QJsonObject request{{"method", "list_media"}, {"account", chat_->account()}, {"chat", chat_->chat()}, {"kinds", QJsonArray::fromStringList(kinds_)},
-        {"before", from->before ? QJsonValue(*from->before) : QJsonValue()}, {"before_id", from->before ? QJsonValue(from->id) : QJsonValue()},
-        {"limit", Back::MEDIA}};
+    QJsonObject request{{"account", chat_->account()}, {"chat", chat_->chat()}, {"before", from->before ? QJsonValue(*from->before) : QJsonValue()},
+        {"before_id", from->before ? QJsonValue(from->id) : QJsonValue()}};
+    if (kinds_.isEmpty()) {
+        request["method"] = "search_messages";
+        request["query"] = LINK;
+        request["limit"] = Back::FOUND;
+    } else {
+        request["method"] = "list_media";
+        request["kinds"] = QJsonArray::fromStringList(kinds_);
+        request["limit"] = Back::MEDIA;
+    }
     link_->request(request, this, [this, turn = turn_](const QJsonObject &answer, const QString &error) {
         if (turn != turn_)
             return;
@@ -80,9 +92,11 @@ void MediaList::more()
             return;
         }
         const QJsonArray page = answer["messages"].toArray();
+        const qsizetype before = items_.size();
         for (const QJsonValue &message : page) {
-            // What was reported while the page was on its way is newer.
-            if (find(message["id"].toString()) >= 0)
+            // What was reported while the page was on its way is newer. What was
+            // looked for may be there without being a link.
+            if (find(message["id"].toString()) >= 0 || !belongs(kinds_, message.toObject()))
                 continue;
             // The daemon goes by the ids of those of one time, so they may
             // belong among the ones of the page before.
@@ -95,8 +109,21 @@ void MediaList::more()
         const QJsonValue last = page.isEmpty() ? QJsonValue() : page.last();
         back_.took(page.isEmpty() ? std::nullopt : std::optional(Back::From{last["ts"].toInteger(), last["id"].toString()}), answer["more"].toBool());
         Q_EMIT stateChanged();
+        // Nobody scrolls for more of nothing.
+        if (items_.size() == before)
+            more();
         Q_EMIT paged();
     });
+}
+
+QStringList MediaList::linksOf(const QJsonObject &message)
+{
+    return links::of(messages::textOf(message));
+}
+
+bool MediaList::belongs(const QStringList &kinds, const QJsonObject &message)
+{
+    return kinds.isEmpty() ? !linksOf(message).isEmpty() : messages::isMedia(message) && kinds.contains(messages::kindOf(message));
 }
 
 int MediaList::find(const QString &id) const
@@ -141,7 +168,7 @@ void MediaList::hear(const QJsonObject &event)
 
 void MediaList::take(const QJsonObject &message)
 {
-    const Change change = this->change(items_, message, messages::isMedia(message) && kinds_.contains(messages::kindOf(message)), back_.ended());
+    const Change change = this->change(items_, message, belongs(kinds_, message), back_.ended());
     switch (change.what) {
     case Change::Replace: {
         const Conversation::Item item = Conversation::itemOf(message);
@@ -224,13 +251,29 @@ QVariant MediaList::data(const QModelIndex &index, int role) const
     if (!checkIndex(index, CheckIndexOption::IndexIsValid))
         return {};
     const Conversation::Item &item = items_[index.row()];
-    return role == AboutRole ? QVariant(chat_->about(item.message)) : chat_->look(item, role);
+    switch (role) {
+    case AboutRole:
+        return chat_->about(item.message);
+    case LinksRole:
+        return linksOf(item.message);
+    case BesidesRole: {
+        const QString said = messages::textOf(item.message);
+        QString besides = said;
+        const QList<links::Range> found = links::find(said);
+        for (auto at = found.crbegin(); at != found.crend(); ++at)
+            besides.remove(at->at, at->length);
+        return besides.trimmed().isEmpty() ? QString() : messages::oneLine(said.trimmed());
+    }
+    }
+    return chat_->look(item, role);
 }
 
 QHash<int, QByteArray> MediaList::roleNames() const
 {
     QHash<int, QByteArray> names = chat_->roleNames();
     names[AboutRole] = "about";
+    names[LinksRole] = "links";
+    names[BesidesRole] = "besides";
     return names;
 }
 
@@ -239,19 +282,20 @@ Shared::Shared(Link *link, Conversation *chat, QObject *parent)
     , looks_(link, chat, {QStringLiteral("image"), QStringLiteral("video")}, this)
     , files_(link, chat, {QStringLiteral("file")}, this)
     , sounds_(link, chat, {QStringLiteral("voice"), QStringLiteral("audio")}, this)
+    , links_(link, chat, this)
 {
-    for (MediaList *list : {&looks_, &files_, &sounds_})
+    for (MediaList *list : all())
         connect(list, &MediaList::toast, this, &Shared::toast);
 }
 
 void Shared::open()
 {
-    for (MediaList *list : {&looks_, &files_, &sounds_})
+    for (MediaList *list : all())
         list->start();
 }
 
 void Shared::close()
 {
-    for (MediaList *list : {&looks_, &files_, &sounds_})
+    for (MediaList *list : all())
         list->stop();
 }

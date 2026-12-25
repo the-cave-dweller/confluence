@@ -18,7 +18,7 @@ Rectangle {
     implicitHeight: column.height + 12
 
     function send() {
-        if (!writing)
+        if (!writing || !Chat.writes)
             return;
         // Emptied first: a text that cannot be sent may be back at once.
         const body = entry.text;

@@ -80,7 +80,7 @@ one of Marta, who has little more than a page stored, that is the first one
 that reaches the network.
 
 Of who is in a chat it tells how many they are, that Marta is there and when
-Pablo was; the Matrix account does not tell.
+Pablo was, with what they are known by; the Matrix account does not tell.
 
 With FAKE_NETWORKS=1 there are two accounts more: one of Beeper with chats of
 several networks, one of them in no table, and another one of WhatsApp.
@@ -97,6 +97,12 @@ accounts and chats take that long, and the settings half a second more.
 With FAKE_PHOTOS=1 there is "Fotos del viaje", with photos of every quality and
 albums of two and up to eight parts: of files, of both, with a file in every
 state, and one that did not leave as a whole.
+
+With FAKE_PEOPLE=1 there are two groups more, with who is in each: "Huerto del
+barrio", which the user runs and where there are links, and "Vecinos del portal
+5", where they are one of five; and of the many of the channel three are told.
+What is done to the first one is done. Vera can only be invited to it, Nadie not
+even that, and Bruno stays what he is there; a group is not renamed to "fail".
 
 With FAKE_STORED=1 a document was downloaded in every chat, of another size in
 each. FAKE_WITHOUT names what it cannot do of what it says otherwise, as in
@@ -137,17 +143,21 @@ TROUBLE = os.environ.get("FAKE_TROUBLE") == "1"
 NETWORKS = os.environ.get("FAKE_NETWORKS") == "1"
 STORED = os.environ.get("FAKE_STORED") == "1"
 PHOTOS = os.environ.get("FAKE_PHOTOS") == "1"
+PEOPLE = os.environ.get("FAKE_PEOPLE") == "1"
 SLOW = float(os.environ.get("FAKE_SLOW", "0"))
 # What an older daemon does not know.
 SINCE = ("list_transfers", "cancel_transfer", "get_settings", "set_settings", "network_hint", "storage_usage", "clear_storage", "mark_played",
          "drop_media", "set_chat_keep_media", "resend", "forward", "search_messages", "list_media", "reconnect_account", "set_chat_unread", "set_chat_pinned",
-         "set_chat_muted", "set_chat_archived", "clear_chat", "set_blocked", "leave_chat", "delete_chat", "list_contacts", "start_chat", "create_group", "chat_details")
+         "set_chat_muted", "set_chat_archived", "clear_chat", "set_blocked", "leave_chat", "delete_chat", "list_contacts", "start_chat", "create_group", "chat_details",
+         "administer")
 # What the made-up networks can do, and what the last one cannot.
 ABLE = {"edit": True, "delete": True, "reply_media": True, "upload_progress": True, "recording": True, "pin": True, "archive": True, "mute": True,
         "delete_chat": True, "contacts": True, "new_group": True, "details": True}
 # What a chat allows, where it says nothing of its own.
 CAPS = ["chat.unread", "chat.clear", "chat.block", "chat.leave"]
 CONTACTS = ["Alba Ferrer", "Bruno", "Carmen Ortiz", "Élena Brandt", "Íñigo Sáenz", "Joaquín del Valle y Montes de Oca", "Lola", "Nadie", "Óscar", "Paula", "Quim", "Vera"]
+# What has to be allowed for each thing that is done to a group.
+RIGHTS = {"rename": "admin.name", "describe": "admin.description", "add": "admin.add", "invite": "admin.add", "remove": "admin.remove", "role": "admin.roles"}
 # Of a request that is answered once something has happened.
 LATER = {}
 ASLEEP = {"reply": "error", "message": "the phone did not answer; it has to be online to send older messages"}
@@ -300,6 +310,10 @@ class Fake:
             self.more_networks()
         if PHOTOS:
             self.chats.append(self.chat("whatsapp-1", "photos", "Fotos del viaje", "group", 0, MINUTE, "Olga: 📷 La subida al refugio"))
+        # Who is in a chat and what it is about, where that is known.
+        self.people = {}
+        if PEOPLE:
+            self.groups()
         # The ids that chats had.
         self.moved = {}
         self.messages = {("whatsapp-1", "team"): self.showcase()}
@@ -325,6 +339,8 @@ class Fake:
         self.messages[("whatsapp-1", "unsent")] = self.unsent()
         if PHOTOS:
             self.messages[("whatsapp-1", "photos")] = self.photos()
+        if PEOPLE:
+            self.messages[("whatsapp-1", "garden")] = self.garden()
         if STORED:
             self.store_some()
         packs = [("Caritas", ["whatsapp"]), ("Caritas", ["whatsapp", "telegram"]), ("Colores", ["telegram"]), ("Colores", ["telegram"]),
@@ -356,6 +372,45 @@ class Fake:
             chat("loft", "Palomar", "group", 0, 130, "Han vuelto todas", "carrier-pigeon", membership="left"),
             chat("flat", "Piso antiguo", "group", 4, 9000, "Adiós a todos", "telegram", archived=True),
         ]
+
+    def groups(self):
+        """A group the user runs, one where they are one more, and those of a channel that are told."""
+        def who(id_, name, role="member", detail=None, **more):
+            return {"id": id_, "name": name, "avatar": None, "admin": role != "member", "me": False, "role": role, "tag": None, "detail": detail, **more}
+        me = lambda role: who("me", "Lucía", role, "+34 600 000 001", me=True)
+        face = os.path.join(self.data, "face.png")
+        # Some of them are contacts as well.
+        known = [who(f"new{i}", name, detail=f"+34 611 000 0{10 + i}") for i, name in enumerate(CONTACTS[:5])]
+        others = [who(f"other{i}", name, detail=f"+34 622 000 0{10 + i}") for i, name in enumerate((
+            "Pilar", "Ramón Ibarra", "Sofía", "Teo", "Úrsula Márquez de la Torre y Fernández", "Víctor", "Wanda", "Xavi", "Yolanda", "Zoe", "Amparo", "Benito", "Candela", "Darío", "Emma", "Fermín"))]
+        admin = [*CAPS, "chat.delete_all", "admin.name", "admin.description", "admin.add", "admin.remove", "admin.roles"]
+        self.chats += [
+            self.chat("whatsapp-1", "garden", "Huerto del barrio", "group", 0, MINUTE, "Olga: ¿Quién riega mañana?", caps=admin),
+            self.chat("whatsapp-1", "stairs", "Vecinos del portal 5", "group", 0, 90 * MINUTE, "Teo: El lunes viene el técnico"),
+        ]
+        self.people = {
+            ("whatsapp-1", "garden"): {"topic": "Turnos de riego, semillas y compost.\nLos sábados a las diez, en la puerta.", "members": [
+                who("olga", "Olga Ruiz", "owner", "+34 633 000 001", avatar=face), me("admin"), who("marcos", "Marcos", "admin", "+34 633 000 002"), *known, *others]},
+            ("whatsapp-1", "stairs"): {"topic": "Avisos de la comunidad", "members": [who("olga", "Olga Ruiz", "admin", "+34 633 000 001", avatar=face), me("member"), known[0], *others[3:5]]},
+            ("telegram-1", "news"): {"topic": "Lo que pasa en el barrio, cada mañana", "count": 1250,
+                                     "members": [who("editor", "Redacción", "owner", "@redaccion"), who("teo", "Teo", "admin", "@teo"), who("me", "Lucía", me=True)]},
+        }
+
+    def garden(self):
+        """Messages with links, and some that only seem to have one."""
+        chat = next(c for c in self.chats if c["id"] == "garden")
+        olga, marcos = {"who": "Olga"}, {"who": "Marcos"}
+        long = "https://example.org/huerto/planos/2026/primavera/bancales-del-fondo-con-el-riego-por-goteo-y-las-medidas-de-cada-uno.pdf"
+        rows = [
+            ("El plano de los bancales: " + long, olga),
+            ("Las semillas son de aquí (https://example.org/semillas). ¿Las pedimos? Quedan pocas de tomate rosa y de calabacín, y las de judía llegan la semana que viene.", marcos),
+            ("Sí, las pido yo", {"mine": True, "status": "read"}),
+            ({"type": "media", "kind": "image", "mime": "image/jpeg", "path": os.path.join(self.data, "photo.jpg"), "width": 640, "height": 420, "caption": "Así quedó. Más en http://example.org/fotos"}, olga),
+            ("https://example.org/turnos https://example.org/compost", {"mine": True, "status": "read"}),
+            ("Sin la s, con http a secas, no entra", marcos),
+            ("¿Quién riega mañana?", olga),
+        ]
+        return [self.message(chat, f"g{i}", content, chat["last_ts"] - (len(rows) - 1 - i) * 7 * MINUTE, **more) for i, (content, more) in enumerate(rows)]
 
     def store_some(self):
         """A document in every chat, that takes no room on the disk."""
@@ -953,13 +1008,46 @@ class Fake:
     def on_chat_details(self, body):
         chat = self.find_chat(body)
         details = {"account": chat["account"], "chat": chat["id"]}
-        if chat["kind"] != "direct":
+        group = self.people.get((chat["account"], chat["id"]))
+        if group:
+            details.update(member_count=group.get("count", len(group["members"])), members=group["members"], topic=group["topic"])
+        elif chat["kind"] != "direct":
             details["member_count"] = 3 + len(chat["name"])
         elif chat["id"] == "marta":
-            details["online"] = True
+            details.update(online=True, address="+34 600 123 456", topic="Siempre cuesta arriba")
         elif chat["id"] == "pablo":
-            details.update(online=False, last_seen=NOW - 40 * MINUTE)
+            details.update(online=False, last_seen=NOW - 40 * MINUTE, address="@pablo")
         return {"reply": "chat_details", "details": details}
+
+    def on_administer(self, body):
+        """Something is done to a group, as far as it is allowed."""
+        chat, action, result = self.find_chat(body), body["action"], {}
+        assert RIGHTS[action["do"]] in chat["caps"] and chat["membership"] == "member"
+        if action.get("name") == "fail":
+            return self.takes(0.6, {"reply": "error", "message": "Connection lost"})
+        group = self.people[(body["account"], body["chat"])]
+        known = {c["id"]: c for c in self.contacts(body["account"])}
+        reason = "this chat does not allow that kind of message"
+        with self.lock:
+            inside = {member["id"]: member for member in group["members"]}
+            if action["do"] == "describe":
+                group["topic"] = action["text"]
+            elif action["do"] == "remove":
+                group["members"] = [member for member in group["members"] if member["id"] not in action["users"]]
+            elif action["do"] == "role" and inside[action["user"]]["name"] == "Bruno":
+                result["refused"] = [[action["user"], reason]]
+            elif action["do"] == "role":
+                changed = {**inside[action["user"]], "role": action["role"], "admin": action["role"] != "member"}
+                group["members"] = [changed if member["id"] == action["user"] else member for member in group["members"]]
+            elif action["do"] == "add":
+                assert not inside.keys() & set(action["users"])
+                asked = [known[user] for user in action["users"]]
+                result = {"invite": [one for one in asked if one["name"] == "Vera"], "refused": [[one["id"], reason] for one in asked if one["name"] == "Nadie"]}
+                group["members"] = group["members"] + [
+                    {"id": one["id"], "name": one["name"], "avatar": one["avatar"], "admin": False, "me": False, "role": "member", "tag": None, "detail": one["detail"]}
+                    for one in asked if one["name"] not in ("Vera", "Nadie")]
+            self.becomes(body, after=0.6, **({"name": action["name"]} if action["do"] == "rename" else {}))
+        return self.takes(0.6, {"reply": "admin", "result": result})
 
     def on_mark_read(self, body):
         # One that was marked by hand is no longer.
@@ -1025,6 +1113,9 @@ class Fake:
         if refused:
             return refused
         assert self.find_chat(body)["kind"] != "direct"
+        group = self.people.get((body["account"], body["chat"]))
+        if group:
+            group["members"] = [member for member in group["members"] if not member["me"]]
         return self.goes(body) if body["delete"] else self.becomes(body, membership="left")
 
     def on_delete_chat(self, body):
@@ -1059,9 +1150,11 @@ class Fake:
         if body["contact"].startswith(("+", "@")):
             name = body["contact"]
         else:
-            who = next(c for c in self.contacts(body["account"]) if c["id"] == body["contact"])
+            # Somebody in a group need not be a contact.
+            others = [member for (account, _), group in self.people.items() if account == body["account"] for member in group["members"]]
+            who = next(c for c in self.contacts(body["account"]) + others if c["id"] == body["contact"])
             name = who["name"]
-            if who["chat"]:
+            if who.get("chat"):
                 return {"reply": "chat", "chat": self.find_chat({**body, "chat": who["chat"]})}
         if name == "Nadie":
             return self.takes(0.3, {"reply": "error", "message": "Connection lost"})

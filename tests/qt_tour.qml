@@ -445,6 +445,12 @@ Item {
             ...turnTo("privacy"), shot("t2-privacy"), check("two of them", () => count("privacy.read_receipts") + count("privacy.typing") + count("privacy.played") === 3 && count("privacy.online") === 0),
             ...turnTo("accounts"), shot("t3-accounts"), tap("account"), wait(300), shot("t4-account"), check("it can be removed", () => count("remove-account") === 1 && count("reconnect") === 0), closeAll(),
             act("settings-page", "storage"), check("a page that is not there leads to the list", () => count("page-media") === 1), closeAll(),
+
+            // What is not said to be allowed in a group is not there, on the
+            // page about it either.
+            [() => { App.openChat("whatsapp-1", "garden"); }, 700], tap("chat-about"), until(() => count("member") > 3), wait(200), shot("t5-group"),
+            check("nothing to change in it", () => ["details-name-change", "details-topic-change", "members-add", "details-danger"].every(name => count(name) === 0)),
+            ...tapMember("Marcos"), offers("one can write to them", ["Message"]), shot("t5b-member"), key(Qt.Key_Escape), [() => { const page = tour.find("details-page"); page.contentY = page.contentHeight - page.height; }, 300], shot("t5c-end"),
         ];
     }
     property int sentBefore: 0
@@ -713,7 +719,7 @@ Item {
             check("and that it is over", () => /"active": false[^\n]*"voice": true/.test(tour.read(tour.option("LOG")))),
 
             // Everything that was sent here, by kinds.
-            open("files"), tap("chat-menu"), offers("of a conversation", ["Search in this chat", "Media", "Mute", "Keep the media of this conversation", "Appearance"]), shot("r1-chat-menu"), pick("Media"), until(() => count("media-look") > 8), wait(300), shot("r2-looks"),
+            open("files"), tap("chat-menu"), offers("of a conversation", usual), shot("r1-chat-menu"), pick("Media"), until(() => count("media-look") > 8), wait(300), shot("r2-looks"),
             check("in order, with the composer away", () => Shared.looks !== null && !tour.find("send-files") && tour.find("media-look").message === "image-here"),
             tap("media-look", 0), check("seen large", () => viewing("image-here")), key(Qt.Key_Left), check("then the next of them", () => viewing("image-remote")), shot("r3-from-there"), key(Qt.Key_Escape), check("and back there", () => count("media-look") > 8),
             tap("media-tab", 1), check("files", () => count("shared-row") > 3), shot("r4-files"), tap("media-tab", 2), check("sounds", () => count("shared-row") > 3), shot("r5-sounds"),
@@ -1064,6 +1070,107 @@ Item {
     }
     function questionSays() { return Ui.host.asker.opened ? [Ui.host.asker.question.title, Ui.host.asker.body].join("\n") : ""; }
 
+    // The page about a chat, in the three places it has: who it is or who is in
+    // it, what can be done there, the links, and what is lost at its end.
+    function nthTitled(name, title) {
+        for (let n = 0, item; (item = tour.find(name, n)); ++n)
+            if (item.title === title)
+                return n;
+        return -1;
+    }
+    function memberRow(title) { return tour.find("member", nthTitled("member", title)); }
+    function tapMember(title) {
+        return [[() => {
+            const page = tour.find("details-page");
+            if (nthTitled("member", title) < 0)
+                return false;
+            page.contentY = Math.max(0, Math.min(memberRow(title).mapToItem(page.contentItem, 0, 0).y - page.height / 3, page.contentHeight - page.height));
+        }, 300], [() => { tour.tap("member", nthTitled("member", title)); }, 500]];
+    }
+    function details() {
+        const pane = parseInt(tour.option("WIDTH")) >= 1200;
+        const open = (account, chat) => [() => { App.openChat(account, chat); }, 700];
+        const up = () => count("details-page") === 1;
+        const about = (account, chat) => [open(account, chat), [() => { if (!up()) tour.tap("chat-about"); }, 500], check("the page about " + chat, up)];
+        const leave = pane ? [] : [tap(narrow ? "chat-back" : "dialog-close"), check("it is gone", () => !up())];
+        const media = () => count("media-tab") === 4;
+        const without = (...names) => names.every(name => count(name) === 0);
+        const members = many => T.count("1 member", "{} members", many);
+        const choose = name => [[() => { const field = tour.find("person-field"); field.forceActiveFocus(); field.selectAll(); }, 100], type(name), until(() => count("person") === 1), key(Qt.Key_Return)];
+        const all = key(Qt.Key_A, Qt.ControlModifier), carmen = "Carmen Ortiz";
+        let before = 0;
+        return [
+            until(() => count("chat-row") >= 8), wait(300),
+            open("matrix-1", "room"), tap("chat-about"), check("nothing where the network does not tell", () => !up() && !ChatInfo.offered),
+
+            // Somebody, and what is set for them.
+            open("whatsapp-1", "marta"), [() => { before = asked("chat_details"); }, 10], tap("chat-about"), check("it asks who is there", () => up() && asked("chat_details") === before + 1), shot("01-person"),
+            check("what is known of her", () => shownIn("details-address") === "+34 600 123 456" && shownIn("details-about") === "Siempre cuesta arriba" && shownIn("details-presence") === T.of("online")),
+            check("nothing of a group", () => without("members-heading", "details-name-change", "details-topic")),
+            tap("details-mute"), offers("for how long", ["8 hours", "1 week", "Always"]), shot("01b-mute"), pick("1 week"), until(() => ChatInfo.muted && tour.find("details-mute").title === T.of("Unmute")),
+            tap("details-mute"), until(() => !ChatInfo.muted), tap("details-keep"), check("its media stay", () => Chat.keepMedia && lastAsked("set_chat_keep_media").keep === true), shot("01c-kept"), tap("details-keep"),
+            tap("details-media"), check("all that was sent", () => media() && up() === pane), shot("01d-media"), key(Qt.Key_Escape), check("back to where it was opened", () => !media() && up() === (pane || narrow)),
+            ...about("whatsapp-1", "marta"), tap("details-search"), check("looking for something", () => tour.find("chat-search")?.activeFocus && up() === pane), key(Qt.Key_Escape), check("the messages again", () => tour.find("chat-search") === null),
+
+            // A group the user runs. Its name, and what it is about.
+            ...about("whatsapp-1", "garden"), until(() => count("member") > 5), wait(200), shot("02-group"), check("who is in it", () => shownIn("members-heading") === members(24) && without("members-note")),
+            tap("details-name-change"), check("its name, to be written", () => tour.find("details-name-field")?.activeFocus && tour.find("details-name-field").text === "Huerto del barrio"), shot("03-renaming"),
+            type(" y más"), key(Qt.Key_Escape), check("only that is left", () => up() && without("details-name-field") && shownIn("details-name") === "Huerto del barrio"),
+            tap("details-name-change"), all, type("Huerto nuevo"), key(Qt.Key_Return), check("on its way", () => ChatInfo.naming && shownIn("details-name") === "Huerto nuevo" && Chat.name === "Huerto del barrio"), shot("03b-on-its-way"),
+            until(() => !ChatInfo.naming && Chat.name === "Huerto nuevo"),
+            tap("details-name-change"), all, type("fail"), key(Qt.Key_Return), until(() => saidLast("Connection lost")), check("the one it had", () => shownIn("details-name") === "Huerto nuevo"), shot("03c-refused"),
+            tap("details-topic-change"), shot("04-describing"), all, type("Riego y semillas"), tap("details-topic-accept"), until(() => !ChatInfo.describing), check("what it is about now", () => shownIn("details-topic") === "Riego y semillas" && lastAsked("administer").action.do === "describe"), wait(3000),
+
+            // Its members, looked for, and what is done with them.
+            reveal("members-field"), tap("members-field"), type("ra"), check("those who are found", () => count("member") === 2 && without("members-add")), shot("05-members-found"), type("zz"), check("nobody", () => count("members-nothing") === 1), shot("05b-nobody"),
+            key(Qt.Key_Escape), check("everybody again", () => up() && tour.find("members-field").text === "" && count("member") > 5),
+            check("nothing with oneself, nor with the owner", () => !memberRow(T.of("You")).tappable && !memberRow("Olga Ruiz").tappable && memberRow("Marcos").tappable),
+            ...tapMember(carmen), offers("what can be done", ["Message", "Make admin", "Remove from the group"]), shot("06-member"), pick("Make admin"), check("on its way", () => memberRow(carmen).busy), shot("06b-on-its-way"),
+            until(() => memberRow(carmen)?.mark === T.of("Admin")), ...tapMember(carmen), offers("and back", ["Message", "Remove as admin", "Remove from the group"]), key(Qt.Key_Escape),
+            [() => { before = root.said.length; }, 10], ...tapMember("Bruno"), pick("Make admin"), until(() => root.said.length === before + 1), check("why not", () => root.said[before].startsWith("Bruno: ") && memberRow("Bruno").mark === ""), shot("06c-refused"), wait(3000),
+            ...tapMember(carmen), pick("Remove from the group"), check("asked first", () => questionSays() === T.fill("Remove {} from the group?", carmen) + "\n"), shot("07-remove"), tap("ask-accept"), until(() => shownIn("members-heading") === members(23) && nthTitled("member", carmen) < 0), reveal("members-heading"), shot("07b-removed"),
+
+            // Others are brought in. Who can only be invited comes back.
+            tap("members-add"), until(() => count("person") > 3), wait(200), shot("08-add"), check("only who is not in it", () => { for (let n = 0, item; (item = tour.find("person", n)); ++n) if (item.name === "Bruno") return false; return true; }),
+            ...choose("paula"), ...choose("nadie"), ...choose("vera"), check("three of them", () => count("person-chip") === 3), shot("08b-chosen"),
+            [() => { before = root.said.length; }, 10], tap("members-bring"), until(() => count("invited") === 1), wait(200), shot("09-only-invited"), check("and who cannot be", () => root.said.length === before + 1 && root.said[before].startsWith("Nadie: ")),
+            tap("invite"), until(() => count("invite-sent") === 1), check("the invitation", () => lastAsked("administer").action.do === "invite"), shot("09b-invited"), key(Qt.Key_Escape), check("one more", () => up() && without("invited") && shownIn("members-heading") === members(24)),
+
+            // The links that were sent.
+            reveal("details-media"), tap("details-media"), tap("media-tab", 3), until(() => count("shared-row") === 4), wait(200), check("every link, and nothing else", () => count("shared-link") === 5), shot("10-links"), tap("shared-link", 0), key(Qt.Key_Escape),
+
+            // What is lost at the end of the page. A group that is left is
+            // still there, and nothing is written in it.
+            ...about("whatsapp-1", "garden"), reveal("details-danger"), shot("11-end"),
+            [() => { tour.tap("details-danger", nthTitled("details-danger", T.of("Leave"))); }, 500], shot("11b-leave"), tap("ask-accept"), until(() => count("chat-left") === 1), wait(300), shot("12-left"),
+            check("nothing to write with, and no page", () => !up() && without("entry")), ...leaveChat(), ...menuOfChat("garden"), check("it can be deleted", () => entries().includes(T.of("Delete chat")) && !entries().includes(T.of("Leave"))), shot("12b-menu-of-its-row"), key(Qt.Key_Escape),
+            ...about("whatsapp-1", "garden"), until(() => count("member") > 5), check("nothing to change in it", () => without("details-name-change", "details-topic-change", "members-add")), shot("12c-about-it"), ...leave,
+
+            // One where the user is one more, and a channel.
+            ...about("whatsapp-1", "stairs"), until(() => count("member") === 5), wait(200), shot("13-as-a-member"), check("nothing to change", () => without("details-name-change", "details-topic-change", "members-add", "members-field")),
+            ...tapMember("Teo"), offers("one can write to them", ["Message"]), pick("Message"), until(() => Chat.name === "Teo" && Chat.open), wait(300), check("the conversation with them", () => up() === pane), shot("13b-with-one-of-them"),
+            ...about("telegram-1", "news"), until(() => count("member") === 3), reveal("members-note"), check("not all of them are listed", () => shownIn("members-heading") === members(1250) && shownIn("members-note") === T.fill2("Showing {} of {} members", "3", "1250")), shot("14-channel"), ...leave,
+
+            // The window gets wider and narrower while it is open.
+            ...about("whatsapp-1", "stairs"), until(() => count("member") === 5), ...(pane ? [] : [[() => { tour.resize(1300, 720); }, 600], check("beside the conversation", () => up() && count("aside-close") === 1)]),
+            ...chatMenu(), offers("the menu has it", usual), key(Qt.Key_Escape), open("whatsapp-1", "marta"), check("it is about her now", () => up() && shownIn("details-name") === "Marta Gil"), shot("15-beside"),
+            [() => { tour.resize(1000, 720); }, 600], check("nothing covers the conversation by itself", () => !up()), [() => { tour.resize(1300, 720); }, 600], check("there is room for it again", up),
+            tap("aside-close"), check("closed", () => !up()), open("whatsapp-1", "stairs"), check("for the next ones, too", () => !up()),
+            [() => { tour.resize(1000, 720); }, 600], tap("chat-about"), check("over the conversation", () => up() && count("dialog-close") === 1), [() => { tour.resize(400, 720); }, 600], check("in its place", () => up() && count("chat-back") === 1 && without("dialog-back")), shot("15b-narrow"),
+            tap("details-media"), check("over it", () => media() && !up()), [() => { tour.resize(1000, 720); }, 600], check("what covers it stays", () => media() && !up()), key(Qt.Key_Escape), check("back to the messages", () => !media() && !up()),
+
+            // Left on another device while something is written in it. The
+            // keyboard has nowhere to write then, here nor in one that is
+            // opened with the keyboard still in the entry of another chat.
+            tap("entry"), type("Mañana"), check("something is written", () => tour.find("entry").activeFocus && Chat.draft === "Mañana"),
+            [() => { before = asked("send_text"); ChatActs.run("whatsapp-1", "stairs", "leave"); }, 300], until(() => count("chat-left") === 1), wait(300),
+            type(" no"), key(Qt.Key_Return), wait(300), check("nothing is written nor sent there", () => without("entry") && Chat.draft === "Mañana" && asked("send_text") === before), shot("16-left-while-writing"),
+            open("whatsapp-1", "marta"), tap("entry"), check("the entry of another one", () => tour.find("entry").activeFocus && tour.find("entry").text === ""), open("whatsapp-1", "stairs"),
+            type("otra vez"), key(Qt.Key_Return), wait(300), check("nor when it is opened", () => count("chat-left") === 1 && Chat.draft === "Mañana" && asked("send_text") === before),
+            open("whatsapp-1", "marta"), check("the other one has the keyboard again", () => tour.find("entry")?.activeFocus && tour.find("entry").text === ""),
+        ];
+    }
+
     // The rows of the list, their menu, the archive, the search over all of it
     // and the conversations that begin there.
     function list() {
@@ -1363,7 +1470,7 @@ Item {
     }
     // The menu of the conversation, and one of its entries.
     function chatMenu() { return [tap("chat-menu"), check("large enough for a finger", () => fingers("menu-entry"))]; }
-    readonly property var usual: ["Search in this chat", "Media", "Mute", "Keep the media of this conversation", "Appearance"]
+    readonly property var usual: ["Search in this chat", "Media", "Mute", "Keep the media of this conversation", "Details", "Appearance"]
     // The last message of the other side.
     function theirs() {
         for (let row = 0; row < every.count; ++row)
@@ -1454,6 +1561,16 @@ Item {
             // The search over all the chats, also from the entry of one.
             tap("entry"), key(Qt.Key_K, Qt.ControlModifier), wait(300), check("the list, ready to be written in", () => tour.find("search-field")?.activeFocus && (!narrow || !App.chatShown)), shot("82-search-of-the-list"),
             type("noor"), wait(500), check("it is", () => tour.find("search-field").text === "noor"), key(Qt.Key_Escape),
+            // The page about a group that the demo account runs, about one with
+            // many more in it than are listed, and what is left of the first.
+            open("family"), tap("chat-about"), until(() => count("member") === 4), wait(200), shot("83-group"),
+            tap("details-name-change"), key(Qt.Key_A, Qt.ControlModifier), type("La familia"), key(Qt.Key_Return), until(() => Chat.name === "La familia" && !ChatInfo.naming),
+            ...tapMember("Carlos"), pick("Make admin"), until(() => memberRow("Carlos")?.mark === T.of("Admin")), ...tapMember("Carlos"), pick("Remove from the group"), tap("ask-accept"), until(() => count("member") === 3),
+            reveal("members-add"), tap("members-add"), until(() => count("person") > 3), [() => { tour.find("person-field").forceActiveFocus(); }, 100], type("vera"), until(() => count("person") === 1), key(Qt.Key_Return), tap("members-bring"), until(() => count("invited") === 1), wait(200), shot("83b-only-invited"),
+            tap("invite"), until(() => count("invite-sent") === 1), key(Qt.Key_Escape),
+            open("tg-stargazers"), tap("chat-about"), until(() => count("member") > 5), check("some of them", () => ChatInfo.note === T.fill2("Showing {} of {} members", "43", "1284")), reveal("members-field"), shot("83c-many"),
+            open("family"), [() => { ChatActs.run("demo-1", "family", "leave"); }, 300], until(() => count("chat-left") === 1), wait(300), check("nothing to write with", () => count("entry") === 0), shot("83d-left"),
+
             // The page of a conversation is still the one that is open.
             ...(narrow ? [] : [open("ana"), tap("entry"), key(Qt.Key_K, Qt.ControlModifier), key(Qt.Key_Escape), [() => { tour.resize(400, 720); }, 500], check("on a narrow window as well", () => App.chatShown && tour.find("entry") !== null), shot("82b-narrow-after-the-search"), [() => { tour.resize(1100, 720); }, 500]]),
         ];
@@ -1624,7 +1741,7 @@ Item {
         const scene = tour.option("SCENE");
         const motion = tour.option("MOTION");
         run([check("the motion asked for", () => !motion || Motion.choice === motion && Motion.on === (motion === "on")), scheme(tour.option("SCHEME") || "dark")]);
-        run(scene === "demo" ? demo() : scene === "calls" ? calls() : scene === "camera" ? camera() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "conversation" ? conversation() : scene === "states" ? states() : scene === "photos" ? photos() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "rows" ? list() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "trouble" ? trouble() : full());
+        run(scene === "demo" ? demo() : scene === "calls" ? calls() : scene === "camera" ? camera() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "conversation" ? conversation() : scene === "states" ? states() : scene === "details" ? details() : scene === "photos" ? photos() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "rows" ? list() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "trouble" ? trouble() : full());
         run([[() => { tour.finish(0); }, 100]]);
         next.start();
     }

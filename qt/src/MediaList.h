@@ -2,10 +2,12 @@
 #pragma once
 #include "Conversation.h"
 
-// The media of some kinds of the conversation on screen, the newest first, as
-// far back as was asked for. The daemon gives them a page at a time, whether
-// their messages are loaded or not, and what it reports afterwards goes to its
-// place.
+#include <array>
+
+// The media of some kinds of the conversation on screen, or the messages of it
+// that have a link, the newest first, as far back as was asked for. The daemon
+// gives them a page at a time, whether their messages are loaded or not, and
+// what it reports afterwards goes to its place.
 class MediaList : public QAbstractListModel
 {
     Q_OBJECT
@@ -16,9 +18,17 @@ public:
     enum Role {
         // {who, when, text}: what is said of it.
         AboutRole = Qt::UserRole + 1000,
+        // The links in it, and all that it says when that is more than links.
+        LinksRole, BesidesRole,
     };
 
     MediaList(Link *link, Conversation *chat, const QStringList &kinds, QObject *parent = nullptr);
+    // Without kinds, those with a link.
+    MediaList(Link *link, Conversation *chat, QObject *parent = nullptr) : MediaList(link, chat, QStringList(), parent) {}
+    // Whether a message is one of those of a list.
+    static bool belongs(const QStringList &kinds, const QJsonObject &message);
+    // The links in what somebody wrote, also under a picture, each once.
+    static QStringList linksOf(const QJsonObject &message);
 
     // Starts anew with the conversation on screen: from its newest message, or
     // from what is before one of them.
@@ -83,12 +93,14 @@ class Shared : public QObject
     Q_PROPERTY(MediaList *looks READ looks CONSTANT)
     Q_PROPERTY(MediaList *files READ files CONSTANT)
     Q_PROPERTY(MediaList *sounds READ sounds CONSTANT)
+    Q_PROPERTY(MediaList *links READ links CONSTANT)
 public:
     Shared(Link *link, Conversation *chat, QObject *parent = nullptr);
 
     MediaList *looks() { return &looks_; }
     MediaList *files() { return &files_; }
     MediaList *sounds() { return &sounds_; }
+    MediaList *links() { return &links_; }
     // They are held while their page is open.
     Q_INVOKABLE void open();
     Q_INVOKABLE void close();
@@ -97,5 +109,7 @@ Q_SIGNALS:
     void toast(const QString &text);
 
 private:
-    MediaList looks_, files_, sounds_;
+    std::array<MediaList *, 4> all() { return {&looks_, &files_, &sounds_, &links_}; }
+
+    MediaList looks_, files_, sounds_, links_;
 };

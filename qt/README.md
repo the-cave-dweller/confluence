@@ -108,7 +108,12 @@ is a page with nothing in it, and `Greeting` a conversation with nothing yet.
 `ListRow`
 is what a chat, an archived one and a message that was found have in common.
 `EmojiGrid` is any emoji, to put anywhere. `SharedMedia` and
-`ChatSearch` take the place of the messages in `ChatPage` (`over`).
+`ChatSearch` take the place of the messages in `ChatPage` (`over`). `Aside` puts
+`DetailsPage`, the page about a chat, where there is room for it: beside the
+conversation from 1200 px on, in a dialog over it in a window with two columns,
+and in the place of the messages on a phone. `PersonRow` and `PeopleChips` choose
+people, `EditableLine` changes a text where it stands and `CopyText` is one that
+can be marked.
 
 - **Texts** come from the table in `crates/confluence-app/src/i18n.rs`, read by
   `tools/texts.py` during the build. What only this interface says is in
@@ -160,8 +165,25 @@ is what a chat, an archived one and a message that was found have in common.
 - **The line under the name** (`Chat.detail`) says the first of these there is:
   who is writing or recording, that nothing goes in or out, or who is there and
   through which network and account. It is always as high as its letters, so
-  that nothing moves. `chat_details` is asked for once, when the conversation
-  opens, and never by a clock.
+  that nothing moves. `chat_details` is asked for when the conversation opens
+  and when the page about it does, and never by a clock.
+- **The page about a chat** (`ChatInfo`) has the parts that
+  `details::sections` says, in its order, and `DetailsPage` has one item for
+  each. What is not known of a chat or cannot be done in it is not there. A name
+  or a topic that was written stays while the daemon is asked, and what there was
+  comes back when it refuses. What can be done with a member is
+  `members::acts`; what loses something, at the end of the page, are entries of
+  the menu of the chat with the same questions. Nothing changes before the daemon
+  says so.
+- **People are added** to a group in `Adding`, from the contacts who are not in
+  it. Those who only take an invitation are listed after it, each with a button
+  that sends one, and what the network refused is told with its reason.
+- **A group that was left** keeps its messages, with a line in the place of the
+  entry. What sends something asks `Chat.writes`, and the entry is disabled as
+  well: one that is only out of sight keeps the keyboard.
+- **Links** of a text are found by `links::find`, which leaves out what the
+  sentence puts after them. The tab for them on the page of what was shared has
+  one row for each message.
 - **What waits to be sent** in each chat is its text, the message it answers,
   the one that was being changed and the recording. It is in
   `~/.local/state/confluence/drafts-qt.json`, which only the user can read,
@@ -289,7 +311,8 @@ list, their menus, the search, the archive and the beginning of a conversation,
 and in `absent` there is no daemon at
 first. The scene `settings` goes through every page of the settings, changes
 what is on them and looks at what the daemon was sent; in `limited` the daemon
-has settings but neither the switches nor the storage, nor is there a camera.
+has settings but neither the switches nor the storage, nor is there a camera,
+and nothing can be done to a group.
 The scene `calls` has two cameras, calls that come and are placed, one during
 another, and what they end with, `camera` has one camera, and the demo account
 of `demo` sends back what three cameras gave. The scene `voice` has
@@ -297,7 +320,10 @@ voice messages in every state, the player and its bar, and `messages` has the
 menu, what is sent, what does not leave and what is looked for. The scene
 `conversation` goes from the header of one to its end with the demo account, and
 the program is killed on the way to see what it finds again; `states` does the
-same with networks and a daemon that go away. An error of QML in
+same with networks and a daemon that go away. The scene `details` has the page
+about a person, about a group that the user runs, about one where they are one
+of its members and about a channel, at a third size too, where it is beside the
+conversation. An error of QML in
 the log makes a scene fail, and so does a camera that is no pattern. With
 `--motion off` the pictures are of a program that does not move. Variables of the
 program that tests set:

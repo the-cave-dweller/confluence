@@ -897,6 +897,31 @@ private Q_SLOTS:
         QCOMPARE(entry_, "");
     }
 
+    void nothingIsSentToAGroupThatWasLeft()
+    {
+        fill(2, [](int i) -> qint64 { return i * 1000; });
+        open();
+        write("on my way");
+        chat_->replyTo("m1");
+        QJsonObject about = chat("ana");
+        about["membership"] = "left";
+        peer_->say({{"event", "chat"}, {"chat", about}});
+        QTRY_VERIFY(!chat_->writes());
+        chat_->sendText("on my way");
+        chat_->sendSticker("wave");
+        QTest::qWait(30);
+        QVERIFY(peer_->asked("send_text").isEmpty() && peer_->asked("send_sticker").isEmpty());
+        // What was written waits, with what it answers.
+        QCOMPARE(chat_->draft(), "on my way");
+        QCOMPARE(chat_->reply()["id"], "m1");
+        // A member again, it goes.
+        peer_->say({{"event", "chat"}, {"chat", chat("ana")}});
+        QTRY_VERIFY(chat_->writes());
+        chat_->sendText("on my way");
+        QTRY_COMPARE(peer_->asked("send_text").size(), 1);
+        QCOMPARE(peer_->asked("send_text").first()["reply_to"], "m1");
+    }
+
     // One that is emptied goes and is back at once.
     void aChatThatIsEmptiedStaysOpen()
     {

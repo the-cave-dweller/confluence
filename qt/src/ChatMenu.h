@@ -55,10 +55,15 @@ QString icon(Entry entry);
 // Whether something is lost by it.
 bool loses(Entry entry);
 
+// What the page about a chat has at its end, of the entries of that chat: those
+// that lose something, and the way back from blocking somebody. Only from a
+// daemon that has them all.
+QList<Entry> danger(const QList<Entry> &chat, const Gates &has);
+
 // What the menu of the open conversation has, by name and in its order. `chat`:
 // the entries of its chat; `search` and `keep`: whether the daemon can search
-// in it, and keep its media.
-QStringList ofOpen(const QList<Entry> &chat, bool search, bool keep);
+// in it, and keep its media; `details`: whether there is a page about it.
+QStringList ofOpen(const QList<Entry> &chat, bool search, bool keep, bool details);
 
 // What to ask the daemon for. Nothing for `Mute`, which needs a time.
 // `everyone` is the answer to a question that has it.
@@ -97,6 +102,8 @@ public:
     // [{name, text, icon, danger}]; `spans`, [{text}], on the one that needs a
     // time.
     Q_INVOKABLE QVariantList entriesOf(const QString &account, const QString &chat) const;
+    // Those of them that the page about the chat has at its end.
+    Q_INVOKABLE QVariantList dangerOf(const QString &account, const QString &chat) const;
     // The names of what the menu of the conversation has while the chat is open.
     Q_INVOKABLE QStringList ofOpen(const QString &account, const QString &chat) const;
     // {title, text, action, tick, ticked}, or nothing when it is done at once.
@@ -110,7 +117,9 @@ Q_SIGNALS:
     void toast(const QString &text);
 
 private:
+    chatmenu::Gates gates() const;
     QList<chatmenu::Entry> entries(const QJsonObject &chat) const;
+    static QVariantMap rowOf(chatmenu::Entry entry);
     // The entry of that name, if the chat has it now.
     std::optional<chatmenu::Entry> find(const QJsonObject &chat, const QString &entry) const;
     void ask(const QJsonObject &request);

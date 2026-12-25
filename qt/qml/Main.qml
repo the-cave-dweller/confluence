@@ -111,13 +111,17 @@ Base.ApplicationWindow {
         target: Outgoing
         function onOffered() { sending.start(); }
     }
+    Connections {
+        target: ChatInfo
+        function onBegun(account, chat) { window.begin(account, chat); }
+    }
 
     // The mobile Back key, and Escape, go back to the messages and from there
     // to the list.
     Shortcut {
         sequences: ["Back", "Esc"]
         enabled: ((window.narrow && window.inChat) || conversation.over !== "") && !viewer.active
-        onActivated: conversation.over !== "" ? conversation.uncover() : window.leaveChat()
+        onActivated: conversation.over !== "" ? conversation.stepBack() : window.leaveChat()
     }
     Shortcut { sequences: [StandardKey.Quit]; onActivated: App.act("quit") }
     Shortcut {
@@ -171,6 +175,11 @@ Base.ApplicationWindow {
         onActivatedAmbiguously: list.turn(() => Chats.goBeside(false))
     }
 
+    // Opens a conversation that was just begun: what was searched for is found.
+    function begin(account, chat) {
+        list.endSearch();
+        App.openChat(account, chat);
+    }
     function showMessage(account, chat, message) {
         App.openChat(account, chat);
         // A chat that is no longer in the list is not there to be shown.
@@ -205,7 +214,7 @@ Base.ApplicationWindow {
     ChatPage {
         id: conversation
         x: !window.narrow ? list.width + 1 : window.inChat ? 0 : window.width
-        width: window.narrow ? window.width : window.width - list.width - 1
+        width: window.narrow ? window.width : window.width - list.width - 1 - aside.width
         y: window.below
         height: window.height - y
         visible: x < window.width
@@ -216,6 +225,17 @@ Base.ApplicationWindow {
             enabled: window.narrow
             NumberAnimation { duration: Motion.normal; easing.type: Easing.OutCubic }
         }
+    }
+
+    Aside {
+        id: aside
+        conversation: conversation
+        kind: window.narrow ? "page" : window.width < 1200 ? "dialog" : "pane"
+        anchors.right: parent.right
+        y: window.below
+        height: window.height - y
+        enabled: !viewer.active
+        onAddWanted: adding.start()
     }
 
     PlayerBar {
@@ -298,13 +318,11 @@ Base.ApplicationWindow {
         id: newChat
         sourceComponent: Component {
             NewChatDialog {
-                onBegun: (account, chat) => {
-                    list.endSearch();
-                    App.openChat(account, chat);
-                }
+                onBegun: (account, chat) => window.begin(account, chat)
             }
         }
     }
+    Screen { id: adding; sourceComponent: Component { AddMembers {} } }
     Screen { id: forwarding; sourceComponent: Component { ForwardDialog {} } }
     Screen { id: detailing; sourceComponent: Component { Details {} } }
     Screen { id: sending; sourceComponent: Component { SendPreview {} } }

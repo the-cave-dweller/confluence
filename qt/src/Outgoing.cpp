@@ -119,7 +119,7 @@ void Outgoing::discard(const outgoing::Item &item)
 
 QVariantMap Outgoing::here() const
 {
-    if (!chat_->isOpen())
+    if (!chat_->isOpen() || !chat_->writes())
         return {};
     return {{"account", chat_->account()}, {"chat", chat_->chat()}, {"name", chat_->name()}, {"reply", chat_->reply()}};
 }

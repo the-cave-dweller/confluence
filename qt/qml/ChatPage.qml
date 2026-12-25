@@ -8,11 +8,19 @@ Item {
     id: page
     property bool canGoBack: false
     readonly property int most: 760
-    // What is in the place of the messages: `search`, `media` or nothing.
+    // What is in the place of the messages: `search`, `media`, `details` or
+    // nothing.
     property string over
+    // What is under that, to go back to: the media are opened from the page
+    // about the chat, too.
+    property string under
+    // Where that page goes. `Aside` puts it there.
+    readonly property alias place: place
     // Where short notes about the conversation go: over its messages.
-    readonly property Item ground: covering.item ?? view
+    readonly property Item ground: over === "details" ? place : covering.item ?? view
     signal back()
+    // The user wants to see who is in it.
+    signal aboutWanted()
 
     FontMetrics { id: letters; font.family: Qt.application.font.family; font.pixelSize: Theme.fontSize; font.weight: Font.DemiBold }
     FontMetrics { id: smallLetters; font.family: Qt.application.font.family; font.pixelSize: Theme.small }
@@ -29,12 +37,20 @@ Item {
     }
     function cover(what) {
         composer.rest();
+        under = over === "details" ? over : "";
         over = what;
     }
     function uncover() {
         if (over === "search")
             Found.query = "";
+        under = "";
         over = "";
+    }
+    function stepBack() {
+        if (under !== "")
+            cover(under);
+        else
+            uncover();
     }
     // The entries of the menu of the conversation, by their names. What mutes
     // it is as in the menu of its row.
@@ -46,6 +62,8 @@ Item {
             return { text: T.of("Media"), icon: "pictures", run: () => page.cover("media") };
         case "keep-media":
             return { text: T.of("Keep the media of this conversation"), icon: "star", checked: Chat.keepMedia, run: () => Chat.setKeepMedia(!Chat.keepMedia) };
+        case "details":
+            return { text: T.of("Details"), icon: "info", run: () => page.aboutWanted() };
         case "appearance":
             return { text: T.of("Appearance"), icon: "brush", run: () => App.act("appearance") };
         }
@@ -89,7 +107,7 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             name: "back"
             text: T.of("Back")
-            onClicked: page.over ? page.uncover() : page.back()
+            onClicked: page.over ? page.stepBack() : page.back()
         }
         SearchField {
             id: field
@@ -101,43 +119,63 @@ Item {
             Connections { target: page; function onOverChanged() { if (page.over !== "search") field.clear(); } }
         }
         Column {
-            visible: page.over === "media"
+            visible: page.over === "media" || page.over === "details"
             anchors { left: leave.right; leftMargin: 6; right: parent.right; rightMargin: 12; verticalCenter: parent.verticalCenter }
-            Txt { width: parent.width; text: T.of("Media"); font.weight: Font.DemiBold; wrapMode: Text.NoWrap; elide: Text.ElideRight }
-            Txt { width: parent.width; text: Chat.name; color: Theme.dim; font.pixelSize: Theme.small; wrapMode: Text.NoWrap; elide: Text.ElideRight }
+            Txt { width: parent.width; text: page.over === "details" ? T.of("Details") : T.of("Media"); font.weight: Font.DemiBold; wrapMode: Text.NoWrap; elide: Text.ElideRight }
+            // The page about the chat says its name by itself.
+            Txt { visible: page.over === "media"; width: parent.width; text: Chat.name; color: Theme.dim; font.pixelSize: Theme.small; wrapMode: Text.NoWrap; elide: Text.ElideRight }
         }
-        Avatar {
-            id: face
+        // Who it is with. It opens the page about them, where there is one.
+        Base.AbstractButton {
+            id: about
+            objectName: "chat-about"
             visible: page.over === ""
-            x: page.canGoBack ? 50 : 14
-            anchors.verticalCenter: parent.verticalCenter
-            size: 36
-            name: Chat.name
-            path: Chat.avatar
-        }
-        Column {
-            visible: page.over === ""
-            anchors { left: face.right; leftMargin: 12; right: buttons.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
-            // Both are as high as their letters, whatever is written: nothing
-            // moves when the lower one says something else.
-            Txt {
-                objectName: "chat-name"
-                width: parent.width
-                height: Math.ceil(letters.height)
-                text: Chat.name
-                font.weight: Font.DemiBold
-                wrapMode: Text.NoWrap
-                elide: Text.ElideRight
+            anchors { left: parent.left; leftMargin: page.canGoBack ? 44 : 8; right: buttons.left; rightMargin: 2; verticalCenter: parent.verticalCenter }
+            height: 48
+            enabled: ChatInfo.offered
+            text: Chat.name
+            Accessible.name: Chat.detail ? Chat.name + ", " + Chat.detail : Chat.name
+            Accessible.description: T.of("Details")
+            onClicked: page.aboutWanted()
+            background: Rectangle {
+                radius: 12
+                color: about.pressed ? Theme.press : about.hovered ? Theme.hover : "transparent"
+                border.width: about.visualFocus ? 2 : 0
+                border.color: Theme.accentText
             }
-            Txt {
-                objectName: "chat-detail"
-                width: parent.width
-                height: Math.ceil(smallLetters.height)
-                text: Chat.detail
-                color: Chat.detailTone === "lively" ? Theme.accentText : Chat.detailTone === "trouble" ? Theme.warning : Theme.dim
-                font.pixelSize: Theme.small
-                wrapMode: Text.NoWrap
-                elide: Text.ElideRight
+            contentItem: Item {
+                Avatar {
+                    id: face
+                    x: 6
+                    anchors.verticalCenter: parent.verticalCenter
+                    size: 36
+                    name: Chat.name
+                    path: Chat.avatar
+                }
+                Column {
+                    anchors { left: face.right; leftMargin: 12; right: parent.right; rightMargin: 6; verticalCenter: parent.verticalCenter }
+                    // Both are as high as their letters, whatever is written: nothing
+                    // moves when the lower one says something else.
+                    Txt {
+                        objectName: "chat-name"
+                        width: parent.width
+                        height: Math.ceil(letters.height)
+                        text: Chat.name
+                        font.weight: Font.DemiBold
+                        wrapMode: Text.NoWrap
+                        elide: Text.ElideRight
+                    }
+                    Txt {
+                        objectName: "chat-detail"
+                        width: parent.width
+                        height: Math.ceil(smallLetters.height)
+                        text: Chat.detail
+                        color: Chat.detailTone === "lively" ? Theme.accentText : Chat.detailTone === "trouble" ? Theme.warning : Theme.dim
+                        font.pixelSize: Theme.small
+                        wrapMode: Text.NoWrap
+                        elide: Text.ElideRight
+                    }
+                }
             }
         }
         Row {
@@ -567,18 +605,46 @@ Item {
 
     Composer {
         id: composer
-        visible: Chat.open
-        enabled: page.over === ""
+        visible: Chat.open && Chat.writes
+        // What is only out of sight would keep the keyboard.
+        enabled: page.over === "" && Chat.writes
         anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
-        height: visible ? implicitHeight : 0
+        height: !Chat.open ? 0 : Chat.writes ? implicitHeight : gone.height
         most: page.most
+        // What is being recorded for a group that was left is not sent.
+        readonly property bool writes: Chat.writes
+        onWritesChanged: if (!writes) rest()
+    }
+    // Nothing is written in a group that was left.
+    Rectangle {
+        id: gone
+        objectName: "chat-left"
+        visible: Chat.open && !Chat.writes
+        anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+        height: 60
+        color: Theme.window
+        Rectangle { width: parent.width; height: 1; color: Theme.line }
+        Txt {
+            anchors.centerIn: parent
+            width: Math.min(Math.ceil(implicitWidth), parent.width - 32)
+            text: T.of("You left this group")
+            color: Theme.dim
+            horizontalAlignment: Text.AlignHCenter
+        }
     }
 
     Loader {
         id: covering
         anchors { top: header.bottom; left: parent.left; right: parent.right; bottom: parent.bottom }
-        active: page.over !== ""
+        active: page.over === "search" || page.over === "media"
         sourceComponent: page.over === "search" ? found : media
+    }
+    Rectangle {
+        id: place
+        visible: page.over === "details"
+        anchors { top: header.bottom; left: parent.left; right: parent.right; bottom: parent.bottom }
+        color: Theme.window
+        MouseArea { anchors.fill: parent }
     }
     Component {
         id: found
@@ -594,7 +660,7 @@ Item {
         id: spot
         objectName: "drop-spot"
         anchors { top: header.bottom; left: parent.left; right: parent.right; bottom: parent.bottom }
-        visible: Chat.open && page.over === ""
+        visible: Chat.open && Chat.writes && page.over === ""
         Rectangle {
             objectName: "drop-frame"
             visible: spot.over

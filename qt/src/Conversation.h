@@ -56,6 +56,8 @@ class Conversation : public QAbstractListModel
     Q_PROPERTY(bool keepable READ keepable NOTIFY stoppableChanged)
     // Whether its media are never deleted by age.
     Q_PROPERTY(bool keepMedia READ keepMedia NOTIFY headerChanged)
+    // Whether something can be written in it: not in a group that was left.
+    Q_PROPERTY(bool writes READ writes NOTIFY headerChanged)
     // {id, who, what, message} of the message being replied to, the last as it
     // was told of; or empty.
     Q_PROPERTY(QVariantMap reply READ reply NOTIFY replyChanged)
@@ -147,6 +149,12 @@ public:
     bool searchable() const;
     bool keepable() const;
     bool keepMedia() const { return chat_["keep_media"].toBool(); }
+    bool writes() const { return !hasLeft(chat_); }
+    const QJsonObject &raw() const { return chat_; }
+    // What the daemon answers to `chat_details` for it, and empty before that.
+    const QJsonObject &details() const { return details_; }
+    // Asks for them: when it is opened, and after something of them changed.
+    void askDetails();
     QVariantMap reply() const { return reply_; }
     bool editing() const { return editing_.has_value(); }
     QVariantMap bar() const;
@@ -305,6 +313,11 @@ Q_SIGNALS:
     // since then.
     void renumbered(const QJsonObject &event);
     void headerChanged();
+    void detailsChanged();
+    // Nothing is known of who is there, and the daemon does not say.
+    void detailsFailed(const QString &error);
+    // The user is not in the group any more.
+    void left();
     void loadingChanged();
     void stoppableChanged();
     void replyChanged();
@@ -402,7 +415,8 @@ private:
     enum class Load { Open, Again, Follow };
     void loadNewest(Load why);
     void loaded(const QString &error, bool few, Load why);
-    void askDetails();
+    static bool hasLeft(const QJsonObject &chat) { return chat["membership"].toString() == QLatin1String("left"); }
+    void heed(const QJsonObject &chat);
     // Works out what is said besides the messages.
     void say();
     bool markNew();
@@ -506,8 +520,10 @@ private:
     // While nothing of the conversation was stored, the time of the last message
     // it had when it was opened. Up to there none that comes is a new one.
     qint64 known_ = 0;
-    // What the network says of who is there, once it did.
+    // What the network says of who is there, once it did, and which question it
+    // answers: the last one says how it is now.
     QJsonObject details_;
+    int inquiry_ = 0;
     // What the daemon reports while the newest messages are on their way.
     QList<QJsonObject> early_;
     // Texts that were not sent, of conversations that were left meanwhile.

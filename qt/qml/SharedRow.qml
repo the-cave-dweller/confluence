@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 import QtQuick
+import QtQuick.Templates as Base
 import Confluence
 
-// A file or a sound on the page of shared media: who sent it and when, and the
-// same player or button it has in the conversation.
+// A file, a sound or the links of a message on the page of shared media: who
+// sent it and when, and the same player or button it has in the conversation.
 Item {
     id: row
     required property string message
@@ -28,6 +29,9 @@ Item {
     required property bool stoppable
     // {who, when, text}
     required property var about
+    // Of a message with links: they, and what else it says.
+    required property var links
+    required property string besides
     property MediaList list
     property int most: 760
 
@@ -64,8 +68,60 @@ Item {
         id: part
         x: card.x + 12
         anchors { top: words.bottom; topMargin: 8 }
-        sourceComponent: row.kind === "file" ? file : sound
+        sourceComponent: row.list === Shared.links ? linked : row.kind === "file" ? file : sound
     }
     Component { id: file; FileRow { message: row; holder: row } }
     Component { id: sound; VoiceNote { message: row; holder: row } }
+    Component {
+        id: linked
+        Column {
+            width: row.room
+            // Its links bring their own room.
+            topPadding: -8
+            Repeater {
+                model: row.links
+                Base.AbstractButton {
+                    id: link
+                    required property string modelData
+                    objectName: "shared-link"
+                    width: Math.min(row.room, Math.ceil(address.implicitWidth))
+                    height: 40
+                    text: modelData
+                    Accessible.role: Accessible.Link
+                    onClicked: App.openAddress(modelData)
+                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                    background: Rectangle {
+                        anchors { fill: parent; leftMargin: -6; rightMargin: -6 }
+                        radius: 8
+                        color: link.pressed ? Theme.press : link.hovered ? Theme.hover : "transparent"
+                        border.width: link.visualFocus ? 2 : 0
+                        border.color: Theme.accentText
+                    }
+                    contentItem: Txt {
+                        id: address
+                        text: link.modelData
+                        color: Theme.accentText
+                        font.underline: true
+                        verticalAlignment: Text.AlignVCenter
+                        wrapMode: Text.NoWrap
+                        elide: Text.ElideRight
+                    }
+                    // All of one that does not fit.
+                    Loader {
+                        active: link.hovered && address.truncated
+                        sourceComponent: Tip { parent: link; text: link.modelData; visible: true }
+                    }
+                }
+            }
+            Txt {
+                objectName: "link-besides"
+                visible: text !== ""
+                width: parent.width
+                bottomPadding: 4
+                text: row.besides
+                maximumLineCount: 2
+                elide: Text.ElideRight
+            }
+        }
+    }
 }

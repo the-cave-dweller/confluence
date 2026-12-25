@@ -29,7 +29,7 @@ class MenuTest : public QObject
         with["content"] = content;
         return message(with);
     }
-    static menu::Gates all() { return {true, true, true, true, true, true, true, true}; }
+    static menu::Gates all() { return {true, true, true, true, true, true, true, true, true}; }
     // The names of what is offered, one after the other.
     static QString offered(const QJsonObject &message, const menu::Gates &may = all())
     {
@@ -57,7 +57,7 @@ private Q_SLOTS:
 
     void eachEntryHasItsGate()
     {
-        QCOMPARE(offered(message(), {}), "reply copy details");
+        QCOMPARE(offered(message(), {}), "copy details");
         const auto without = [this](bool menu::Gates::*gate, const QJsonObject &message) {
             menu::Gates may = all();
             may.*gate = false;
@@ -66,6 +66,8 @@ private Q_SLOTS:
         QCOMPARE(without(&menu::Gates::edit, message()), "reply copy forward details");
         QCOMPARE(without(&menu::Gates::edits, message()), "reply copy forward details delete");
         QCOMPARE(without(&menu::Gates::forward, message()), "reply copy edit details delete");
+        // In a group that was left nothing can be written.
+        QCOMPARE(without(&menu::Gates::writes, message()), "copy forward details delete");
         const QJsonObject picture = mediaOf("image");
         QCOMPARE(offered(picture), "reply forward save open-with keep drop details delete");
         QCOMPARE(without(&menu::Gates::storage, picture), "reply forward save open-with keep details delete");

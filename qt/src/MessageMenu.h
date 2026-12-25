@@ -36,6 +36,8 @@ struct Gates {
     bool file = false, ours = false;
     // Stickers can be kept.
     bool keeps = false;
+    // Something can be written in the chat.
+    bool writes = false;
 };
 
 // The entries of a message, in their order. None for one that has no menu.

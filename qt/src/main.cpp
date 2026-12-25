@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 #include "Accounts.h"
 #include "Activation.h"
+#include "Adding.h"
 #include "Audio.h"
 #include "Background.h"
 #include "Calls.h"
 #include "ChatList.h"
 #include "ChatMenu.h"
 #include "Conversation.h"
+#include "Details.h"
 #include "EmojiView.h"
 #include "Everywhere.h"
 #include "Film.h"
@@ -123,6 +125,8 @@ int main(int argc, char **argv)
     Found found(&link, &chat);
     Targets targets(&chats, &accounts);
     ChatActs chatActs(&link, &accounts, &chats);
+    ChatDetails chatDetails(&link, &accounts, &chats, &chat, &chatActs);
+    Adding adding(&link, &chat);
     Everywhere everywhere(&link, &accounts, &chats);
     NewChat newChat(&link, &accounts, &chats, &settings);
     Outgoing outgoing(&chat, &settings, &link);
@@ -158,6 +162,8 @@ int main(int argc, char **argv)
     QObject::connect(&shared, &Shared::toast, &shell, say);
     QObject::connect(&found, &Found::toast, &shell, say);
     QObject::connect(&chatActs, &ChatActs::toast, &shell, say);
+    QObject::connect(&chatDetails, &ChatDetails::toast, &shell, say);
+    QObject::connect(&adding, &Adding::toast, &shell, say);
     QObject::connect(&everywhere, &Everywhere::toast, &shell, say);
     QObject::connect(&newChat, &NewChat::toast, &shell, say);
     QObject::connect(&outgoing, &Outgoing::toast, &shell, say);
@@ -192,6 +198,8 @@ int main(int argc, char **argv)
     bridge("Targets", &targets);
     bridge("Outgoing", &outgoing);
     bridge("ChatActs", &chatActs);
+    bridge("ChatInfo", &chatDetails);
+    bridge("Adding", &adding);
     bridge("Everywhere", &everywhere);
     bridge("NewChat", &newChat);
     bridge("Swipe", &swipe);
@@ -199,6 +207,7 @@ int main(int argc, char **argv)
     VideoItem::setCalls(&calls);
     DropSpot::setOutgoing(&outgoing);
     qmlRegisterUncreatableType<MediaList>(uri, 1, 0, "MediaList", QStringLiteral("Shared has them"));
+    qmlRegisterUncreatableType<MemberList>(uri, 1, 0, "MemberList", QStringLiteral("ChatInfo has them"));
     qmlRegisterUncreatableType<People>(uri, 1, 0, "People", QStringLiteral("NewChat has them"));
     qmlRegisterType<StickerView>(uri, 1, 0, "StickerView");
     qmlRegisterType<EmojiView>(uri, 1, 0, "EmojiView");

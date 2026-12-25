@@ -77,6 +77,7 @@ Base.Popup {
                     horizontalAlignment: Text.AlignHCenter
                 }
                 Txt {
+                    visible: text !== ""
                     width: parent.width
                     text: asker.body
                     horizontalAlignment: Text.AlignHCenter

@@ -33,4 +33,13 @@ QString presence(const QJsonObject &chat, const QJsonObject &details);
 // would go. `accounts` is the list the daemon gives.
 Status status(const QString &activity, const QJsonObject &chat, const QJsonArray &accounts, const QJsonObject &details = {});
 
+// The network of a chat, by its id, and what to say of it where there is room:
+// its name and the account, whether that is plain to see or not. Empty while
+// the account is not known.
+struct Connection {
+    QString network, text;
+    bool operator==(const Connection &) const = default;
+};
+Connection connection(const QJsonObject &chat, const QJsonArray &accounts);
+
 } // namespace head

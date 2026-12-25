@@ -2,6 +2,7 @@
 #include "Conversation.h"
 
 #include "Accounts.h"
+#include "Details.h"
 #include "Link.h"
 #include "Log.h"
 #include "Messages.h"
@@ -117,10 +118,8 @@ Conversation::Conversation(Link *link, Accounts *accounts, ChatList *chats, Tran
         Q_EMIT fileChanged({});
     });
     connect(chats, &ChatList::updated, this, [this](const QJsonObject &chat) {
-        if (isOpen() && chat["account"] == chat_["account"] && chat["id"] == chat_["id"]) {
-            chat_ = chat;
-            Q_EMIT headerChanged();
-        }
+        if (isOpen() && chat["account"] == chat_["account"] && chat["id"] == chat_["id"])
+            heed(chat);
     });
     // One that is missing may have another id by now, which the daemon tells of
     // after the list.
@@ -171,6 +170,26 @@ Conversation::Conversation(Link *link, Accounts *accounts, ChatList *chats, Tran
     connect(&notice_, &QTimer::timeout, this, [this] {
         link_->send({{"method", "typing"}, {"account", recordingIn_.first}, {"chat", recordingIn_.second}, {"active", true}, {"voice", true}});
     });
+}
+
+// The daemon tells how the conversation on screen is by now.
+void Conversation::heed(const QJsonObject &chat)
+{
+    const QString before = chat_["membership"].toString(QStringLiteral("member"));
+    const bool wrote = writes();
+    chat_ = chat;
+    Q_EMIT headerChanged();
+    if (writes() == wrote)
+        return;
+    // Nothing can be answered in it any more, or again.
+    if (!items_.isEmpty())
+        Q_EMIT dataChanged(index(0), index(int(items_.size()) - 1), {AnswerRole});
+    say();
+    if (before == QLatin1String("member")) {
+        Q_EMIT left();
+        // There is one less.
+        askDetails();
+    }
 }
 
 // What the daemon reports about the conversation on screen.
@@ -389,7 +408,7 @@ QVariant Conversation::look(const Item &item, int role) const
     case MenuRole:
         return kindOf(m) != QLatin1String("deleted") && kindOf(m) != QLatin1String("service");
     case AnswerRole:
-        return menu::canReply(m);
+        return writes() && menu::canReply(m);
     }
     return {};
 }
@@ -402,17 +421,21 @@ head::Status Conversation::status() const
     return head::status(doing, chat_, accounts_->raw(), details_);
 }
 
-// Asks who is there: once for every time that the conversation is opened.
 void Conversation::askDetails()
 {
-    if (!link_->has(QStringLiteral("details")) || !features(account())["details"].toBool())
+    if (!isOpen() || !details::offered(accounts_->find(account()), [this](const QString &feature) { return link_->has(feature); }))
         return;
-    link_->request(requestOf("chat_details"), this, [this, of = key()](const QJsonObject &answer, const QString &error) {
+    link_->request(requestOf("chat_details"), this, [this, of = key(), inquiry = ++inquiry_](const QJsonObject &answer, const QString &error) {
         if (!error.isEmpty())
             qCInfo(LOG) << "[chat] asking who is there:" << error;
-        else if (is(of)) {
+        if (inquiry != inquiry_ || !is(of))
+            return;
+        if (error.isEmpty()) {
             details_ = answer["details"].toObject();
             Q_EMIT headerChanged();
+            Q_EMIT detailsChanged();
+        } else if (details_.isEmpty()) {
+            Q_EMIT detailsFailed(error);
         }
     });
 }
@@ -733,6 +756,7 @@ void Conversation::leave()
     returned_.clear();
     returning_.clear();
     details_ = {};
+    ++inquiry_;
     marked_.clear();
     unread_ = fruitless_ = 0;
     // The next one has waited for nothing yet.
@@ -1254,7 +1278,10 @@ void Conversation::say()
     places::Facts facts{.empty = items_.isEmpty(), .failed = failed_ || behind_, .nearStart = nearStart_, .more = more()};
     if (waits)
         facts.waits = late_.isActive() ? 0 : places::LATE_MS;
-    const auto says = isOpen() ? places::says(facts) : places::Says::Nothing;
+    auto says = isOpen() ? places::says(facts) : places::Says::Nothing;
+    // Nobody greets in a group that was left.
+    if (says == places::Says::Empty && !writes())
+        says = places::Says::Nothing;
     const bool begins = isOpen() && !facts.empty && !facts.more;
     if (says == says_ && begins == begins_)
         return;
@@ -1745,7 +1772,7 @@ QString Conversation::restored(const QString &written)
 void Conversation::sendText(const QString &body)
 {
     const QString trimmed = body.trimmed();
-    if (!isOpen() || trimmed.isEmpty())
+    if (!isOpen() || !writes() || trimmed.isEmpty())
         return;
     if (editing_) {
         sendEdit(trimmed);
@@ -1817,7 +1844,7 @@ void Conversation::sendRecording(const QString &account, const QString &chat, co
 
 void Conversation::sendSticker(const QString &sticker)
 {
-    if (!isOpen())
+    if (!isOpen() || !writes())
         return;
     const QVariantMap reply = takeReply(key());
     QJsonObject request = requestOf("send_sticker");
@@ -2126,7 +2153,7 @@ QVariantMap Conversation::menuOf(const QJsonObject &message) const
     const QStringList linked = networks::linked(accounts_->raw());
     const menu::Gates may{link_->has(QStringLiteral("resend")), link_->has(QStringLiteral("edit")), link_->has(QStringLiteral("forward")),
         link_->has(QStringLiteral("storage")), features(account())["edit"].toBool(), messages::isMedia(message) && hasFile(message), onefile::isOurs(path),
-        !linked.isEmpty()};
+        !linked.isEmpty(), writes()};
     QVariantList entries, details, keep;
     const QList<menu::Entry> offered = menu::entries(message, may);
     for (const menu::Entry entry : offered) {

@@ -4,12 +4,12 @@ import QtQuick.Templates as Base
 import Confluence
 
 // Everything that was sent in the conversation on screen, in the place of its
-// messages: pictures and videos, files, and what can be heard.
+// messages: pictures and videos, files, what can be heard, and links.
 Item {
     id: shared
     property int most: 760
     property string tab: "looks"
-    readonly property MediaList current: tab === "looks" ? Shared.looks : tab === "files" ? Shared.files : Shared.sounds
+    readonly property MediaList current: Shared[tab]
 
     Component.onCompleted: {
         Shared.open();
@@ -40,7 +40,7 @@ Item {
         y: 8
         width: Math.min(parent.width - 16, 520)
         name: "media-tab"
-        ways: [{ id: "looks", title: T.of("Photos and videos") }, { id: "files", title: T.of("Files") }, { id: "sounds", title: T.of("Voice and audio") }]
+        ways: [{ id: "looks", title: T.of("Photos and videos") }, { id: "files", title: T.of("Files") }, { id: "sounds", title: T.of("Voice and audio") }, { id: "links", title: T.of("Links") }]
         current: shared.tab
         onChosen: id => shared.tab = id
     }

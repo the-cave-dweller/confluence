@@ -2,7 +2,8 @@
 import QtQuick
 import Confluence
 
-// Cut, copy and paste for a field, by right click or by holding.
+// Cut, copy and paste for a field, by right click or by holding. One that is
+// only read has no more than what copies.
 TapHandler {
     id: handler
     required property Item editor
@@ -15,7 +16,8 @@ TapHandler {
     function openAt(position) {
         const entries = [];
         if (editor.selectedText !== "" && !secret) {
-            entries.push({ text: T.of("Cut"), icon: "cut", run: () => editor.cut() });
+            if (!editor.readOnly)
+                entries.push({ text: T.of("Cut"), icon: "cut", run: () => editor.cut() });
             entries.push({ text: T.of("Copy"), icon: "copy", run: () => editor.copy() });
         }
         if (editor.canPaste || (pasting && Outgoing.canPaste()))

@@ -93,51 +93,11 @@ AppDialog {
                 Icon { id: arrow; anchors { right: parent.right; rightMargin: 13; verticalCenter: parent.verticalCenter } name: "down"; size: 18; color: Theme.dim }
             }
         }
-        // Those who are to be in the group. A tap takes one off.
-        Flickable {
-            visible: dialog.group && NewChat.members.chosen.length > 0
+        PeopleChips {
+            visible: dialog.group && some
             width: parent.width
-            height: Math.min(chips.height, 120)
-            contentHeight: chips.height
-            clip: true
-            boundsBehavior: Flickable.StopAtBounds
-            // The one that was just added is in sight.
-            onContentHeightChanged: contentY = Math.max(0, contentHeight - height)
-            Base.ScrollBar.vertical: Bar {}
-            Flow {
-                id: chips
-                width: parent.width
-                spacing: 6
-                Repeater {
-                    model: NewChat.members.chosen
-                    Base.AbstractButton {
-                        id: chip
-                        required property var modelData
-                        objectName: "person-chip"
-                        width: Math.min(chips.width, Math.ceil(who.implicitWidth) + 44)
-                        height: dialog.narrow ? 44 : 32
-                        text: modelData.name
-                        Accessible.name: T.of("Remove") + " " + text
-                        onClicked: NewChat.members.turn(modelData.contact)
-                        background: Rectangle {
-                            radius: height / 2
-                            color: chip.pressed || chip.hovered ? Qt.alpha(Theme.text, 0.16) : Theme.press
-                            border.width: chip.visualFocus ? 2 : 0
-                            border.color: Theme.accentText
-                        }
-                        contentItem: Item {
-                            Txt {
-                                id: who
-                                anchors { left: parent.left; leftMargin: 14; right: cross.left; rightMargin: 6; verticalCenter: parent.verticalCenter }
-                                text: chip.text
-                                wrapMode: Text.NoWrap
-                                elide: Text.ElideRight
-                            }
-                            Icon { id: cross; anchors { right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter } name: "close"; size: 14; color: Theme.dim }
-                        }
-                    }
-                }
-            }
+            people: NewChat.members
+            small: !dialog.narrow
         }
         SearchField {
             id: field
@@ -280,46 +240,6 @@ AppDialog {
             text: NewChat.problem || (NewChat.members.chosen.length === 0 ? T.of("Add at least one person") : "")
             color: NewChat.problem ? Theme.error : Theme.dim
             font.pixelSize: Theme.small
-        }
-    }
-
-    component PersonRow: Base.AbstractButton {
-        id: row
-        property string name
-        property string avatar
-        property string detail
-        // Instead of a picture.
-        property string sign
-        property bool ticks: false
-        property bool ticked: false
-        implicitHeight: Math.max(52, words.implicitHeight + 12)
-        text: name
-        Accessible.name: detail ? name + ", " + detail : name
-        Accessible.role: ticks ? Accessible.CheckBox : Accessible.Button
-        Accessible.checked: ticked
-        background: Item {
-            Rectangle {
-                anchors { fill: parent; leftMargin: 6; rightMargin: 6 }
-                radius: 12
-                color: row.pressed ? Theme.press : row.hovered || row.visualFocus ? Theme.hover : "transparent"
-            }
-        }
-        contentItem: Item {
-            Avatar { id: face; x: 16; size: 40; anchors.verticalCenter: parent.verticalCenter; name: row.name; path: row.avatar; visible: row.sign === "" }
-            Rectangle {
-                anchors.fill: face
-                visible: row.sign !== ""
-                radius: width / 2
-                color: Qt.alpha(Theme.text, 0.1)
-                Icon { anchors.centerIn: parent; name: row.sign; size: 20 }
-            }
-            Column {
-                id: words
-                anchors { left: face.right; leftMargin: 12; right: parent.right; rightMargin: row.ticks ? 50 : 16; verticalCenter: parent.verticalCenter }
-                Txt { width: parent.width; text: row.name; font.weight: Font.DemiBold; wrapMode: Text.NoWrap; elide: Text.ElideRight }
-                Txt { visible: text !== ""; width: parent.width; text: row.detail; color: Theme.dim; font.pixelSize: Theme.small; wrapMode: Text.NoWrap; elide: Text.ElideRight }
-            }
-            Tick { anchors { right: parent.right; rightMargin: 18; verticalCenter: parent.verticalCenter } visible: row.ticks; on: row.ticked; radius: 11 }
         }
     }
 }
