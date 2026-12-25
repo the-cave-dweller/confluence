@@ -21,33 +21,35 @@ use matrix_sdk::room::Receipts;
 use matrix_sdk::room::reply::{EnforceThread, Reply};
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::room::message::{
-    AddMentions, Relation, RoomMessageEventContent, RoomMessageEventContentWithoutRelation, TextMessageEventContent,
+    AddMentions, MessageType, Relation, RoomMessageEventContent, RoomMessageEventContentWithoutRelation, VideoInfo,
+    VideoMessageEventContent,
 };
 use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedTransactionId, OwnedUserId, RoomId, TransactionId};
 use matrix_sdk::{Client, Room, RoomState, SharedObservable, TransmissionProgress};
 use serde::Serialize;
-use serde_json::{Value, json};
-use confluence_core::backend::{Backend, BackendRef, HostRef, MediaGone, MemberPage, Opened, Refused};
+use serde_json::{Map, Value, json};
+use confluence_core::backend::{Backend, BackendRef, HostRef, MediaGone, MemberPage, Opened, Pressed, Refused};
 use confluence_core::model::{
     AccountLimits, AccountState, AdminAction, AdminResult, Anchor, BridgeState, ChatDetails, ChatInfo, ChatSettings,
     Contact, Content, Features, MediaKind, MemberFilter, MessageInfo, Outgoing, OutgoingMedia, ReportStep, SendOptions,
-    Settings, TextEntity, Timestamp, fail,
+    Settings, Sticker, StickerPack, TextEntity, Timestamp, fail,
 };
 use tokio::sync::{Notify, OnceCell, Semaphore};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
+use crate::compose::Prepared;
 use crate::contacts::Wanted;
 use crate::errors::not_sent;
 use crate::inbox::Written;
 use crate::info::{Listed, Told};
 use crate::links::{Links, Sending, Sent};
 use crate::mapping::{self, Bridge};
-use crate::packs::Kept;
+use crate::packs::{self, Kept, Shelf};
 use crate::people::Person;
 use crate::pins::REACHED_KEPT;
 use crate::provision::Bridges;
 use crate::sync::{json as event_json, now};
-use crate::timeline::Batch;
+use crate::timeline::{Batch, start_timers};
 use crate::{beeper, caps, errors, media, say};
 
 /// Avatars and previews fetched at the same time.
@@ -100,6 +102,12 @@ pub struct Session {
     pub handing: tokio::sync::Mutex<()>,
     /// Held while the user's sticker pack is compared or changed.
     pub pack_edit: tokio::sync::Mutex<()>,
+    /// Held while a file of a pack is brought into the library.
+    pub pack_file: tokio::sync::Mutex<()>,
+    /// Held while a pack of the library is copied to the account.
+    pub pack_copy: tokio::sync::Mutex<()>,
+    /// The sticker packs of the account.
+    pub shelf: Mutex<Shelf>,
     /// Held while the order of the chats at the top is changed.
     pub pin_edit: tokio::sync::Mutex<()>,
     /// Held while a room that was replaced becomes part of the next one's chat.
@@ -336,6 +344,7 @@ impl Session {
             let receipts = add(Receipts::new().fully_read_marker(latest.clone()), latest);
             room.send_multiple_receipts(receipts).await.map_err(errors::refused).context(say::NOT_MARKED_READ)?;
         }
+        start_timers(&*self.host, &self.links, &self.account, chat, now(), false);
         if marked && cleared {
             self.mark_cleared(&room).await;
         } else if marked {
@@ -419,6 +428,9 @@ impl MatrixBackend {
             online: AtomicBool::new(false),
             handing: tokio::sync::Mutex::default(),
             pack_edit: tokio::sync::Mutex::default(),
+            pack_file: tokio::sync::Mutex::default(),
+            pack_copy: tokio::sync::Mutex::default(),
+            shelf: Mutex::default(),
             pin_edit: tokio::sync::Mutex::default(),
             folding: tokio::sync::Mutex::default(),
             bridges: Mutex::default(),
@@ -516,7 +528,7 @@ impl MatrixBackend {
         };
         let attempt = Try { room, local, token, failed: before };
         let id = match item {
-            Outgoing::Text { body, .. } => self.deliver_text(&attempt, body, options.reply_to.as_deref()).await?,
+            Outgoing::Text { body, entities } => self.deliver_text(&attempt, body, entities, options).await?,
             Outgoing::Media(media) => {
                 let reply = options.reply_to.as_deref().or(media.reply_to.as_deref());
                 self.deliver_media(&attempt, media, reply).await?
@@ -547,21 +559,40 @@ impl MatrixBackend {
         session.hear_early(attempt.room, id);
     }
 
-    async fn deliver_text(&self, attempt: &Try<'_>, body: &str, reply: Option<&str>) -> Result<OwnedEventId> {
-        let features = self.session.bridge(attempt.room).await.features;
+    async fn deliver_text(
+        &self,
+        attempt: &Try<'_>,
+        body: &str,
+        entities: &[TextEntity],
+        options: &SendOptions,
+    ) -> Result<OwnedEventId> {
+        let session = &self.session;
+        let reply = options.reply_to.as_deref();
+        let features = session.bridge(attempt.room).await.features;
+        let new = session.prepared(attempt.room, features.as_deref(), body, entities).await;
         let limit = features.map_or(0, |features| features.max_text_length as usize);
-        if limit > 0 && body.chars().count() > limit {
+        if limit > 0 && new.body.chars().count() > limit {
             return Err(not_sent(fail::TOO_LONG, Some(limit.to_string())));
         }
-        let content = match reply {
-            Some(target) => {
-                let text = RoomMessageEventContentWithoutRelation::text_plain(body);
-                self.reply(attempt.room, text, target).await?
-            }
-            None => RoomMessageEventContent::text_plain(body),
+        let mut content = match reply {
+            Some(target) => self.reply(attempt.room, new.text(), target).await?,
+            None => new.text().with_relation(None),
         };
-        let quote = self.quote(attempt.room, reply).await;
-        self.post(attempt, "m.room.message", &content, quote).await
+        if let Some(mentions) = new.mentions {
+            content = content.add_mentions(mentions);
+        }
+        let mut extra = Map::new();
+        if let Some(quote) = self.quote(attempt.room, reply).await {
+            extra.insert(mapping::QUOTE.into(), quote);
+        }
+        // Only the bridges of Beeper read it. Without a word of it, they look
+        // the address up themselves.
+        if session.beeper && options.no_preview {
+            extra.insert(mapping::PREVIEWS.into(), json!([]));
+        } else if let Some(preview) = options.preview.as_ref().filter(|_| session.beeper) {
+            extra.insert(mapping::PREVIEWS.into(), json!([session.told_preview(attempt.room, preview).await]));
+        }
+        self.post(attempt, "m.room.message", &content, extra).await
     }
 
     /// Sends the content of a message. Nobody but the daemon tries again.
@@ -570,14 +601,14 @@ impl MatrixBackend {
         attempt: &Try<'_>,
         kind: &str,
         content: &impl Serialize,
-        quote: Option<Value>,
+        extra: Map<String, Value>,
     ) -> Result<OwnedEventId> {
         let mut content = serde_json::to_value(content)?;
         if let Some((key, mark)) = attempt.mark(&self.session.links) {
             content[key] = mark;
         }
-        if let Some(quote) = quote {
-            content[mapping::QUOTE] = quote;
+        for (key, value) in extra {
+            content[key] = value;
         }
         let once = self.session.client.request_config().disable_retry();
         let request = attempt.room.send_raw(kind, content);
@@ -623,23 +654,27 @@ impl MatrixBackend {
         let session = &self.session;
         let room = attempt.room;
         if let Some((kind, content)) = self.failed_file(attempt).await {
-            return self.post(attempt, &kind, &content, None).await;
+            return self.post(attempt, &kind, &content, Map::new()).await;
         }
         let bridge = session.bridge(room).await;
         let features = bridge.features.as_deref();
         let size = tokio::fs::metadata(&media.path).await.map_err(|_| not_sent(fail::FILE_MISSING, None))?.len();
         media::fits(features, session.upload_limit(), media, size)?;
         let upload = media::prepare(media, bridge.network.as_deref()).await?;
-        media::accepted(features, media.kind, &upload.mime)?;
+        media::accepted(features, media, &upload.mime)?;
         if media.kind == MediaKind::Sticker {
             return self.deliver_sticker(attempt, upload, media, reply).await;
         }
-        let caption = media.caption.as_ref().filter(|c| !c.trim().is_empty()).map(TextMessageEventContent::plain);
+        let caption = session.prepared(room, features, media.caption.as_deref().unwrap_or(""), &media.entities).await;
+        if media::is_gif(media) {
+            return self.deliver_gif(attempt, upload, media, caption, reply).await;
+        }
         let quote = self.quote(room, reply).await.map(|quote| (mapping::QUOTE.to_string(), quote));
         let reply = reply.map(reply_to).transpose()?;
         let extra: serde_json::Map<_, _> = attempt.mark(&session.links).into_iter().chain(quote).collect();
         let extra = Some(extra).filter(|extra| !extra.is_empty());
-        let config = AttachmentConfig::new().info(upload.info).caption(caption).reply(reply);
+        let config = AttachmentConfig::new().info(upload.info).caption(caption.caption()).reply(reply);
+        let config = config.mentions(caption.mentions);
         let config = config.txn_id(attempt.token.clone()).extra_content(extra);
         // Whether the file is there whole, so that the message may have left.
         let whole = AtomicBool::new(false);
@@ -715,21 +750,84 @@ impl MatrixBackend {
         reply: Option<&str>,
     ) -> Result<OwnedEventId> {
         let room = attempt.room;
-        let relation = match reply {
-            // The SDK makes replies out of texts only; the relation is the same.
-            Some(target) => {
-                let text = RoomMessageEventContentWithoutRelation::text_plain("");
-                self.reply(room, text, target).await?.relates_to
-            }
-            None => None,
+        let answer = self.answer(room, reply).await?;
+        let source = self.upload(attempt, &upload, media).await?;
+        let address = match &source {
+            MediaSource::Plain(address) => address.to_string(),
+            MediaSource::Encrypted(file) => file.url.to_string(),
         };
+        let mut content = media::sticker_content(&upload, media.caption.as_deref(), source);
+        content.relates_to = match answer.and_then(|answer| answer.relates_to) {
+            Some(Relation::Reply(reply)) => Some(Relation::Reply(reply)),
+            Some(Relation::Thread(thread)) => Some(Relation::Thread(thread)),
+            _ => None,
+        };
+        let mut extra = Map::new();
+        if let Some(quote) = self.quote(room, reply).await {
+            extra.insert(mapping::QUOTE.into(), quote);
+        }
+        if let Some(source) = self.session.pack_source(&upload.data).await {
+            extra.insert(packs::SOURCES.into(), json!({address: source}));
+        }
+        self.post(attempt, "m.sticker", &content, extra).await
+    }
+
+    /// `Room::send_attachment` describes a video itself, and has no room there
+    /// for what makes it a GIF.
+    async fn deliver_gif(
+        &self,
+        attempt: &Try<'_>,
+        upload: media::Upload,
+        media: &OutgoingMedia,
+        caption: Prepared,
+        reply: Option<&str>,
+    ) -> Result<OwnedEventId> {
+        let room = attempt.room;
+        let answer = self.answer(room, reply).await?;
+        let source = self.upload(attempt, &upload, media).await?;
+        let mut info = VideoInfo::from(upload.info);
+        info.mimetype = Some(upload.mime.to_string());
+        let video = match source {
+            MediaSource::Plain(address) => VideoMessageEventContent::plain(upload.file_name, address),
+            MediaSource::Encrypted(file) => VideoMessageEventContent::encrypted(upload.file_name, *file),
+        };
+        let mut video = video.info(Box::new(info));
+        if !caption.body.trim().is_empty() {
+            video.filename = Some(std::mem::replace(&mut video.body, caption.body.clone()));
+            video.formatted = caption.formatted();
+        }
+        let mut content = RoomMessageEventContent::new(MessageType::Video(video));
+        if let Some(answer) = answer {
+            (content.relates_to, content.mentions) = (answer.relates_to, answer.mentions);
+        }
+        if let Some(mentions) = caption.mentions {
+            content = content.add_mentions(mentions);
+        }
+        let mut content = serde_json::to_value(content)?;
+        for mark in ["gif", "loop", "autoplay", "hide_controls", "no_audio"] {
+            content["info"][format!("fi.mau.{mark}")] = true.into();
+        }
+        let quote = self.quote(room, reply).await.map(|quote| (mapping::QUOTE.to_string(), quote));
+        self.post(attempt, "m.room.message", &content, quote.into_iter().collect()).await
+    }
+
+    /// An empty answer to a message, for its relation: the SDK makes answers
+    /// out of texts only, and the relation is the same.
+    async fn answer(&self, room: &Room, to: Option<&str>) -> Result<Option<RoomMessageEventContent>> {
+        let Some(target) = to else { return Ok(None) };
+        self.reply(room, RoomMessageEventContentWithoutRelation::text_plain(""), target).await.map(Some)
+    }
+
+    /// Gives the server the file of a message, and tells how far that is.
+    async fn upload(&self, attempt: &Try<'_>, upload: &media::Upload, media: &OutgoingMedia) -> Result<MediaSource> {
+        let room = attempt.room;
         let failed = |e: matrix_sdk::Error| errors::send_failed(&e, true);
         let encrypted = room.latest_encryption_state().await.map_err(failed)?;
         let client = &self.session.client;
         let report = self.session.reporter(room.room_id().as_str(), attempt.local.or(media.local_id.as_deref()));
         let progress = SharedObservable::new(TransmissionProgress::default());
         let (watcher, size) = (progress.subscribe(), Some(upload.data.len()));
-        let source = if encrypted.is_encrypted() {
+        Ok(if encrypted.is_encrypted() {
             let mut data = Cursor::new(upload.data.clone());
             let request = client.upload_encrypted_file(&mut data).with_send_progress_observable(progress);
             let file = media::watched(request, watcher, size, report).await;
@@ -739,15 +837,7 @@ impl MatrixBackend {
             let request = request.with_send_progress_observable(progress);
             let file = media::watched(request, watcher, size, report).await;
             MediaSource::Plain(file.map_err(failed)?.content_uri)
-        };
-        let mut content = media::sticker_content(&upload, media.caption.as_deref(), source);
-        content.relates_to = match relation {
-            Some(Relation::Reply(reply)) => Some(Relation::Reply(reply)),
-            Some(Relation::Thread(thread)) => Some(Relation::Thread(thread)),
-            _ => None,
-        };
-        let quote = self.quote(room, reply).await;
-        self.post(attempt, "m.sticker", &content, quote).await
+        })
     }
 }
 
@@ -769,8 +859,9 @@ fn reply_to(event: &str) -> Result<Reply> {
     })
 }
 
+/// The event of a message.
 pub fn event_id(id: &str) -> Result<OwnedEventId> {
-    EventId::parse(id).map_err(|_| anyhow!("invalid message id"))
+    EventId::parse(mapping::event_of(id)).map_err(|_| anyhow!("invalid message id"))
 }
 
 #[async_trait]
@@ -790,6 +881,7 @@ impl Backend for MatrixBackend {
         *lock(&self.session.inbox) = None;
         *lock(&self.session.presence) = None;
         lock(&self.session.networks).forget();
+        lock(&self.session.shelf).connected_again();
         // What was going on ended with the last connection.
         lock(&self.session.attempts).clear();
         lock(&self.session.pages_told).clear();
@@ -804,6 +896,7 @@ impl Backend for MatrixBackend {
             running.push(tokio::spawn(self.session.clone().bridge_loop()));
         }
         self.session.attend_again();
+        self.session.watch_rings();
         Ok(())
     }
 
@@ -837,7 +930,7 @@ impl Backend for MatrixBackend {
     }
 
     fn caps(&self) -> Vec<String> {
-        caps::account_caps()
+        caps::account_caps(!lock(&self.session.shelf).no_room)
     }
 
     fn limits(&self) -> AccountLimits {
@@ -864,6 +957,16 @@ impl Backend for MatrixBackend {
 
     async fn delete_message(&self, chat: &str, message: &str) -> Result<()> {
         self.session.delete(chat, message).await
+    }
+
+    async fn press_button(
+        &self,
+        chat: &str,
+        message: &str,
+        button: &str,
+        _answer: Option<&[String]>,
+    ) -> Result<Pressed> {
+        self.session.press(chat, message, button).await
     }
 
     async fn react(&self, chat: &str, message: &str, emoji: &str) -> Result<()> {
@@ -1062,12 +1165,15 @@ impl Backend for MatrixBackend {
         if let Some(path) = media.path.as_ref().filter(|path| Path::new(path).exists()) {
             return Ok(path.clone());
         }
-        let (_, event) = session.find_event(chat, &event_id(message)?).await?;
+        let (room, event) = session.find_event(chat, &event_id(message)?).await?;
         if event.kind.is_utd() {
             bail!(say::FILE_LOCKED);
         }
         let json: Value = event.raw().deserialize_as_unchecked()?;
-        let source = mapping::sources(&json).context(say::NO_FILE)?.file;
+        let source = match session.held_file(&room, &json).await? {
+            Some(source) => source,
+            None => mapping::sources(&json).context(say::NO_FILE)?.file,
+        };
         // A sticker's name is a description, not a file name.
         let file_name = media.file_name.as_deref().filter(|_| media.kind != MediaKind::Sticker);
         let name = format!("{}.{}", media::file_stem(message), media::extension(file_name, &media.mime));
@@ -1110,6 +1216,22 @@ impl Backend for MatrixBackend {
 
     async fn unmirror_sticker(&self, file: &Path) -> Result<()> {
         self.session.keep_sticker(file, Kept::Mirror, false).await
+    }
+
+    async fn fetch_pack(&self, pack: &str) -> Result<()> {
+        self.session.fetch_pack(pack).await
+    }
+
+    async fn install_pack(&self, pack: &str, installed: bool) -> Result<()> {
+        self.session.install_pack(pack, installed).await
+    }
+
+    async fn mirror_pack(&self, pack: &StickerPack, stickers: &[Sticker]) -> Result<String> {
+        self.session.mirror_pack(pack, stickers).await
+    }
+
+    async fn unmirror_pack(&self, remote: &str) -> Result<()> {
+        self.session.unmirror_pack(remote).await
     }
 
     async fn verify(&self, recovery_key: &str) -> Result<()> {

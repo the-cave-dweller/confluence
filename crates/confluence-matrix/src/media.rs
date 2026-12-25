@@ -14,9 +14,10 @@ use matrix_sdk::ruma::events::room::{ImageInfo, MediaSource};
 use matrix_sdk::ruma::events::sticker::StickerEventContent;
 use matrix_sdk::{Client, Subscriber, TransmissionProgress};
 use mime::Mime;
+use tokio::sync::Notify;
 use confluence_core::model::{MediaKind, OutgoingMedia, fail};
 
-use crate::caps::{self, RoomFeatures};
+use crate::caps::{self, FileFeatures, RoomFeatures};
 use crate::errors::{absent, not_sent};
 use crate::say;
 
@@ -121,15 +122,44 @@ pub async fn download(
     to: &Path,
     report: impl FnMut(u64, Option<u64>),
 ) -> Result<()> {
+    store(receive(client, source, format, report).await?, to).await
+}
+
+/// The same for a small file, whatever was said of its size: it stops as soon
+/// as there are more than `largest` bytes, or the server announces them.
+pub async fn download_small(client: &Client, source: MediaSource, to: &Path, largest: u64) -> Result<()> {
+    let too_large = Notify::new();
+    let watch = |done: u64, total: Option<u64>| {
+        if done.max(total.unwrap_or(0)) > largest {
+            too_large.notify_one();
+        }
+    };
+    let data = tokio::select! {
+        biased;
+        () = too_large.notified() => None,
+        data = receive(client, source, MediaFormat::File, watch) => Some(data?),
+    };
+    // The end of it may come before anybody looks at how far it is.
+    let data = data.filter(|data| data.len() as u64 <= largest).context("the file is larger than it was said to be")?;
+    store(data, to).await
+}
+
+async fn receive(
+    client: &Client,
+    source: MediaSource,
+    format: MediaFormat,
+    report: impl FnMut(u64, Option<u64>),
+) -> Result<Vec<u8>> {
     let request = MediaRequestParameters { source, format };
     let media = client.media();
     // Without the SDK's cache: the file on disk already is one.
     let mut content = media.get_media_content(&request, false);
     let progress = content.subscribe_to_recv_progress();
-    let data = tokio::time::timeout(DOWNLOAD_LIMIT, watched(content, progress, None, report))
-        .await
-        .context(say::DOWNLOAD_SLOW)?
-        .context(say::NOT_DOWNLOADED)?;
+    let data = tokio::time::timeout(DOWNLOAD_LIMIT, watched(content, progress, None, report));
+    data.await.context(say::DOWNLOAD_SLOW)?.context(say::NOT_DOWNLOADED)
+}
+
+async fn store(data: Vec<u8>, to: &Path) -> Result<()> {
     let to = to.to_path_buf();
     // On a thread of its own it ends even if nobody waits any more, and leaves
     // no half-written file.
@@ -177,7 +207,7 @@ pub struct Upload {
 
 /// Whether a file fits what a chat takes, before it is read.
 pub fn fits(features: Option<&RoomFeatures>, limit: Option<u64>, media: &OutgoingMedia, size: u64) -> Result<()> {
-    let kind = features.map(|features| features.file.get(kind_name(media.kind)));
+    let kind = features.map(|features| entry(features, media));
     let Some(kind) = kind.map(|kind| kind.ok_or_else(|| not_sent(fail::KIND_NOT_ALLOWED, None))).transpose()? else {
         return match limit.filter(|limit| size > *limit) {
             Some(limit) => Err(not_sent(fail::TOO_LARGE, Some(limit.to_string()))),
@@ -195,10 +225,23 @@ pub fn fits(features: Option<&RoomFeatures>, limit: Option<u64>, media: &Outgoin
     Ok(())
 }
 
+/// What a network says of files like this one.
+fn entry<'a>(features: &'a RoomFeatures, media: &OutgoingMedia) -> Option<&'a FileFeatures> {
+    // One that does not tell a GIF from other videos takes it as one of them.
+    let gif = features.file.get(caps::GIF).filter(|_| is_gif(media));
+    gif.or_else(|| features.file.get(kind_name(media.kind)))
+}
+
+/// Whether a file is a short film that goes on and on without sound.
+pub fn is_gif(media: &OutgoingMedia) -> bool {
+    media.gif && media.kind == MediaKind::Video
+}
+
 /// Whether the network behind a chat takes files of a type as what they are
 /// sent as.
-pub fn accepted(features: Option<&RoomFeatures>, kind: MediaKind, mime: &Mime) -> Result<()> {
-    let Some(kinds) = features.map(|features| features.file.get(kind_name(kind))) else { return Ok(()) };
+pub fn accepted(features: Option<&RoomFeatures>, media: &OutgoingMedia, mime: &Mime) -> Result<()> {
+    let kind = media.kind;
+    let Some(kinds) = features.map(|features| entry(features, media)) else { return Ok(()) };
     let Some(file) = kinds else { return Err(not_sent(fail::KIND_NOT_ALLOWED, None)) };
     let mut level = file.mime_level(mime.as_ref());
     if kind == MediaKind::Voice {
@@ -309,6 +352,11 @@ fn sticker_mime(data: &[u8]) -> Option<Mime> {
         _ if is_webm(data) => "video/webm".parse().ok(),
         _ => None,
     }
+}
+
+/// Type of a picture by its content.
+pub fn picture_mime(data: &[u8]) -> Option<Mime> {
+    sticker_mime(data).filter(|mime| mime.type_() == mime::IMAGE)
 }
 
 /// Width and height in pixels. Reads the header only.

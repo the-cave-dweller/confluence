@@ -292,9 +292,7 @@ fn group() -> Script {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn being_removed_keeps_the_history() {
-    for (membership, expected, line) in
-        [("leave", Membership::Removed, "Eva removed Me"), ("ban", Membership::Banned, "Eva banned Me")]
-    {
+    for (membership, expected) in [("leave", Membership::Removed), ("ban", Membership::Banned)] {
         let session = Session::ready(group()).await;
         let mut rooms = gone(GROUP, EVA, membership);
         let own = &mut rooms["leave"][GROUP]["timeline"]["events"][0];
@@ -306,7 +304,9 @@ async fn being_removed_keeps_the_history() {
         assert_eq!((chat.name.as_str(), why(&chat)), ("Trip", Some(("not_member", None))));
         assert!(session.has(GROUP, "chat.delete") && !session.has(GROUP, "send.text"));
         assert!(stored(&session.host, "$said:test").is_some());
-        assert_eq!(stored(&session.host, &id).unwrap().content, Content::Notice { body: line.into() });
+        let Content::Service(line) = stored(&session.host, &id).unwrap().content else { panic!("no line") };
+        assert_eq!((line.kind.as_str(), line.actor_name.as_deref()), ("removed", Some("Eva")));
+        assert_eq!(line.targets, ["Me"]);
         // It stays like that when everything is looked at again.
         let backend = restart(&session.host, session.backend.clone()).await;
         wait_for("the restored session", || session.host.states.lock().unwrap().contains(&AccountState::Online)).await;

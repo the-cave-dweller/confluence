@@ -4,17 +4,17 @@
 //! reaction in the same update as its message reaches the daemon as one record.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use confluence_core::backend::{Host, SendFailed};
 use confluence_core::model::{
     Content, Delivery, Media, MediaKind, Message, Reaction, ReplyPreview, TextEntity, Timestamp, fail,
 };
 
-use crate::links::{Edit, Links, Marks, Sent};
-use crate::mapping::{Mapped, Outcome, Report, short};
+use crate::links::{Call, Edit, Links, Marks, Sent};
+use crate::mapping::{Mapped, Outcome, Report, author, short};
 use crate::sync::now;
-use crate::{format, media, say};
+use crate::{calls, format, media, say};
 
 /// Voice notes of the history older than this count as listened to. What came
 /// during a shorter absence is read as history too.
@@ -27,6 +27,9 @@ const AFTER_STORED: i64 = 1 << 40;
 pub const CUSTOM: &str = "emoji:";
 /// What the address of a file starts with.
 pub const ADDRESS: &str = "mxc://";
+/// A message taken back this long before it would disappear is taken for one
+/// that has: the clock of the bridge is another one.
+const CLOSE: Timestamp = 60_000;
 
 /// What the changes of a batch lack and the server has.
 #[derive(Debug, Default, PartialEq)]
@@ -36,6 +39,10 @@ pub struct Wanted {
     pub originals: Vec<String>,
     /// Addresses of the pictures of reactions.
     pub pictures: Vec<String>,
+    /// The same for the emoji in texts.
+    pub emoji: Vec<String>,
+    /// Calls that can be declined, and until when.
+    pub rings: Vec<(String, Timestamp)>,
     /// Answers, each with the message it answers, of which nothing is known.
     pub quotes: Vec<(String, String)>,
 }
@@ -148,12 +155,33 @@ impl<'a> Batch<'a> {
     /// `notify` asks for a notification if it turns out to be a new message.
     pub fn apply(&mut self, mapped: Mapped, session: Option<&str>, notify: bool) {
         match mapped {
-            Mapped::Message { mut message, edit, again, fallback } => {
+            Mapped::Message { mut message, edit, again, fallback, timer, ring } => {
                 if let Some(target) = &message.reply_to {
                     let quoted = self.quoted(target, message.reply.take(), fallback);
                     message.reply = Some(quoted);
                 }
-                self.message(*message, edit, again, session, notify);
+                self.message(*message, edit, again, timer, ring, session, notify);
+            }
+            Mapped::Several(several) => several.into_iter().for_each(|one| self.apply(one, session, notify)),
+            Mapped::Call(step) => {
+                let mut call = self.links.call(self.chat, &step.call);
+                call.take(&step);
+                self.links.save_call(self.chat, &step.call, &call);
+                self.show_call(&call);
+            }
+            Mapped::Viewed(target) => {
+                if let Some(mut message) = self.get(&target)
+                    && let Content::Media(media) = &mut message.content
+                    && media.view_once
+                    && (media.path.is_some() || media.thumbnail.is_some())
+                {
+                    // First the files: the daemon keeps a path for as long as
+                    // there is something in it.
+                    for path in [media.path.take(), media.thumbnail.take()].into_iter().flatten() {
+                        self.delete_fetched(Path::new(&path));
+                    }
+                    self.put(message);
+                }
             }
             Mapped::Edit(edit) => {
                 if self.links.superseded(&edit.target).is_some() || !self.links.save_edit(self.chat, &edit) {
@@ -161,9 +189,10 @@ impl<'a> Batch<'a> {
                 }
                 if let Some(mut message) = self.get(&edit.target)
                     && message.content != Content::Deleted
-                    && let Some(edit) = self.links.edit(self.chat, &message.id, &message.sender)
+                    && let Some(edit) = self.links.edit(self.chat, &message.id, author(&message.sender))
                 {
                     set_edited(&mut message, edit);
+                    self.emoji(&mut message);
                     self.put(message);
                 }
             }
@@ -193,6 +222,19 @@ impl<'a> Batch<'a> {
                 }
             }
             Mapped::Ignored => {}
+        }
+    }
+
+    /// Deletes a file that was downloaded for a message. What the user sent is
+    /// in another folder, and theirs.
+    fn delete_fetched(&self, path: &Path) {
+        if path.parent() != Some(self.host.media_dir(self.account).as_path()) {
+            return;
+        }
+        if let Err(e) = std::fs::remove_file(path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("[matrix] a file that could be opened once is still there: {e}");
         }
     }
 
@@ -267,6 +309,9 @@ impl<'a> Batch<'a> {
                 (message.status, message.error) = (Delivery::Sent, None);
             }
             message.expires = message.expires.or(report.expires);
+            if let Some(length) = report.timer {
+                self.time(&mut message, length);
+            }
             // What reached somebody did not fail, whatever is said late.
             if failed.is_some() && message.status != Delivery::Failed {
                 return;
@@ -308,11 +353,67 @@ impl<'a> Batch<'a> {
         !later
     }
 
+    /// Has a message disappear some time after it is read, which it may be.
+    fn time(&self, message: &mut Message, length: i64) {
+        if message.expires.is_some() {
+            return;
+        }
+        if message.outgoing && message.status == Delivery::Read {
+            message.expires = now().checked_add(length);
+        } else {
+            self.links.save_timer(self.chat, &message.id, message.ts, length, message.outgoing);
+        }
+    }
+
+    /// Brings the entry of a call up to what is known of it.
+    fn show_call(&mut self, call: &Call) {
+        if let Some(mut message) = call.entry.as_deref().and_then(|entry| self.get(entry))
+            && matches!(message.content, Content::Call { .. })
+        {
+            call.show(&mut message);
+            self.put(message);
+        }
+    }
+
+    /// Notes that a call cannot be declined any more.
+    pub fn ring_over(&mut self, id: &str) {
+        let mut call = self.links.call(self.chat, id);
+        call.until = 0;
+        self.links.save_call(self.chat, id, &call);
+        self.show_call(&call);
+    }
+
+    /// Puts the pictures into the emoji of a text, as far as they are here.
+    fn emoji(&mut self, message: &mut Message) {
+        for entity in message.entities.iter_mut().filter(|entity| entity.kind == "emoji") {
+            let address = entity.emoji.as_deref().and_then(|emoji| emoji.strip_prefix(CUSTOM));
+            let Some(address) = address.filter(|address| address.starts_with(ADDRESS)) else { continue };
+            let path = reaction_picture(self.host, self.account, address);
+            if path.exists() {
+                entity.value = path.to_str().map(str::to_string);
+            } else {
+                self.links.add_emoji_use(self.chat, &message.id, address);
+                self.wanted.emoji.push(address.to_string());
+            }
+        }
+    }
+
+    /// The same for a stored message, after some of them came.
+    pub fn refresh_emoji(&mut self, target: &str) {
+        if let Some(mut message) = self.get(target) {
+            self.emoji(&mut message);
+            self.put(message);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn message(
         &mut self,
         mut message: Message,
         edit: Option<Edit>,
         again: Option<String>,
+        timer: Option<i64>,
+        ring: Option<Box<calls::Ring>>,
         session: Option<&str>,
         notify: bool,
     ) {
@@ -361,7 +462,7 @@ impl<'a> Batch<'a> {
             if let Some(edit) = edit {
                 self.links.save_edit(self.chat, &edit);
             }
-            if let Some(edit) = self.links.edit(self.chat, &message.id, &message.sender) {
+            if let Some(edit) = self.links.edit(self.chat, &message.id, author(&message.sender)) {
                 set_edited(&mut message, edit);
             }
             message.reactions = self.reactions(&message.id);
@@ -372,7 +473,11 @@ impl<'a> Batch<'a> {
                 return;
             }
             keep_local_files(&mut message.content, &old.content);
-            message.entities = format::carried(words(&old.content), &old.entities, words(&message.content));
+            if let (Some(new), Some(old)) = (&mut message.preview, &old.preview)
+                && new.url == old.url
+            {
+                new.image = old.image.clone();
+            }
             if message.reply == Some(ReplyPreview::default()) {
                 message.reply = old.reply.clone().or(message.reply);
             }
@@ -404,11 +509,33 @@ impl<'a> Batch<'a> {
             }
         }
 
+        if message.content != Content::Deleted {
+            if let Some(length) = timer {
+                self.time(&mut message, length);
+            }
+            self.emoji(&mut message);
+        }
+        if let Some(ring) = ring.filter(|_| matches!(message.content, Content::Call { .. })) {
+            let mut call = self.links.call(self.chat, &ring.call);
+            let rings = call.result.is_none() && ring.until > now();
+            (call.entry, call.until) = (Some(message.id.clone()), if rings { ring.until } else { 0 });
+            self.links.save_call(self.chat, &ring.call, &call);
+            call.show(&mut message);
+            if rings {
+                self.wanted.rings.push((ring.call, ring.until));
+            }
+        }
+
         if old.is_none() {
             self.added.insert(message.id.clone());
         }
-        let announced = matches!(message.content, Content::Text { .. } | Content::Media(_) | Content::Call { .. })
-            || matches!(message.content, Content::Unsupported { .. }) && session.is_none();
+        let announced = match &message.content {
+            Content::Text { .. } | Content::Media(_) => true,
+            // Nobody can take it here, so it is news only while it may ring.
+            Content::Call { result, .. } => result.is_none() && now() - message.ts < calls::NEWS,
+            Content::Unsupported { .. } => session.is_none(),
+            _ => false,
+        };
         if notify && announced && !message.outgoing && (old.is_none() || was_undecrypted) {
             self.notify.insert(message.id.clone());
         }
@@ -442,8 +569,8 @@ impl<'a> Batch<'a> {
         if let Some(mut message) = self.get(target)
             && message.content != Content::Deleted
         {
-            rewrite(&mut message, content);
-            (message.entities, message.edited) = (entities, true);
+            rewrite(&mut message, content, Some(entities));
+            message.edited = true;
             self.put(message);
         }
     }
@@ -475,20 +602,32 @@ impl<'a> Batch<'a> {
 
     /// `hidden`: nothing is to be left where the message was.
     fn redact(&mut self, target: &str, hidden: bool) {
+        // Each line of an event with several is a message.
+        for place in 1.. {
+            let line = format!("{target}#{place}");
+            if self.get(&line).is_none() {
+                break;
+            }
+            self.redact(&line, hidden);
+        }
         if let Some(mut message) = self.get(target) {
-            if hidden {
+            // One whose time has come is gone there too, and not deleted.
+            if hidden || message.expires.is_some_and(|at| at <= now() + CLOSE) {
                 self.host.remove_message(self.account, self.chat, &message.id);
                 self.gone.insert(message.id.clone());
             }
             message.content = Content::Deleted;
             message.reactions.clear();
             message.entities.clear();
+            message.buttons.clear();
+            message.preview = None;
             message.reply = None;
             message.edited = false;
             message.mention = false;
             self.links.clear_reactions(self.chat, target);
             self.links.clear_edits(self.chat, target);
             self.links.remove_undecrypted(target);
+            self.links.forget_timer(target);
             self.notify.remove(target);
             self.put(message);
         } else if let Some(message) = self.links.remove_reaction(target) {
@@ -503,11 +642,12 @@ impl<'a> Batch<'a> {
         if !self.links.remove_edit(self.chat, edit) {
             return;
         }
-        let message = self.get(target).filter(|message| message.sender == sender);
+        let message = self.get(target).filter(|message| author(&message.sender) == sender);
         let Some(mut message) = message.filter(|message| message.content != Content::Deleted) else { return };
         match self.links.edit(self.chat, target, sender) {
             Some(edit) => {
                 set_edited(&mut message, edit);
+                self.emoji(&mut message);
                 self.put(message);
             }
             // What it said before any edit is only on the server.
@@ -593,19 +733,40 @@ pub fn apply_marks(host: &dyn Host, links: &Links, account: &str, chat: &str, ne
         }
         if status == Delivery::Read {
             links.forget_unread_own_until(chat, ts);
+            start_timers(host, links, account, chat, ts, true);
+        }
+    }
+}
+
+/// Has the messages up to a time that disappear once they are read do so from
+/// now on: those of others when the account reads them, and its `own` ones when
+/// somebody else does.
+pub fn start_timers(host: &dyn Host, links: &Links, account: &str, chat: &str, until: Timestamp, own: bool) {
+    for (id, length) in links.take_timers(chat, until, own) {
+        if let Some(mut message) = host.get_message(account, chat, &id)
+            && message.content != Content::Deleted
+            && message.expires.is_none()
+        {
+            message.expires = now().checked_add(length);
+            host.upsert_message(message, false);
         }
     }
 }
 
 fn set_edited(message: &mut Message, edit: Edit) {
-    rewrite(message, edit.content);
+    rewrite(message, edit.content, edit.entities);
     message.edited = !edit.quiet;
 }
 
-fn rewrite(message: &mut Message, mut content: Content) {
+/// Gives a message a new text. Without its formatting, as an earlier version
+/// kept it, the old one stays on the words that do.
+fn rewrite(message: &mut Message, mut content: Content, entities: Option<Vec<TextEntity>>) {
     keep_local_files(&mut content, &message.content);
-    message.entities = format::carried(words(&message.content), &message.entities, words(&content));
+    let carried = || format::carried(words(&message.content), &message.entities, words(&content));
+    message.entities = entities.unwrap_or_else(carried);
     message.content = content;
+    // What was known of an address goes with the address.
+    message.preview.take_if(|preview| !words(&message.content).contains(&preview.url));
 }
 
 /// The text of a message that its formatting is about.
@@ -702,6 +863,11 @@ pub mod tests {
         pub pages: Mutex<Vec<String>>,
         pub stickers: Mutex<Vec<(Vec<u8>, StickerInfo)>>,
         pub unstarred: Mutex<Vec<String>>,
+        /// The packs, as they were last told.
+        pub packs: Mutex<HashMap<String, StickerPack>>,
+        /// Ids of the packs that were told, of those that were dropped with a
+        /// `-` before them and of the packs of the stickers with a `+`.
+        pub filed: Mutex<Vec<String>>,
         /// `(message, done, total)` of the transfers.
         pub progress: Mutex<Vec<(String, u64, Option<u64>)>>,
         /// What was reported about the need for the recovery key.
@@ -819,7 +985,16 @@ pub mod tests {
         fn login_step(&self, _: u64, _: LoginStep) {}
         fn add_sticker(&self, _: &std::path::Path, _: bool, _: Timestamp) {}
         fn sync_sticker(&self, _: &str, file: &std::path::Path, info: StickerInfo) {
+            self.filed.lock().unwrap().push(format!("+{}", info.pack_id.clone().unwrap_or_default()));
             self.stickers.lock().unwrap().push((std::fs::read(file).unwrap(), info));
+        }
+        fn sync_pack(&self, _: &str, pack: StickerPack) {
+            self.filed.lock().unwrap().push(pack.id.clone());
+            self.packs.lock().unwrap().insert(pack.id.clone(), pack);
+        }
+        fn drop_pack(&self, _: &str, pack: &str) {
+            self.filed.lock().unwrap().push(format!("-{pack}"));
+            self.packs.lock().unwrap().remove(pack);
         }
         fn unstar_sticker(&self, id: &str) {
             self.unstarred.lock().unwrap().push(id.into());
@@ -869,6 +1044,8 @@ pub mod tests {
             edit: None,
             again: None,
             fallback: None,
+            timer: None,
+            ring: None,
         }
     }
 
@@ -878,7 +1055,7 @@ pub mod tests {
 
     fn edit(ts: Timestamp, body: &str) -> Mapped {
         let (id, sender) = (format!("$edit{ts}"), "@ana:x".into());
-        Mapped::Edit(Edit { id, target: "$1".into(), sender, ts, content: text(body), quiet: false })
+        Mapped::Edit(Edit { id, target: "$1".into(), sender, ts, content: text(body), entities: None, quiet: false })
     }
 
     fn reaction(id: &str, sender: &str) -> Mapped {
@@ -946,6 +1123,44 @@ pub mod tests {
     }
 
     #[test]
+    fn what_was_opened_once_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, links) = (FakeHost { dir: dir.path().into(), ..Default::default() }, Links::in_memory());
+        let folder = host.media_dir("a");
+        std::fs::create_dir_all(folder.join("outgoing")).unwrap();
+        let file = |name: &str| {
+            let path = folder.join(name);
+            std::fs::write(&path, "x").unwrap();
+            path.to_str().map(str::to_string)
+        };
+        let photo = |id: &str, view_once, path: &Option<String>, thumbnail: &Option<String>| {
+            let (path, thumbnail) = (path.clone(), thumbnail.clone());
+            let media = Media { kind: MediaKind::Image, view_once, path, thumbnail, ..Default::default() };
+            message(id, "@ana:x", 1, Content::Media(media))
+        };
+        let (once, small) = (file("once.jpg"), file("once-preview"));
+        let (own, plain, only) = (file("outgoing/own.jpg"), file("plain.jpg"), file("only-preview"));
+        let photos = [
+            photo("$once", true, &once, &small),
+            photo("$own", true, &own, &None),
+            photo("$plain", false, &plain, &None),
+            photo("$only", true, &None, &only),
+        ];
+        run(&host, &links, false, photos.into());
+        run(&host, &links, false, ["$once", "$own", "$plain", "$only"].map(|id| Mapped::Viewed(id.into())).into());
+        let left = |path: &Option<String>| Path::new(path.as_ref().unwrap()).exists();
+        assert!(!left(&once) && !left(&small) && !left(&only));
+        // The user's own file is not one that was downloaded.
+        assert!(left(&own) && left(&plain));
+        let paths = |id: &str| match stored(&host, id).content {
+            Content::Media(media) => (media.path, media.thumbnail),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((paths("$once"), paths("$only")), ((None, None), (None, None)));
+        assert_eq!(paths("$plain"), (plain, None));
+    }
+
+    #[test]
     fn late_keys_replace_the_placeholder() {
         let (host, links) = (FakeHost::default(), Links::in_memory());
         let placeholder = || message("$1", "@ana:x", 1, Content::Unsupported { description: "encrypted".into() });
@@ -988,7 +1203,7 @@ pub mod tests {
                 panic!()
             };
             message.mention = mention;
-            vec![Mapped::Message { message, edit, again, fallback: None }]
+            vec![Mapped::Message { message, edit, again, fallback: None, timer: None, ring: None }]
         };
         run(&host, &links, false, mentioning(true));
         run(&host, &links, true, mentioning(false));
@@ -1010,7 +1225,7 @@ pub mod tests {
     /// A message of the account that was sent instead of another.
     fn retry(id: &str, failed: &str, ts: Timestamp) -> Mapped {
         let Mapped::Message { message, edit, .. } = message(id, ME, ts, text("hi")) else { panic!() };
-        Mapped::Message { message, edit, again: Some(failed.into()), fallback: None }
+        Mapped::Message { message, edit, again: Some(failed.into()), fallback: None, timer: None, ring: None }
     }
 
     #[test]
@@ -1147,7 +1362,7 @@ pub mod tests {
         assert_eq!((stored(&host, "$2").content, stored(&host, "$2").status), (text("hi"), Delivery::Sent));
         // What still comes for the first one does not touch the second.
         let (id, target) = ("$e".into(), "$1".into());
-        let late = Edit { id, target, sender: ME.into(), ts: 9, content: text("other"), quiet: false };
+        let late = Edit { id, target, sender: ME.into(), ts: 9, content: text("other"), entities: None, quiet: false };
         run(&host, &links, false, vec![redaction("$1"), refused("$1"), Mapped::Edit(late)]);
         let shown = stored(&host, "$2");
         assert_eq!((shown.content, shown.status, shown.error), (text("hi"), Delivery::Sent, None));
@@ -1200,7 +1415,7 @@ pub mod tests {
         let echo = |id: &str, ts| {
             let Mapped::Message { mut message, edit, again, .. } = message(id, ME, ts, text("hi")) else { panic!() };
             message.replaces = Some("local-1".into());
-            vec![Mapped::Message { message, edit, again, fallback: None }]
+            vec![Mapped::Message { message, edit, again, fallback: None, timer: None, ring: None }]
         };
         run(&host, &links, false, echo("$1", 1));
         assert_eq!(links.sent("local-1").map(|sent| (sent.event_id, sent.tries)), Some(("$1".into(), 0)));
@@ -1220,7 +1435,7 @@ pub mod tests {
                 panic!()
             };
             message.order = order;
-            Mapped::Message { message, edit, again, fallback: None }
+            Mapped::Message { message, edit, again, fallback: None, timer: None, ring: None }
         };
         run(&host, &links, false, vec![placed("$3", 30)]);
         run(&host, &links, true, vec![placed("$1", 10), placed("$2", 20), placed("$3", 0)]);

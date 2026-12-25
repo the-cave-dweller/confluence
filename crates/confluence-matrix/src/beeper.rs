@@ -17,7 +17,6 @@ use confluence_core::model::BridgeState;
 use confluence_core::network;
 
 use crate::backend::{Session, lock};
-use crate::provision::logins;
 use crate::{raw, say};
 
 pub const HOMESERVER: &str = "https://matrix.beeper.com";
@@ -202,7 +201,7 @@ impl Session {
     pub async fn read_bridges(&self) -> Result<Vec<BridgeState>> {
         let answer = raw::get(&self.client, &whoami(self)).await?;
         let (bridges, unread) = bridges(&answer).context("the answer has another shape")?;
-        lock(&self.networks).logins = Some(logins(&answer));
+        lock(&self.networks).read(&answer);
         if unread > 0 && self.first_attempt("unread bridges") {
             log::warn!("[matrix] bridges of {} that could not be read: {unread}", self.account);
         }

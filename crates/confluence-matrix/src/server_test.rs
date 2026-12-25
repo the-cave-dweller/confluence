@@ -1,6 +1,7 @@
 //! Runs the backend against a scripted homeserver on the loopback interface.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,6 +35,8 @@ struct Script {
     /// Files by media id. The others get a placeholder.
     media: HashMap<&'static str, Vec<u8>>,
     downloads: Mutex<Vec<String>>,
+    /// Addresses of those that nobody waited for until the end.
+    broken_off: Mutex<Vec<String>>,
     /// Adds receipts of the account itself to the second sync.
     read_elsewhere: bool,
     /// Room updates for the waiting sync to deliver.
@@ -93,6 +96,9 @@ struct Script {
     /// address, before anything else and as often as they are asked. The last
     /// one that fits counts.
     replies: Mutex<Vec<(&'static str, &'static str, u16, Value)>>,
+    /// Gives each file that is uploaded an address of its own.
+    numbered: bool,
+    uploads: AtomicU32,
     /// Requests by method and a part of their address whose answers break off
     /// in the middle.
     cut: Mutex<Vec<(&'static str, &'static str)>>,
@@ -433,7 +439,11 @@ impl Script {
             ("POST" | "PUT", path) if path.contains("/rooms/") || path.contains("/upload") => {
                 self.log.lock().unwrap().push(format!("{method} {path} {body}"));
                 let id = if path.contains("/send/") { self.event_ids.lock().unwrap().pop_front() } else { None };
-                (200, json!({"event_id": id.unwrap_or("$sent:test"), "content_uri": "mxc://test/file"}))
+                let file = match self.numbered && path.contains("/upload") {
+                    true => format!("mxc://test/file{}", self.uploads.fetch_add(1, Ordering::Relaxed)),
+                    false => "mxc://test/file".to_string(),
+                };
+                (200, json!({"event_id": id.unwrap_or("$sent:test"), "content_uri": file}))
             }
             _ => {
                 eprintln!("no answer for {method} {target}");
@@ -475,7 +485,11 @@ impl Script {
         if let Some(file) = self.file(target) {
             let head = format!("HTTP/1.1 200 X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", file.len());
             stream.write_all(head.as_bytes()).await?;
-            return stream.write_all(&file).await;
+            let sent = stream.write_all(&file).await;
+            if sent.is_err() {
+                self.broken_off.lock().unwrap().push(target.to_string());
+            }
+            return sent;
         }
         let (status, reply) = self.answer(method, target, &body).await;
         for (path, held) in [("/send/", &self.held), ("/media/config", &self.limits_held)] {
@@ -859,22 +873,23 @@ async fn favourites_go_to_the_own_pack() {
     assert_eq!(entry["url"], "mxc://test/file");
     assert_eq!(entry["usage"], json!(["sticker"]));
     assert_eq!((&entry["info"]["w"], &entry["info"]["mimetype"]), (&json!(512), &json!("image/webp")));
-    assert_eq!((requests("/media/"), requests("/account_data/")), (1, 1));
+    // Each change is written under both names of the pack.
+    assert_eq!((requests("/media/"), requests("/account_data/")), (1, 2));
 
     backend.sticker_favorite(&file, false).await.unwrap();
     assert_eq!(pack(), original);
     backend.sticker_favorite(&file, false).await.unwrap();
-    assert_eq!(requests("/account_data/"), 2);
+    assert_eq!(requests("/account_data/"), 4);
 
     // The file is on the server already.
     backend.sticker_favorite(&file, true).await.unwrap();
-    assert_eq!((requests("/media/"), requests("/account_data/")), (1, 3));
+    assert_eq!((requests("/media/"), requests("/account_data/")), (1, 6));
     // A sticker that another client put there is not touched.
     let mine = dir.path().join("mine.png");
     std::fs::write(&mine, png(1)).unwrap();
     backend.sticker_favorite(&mine, true).await.unwrap();
     backend.sticker_favorite(&mine, false).await.unwrap();
-    assert_eq!(requests("/account_data/"), 3);
+    assert_eq!(requests("/account_data/"), 6);
 
     // Another client removes the favourite, once this one has seen it.
     wait_for("the echo", || !*script.changed.lock().unwrap()).await;
@@ -893,7 +908,8 @@ async fn favourites_reach_other_devices() {
     let code = format!("sticker-{}", &hex(&data)[..16]);
     script.set_account_data("im.ponies.user_emotes", json!({"images": {code: {"url": "mxc://test/star"}}}));
     let Session { dir: _dir, host, script, backend } = start_session(script).await;
-    let info = StickerInfo { favorite: true, pack: Some("Matrix".into()), ..Default::default() };
+    let (pack, pack_id) = (Some("Matrix".into()), Some("matrix:user".into()));
+    let info = StickerInfo { favorite: true, pack, pack_id, ..Default::default() };
     wait_for("the favourite", || *host.stickers.lock().unwrap() == [(data.clone(), info.clone())]).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     script.set_account_data("im.ponies.user_emotes", json!({"images": {}}));
@@ -1068,7 +1084,8 @@ async fn copies_are_kept_apart_from_favourites() {
     let Session { dir, host, script, backend } = start_session(script).await;
     // The copy another device made comes as a sticker of the account.
     wait_for("the pack", || host.stickers.lock().unwrap().len() == 2).await;
-    let copy = StickerInfo { favorite: false, pack: Some("Matrix".into()), ..Default::default() };
+    let (pack, pack_id) = (Some("Matrix".into()), Some("matrix:user".into()));
+    let copy = StickerInfo { favorite: false, pack, pack_id, position: 1, ..Default::default() };
     assert!(host.stickers.lock().unwrap().contains(&(png(2), copy)));
     assert!(host.stickers.lock().unwrap().iter().all(|sticker| !sticker.1.favorite));
     wait_for("the end of the sync", || stored(&host, "$new:test").is_some()).await;
@@ -1087,13 +1104,15 @@ async fn copies_are_kept_apart_from_favourites() {
     assert!(has(&mirror) && !has(&star), "{:?}", names());
     assert_eq!(pack()["images"][&mirror]["url"], "mxc://test/file");
     assert_eq!(pack()["images"][&mirror]["usage"], json!(["sticker"]));
-    assert_eq!((requests("/media/"), requests("/account_data/")), (1, 1));
+    // One for the copy that is carried over to the newer name, and one for each
+    // name from then on.
+    assert_eq!((requests("/media/"), requests("/account_data/")), (1, 3));
 
     // The favourite is another entry for the same file.
     backend.sticker_favorite(&file, true).await.unwrap();
     assert!(has(&mirror) && has(&star), "{:?}", names());
     assert_eq!(pack()["images"][&star]["url"], "mxc://test/file");
-    assert_eq!((requests("/media/"), requests("/account_data/")), (1, 2));
+    assert_eq!((requests("/media/"), requests("/account_data/")), (1, 5));
     backend.sticker_favorite(&file, false).await.unwrap();
     assert!(has(&mirror) && !has(&star), "{:?}", names());
 
@@ -1101,7 +1120,7 @@ async fn copies_are_kept_apart_from_favourites() {
     backend.unmirror_sticker(&file).await.unwrap();
     backend.unmirror_sticker(&file).await.unwrap();
     assert!(!has(&mirror) && has(&star), "{:?}", names());
-    assert_eq!((requests("/media/"), requests("/account_data/")), (1, 5));
+    assert_eq!((requests("/media/"), requests("/account_data/")), (1, 11));
     backend.sticker_favorite(&file, false).await.unwrap();
     assert_eq!(pack(), original);
 
@@ -1657,7 +1676,11 @@ impl Script {
 
 impl Session {
     async fn ready(script: Script) -> Self {
-        let session = start_session(script).await;
+        Self::ready_with(script, Settings::default()).await
+    }
+
+    async fn ready_with(script: Script, settings: Settings) -> Self {
+        let session = start_session_with(script, settings).await;
         wait_for("the live message", || stored(&session.host, "$new:test").is_some()).await;
         session.script.log.lock().unwrap().clear();
         session
@@ -2588,6 +2611,8 @@ mod around;
 mod changes;
 mod contacts;
 mod entering;
+mod kinds;
+mod packs;
 mod pages;
 mod people;
 mod pins;

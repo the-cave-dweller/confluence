@@ -22,6 +22,7 @@ mime = "0.3"
 mime2ext = "0.1"
 mime_guess = { version = "2", default-features = false }
 rand = "0.10"
+ruma-html = "0.10"
 sha2 = "0.11.3"
 
 [dev-dependencies]

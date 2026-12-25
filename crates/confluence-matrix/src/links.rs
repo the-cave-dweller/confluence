@@ -9,9 +9,11 @@
 //! It also remembers which stickers of the account's packs went to the
 //! library, so that one deleted there does not come back, the holes that
 //! limited syncs left in the chats, until they are filled, and which event each
-//! message sent from here became, so that none is sent twice.
+//! message sent from here became, so that none is sent twice. And it puts
+//! together what several events tell of one call, and keeps for how long the
+//! messages that disappear once they are read have to wait.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -19,7 +21,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use confluence_core::backend::SendFailed;
-use confluence_core::model::{Content, Reaction, Timestamp};
+use confluence_core::model::{Content, Reaction, TextEntity, Timestamp};
 use tokio::sync::Notify;
 
 use crate::mapping::Report;
@@ -76,8 +78,24 @@ pub struct Edit {
     pub sender: String,
     pub ts: Timestamp,
     pub content: Content,
+    /// The formatting of the new text. Nothing for an edit stored before it
+    /// was read.
+    pub entities: Option<Vec<TextEntity>>,
     /// The message is not to be shown as edited.
     pub quiet: bool,
+}
+
+/// What the events of a call have told of it so far.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Call {
+    /// The message that shows it, once it has come.
+    pub entry: Option<String>,
+    /// Until when it can be declined from here, 0 when it cannot.
+    pub until: Timestamp,
+    pub answered: Option<Timestamp>,
+    pub ended: Option<Timestamp>,
+    /// How it went, in the words of `Content::Call`.
+    pub result: Option<String>,
 }
 
 /// Until where somebody has read a chat.
@@ -106,6 +124,8 @@ pub enum FavoriteState {
     Seen = 1,
     /// Removed here; the stored pack may still have it for a moment.
     Removed = 2,
+    /// Seen under only one of the two names that the pack has.
+    Half = 3,
 }
 
 /// A sticker this program keeps in the user's pack.
@@ -177,6 +197,9 @@ CREATE TABLE IF NOT EXISTS pack_facts (
     hash TEXT NOT NULL, fact TEXT NOT NULL, PRIMARY KEY (hash, fact));
 CREATE TABLE IF NOT EXISTS pack_favorites (
     mxc TEXT PRIMARY KEY, hash TEXT NOT NULL, state INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS packs (id TEXT PRIMARY KEY, position INTEGER NOT NULL, facts TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS received_packs (url TEXT PRIMARY KEY, network TEXT NOT NULL, ts INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS mirrored (pack TEXT PRIMARY KEY, remote TEXT NOT NULL, hash TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS gaps (
     chat TEXT PRIMARY KEY, since INTEGER NOT NULL, head TEXT NOT NULL, opened INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS places (chat TEXT PRIMARY KEY, first INTEGER NOT NULL);
@@ -203,11 +226,36 @@ CREATE TABLE IF NOT EXISTS receipts (
 CREATE TABLE IF NOT EXISTS delivered (
     event TEXT NOT NULL, user TEXT NOT NULL, chat TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY (event, user));
 CREATE INDEX IF NOT EXISTS delivered_chat ON delivered (chat);
+CREATE TABLE IF NOT EXISTS calls (
+    chat TEXT NOT NULL, call TEXT NOT NULL, entry TEXT, until INTEGER NOT NULL DEFAULT 0,
+    answered INTEGER, ended INTEGER, result TEXT, PRIMARY KEY (chat, call));
+CREATE INDEX IF NOT EXISTS calls_entry ON calls (entry);
+CREATE TABLE IF NOT EXISTS timers (
+    id TEXT PRIMARY KEY, chat TEXT NOT NULL, ts INTEGER NOT NULL, length INTEGER NOT NULL, own INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS timers_chat ON timers (chat, own, ts);
+CREATE TABLE IF NOT EXISTS emoji_uses (
+    id TEXT NOT NULL, address TEXT NOT NULL, chat TEXT NOT NULL, PRIMARY KEY (id, address));
+CREATE INDEX IF NOT EXISTS emoji_uses_address ON emoji_uses (address);
+CREATE INDEX IF NOT EXISTS emoji_uses_chat ON emoji_uses (chat);
 ";
 
 /// Tables with a row for each event of a chat, which go along when the chat
 /// becomes another one. What is kept for the chat as a whole does not.
-const OF_EVENTS: &[&str] = &["reactions", "edits2", "sent", "superseded", "redactions", "windows", "delivered"];
+const OF_EVENTS: &[&str] = &[
+    "reactions",
+    "edits2",
+    "sent",
+    "superseded",
+    "redactions",
+    "windows",
+    "delivered",
+    "calls",
+    "timers",
+    "emoji_uses",
+];
+
+/// Packs of stickers that somebody sent which are remembered.
+const RECEIVED_PACKS: u32 = 50;
 
 impl Links {
     pub fn open(path: &Path) -> Result<Self> {
@@ -225,6 +273,7 @@ impl Links {
         db.pragma_update(None, "synchronous", "NORMAL")?;
         db.execute_batch(SCHEMA)?;
         carry_edits_over(&db)?;
+        add_column(&db, "edits2", "entities", "TEXT")?;
         Ok(Self { db: Mutex::new(db), early: Mutex::default(), told: Notify::new(), sending: Mutex::default() })
     }
 
@@ -400,6 +449,7 @@ impl Links {
     /// which happens when history is read backwards, or was taken back.
     pub fn save_edit(&self, chat: &str, edit: &Edit) -> bool {
         let Ok(content) = serde_json::to_string(&edit.content) else { return false };
+        let entities = edit.entities.as_ref().and_then(|entities| serde_json::to_string(entities).ok());
         self.run(|db| {
             // The same one, stored before the ids were kept.
             db.execute(
@@ -407,9 +457,11 @@ impl Links {
                 params![chat, edit.target, edit.sender, edit.ts],
             )?;
             db.execute(
-                "INSERT INTO edits2 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT DO UPDATE SET
-                 ts = excluded.ts, content = excluded.content, quiet = excluded.quiet WHERE edits2.content != ''",
-                params![chat, edit.target, edit.sender, edit.id, edit.ts, content, edit.quiet],
+                "INSERT INTO edits2 (chat, target, sender, id, ts, content, quiet, entities)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT DO UPDATE SET ts = excluded.ts,
+                 content = excluded.content, quiet = excluded.quiet, entities = excluded.entities
+                 WHERE edits2.content != ''",
+                params![chat, edit.target, edit.sender, edit.id, edit.ts, content, edit.quiet, entities],
             )
         });
         self.edits_of(chat, &edit.target, &edit.sender).last().is_some_and(|newest| newest.id == edit.id)
@@ -417,17 +469,21 @@ impl Links {
 
     /// The edits somebody made of a message, the oldest first.
     pub fn edits_of(&self, chat: &str, target: &str, sender: &str) -> Vec<Edit> {
-        let rows: Vec<(String, Timestamp, String, bool)> = self.run(|db| {
+        type Row = (String, Timestamp, String, bool, Option<String>);
+        let rows: Vec<Row> = self.run(|db| {
             let mut query = db.prepare_cached(
-                "SELECT id, ts, content, quiet FROM edits2
+                "SELECT id, ts, content, quiet, entities FROM edits2
                  WHERE chat = ?1 AND target = ?2 AND sender = ?3 AND content != '' ORDER BY ts, rowid",
             )?;
-            let rows = query.query_map([chat, target, sender], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            let rows = query.query_map([chat, target, sender], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?;
             rows.collect()
         });
-        let read = |(id, ts, content, quiet): (String, Timestamp, String, bool)| {
+        let read = |(id, ts, content, quiet, entities): Row| {
             let content = serde_json::from_str(&content).ok()?;
-            Some(Edit { id, target: target.into(), sender: sender.into(), ts, content, quiet })
+            let entities = entities.and_then(|entities| serde_json::from_str(&entities).ok());
+            Some(Edit { id, target: target.into(), sender: sender.into(), ts, content, entities, quiet })
         };
         rows.into_iter().filter_map(read).collect()
     }
@@ -458,6 +514,101 @@ impl Links {
 
     pub fn clear_edits(&self, chat: &str, target: &str) {
         self.run(|db| db.execute("DELETE FROM edits2 WHERE chat = ?1 AND target = ?2", [chat, target]));
+    }
+
+    pub fn call(&self, chat: &str, call: &str) -> Call {
+        self.run(|db| {
+            let query = "SELECT entry, until, answered, ended, result FROM calls WHERE chat = ?1 AND call = ?2";
+            db.query_row(query, [chat, call], |r| {
+                Ok(Call {
+                    entry: r.get(0)?,
+                    until: r.get(1)?,
+                    answered: r.get(2)?,
+                    ended: r.get(3)?,
+                    result: r.get(4)?,
+                })
+            })
+            .optional()
+        })
+        .unwrap_or_default()
+    }
+
+    pub fn save_call(&self, chat: &str, id: &str, call: &Call) {
+        self.run(|db| {
+            db.execute(
+                "INSERT OR REPLACE INTO calls VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![chat, id, call.entry, call.until, call.answered, call.ended, call.result],
+            )
+        });
+    }
+
+    /// The call that a message shows.
+    pub fn call_of(&self, chat: &str, entry: &str) -> Option<String> {
+        self.run(|db| {
+            let query = "SELECT call FROM calls WHERE entry = ?2 AND chat = ?1";
+            db.query_row(query, [chat, entry], |r| r.get(0)).optional()
+        })
+    }
+
+    /// The calls that can still be declined, or could when that was last looked
+    /// at: their chats, and until when.
+    pub fn open_calls(&self) -> Vec<(String, String, Timestamp)> {
+        self.run(|db| {
+            let mut query = db.prepare_cached("SELECT chat, call, until FROM calls WHERE until > 0")?;
+            let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect()
+        })
+    }
+
+    /// Keeps for how long a message stays once it was read: by the account, or
+    /// by somebody else when it is its own.
+    pub fn save_timer(&self, chat: &str, id: &str, ts: Timestamp, length: i64, own: bool) {
+        self.run(|db| {
+            db.execute("INSERT OR REPLACE INTO timers VALUES (?1, ?2, ?3, ?4, ?5)", params![id, chat, ts, length, own])
+        });
+    }
+
+    /// The messages up to a time whose timers start now, which are not told
+    /// again.
+    pub fn take_timers(&self, chat: &str, ts: Timestamp, own: bool) -> Vec<(String, i64)> {
+        self.run(|db| {
+            let mut query = db.prepare_cached(
+                "DELETE FROM timers WHERE chat = ?1 AND own = ?3 AND ts <= ?2 RETURNING id, length",
+            )?;
+            let rows = query.query_map(params![chat, ts, own], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect()
+        })
+    }
+
+    pub fn forget_timer(&self, id: &str) {
+        self.run(|db| db.execute("DELETE FROM timers WHERE id = ?1", [id]));
+    }
+
+    /// Notes that the text of a message has an emoji whose picture is not here.
+    pub fn add_emoji_use(&self, chat: &str, id: &str, address: &str) {
+        self.run(|db| db.execute("INSERT OR REPLACE INTO emoji_uses VALUES (?1, ?2, ?3)", [id, address, chat]));
+    }
+
+    /// The pictures that the texts of a chat lack, those of the newest messages
+    /// first.
+    pub fn emoji_wanted(&self, chat: &str, limit: usize) -> Vec<String> {
+        self.run(|db| {
+            let mut query = db.prepare_cached(
+                "SELECT address FROM emoji_uses WHERE chat = ?1 GROUP BY address ORDER BY MAX(rowid) DESC LIMIT ?2",
+            )?;
+            let rows = query.query_map(params![chat, limit as i64], |r| r.get(0))?;
+            rows.collect()
+        })
+    }
+
+    /// The messages that waited for a picture, each with its chat. They are not
+    /// told again.
+    pub fn take_emoji_uses(&self, address: &str) -> Vec<(String, String)> {
+        self.run(|db| {
+            let mut query = db.prepare_cached("DELETE FROM emoji_uses WHERE address = ?1 RETURNING chat, id")?;
+            let rows = query.query_map([address], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect()
+        })
     }
 
     /// Notes messages that the library does not keep.
@@ -590,6 +741,13 @@ impl Links {
         facts.iter().all(|fact| known.contains(fact))
     }
 
+    /// Forgets what the library was told about a file that starts like this.
+    pub fn forget_pack_facts(&self, hash: &str, start: &str) {
+        self.run(|db| {
+            db.execute("DELETE FROM pack_facts WHERE hash = ?1 AND substr(fact, 1, length(?2)) = ?2", [hash, start])
+        });
+    }
+
     /// Records what the library was told about a file.
     pub fn add_pack_facts(&self, hash: &str, facts: &[String]) {
         for fact in facts {
@@ -630,6 +788,92 @@ impl Links {
         .unwrap_or(false)
     }
 
+    /// Addresses of the files that the library has.
+    pub fn held_pack_images(&self) -> HashSet<String> {
+        self.run(|db| {
+            let mut query = db.prepare_cached("SELECT mxc FROM pack_images WHERE done AND hash IS NOT NULL")?;
+            let rows = query.query_map([], |r| r.get(0))?;
+            rows.collect()
+        })
+    }
+
+    /// The packs the daemon was told of, also by an earlier run.
+    pub fn known_packs(&self) -> Vec<String> {
+        self.run(|db| {
+            let mut query = db.prepare_cached("SELECT id FROM packs ORDER BY position")?;
+            let rows = query.query_map([], |r| r.get(0))?;
+            rows.collect()
+        })
+    }
+
+    /// Keeps what the daemon was told of a pack.
+    pub fn save_pack(&self, id: &str, position: u32, facts: &str) {
+        self.run(|db| db.execute("INSERT OR REPLACE INTO packs VALUES (?1, ?2, ?3)", params![id, position, facts]));
+    }
+
+    pub fn forget_pack(&self, id: &str) {
+        self.run(|db| db.execute("DELETE FROM packs WHERE id = ?1", [id]));
+    }
+
+    /// Notes the address of the pack of a sticker that came in a chat. Only the
+    /// last ones are kept. Returns whether it is news.
+    pub fn save_received_pack(&self, url: &str, network: &str, ts: Timestamp) -> bool {
+        let before = self.received_packs();
+        self.run(|db| {
+            db.execute(
+                "INSERT INTO received_packs VALUES (?1, ?2, ?3)
+                 ON CONFLICT DO UPDATE SET ts = MAX(ts, excluded.ts)",
+                params![url, network, ts],
+            )?;
+            db.execute(
+                "DELETE FROM received_packs WHERE url NOT IN
+                 (SELECT url FROM received_packs ORDER BY ts DESC, rowid DESC LIMIT ?1)",
+                [RECEIVED_PACKS],
+            )
+        });
+        // An older one than all that are kept is none.
+        let is_there = |packs: &[(String, String)]| packs.iter().any(|(one, _)| one == url);
+        !is_there(&before) && is_there(&self.received_packs())
+    }
+
+    /// `(address, network)` of those packs, the newest first.
+    pub fn received_packs(&self) -> Vec<(String, String)> {
+        self.run(|db| {
+            let mut query = db.prepare_cached("SELECT url, network FROM received_packs ORDER BY ts DESC, rowid DESC")?;
+            let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect()
+        })
+    }
+
+    pub fn forget_received_pack(&self, url: &str) {
+        self.run(|db| db.execute("DELETE FROM received_packs WHERE url = ?1", [url]));
+    }
+
+    /// Where the copy of a pack of the library is, and what was written there.
+    pub fn mirrored(&self, pack: &str) -> Option<(String, String)> {
+        self.run(|db| {
+            let query = "SELECT remote, hash FROM mirrored WHERE pack = ?1";
+            db.query_row(query, [pack], |r| Ok((r.get(0)?, r.get(1)?))).optional()
+        })
+    }
+
+    /// The copies there are, each with the pack of the library that it is of.
+    pub fn mirrored_packs(&self) -> HashMap<String, String> {
+        self.run(|db| {
+            let mut query = db.prepare_cached("SELECT remote, pack FROM mirrored")?;
+            let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect()
+        })
+    }
+
+    pub fn save_mirrored(&self, pack: &str, remote: &str, hash: &str) {
+        self.run(|db| db.execute("INSERT OR REPLACE INTO mirrored VALUES (?1, ?2, ?3)", [pack, remote, hash]));
+    }
+
+    pub fn forget_mirrored(&self, remote: &str) {
+        self.run(|db| db.execute("DELETE FROM mirrored WHERE remote = ?1", [remote]));
+    }
+
     /// Addresses of the files with this content.
     pub fn pack_images_with(&self, hash: &str) -> Vec<String> {
         self.run(|db| {
@@ -646,6 +890,7 @@ impl Links {
                 let state = match r.get(2)? {
                     0 => FavoriteState::Added,
                     1 => FavoriteState::Seen,
+                    3 => FavoriteState::Half,
                     _ => FavoriteState::Removed,
                 };
                 Ok(Favorite { mxc: r.get(0)?, hash: r.get(1)?, state })
@@ -951,6 +1196,15 @@ fn carry_edits_over(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Adds a column to a table of an earlier version.
+fn add_column(db: &Connection, table: &str, column: &str, kind: &str) -> rusqlite::Result<()> {
+    let known = "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2";
+    if db.query_row(known, [table, column], |_| Ok(())).optional()?.is_none() {
+        db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -990,7 +1244,23 @@ mod tests {
 
     fn edit(id: &str, ts: Timestamp, body: &str) -> Edit {
         let content = Content::Text { body: body.into() };
-        Edit { id: id.into(), target: "$m".into(), sender: "@a:x".into(), ts, content, quiet: false }
+        Edit { id: id.into(), target: "$m".into(), sender: "@a:x".into(), ts, content, entities: None, quiet: false }
+    }
+
+    #[test]
+    fn only_the_last_received_packs_are_kept() {
+        let links = Links::in_memory();
+        for i in 0..60 {
+            assert!(links.save_received_pack(&format!("https://x/{i}"), "telegram", i));
+        }
+        let packs = links.received_packs();
+        assert_eq!((packs.len(), packs[0].0.as_str()), (50, "https://x/59"));
+        // Seen again, it is no news but goes first; a very old one is not kept.
+        assert!(!links.save_received_pack("https://x/20", "telegram", 100));
+        assert_eq!(links.received_packs()[0].0, "https://x/20");
+        assert!(!links.save_received_pack("https://x/old", "telegram", 1));
+        links.forget_received_pack("https://x/20");
+        assert_eq!(links.received_packs().len(), 49);
     }
 
     #[test]

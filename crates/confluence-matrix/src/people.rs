@@ -347,6 +347,7 @@ impl Session {
         let known = self.show_header(&room).await;
         self.show_pins(&room);
         self.fetch_pins(&room);
+        self.fetch_text_emoji(&chat);
         let load = async {
             // The server gives the members of a room when they are asked for.
             self.load_members(&room).await;

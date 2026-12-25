@@ -108,6 +108,47 @@ sentences! {
     NOT_YOURS = "You are not in this chat";
     NO_CHAT_YET = "There is no chat with this person yet";
 
+    // Lines in a chat
+
+    CREATED = "The group was created";
+    RENAMED = "The name was changed";
+    NAME_REMOVED = "The name was removed";
+    NEW_PICTURE = "The picture was changed";
+    PICTURE_REMOVED = "The picture was removed";
+    NEW_DESCRIPTION = "The description was changed";
+    JOINED = "Somebody joined";
+    ADDED = "Somebody was added";
+    LEFT = "Somebody left";
+    REMOVED = "Somebody was removed";
+    UNBANNED = "A ban was lifted";
+    INVITATION_DECLINED = "An invitation was declined";
+    INVITATION_TAKEN_BACK = "An invitation was taken back";
+    NEW_PERSON_NAME = "Somebody changed their name";
+    PROMOTED = "Somebody is an administrator now";
+    DEMOTED = "Somebody is no longer an administrator";
+    NEW_SETTINGS = "The settings of the group were changed";
+    PINNED = "A message was pinned";
+    UNPINNED = "A message was unpinned";
+    ENCRYPTED = "Messages are end-to-end encrypted";
+    NEW_TIMER = "The time for disappearing messages was changed";
+    MOVED = "This chat continues in another room";
+    CALL_STARTED = "A call has started";
+    DECLINE = "Decline";
+    CALL_OVER = "This call has ended";
+
+    // What cannot be read or opened
+
+    KEY_WITHHELD = "The sender did not share the key with this device";
+    BEFORE_DEVICE = "Sent before this device was added";
+    KEY_AWAITED = "Waiting for this message's key";
+    OPEN_ON_PHONE = "Open this on your phone";
+
+    // Sticker packs
+
+    NO_PACK = "This pack cannot be found";
+    NO_OWN_PACKS = "This account cannot keep packs of its own";
+    PACK_UNCHANGED = "The sticker pack could not be changed";
+
     // Everything else
 
     REFUSED = "The network refused it";

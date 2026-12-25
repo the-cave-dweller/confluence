@@ -23,7 +23,10 @@ async fn two_networks(more: Vec<(&'static str, Value)>) -> Session {
     script.more_rooms.extend(more);
     let bridges = json!({"whatsapp": bridge("+521"), "telegram": bridge("20")});
     *script.whoami.lock().unwrap() = json!({"user": {"bridges": bridges}});
-    let session = Session::ready(script).await;
+    // Nobody else asks the bridges anything, as the packs of the account would.
+    let mut settings = Settings::default();
+    settings.stickers.import = false;
+    let session = Session::ready_with(script, settings).await;
     let everything = json!({
         "resolve_identifier": {"create_dm": true, "contact_list": true, "search": true, "lookup_phone": true,
             "lookup_username": true},

@@ -8,15 +8,19 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use matrix_sdk::ruma::events::room::MediaSource;
+use matrix_sdk::ruma::events::room::{EncryptedFile, MediaSource};
 use matrix_sdk::ruma::events::room::message::MessageType;
 use matrix_sdk::ruma::events::sticker::StickerEventContent;
-use serde_json::Value;
-use confluence_core::model::{Content, Delivery, Media, MediaKind, Message, ReplyPreview, Timestamp, fail};
+use matrix_sdk::ruma::OwnedMxcUri;
+use serde_json::{Value, json};
+use confluence_core::model::{
+    Content, Delivery, LinkPreview, Media, MediaKind, Message, ReplyPreview, ServiceLine, TextEntity, Timestamp, fail,
+};
 use confluence_core::network;
 
-use crate::caps::RoomFeatures;
+use crate::caps::{RoomFeatures, TIMER};
 use crate::links::{Edit, ReactionRow};
+use crate::{calls, format, say};
 
 /// What the conversion needs to know about the room.
 pub struct RoomContext<'a> {
@@ -28,12 +32,20 @@ pub struct RoomContext<'a> {
     pub direct: bool,
     /// Bridge bot, whose service events are left out.
     pub bot: Option<&'a str>,
+    /// The chat is one of another network.
+    pub bridged: bool,
     pub names: &'a HashMap<String, String>,
 }
 
 impl RoomContext<'_> {
     pub fn name(&self, user: &str) -> String {
         self.names.get(user).cloned().unwrap_or_else(|| localpart(user).to_string())
+    }
+
+    /// What a mention of somebody reads as. Whoever a bridge stands for keeps
+    /// the name that the bridge wrote.
+    fn mention(&self, user: &str) -> Option<String> {
+        self.names.get(user).filter(|_| !is_stand_in(user)).cloned()
     }
 }
 
@@ -48,7 +60,17 @@ pub enum Mapped {
         again: Option<String>,
         /// What an older client says of the message that this one answers.
         fallback: Option<ReplyPreview>,
+        /// Milliseconds after which it disappears once it was read.
+        timer: Option<i64>,
+        /// The call that it is the entry of.
+        ring: Option<Box<calls::Ring>>,
     },
+    /// An event that says more than one thing.
+    Several(Vec<Mapped>),
+    /// What became of a call.
+    Call(calls::Step),
+    /// A file that could be opened once was.
+    Viewed(String),
     Edit(Edit),
     Reaction(ReactionRow),
     Redaction {
@@ -73,6 +95,8 @@ pub struct Report {
     pub outcome: Option<Outcome>,
     /// When the message disappears.
     pub expires: Option<Timestamp>,
+    /// Milliseconds after which it does once it was read.
+    pub timer: Option<i64>,
     /// Whom it reached, by their ids.
     pub reached: Vec<String>,
 }
@@ -91,7 +115,19 @@ pub fn localpart(user: &str) -> &str {
     user.trim_start_matches('@').split(':').next().unwrap_or(user)
 }
 
-fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+/// The id of the event that a message comes from: one with several lines
+/// gives more than one message.
+pub fn event_of(message: &str) -> &str {
+    message.split_once('#').map_or(message, |(event, _)| event)
+}
+
+/// Who sent a message, without the name it was sent under.
+pub fn author(sender: &str) -> &str {
+    let server = sender.find(':').unwrap_or(sender.len());
+    sender[server..].find('#').map_or(sender, |end| &sender[..server + end])
+}
+
+pub fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
 }
 
@@ -101,11 +137,20 @@ pub fn mentioned_users(event: &Value) -> impl Iterator<Item = &str> {
     let content = event.get("content").unwrap_or(&Value::Null);
     let answered = only_mention(content).filter(|_| content.get(QUOTE).is_some());
     let quoted = text(content, "body").and_then(quoted_fallback).map(|(user, _)| user);
-    text(event, "sender").into_iter().chain(member).chain(answered).chain(quoted)
+    let named = content.pointer("/m.mentions/user_ids").and_then(Value::as_array).into_iter().flatten();
+    let named = named.filter_map(Value::as_str).take(MENTIONS);
+    // Those a change of the rules of a room is about.
+    let levels = (text(event, "type") == Some("m.room.power_levels")).then(|| content.get("users")).flatten();
+    let levels = levels.and_then(Value::as_object).into_iter().flatten().map(|(user, _)| user.as_str());
+    let people = text(event, "sender").into_iter().chain(text(content, SET_BY)).chain(member);
+    people.chain(answered).chain(quoted).chain(named).chain(levels)
 }
 
-/// `undecryptable` marks an event whose key is missing.
-pub fn map_event(ctx: &RoomContext, event: &Value, undecryptable: bool) -> Mapped {
+/// People of one message whose names are looked up.
+const MENTIONS: usize = 50;
+
+/// `locked` is what to say of an event whose key is missing.
+pub fn map_event(ctx: &RoomContext, event: &Value, locked: Option<&str>) -> Mapped {
     let (Some(kind), Some(id), Some(sender)) = (text(event, "type"), text(event, "event_id"), text(event, "sender"))
     else {
         return Mapped::Ignored;
@@ -117,9 +162,18 @@ pub fn map_event(ctx: &RoomContext, event: &Value, undecryptable: bool) -> Mappe
     let relation_target = text(relation, "event_id");
 
     if event.get("state_key").is_some() {
-        return match state_notice(ctx, event, kind, sender, content) {
-            Some(body) => message(ctx, event, id, sender, ts, Content::Notice { body }, None),
-            None => Mapped::Ignored,
+        let line = |(place, line): (usize, ServiceLine)| {
+            // Each is a message of its own, and the first one is the event.
+            let id = if place == 0 { id.to_string() } else { format!("{id}#{place}") };
+            let actor = line.actor.clone().unwrap_or_default();
+            message(ctx, event, &id, &actor, ts, Content::Service(line), None)
+        };
+        let lines = lines(ctx, event, kind, sender, content);
+        let mut lines: Vec<Mapped> = lines.into_iter().enumerate().map(line).collect();
+        return match lines.len() {
+            0 => Mapped::Ignored,
+            1 => lines.remove(0),
+            _ => Mapped::Several(lines),
         };
     }
     if kind == "m.room.redaction" {
@@ -144,12 +198,12 @@ pub fn map_event(ctx: &RoomContext, event: &Value, undecryptable: bool) -> Mappe
             message(ctx, event, id, sender, ts, Content::Deleted, None)
         };
     }
-    if undecryptable || kind == "m.room.encrypted" {
+    if locked.is_some() || kind == "m.room.encrypted" {
         // Relations stay readable: an encrypted edit is not a message.
         if text(relation, "rel_type") == Some("m.replace") {
             return Mapped::Ignored;
         }
-        let content = Content::Unsupported { description: "Encrypted message, waiting for its key".into() };
+        let content = Content::Unsupported { description: locked.unwrap_or(say::KEY_AWAITED).into() };
         return message(ctx, event, id, sender, ts, content, reply_target(relation));
     }
 
@@ -174,14 +228,36 @@ pub fn map_event(ctx: &RoomContext, event: &Value, undecryptable: bool) -> Mappe
             if text(relation, "rel_type") == Some("m.replace") {
                 return edit(ctx, event).map_or(Mapped::Ignored, Mapped::Edit);
             }
+            if let Some(step) = calls::step(ctx, kind, sender, content, ts) {
+                return Mapped::Call(step);
+            }
+            if let Some(target) = relation_target.filter(|_| ctx.bridged && is_spent(content)) {
+                return Mapped::Viewed(target.to_string());
+            }
             let reply_to = reply_target(relation);
-            let Some(converted) = message_content(ctx, kind, sender, content, reply_to.is_some()) else {
+            let Some(said) = message_content(ctx, kind, sender, content, reply_to.is_some()) else {
                 return Mapped::Ignored;
             };
-            let Mapped::Message { mut message, .. } = message(ctx, event, id, sender, ts, converted, reply_to) else {
+            let Mapped::Message { mut message, .. } = message(ctx, event, id, sender, ts, said.content, reply_to) else {
                 return Mapped::Ignored;
             };
-            message.mention = !message.outgoing && names_user(content, ctx.me);
+            message.entities = said.entities;
+            message.preview = link_preview(content);
+            let line = matches!(message.content, Content::Service(_));
+            let nudged = marked(content, "com.beeper.nudge") && !ctx.direct;
+            message.mention = !line && !message.outgoing && (nudged || names_user(content, ctx.me));
+            let profile = content.get(PROFILE).unwrap_or(&null);
+            if let Some(name) = filled(profile, "displayname") {
+                message.sender_name = name.to_string();
+            }
+            if let Some(name) = filled(profile, "id") {
+                // Its picture is another one, and it is not told together with
+                // what came under another name.
+                message.sender = format!("{sender}#{name}");
+            }
+            let (after_sending, timer) = lifetime(content.get("com.beeper.disappearing_timer"));
+            message.expires = after_sending.and_then(|length| ts.checked_add(length));
+            let ring = calls::ring(ctx, kind, id, sender, content, ts).map(Box::new);
             message.reply = message.reply_to.as_ref().and_then(|_| quote_preview(ctx, content));
             let fallback = message.reply_to.as_ref().and_then(|_| quoted_fallback(text(content, "body")?));
             let fallback = fallback.map(|(user, said)| ReplyPreview {
@@ -196,8 +272,25 @@ pub fn map_event(ctx: &RoomContext, event: &Value, undecryptable: bool) -> Mappe
                 .pointer("/unsigned/m.relations/m.replace")
                 .and_then(|replacement| edit(ctx, replacement))
                 .filter(|edit| edit.target == id && edit.sender == sender);
-            Mapped::Message { message, edit, again, fallback }
+            Mapped::Message { message, edit, again, fallback, timer, ring }
         }
+    }
+}
+
+/// Whether an event says that a file cannot be opened again.
+fn is_spent(content: &Value) -> bool {
+    let inner = || content.as_object()?.values().find_map(|value| value.get("remaining_count"));
+    content.get("remaining_count").or_else(inner).and_then(Value::as_u64) == Some(0)
+}
+
+/// Of a message that disappears: how long after it was sent, and how long
+/// after it was read.
+fn lifetime(timer: Option<&Value>) -> (Option<i64>, Option<i64>) {
+    let length = timer.and_then(|timer| timer.get("timer")).and_then(Value::as_i64).filter(|ms| *ms > 0);
+    match timer.and_then(|timer| text(timer, "type")) {
+        Some("after_send") => (length, None),
+        Some("after_read" | "after_read_by_recipient") => (None, length),
+        _ => (None, None),
     }
 }
 
@@ -206,12 +299,34 @@ pub const NO_PLACEHOLDER: &str = "com.beeper.dont_render_redacted_placeholder";
 /// Copy of the answered message that a bridge or a program of Beeper puts in
 /// an answer.
 pub const QUOTE: &str = "com.beeper.quote";
+/// Name and picture of a message, when it was not sent under the usual ones.
+const PROFILE: &str = "com.beeper.per_message_profile";
+/// What a bridge found out about the addresses in a text. Beside it, the name
+/// that other programs have for the same.
+pub const PREVIEWS: &str = "com.beeper.linkpreviews";
+const PLAIN_PREVIEWS: &str = "m.url_previews";
+/// Mark of a line that a bridge writes about what happened in a chat.
+const ACTION: &str = "com.beeper.action_message";
+/// What a bridge puts in place of a file that it has not fetched yet.
+pub const UNRESOLVED: &str = "com.beeper.unresolved_media";
+/// Who changed something that the bot of a bridge had to write.
+const SET_BY: &str = "fi.mau.bridge.set_by";
+/// Mark of what is not for being shown.
+const HIDDEN: &str = "com.beeper.exclude_from_timeline";
+/// The level from which somebody is an administrator of a room.
+const ADMIN_LEVEL: i64 = 50;
+
 /// Characters of an answered message that are shown, and that are sent.
 const SHOWN_QUOTE: usize = 200;
 const SENT_QUOTE: usize = 500;
 
 fn marked(content: &Value, key: &str) -> bool {
     content.get(key).and_then(Value::as_bool) == Some(true)
+}
+
+/// A text that says something.
+fn filled<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    text(value, key).filter(|text| !text.trim().is_empty())
 }
 
 pub fn short(text: &str) -> String {
@@ -298,6 +413,8 @@ pub fn makes_a_message(event: &Value) -> bool {
                 | "m.poll.start"
                 | "org.matrix.msc3381.poll.start"
                 | "m.call.invite"
+                | "m.rtc.notification"
+                | "org.matrix.msc4075.rtc.notification"
         )
     );
     let edit = event.pointer("/content/m.relates_to/rel_type").and_then(Value::as_str) == Some("m.replace");
@@ -325,6 +442,8 @@ pub fn is_said(event: &Value) -> bool {
                 | "m.beacon"
                 | "org.matrix.msc3672.beacon"
                 | "m.call.invite"
+                | "m.rtc.notification"
+                | "org.matrix.msc4075.rtc.notification"
         )
     );
     said && event.get("state_key").is_none()
@@ -334,13 +453,13 @@ pub fn is_said(event: &Value) -> bool {
 /// somebody else wrote.
 pub fn counts(event: &Value, me: &str) -> bool {
     let content = event.get("content").unwrap_or(&Value::Null);
-    let line = text(content, "msgtype") == Some("m.notice") && content.get("com.beeper.action_message").is_some();
-    let hidden = content.get("com.beeper.exclude_from_timeline").and_then(Value::as_bool) == Some(true);
-    let call = text(event, "type") == Some("m.call.invite");
+    let line = text(content, "msgtype") == Some("m.notice") && content.get(ACTION).is_some();
+    let hidden = marked(content, HIDDEN);
+    let call = text(event, "type").is_some_and(|kind| calls::STARTS.contains(&kind));
     makes_a_message(event) && !call && !line && !hidden && text(event, "sender") != Some(me)
 }
 
-fn message(
+pub fn message(
     ctx: &RoomContext,
     event: &Value,
     id: &str,
@@ -373,6 +492,8 @@ fn message(
         edit: None,
         again: None,
         fallback: None,
+        timer: None,
+        ring: None,
     }
 }
 
@@ -397,12 +518,14 @@ fn edit(ctx: &RoomContext, event: &Value) -> Option<Edit> {
     let content = event.get("content")?;
     let sender = text(event, "sender")?;
     let new = content.get("m.new_content")?;
+    let said = message_content(ctx, text(event, "type")?, sender, new, false)?;
     Some(Edit {
         id: text(event, "event_id").unwrap_or_default().to_string(),
         target: text(content.get("m.relates_to")?, "event_id")?.to_string(),
         sender: sender.to_string(),
         ts: event.get("origin_server_ts").and_then(Value::as_i64).unwrap_or(0),
-        content: message_content(ctx, text(event, "type")?, sender, new, false)?,
+        content: said.content,
+        entities: Some(said.entities),
         quiet: marked(content, "com.beeper.dont_render_edited"),
     })
 }
@@ -421,9 +544,9 @@ fn report(target: &str, content: &Value, ts: Timestamp) -> Report {
             report.status = (!report.reached.is_empty()).then_some(Delivery::Delivered);
             report.outcome = Some(Outcome::Accepted);
             // The other kinds of timer start when the message is read.
-            let timer = content.get("disappearing_timer").filter(|timer| text(timer, "type") == Some("after_send"));
-            let length = timer.and_then(|timer| timer.get("timer")).and_then(Value::as_i64).filter(|ms| *ms > 0);
-            report.expires = length.and_then(|length| ts.checked_add(length));
+            let (after_sending, after_reading) = lifetime(content.get("disappearing_timer"));
+            report.expires = after_sending.and_then(|length| ts.checked_add(length));
+            report.timer = after_reading;
         }
         Some(status @ ("FAIL_PERMANENT" | "FAIL_RETRIABLE")) => {
             report.status = Some(Delivery::Failed);
@@ -453,8 +576,25 @@ fn failure(again: bool, content: &Value) -> Outcome {
     Outcome::Failed { code, detail }
 }
 
-fn message_content(ctx: &RoomContext, kind: &str, sender: &str, content: &Value, reply: bool) -> Option<Content> {
-    let unsupported = |what: &str| Some(Content::Unsupported { description: what.to_string() });
+/// What a message holds: its formatting is that of the text, or of what
+/// stands under its file.
+struct Said {
+    content: Content,
+    entities: Vec<TextEntity>,
+}
+
+impl From<Content> for Said {
+    fn from(content: Content) -> Self {
+        Self { content, entities: Vec::new() }
+    }
+}
+
+fn message_content(ctx: &RoomContext, kind: &str, sender: &str, content: &Value, reply: bool) -> Option<Said> {
+    let unsupported = |what: &str| Some(Said::from(Content::Unsupported { description: what.to_string() }));
+    let plain = |body: &str| {
+        let (body, entities) = written(ctx, content, body, reply);
+        Said { content: Content::Text { body }, entities }
+    };
     match kind {
         "m.room.message" => {}
         "m.sticker" => {
@@ -467,36 +607,178 @@ fn message_content(ctx: &RoomContext, kind: &str, sender: &str, content: &Value,
             media.size = sticker.info.size.map(Into::into);
             media.width = pixels(sticker.info.width);
             media.height = pixels(sticker.info.height);
-            return Some(Content::Media(media));
+            return Some(Content::Media(media).into());
         }
         "m.poll.start" | "org.matrix.msc3381.poll.start" => {
-            return poll(content).map(|body| Content::Text { body }).or_else(|| unsupported("Poll"));
+            return poll(content).map(|body| Content::Text { body }.into()).or_else(|| unsupported("Poll"));
         }
-        "m.call.invite" => return unsupported("Call"),
-        _ => return None,
+        kind if calls::STARTS.contains(&kind) => return Some(calls::entry(calls::is_video(content)).into()),
+        // Of what nobody here knows, the words are enough.
+        _ => return filled(content, "body").map(plain),
     }
 
     let body = text(content, "body");
-    let plain = |body: &str| {
-        let body = if reply { strip_reply_fallback(body) } else { body };
-        Some(Content::Text { body: body.to_string() })
-    };
-    let Ok(message) = serde_json::from_value::<MessageType>(content.clone()) else {
-        return match body {
-            Some(body) => plain(body),
-            None => unsupported("Message"),
+    let spoken = matches!(text(content, "msgtype"), Some("m.notice" | "m.text"));
+    if let Some(action) = content.get(ACTION).filter(|action| spoken && action.is_object()) {
+        if marked(content, HIDDEN) {
+            return None;
+        }
+        if text(action, "type") == Some("call") {
+            return Some(calls::entry(text(action, "call_type") == Some("video")).into());
+        }
+        // The sentence is the one of the bridge.
+        let line = ServiceLine {
+            kind: "other".into(),
+            actor: Some(sender.to_string()),
+            actor_name: Some(ctx.name(sender)),
+            text: body?.to_string(),
+            ..Default::default()
         };
+        return Some(Content::Service(line).into());
+    }
+    let Ok(message) = serde_json::from_value::<MessageType>(resolved(content).into_owned()) else {
+        return body.map(plain);
     };
     match &message {
-        MessageType::Text(_) | MessageType::Notice(_) | MessageType::ServerNotice(_) => plain(message.body()),
-        MessageType::Emote(emote) => Some(Content::Text { body: format!("* {} {}", ctx.name(sender), emote.body) }),
-        MessageType::Location(place) => Some(Content::Text { body: format!("📍 {}\n{}", place.body, place.geo_uri) }),
+        MessageType::Text(_) | MessageType::Notice(_) | MessageType::ServerNotice(_) => Some(plain(message.body())),
+        MessageType::Emote(emote) => {
+            let (said, entities) = written(ctx, content, &emote.body, reply);
+            let who = format!("* {} ", ctx.name(sender));
+            let entities = format::shifted(entities, who.chars().count());
+            Some(Said { content: Content::Text { body: format!("{who}{said}") }, entities })
+        }
+        MessageType::Location(place) => {
+            Some(Content::Text { body: format!("📍 {}\n{}", place.body, place.geo_uri) }.into())
+        }
         MessageType::VerificationRequest(_) => unsupported("Verification request"),
         _ => match media(&message) {
-            Some(media) => Some(Content::Media(media)),
-            None => body.and_then(plain).or_else(|| unsupported("Message")),
+            Some(mut media) => {
+                describe(&mut media, content);
+                let caption = media.caption.take().map(|caption| written(ctx, content, &caption, false));
+                let (caption, entities) = caption.unwrap_or_default();
+                media.caption = Some(caption).filter(|caption| !caption.is_empty());
+                Some(Said { content: Content::Media(media), entities })
+            }
+            None => body.filter(|body| !body.trim().is_empty()).map(plain),
         },
     }
+}
+
+/// The words of a message and their formatting. `body` is the plain form.
+fn written(ctx: &RoomContext, content: &Value, body: &str, reply: bool) -> (String, Vec<TextEntity>) {
+    let html = text(content, "format") == Some("org.matrix.custom.html");
+    let html = text(content, "formatted_body").filter(|_| html);
+    let read = html.and_then(|html| format::from_html(html, &|user| ctx.mention(user)));
+    let (said, entities) = read.filter(|(said, _)| !said.is_empty()).unwrap_or_else(|| {
+        let body = if reply { strip_reply_fallback(body) } else { body };
+        (body.to_string(), Vec::new())
+    });
+    // The name it was sent under, for programs that do not know of such names.
+    let profile = content.get(PROFILE).filter(|profile| marked(profile, "has_fallback"));
+    let front = profile.and_then(|profile| filled(profile, "displayname")).map(|name| format!("{name}: "));
+    match front.filter(|front| said.starts_with(front)) {
+        Some(front) => format::without_front(&said, entities, front.chars().count()),
+        None => (said, entities),
+    }
+}
+
+/// What a file is besides its kind, which bridges tell in fields of their own.
+fn describe(media: &mut Media, content: &Value) {
+    let video = media.kind == MediaKind::Video;
+    let info = content.get("info").unwrap_or(&Value::Null);
+    media.gif = video && marked(info, "fi.mau.gif");
+    media.round = video && content.get("org.matrix.msc3245.voice").is_some();
+    media.view_once = is_view_once(content);
+}
+
+/// Whether the file of a message can be opened a single time.
+pub fn is_view_once(content: &Value) -> bool {
+    content.pointer("/com.beeper.view_limited/count").and_then(Value::as_u64) == Some(1)
+}
+
+/// The content of a message, with something in the place of a file that its
+/// bridge has not fetched yet.
+fn resolved(content: &Value) -> std::borrow::Cow<'_, Value> {
+    let absent = content.get("url").is_none() && content.get("file").is_none();
+    if !absent || content.get(UNRESOLVED).is_none() {
+        return std::borrow::Cow::Borrowed(content);
+    }
+    let mut content = content.clone();
+    content["url"] = "mxc://unresolved.invalid/file".into();
+    std::borrow::Cow::Owned(content)
+}
+
+/// The first address of a message that something is known of.
+fn first_preview(content: &Value) -> Option<&Value> {
+    let known = content.get(PREVIEWS).or_else(|| content.get(PLAIN_PREVIEWS))?;
+    known.as_array()?.first().filter(|preview| preview.is_object())
+}
+
+/// What the message itself tells of an address in it.
+fn link_preview(content: &Value) -> Option<LinkPreview> {
+    let known = first_preview(content)?;
+    let own = |key: &str| filled(known, key).map(|text| text.trim().to_string());
+    let url = own("matched_url").or_else(|| own("matrix:matched_url")).or_else(|| own("og:url"))?;
+    let host = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let host = host.split(['/', '?', '#']).next()?.rsplit('@').next()?;
+    let preview = LinkPreview {
+        site: own("og:site_name").or_else(|| Some(host.to_string())).filter(|site| !site.is_empty()),
+        title: own("og:title"),
+        description: own("og:description"),
+        image: None,
+        url,
+    };
+    let shown = preview.title.is_some() || preview.description.is_some() || preview_picture(content).is_some();
+    shown.then_some(preview)
+}
+
+/// The picture of the address in a message, unless it is a big one or nothing
+/// says how big it is.
+pub fn preview_picture(content: &Value) -> Option<MediaSource> {
+    let known = first_preview(content)?;
+    let size = ["matrix:image:size", "og:image:size"].iter().find_map(|key| known.get(key)?.as_u64());
+    size.filter(|size| *size <= LARGEST_PREVIEW)?;
+    let address = text(known, "og:image").filter(|address| OwnedMxcUri::from(*address).is_valid());
+    let locked = ["beeper:image:encryption", "matrix:image:encryption"].iter().find_map(|key| known.get(key));
+    if let Some(mut file) = locked.filter(|file| file.is_object()).cloned() {
+        if let Some(address) = address.filter(|_| file.get("url").is_none()) {
+            file["url"] = address.into();
+        }
+        let file: EncryptedFile = serde_json::from_value(file).ok()?;
+        return Some(MediaSource::Encrypted(Box::new(file)));
+    }
+    address.map(|address| MediaSource::Plain(address.into()))
+}
+
+/// Largest picture of an address that is fetched, in bytes.
+pub const LARGEST_PREVIEW: u64 = 1 << 20;
+
+/// What a message says of an address in it, as the programs of Beeper read it.
+/// `picture` is where the server has it, with its size.
+pub fn preview_content(preview: &LinkPreview, picture: Option<(MediaSource, u64)>) -> Value {
+    let mut content = json!({"matched_url": preview.url, "og:url": preview.url});
+    let known = [
+        ("og:title", &preview.title),
+        ("og:description", &preview.description),
+        ("og:site_name", &preview.site),
+    ];
+    for (key, value) in known {
+        if let Some(value) = value {
+            content[key] = value.clone().into();
+        }
+    }
+    match picture {
+        Some((MediaSource::Plain(address), size)) => {
+            content["og:image"] = address.to_string().into();
+            content["matrix:image:size"] = size.into();
+        }
+        Some((MediaSource::Encrypted(file), size)) => {
+            content["beeper:image:encryption"] = serde_json::to_value(file).unwrap_or_default();
+            content["matrix:image:size"] = size.into();
+        }
+        None => {}
+    }
+    content
 }
 
 fn empty_media(kind: MediaKind) -> Media {
@@ -605,6 +887,9 @@ pub fn sources(event: &Value) -> Option<Sources> {
         let sticker: StickerEventContent = serde_json::from_value(content.clone()).ok()?;
         return Some(Sources { file: sticker.source.into(), thumbnail: None });
     }
+    if content.get(UNRESOLVED).is_some() && content.get("url").is_none() && content.get("file").is_none() {
+        return None;
+    }
     let (file, thumbnail) = match serde_json::from_value::<MessageType>(content.clone()).ok()? {
         MessageType::Image(m) => (m.source, m.info.and_then(|i| i.thumbnail_source)),
         MessageType::Video(m) => (m.source, m.info.and_then(|i| i.thumbnail_source)),
@@ -652,70 +937,148 @@ fn poll(content: &Value) -> Option<String> {
     Some(lines.join("\n"))
 }
 
-fn state_notice(ctx: &RoomContext, event: &Value, kind: &str, sender: &str, content: &Value) -> Option<String> {
+/// What a change of the room reads as: no line, one, or one for each person it
+/// is about.
+fn lines(ctx: &RoomContext, event: &Value, kind: &str, sender: &str, content: &Value) -> Vec<ServiceLine> {
     // Bridges mark the changes they make while they set a room up.
-    let hidden = content.get("com.beeper.exclude_from_timeline").and_then(Value::as_bool) == Some(true);
-    if hidden || ctx.bot == Some(sender) {
-        return None;
+    if marked(content, HIDDEN) {
+        return Vec::new();
     }
-    let who = ctx.name(sender);
+    // What its bot does is no news, unless it does it for somebody.
+    let own = ctx.bot == Some(sender);
+    let told = matches!(kind, "m.room.name" | "m.room.avatar" | "m.room.topic" | TIMER);
+    let actor = text(content, SET_BY).filter(|actor| own && told && ctx.bot != Some(actor));
+    let Some(actor) = actor.or((!own).then_some(sender)) else { return Vec::new() };
+    let line = |kind: &str, text: &str| ServiceLine {
+        kind: kind.into(),
+        actor: Some(actor.to_string()),
+        actor_name: Some(ctx.name(actor)),
+        text: text.into(),
+        ..Default::default()
+    };
+    let one = |kind: &str, text: &str| vec![line(kind, text)];
+    let with = |kind: &str, value: String, text: &str| vec![ServiceLine { value: Some(value), ..line(kind, text) }];
     let null = Value::Null;
+    let previous = event.pointer("/unsigned/prev_content").or_else(|| event.get("prev_content"));
     match kind {
         "m.room.member" => {
-            let target = text(event, "state_key")?;
-            if ctx.bot == Some(target) {
-                return None;
-            }
-            let previous =
-                event.pointer("/unsigned/prev_content").or_else(|| event.get("prev_content")).unwrap_or(&null);
-            membership_notice(ctx, &who, sender == target, target, content, previous)
+            let Some(target) = text(event, "state_key").filter(|target| ctx.bot != Some(target)) else {
+                return Vec::new();
+            };
+            member_line(ctx, line, target, content, previous.unwrap_or(&null)).into_iter().collect()
         }
-        "m.room.tombstone" => Some("This chat continues in another room".into()),
-        _ if ctx.direct => None,
-        "m.room.name" => Some(match text(content, "name").filter(|name| !name.is_empty()) {
-            Some(name) => format!("{who} changed the group name to “{name}”"),
-            None => format!("{who} removed the group name"),
-        }),
-        "m.room.topic" => Some(format!("{who} changed the group description")),
-        "m.room.avatar" => Some(format!("{who} changed the group photo")),
-        _ => None,
+        "m.room.tombstone" => one("migrated", say::MOVED),
+        "m.room.encryption" => one("encryption", say::ENCRYPTED),
+        "m.room.pinned_events" => {
+            let count = |content: &Value| content.get("pinned").and_then(Value::as_array).map_or(0, Vec::len);
+            match count(content).cmp(&previous.map_or(0, count)) {
+                std::cmp::Ordering::Greater => one("pinned", say::PINNED),
+                std::cmp::Ordering::Less => one("other", say::UNPINNED),
+                std::cmp::Ordering::Equal => Vec::new(),
+            }
+        }
+        TIMER => {
+            let length = |content: &Value| content.get("timer").and_then(Value::as_i64).unwrap_or(0).max(0) / 1000;
+            // A bridge writes it again as it was.
+            if previous.map_or(0, length) == length(content) {
+                return Vec::new();
+            }
+            with("timer", length(content).to_string(), say::NEW_TIMER)
+        }
+        // The rest is of groups: the network of a chat with one person has no
+        // name, picture or rules of it.
+        _ if ctx.direct => Vec::new(),
+        "m.room.create" => one("created", say::CREATED),
+        "m.room.name" => match filled(content, "name") {
+            Some(name) => with("renamed", name.to_string(), say::RENAMED),
+            None => one("other", say::NAME_REMOVED),
+        },
+        "m.room.topic" => one("description", say::NEW_DESCRIPTION),
+        "m.room.avatar" => match filled(content, "url").is_some() || content.get("file").is_some() {
+            true => one("picture", say::NEW_PICTURE),
+            false => one("picture_removed", say::PICTURE_REMOVED),
+        },
+        "m.room.power_levels" => {
+            // The first rules are those the room was made with.
+            let Some(previous) = previous.filter(|_| previous != Some(content)) else { return Vec::new() };
+            let lines = levels_lines(ctx, line, content, previous);
+            if lines.is_empty() { one("settings", say::NEW_SETTINGS) } else { lines }
+        }
+        "m.room.join_rules" | "m.room.history_visibility" | "m.room.guest_access" => match previous {
+            Some(previous) if previous != content => one("settings", say::NEW_SETTINGS),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
     }
 }
 
-fn membership_notice(
+/// Who became an administrator, and who is none any more.
+fn levels_lines(
     ctx: &RoomContext,
-    who: &str,
-    own_change: bool,
+    line: impl Fn(&str, &str) -> ServiceLine,
+    content: &Value,
+    previous: &Value,
+) -> Vec<ServiceLine> {
+    let users = |content: &Value| content.get("users").and_then(Value::as_object).cloned().unwrap_or_default();
+    let admin = |content: &Value, user: &str| {
+        let level = |value: Option<&Value>| value.and_then(Value::as_i64);
+        let own = level(content.get("users").and_then(|users| users.get(user)));
+        own.or_else(|| level(content.get("users_default"))).unwrap_or(0) >= ADMIN_LEVEL
+    };
+    let people: std::collections::BTreeSet<String> =
+        users(content).into_iter().chain(users(previous)).map(|(user, _)| user).collect();
+    let people = people.iter().filter(|user| ctx.bot != Some(user.as_str()));
+    let changed = people.filter_map(|user| {
+        let (kind, text) = match (admin(previous, user), admin(content, user)) {
+            (false, true) => ("promoted", say::PROMOTED),
+            (true, false) => ("demoted", say::DEMOTED),
+            _ => return None,
+        };
+        Some(ServiceLine { targets: vec![ctx.name(user)], ..line(kind, text) })
+    });
+    changed.collect()
+}
+
+fn member_line(
+    ctx: &RoomContext,
+    line: impl Fn(&str, &str) -> ServiceLine,
     target: &str,
     content: &Value,
     previous: &Value,
-) -> Option<String> {
+) -> Option<ServiceLine> {
+    // A bridge says why it brings the members of a room up to date.
+    if content.get("com.beeper.change_reason").is_some() {
+        return None;
+    }
     // The member list may not have the name of someone who has left.
-    let target_name = text(content, "displayname")
-        .or_else(|| text(previous, "displayname"))
+    let name = filled(content, "displayname")
+        .or_else(|| filled(previous, "displayname"))
         .map_or_else(|| ctx.name(target), str::to_string);
     let before = text(previous, "membership").unwrap_or("leave");
+    // Somebody does it alone, or it is done to them.
+    let alone = |kind: &str, text: &str| Some(ServiceLine { actor_name: Some(name.clone()), ..line(kind, text) });
+    let done = |kind: &str, text: &str| Some(ServiceLine { targets: vec![name.clone()], ..line(kind, text) });
+    let own_change = line("", "").actor.as_deref() == Some(target);
     match text(content, "membership")? {
         "join" if before == "join" => {
-            let (old, new) = (text(previous, "displayname"), text(content, "displayname"));
-            match (old, new) {
-                (Some(old), Some(new)) if old != new && !ctx.direct => {
-                    Some(format!("{old} changed their name to {new}"))
-                }
-                _ => None,
-            }
+            let (old, new) = (filled(previous, "displayname")?, filled(content, "displayname")?);
+            (old != new && !ctx.direct).then(|| ServiceLine {
+                actor_name: Some(old.to_string()),
+                value: Some(new.to_string()),
+                ..line("other", say::NEW_PERSON_NAME)
+            })
         }
         "join" | "invite" if ctx.direct => None,
-        "join" => Some(format!("{target_name} joined")),
-        "invite" => Some(format!("{who} invited {target_name}")),
-        "leave" => Some(match (own_change, before) {
-            (true, "invite") => format!("{target_name} declined the invitation"),
-            (true, _) => format!("{target_name} left"),
-            (false, "ban") => format!("{who} unbanned {target_name}"),
-            (false, "invite") => format!("{who} withdrew the invitation of {target_name}"),
-            (false, _) => format!("{who} removed {target_name}"),
-        }),
-        "ban" => Some(format!("{who} banned {target_name}")),
+        "join" => alone("joined", say::JOINED),
+        "invite" => done("added", say::ADDED),
+        "leave" => match (own_change, before) {
+            (true, "invite") => alone("other", say::INVITATION_DECLINED),
+            (true, _) => alone("left", say::LEFT),
+            (false, "ban") => done("other", say::UNBANNED),
+            (false, "invite") => done("other", say::INVITATION_TAKEN_BACK),
+            (false, _) => done("removed", say::REMOVED),
+        },
+        "ban" => done("removed", say::REMOVED),
         _ => None,
     }
 }
@@ -869,8 +1232,9 @@ mod tests {
 
     fn map_with(bot: Option<&str>, direct: bool, event: Value, undecryptable: bool) -> Mapped {
         let names = names();
-        let ctx = RoomContext { account: "matrix-1", chat: "!r:x", me: "@me:x", direct, bot, names: &names };
-        map_event(&ctx, &event, undecryptable)
+        let (me, bridged) = ("@me:x", bot.is_some());
+        let ctx = RoomContext { account: "matrix-1", chat: "!r:x", me, direct, bot, bridged, names: &names };
+        map_event(&ctx, &event, undecryptable.then_some(say::KEY_AWAITED))
     }
 
     fn event(kind: &str, sender: &str, content: Value) -> Value {
@@ -886,9 +1250,42 @@ mod tests {
 
     fn body(event: Value) -> String {
         match mapped(event).content {
-            Content::Text { body } | Content::Notice { body } => body,
+            Content::Text { body } => body,
             other => panic!("no text: {other:?}"),
         }
+    }
+
+    fn lines_in(direct: bool, event: Value) -> Vec<ServiceLine> {
+        let one = |mapped: Mapped| match mapped {
+            Mapped::Message { message, .. } => match message.content {
+                Content::Service(line) => line,
+                other => panic!("no line: {other:?}"),
+            },
+            other => panic!("not a message: {other:?}"),
+        };
+        match map_in(direct, event, false) {
+            Mapped::Ignored => Vec::new(),
+            Mapped::Several(several) => several.into_iter().map(one).collect(),
+            mapped => vec![one(mapped)],
+        }
+    }
+
+    /// The only line of an event: its kind, its text, and who and what is in
+    /// the other fields.
+    fn told(event: Value) -> (String, String, Option<String>, Vec<String>, Option<String>) {
+        let mut lines = lines_in(false, event);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = lines.remove(0);
+        (line.kind, line.text, line.actor_name, line.targets, line.value)
+    }
+
+    fn state(kind: &str, sender: &str, content: Value, previous: Value) -> Value {
+        let mut event = event(kind, sender, content);
+        event["state_key"] = json!("");
+        if !previous.is_null() {
+            event["unsigned"] = json!({"prev_content": previous});
+        }
+        event
     }
 
     fn media_of(content: Value) -> Media {
@@ -1021,6 +1418,7 @@ mod tests {
             sender: "@ana:x".into(),
             ts: 2000,
             content: Content::Text { body: "new".into() },
+            entities: Some(Vec::new()),
             quiet: false,
         };
         assert_eq!(map_in(false, edit_event("$1"), false), Mapped::Edit(expected.clone()));
@@ -1182,7 +1580,11 @@ mod tests {
         let timer = |kind: &str| json!({"status": "SUCCESS", "disappearing_timer": {"type": kind, "timer": 5000}});
         let sent = event("x", "x", json!({}))["origin_server_ts"].as_i64().unwrap();
         assert_eq!(bridge_says(timer("after_send")).expires, Some(sent + 5000));
-        assert_eq!(bridge_says(timer("after_read")).expires, None);
+        // The other kinds start when the message is read.
+        for kind in ["after_read", "after_read_by_recipient"] {
+            let report = bridge_says(timer(kind));
+            assert_eq!((report.expires, report.timer), (None, Some(5000)), "{kind}");
+        }
         let endless = json!({"status": "SUCCESS", "disappearing_timer": {"type": "after_send", "timer": i64::MAX}});
         assert_eq!(bridge_says(endless).expires, None);
     }
@@ -1290,22 +1692,354 @@ mod tests {
     fn membership_notices() {
         let join = json!({"membership": "join", "displayname": "Ana"});
         let leave = json!({"membership": "leave"});
-        assert_eq!(body(member("@ana:x", "@ana:x", join.clone(), json!({}))), "Ana joined");
-        assert_eq!(body(member("@ana:x", "@ana:x", leave.clone(), join.clone())), "Ana left");
-        assert_eq!(body(member("@bob:x", "@ana:x", leave.clone(), join.clone())), "Bob removed Ana");
-        assert_eq!(body(member("@bob:x", "@ana:x", json!({"membership": "invite"}), leave.clone())), "Bob invited Ana");
+        let invite = json!({"membership": "invite"});
+        let ban = json!({"membership": "ban"});
+        let of = |sender: &str, content: &Value, previous: &Value| {
+            let (kind, text, actor, targets, value) =
+                told(member(sender, "@ana:x", content.clone(), previous.clone()));
+            assert_eq!(value, None);
+            (kind, text, actor.unwrap(), targets.join(","))
+        };
+        let line = |kind: &str, text: &str, actor: &str, targets: &str| {
+            (kind.to_string(), text.to_string(), actor.to_string(), targets.to_string())
+        };
+        assert_eq!(of("@ana:x", &join, &json!({})), line("joined", say::JOINED, "Ana", ""));
+        assert_eq!(of("@ana:x", &leave, &join), line("left", say::LEFT, "Ana", ""));
+        assert_eq!(of("@bob:x", &leave, &join), line("removed", say::REMOVED, "Bob", "Ana"));
+        assert_eq!(of("@bob:x", &ban, &join), line("removed", say::REMOVED, "Bob", "Ana"));
+        assert_eq!(of("@bob:x", &invite, &leave), line("added", say::ADDED, "Bob", "Ana"));
+        assert_eq!(of("@bob:x", &leave, &ban), line("other", say::UNBANNED, "Bob", "Ana"));
+        assert_eq!(of("@ana:x", &leave, &invite), line("other", say::INVITATION_DECLINED, "Ana", ""));
+        assert_eq!(of("@bob:x", &leave, &invite), line("other", say::INVITATION_TAKEN_BACK, "Bob", "Ana"));
+
         let renamed = json!({"membership": "join", "displayname": "Anita"});
-        assert_eq!(body(member("@ana:x", "@ana:x", renamed, join.clone())), "Ana changed their name to Anita");
-        // A new avatar is not worth a line.
-        let ignored = [
-            map_in(false, member("@ana:x", "@ana:x", join.clone(), join.clone()), false),
-            map_in(false, member("@bot:x", "@bot:x", join.clone(), json!({})), false),
-            map_in(true, member("@ana:x", "@ana:x", join, json!({})), false),
-        ];
-        assert!(ignored.iter().all(|m| *m == Mapped::Ignored));
-        let mut name = event("m.room.name", "@ana:x", json!({"name": "Trip"}));
-        name["state_key"] = json!("");
-        assert_eq!(body(name), "Ana changed the group name to “Trip”");
+        let (kind, text, actor, targets, value) = told(member("@ana:x", "@ana:x", renamed.clone(), join.clone()));
+        assert_eq!((kind.as_str(), text.as_str()), ("other", say::NEW_PERSON_NAME));
+        assert_eq!((actor.as_deref(), targets.len(), value.as_deref()), (Some("Ana"), 0, Some("Anita")));
+
+        // Neither a new picture of somebody, nor the bot, nor what its bridge
+        // brings up to date, nor who comes into a chat with one person.
+        let mut told_why = member("@ana:x", "@ana:x", leave, join.clone());
+        told_why["content"]["com.beeper.change_reason"] = json!("sync");
+        assert!(lines_in(false, told_why).is_empty());
+        assert!(lines_in(false, member("@ana:x", "@ana:x", join.clone(), join.clone())).is_empty());
+        assert!(lines_in(false, member("@bot:x", "@bot:x", join.clone(), json!({}))).is_empty());
+        assert!(lines_in(true, member("@ana:x", "@ana:x", join.clone(), json!({}))).is_empty());
+        assert!(lines_in(true, member("@ana:x", "@ana:x", renamed, join)).is_empty());
+    }
+
+    /// Changes of a room, with the kind and the text of the line of each.
+    fn changes() -> Vec<(Value, &'static str, &'static str)> {
+        let of = |kind: &str, content: Value, previous: Value| state(kind, "@ana:x", content, previous);
+        let null = Value::Null;
+        let pins = |ids: &[&str]| json!({"pinned": ids});
+        vec![
+            (of("m.room.create", json!({}), null.clone()), "created", say::CREATED),
+            (of("m.room.name", json!({"name": "Trip"}), null.clone()), "renamed", say::RENAMED),
+            (of("m.room.name", json!({"name": ""}), json!({"name": "Trip"})), "other", say::NAME_REMOVED),
+            (of("m.room.topic", json!({"topic": "Trip"}), null.clone()), "description", say::NEW_DESCRIPTION),
+            (of("m.room.avatar", json!({"url": "mxc://x/a"}), null.clone()), "picture", say::NEW_PICTURE),
+            (of("m.room.avatar", json!({}), json!({"url": "mxc://x/a"})), "picture_removed", say::PICTURE_REMOVED),
+            (of("m.room.pinned_events", pins(&["$1"]), null.clone()), "pinned", say::PINNED),
+            (of("m.room.pinned_events", pins(&[]), pins(&["$1"])), "other", say::UNPINNED),
+            (of("m.room.encryption", json!({"algorithm": "x"}), null.clone()), "encryption", say::ENCRYPTED),
+            (of("m.room.tombstone", json!({"replacement_room": "!n:x"}), null), "migrated", say::MOVED),
+            (of("m.room.join_rules", json!({"join_rule": "public"}), json!({"join_rule": "invite"})), "settings",
+                say::NEW_SETTINGS),
+            (of("m.room.history_visibility", json!({"history_visibility": "shared"}),
+                json!({"history_visibility": "joined"})), "settings", say::NEW_SETTINGS),
+            (of("m.room.guest_access", json!({"guest_access": "forbidden"}), json!({"guest_access": "can_join"})),
+                "settings", say::NEW_SETTINGS),
+            (of("m.room.power_levels", json!({"events_default": 50}), json!({"events_default": 0})), "settings",
+                say::NEW_SETTINGS),
+            (of(TIMER, json!({"type": "after_send", "timer": 86_400_000}), json!({})), "timer", say::NEW_TIMER),
+        ]
+    }
+
+    #[test]
+    fn every_state_event_has_a_kind() {
+        for (event, kind, text) in changes() {
+            let (told_kind, told_text, actor, targets, _) = told(event.clone());
+            assert_eq!((told_kind.as_str(), told_text.as_str()), (kind, text), "{event}");
+            assert_eq!((actor.as_deref(), targets.len()), (Some("Ana"), 0), "{event}");
+        }
+        // The value is told apart, and the time of a timer is in seconds.
+        assert_eq!(told(state("m.room.name", "@ana:x", json!({"name": "Trip"}), json!({}))).4.as_deref(), Some("Trip"));
+        let timer = |ms: i64, before: i64| state(TIMER, "@ana:x", json!({"timer": ms}), json!({"timer": before}));
+        assert_eq!(told(timer(86_400_000, 0)).4.as_deref(), Some("86400"));
+        assert_eq!(told(timer(0, 86_400_000)).4.as_deref(), Some("0"));
+        // The first rules of a room, and the same ones again, are no change.
+        let rules = json!({"users": {"@ana:x": 100}});
+        for (content, previous) in [(rules.clone(), Value::Null), (rules.clone(), rules)] {
+            assert!(lines_in(false, state("m.room.power_levels", "@ana:x", content, previous)).is_empty());
+        }
+        assert!(lines_in(false, timer(5000, 5000)).is_empty());
+        assert!(lines_in(false, state("m.room.server_acl", "@ana:x", json!({}), json!({}))).is_empty());
+        // The name and the picture of a chat with one person are theirs.
+        for (event, kind, _) in changes() {
+            let stays = ["pinned", "encryption", "migrated", "timer"].contains(&kind)
+                || event["type"] == "m.room.pinned_events";
+            assert_eq!(!lines_in(true, event.clone()).is_empty(), stays, "{event}");
+        }
+    }
+
+    #[test]
+    fn no_line_holds_a_name() {
+        let join = json!({"membership": "join", "displayname": "Ana"});
+        let mut events: Vec<Value> = changes().into_iter().map(|(event, ..)| event).collect();
+        for content in ["join", "leave", "invite", "ban"] {
+            let content = json!({"membership": content, "displayname": "Anita"});
+            events.push(member("@bob:x", "@ana:x", content, join.clone()));
+        }
+        let levels = |level: i64| json!({"users": {"@bob:x": level}});
+        events.push(state("m.room.power_levels", "@ana:x", levels(100), levels(0)));
+        for line in events.into_iter().flat_map(|event| lines_in(false, event)) {
+            for name in ["Ana", "Bob", "Trip", "@", "{"] {
+                assert!(!line.text.contains(name), "{line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn promotions_are_told_apart() {
+        let change = |content: Value, previous: Value| {
+            let lines = lines_in(false, state("m.room.power_levels", "@ana:x", content, previous));
+            lines.into_iter().map(|line| (line.kind, line.targets.join(","))).collect::<Vec<_>>()
+        };
+        let users = |bob: i64, zoe: i64| json!({"users": {"@ana:x": 100, "@bob:x": bob, "@zoe:x": zoe}});
+        let line = |kind: &str, target: &str| (kind.to_string(), target.to_string());
+        assert_eq!(change(users(50, 0), users(0, 0)), [line("promoted", "Bob")]);
+        assert_eq!(change(users(0, 0), users(100, 0)), [line("demoted", "Bob")]);
+        // Two people at once are two lines, each a message of its own.
+        assert_eq!(change(users(0, 50), users(50, 0)), [line("demoted", "Bob"), line("promoted", "zoe")]);
+        let two = map_in(false, state("m.room.power_levels", "@ana:x", users(0, 50), users(50, 0)), false);
+        let Mapped::Several(two) = two else { panic!("{two:?}") };
+        let ids = two.iter().map(|one| match one {
+            Mapped::Message { message, .. } => message.id.as_str(),
+            other => panic!("not a message: {other:?}"),
+        });
+        assert_eq!(ids.collect::<Vec<_>>(), ["$1", "$1#1"]);
+        assert_eq!((event_of("$1#1"), event_of("$1")), ("$1", "$1"));
+        // Neither to more rights nor to fewer ones.
+        assert_eq!(change(users(100, 0), users(50, 0)), [line("settings", "")]);
+        // Everybody may be one from the start.
+        let everybody = |level: i64| json!({"users_default": 50, "users": {"@bob:x": level}});
+        assert_eq!(change(everybody(0), json!({"users_default": 50})), [line("demoted", "Bob")]);
+    }
+
+    #[test]
+    fn the_bot_makes_no_noise() {
+        for (mut event, kind, _) in changes() {
+            event["sender"] = json!("@bot:x");
+            assert!(lines_in(false, event.clone()).is_empty(), "{event}");
+            // Unless it writes what somebody did in the other network.
+            event["content"][SET_BY] = json!("@bob:x");
+            let told = ["renamed", "description", "picture", "picture_removed", "timer"].contains(&kind)
+                || event["type"] == "m.room.name";
+            let lines = lines_in(false, event.clone());
+            assert_eq!(lines.iter().map(|line| line.actor_name.as_deref()).collect::<Vec<_>>(),
+                if told { vec![Some("Bob")] } else { vec![] }, "{event}");
+        }
+        for (mut event, ..) in changes() {
+            event["content"][HIDDEN] = json!(true);
+            assert!(lines_in(false, event.clone()).is_empty(), "{event}");
+        }
+        let of = |event: Value| mentioned_users(&event).map(str::to_string).collect::<Vec<_>>();
+        assert!(of(state("m.room.name", "@bot:x", json!({SET_BY: "@bob:x"}), json!({}))).contains(&"@bob:x".into()));
+    }
+
+    #[test]
+    fn a_call_notice_is_a_call_entry() {
+        let notice = |kind: &str, action: Value| {
+            event("m.room.message", "@ana:x", json!({"msgtype": kind, "body": "Incoming call", ACTION: action}))
+        };
+        for (msgtype, call, video) in [("m.notice", "voice", false), ("m.text", "video", true)] {
+            let message = mapped(notice(msgtype, json!({"type": "call", "call_type": call})));
+            assert_eq!(message.content, calls::entry(video));
+            assert!(message.buttons.is_empty());
+        }
+        // Any other is what the bridge says, as a line.
+        let timer = mapped(notice("m.notice", json!({"type": "disappearing_timer", "timer": 5})));
+        let Content::Service(line) = &timer.content else { panic!("{timer:?}") };
+        assert_eq!((line.kind.as_str(), line.text.as_str()), ("other", "Incoming call"));
+        assert_eq!(line.actor_name.as_deref(), Some("Ana"));
+        let mut hidden = notice("m.notice", json!({"type": "call"}));
+        hidden["content"][HIDDEN] = json!(true);
+        assert_eq!(map_in(false, hidden, false), Mapped::Ignored);
+    }
+
+    #[test]
+    fn a_preview_is_read() {
+        let of = |previews: Value| {
+            let content = json!({"msgtype": "m.text", "body": "see https://example.org/a", PREVIEWS: previews});
+            mapped(event("m.room.message", "@ana:x", content)).preview
+        };
+        let whole = json!({"matched_url": "https://example.org/a", "og:title": "Title", "og:description": "Words",
+            "og:site_name": "Example", "og:image": "mxc://x/p", "matrix:image:size": 1000});
+        let expected = LinkPreview {
+            url: "https://example.org/a".into(),
+            site: Some("Example".into()),
+            title: Some("Title".into()),
+            description: Some("Words".into()),
+            image: None,
+        };
+        assert_eq!(of(json!([whole])), Some(expected.clone()));
+        assert!(matches!(preview_picture(&json!({PREVIEWS: [whole]})), Some(MediaSource::Plain(_))));
+        // Without a name of its own, a page is told by its server.
+        let mut nameless = whole.clone();
+        nameless.as_object_mut().unwrap().remove("og:site_name");
+        assert_eq!(of(json!([nameless])).unwrap().site.as_deref(), Some("example.org"));
+        // Nothing is known, there is none, or it is no address.
+        let url = "https://example.org/a";
+        for nothing in [json!([]), json!([{"matched_url": url}]), json!([{"og:title": "x"}]), json!("x"),
+            json!([{"matched_url": "javascript:x", "og:title": "x"}])]
+        {
+            assert_eq!(of(nothing.clone()), None, "{nothing}");
+        }
+        // A picture of an encrypted chat, and one that is too big.
+        let key = json!({"kty": "oct", "key_ops": ["encrypt", "decrypt"], "alg": "A256CTR", "ext": true,
+            "k": "aWF6-32KGYaC3A_FEUCk1Bt0JA37zP0wrStgmdCaW-0"});
+        let file = json!({"url": "mxc://x/p", "key": key, "iv": "w+sE15fzSc0AAAAAAAAAAA", "v": "v2",
+            "hashes": {"sha256": "fdSLu/YkRx3Wyh3KQabP3rd6+SFiKg5lsJZQHtkSAYA"}});
+        let locked =
+            json!({"matched_url": url, "og:title": "x", "beeper:image:encryption": file, "og:image:size": 1000});
+        assert!(matches!(preview_picture(&json!({PREVIEWS: [locked]})), Some(MediaSource::Encrypted(_))));
+        for size in [json!(LARGEST_PREVIEW + 1), json!(-1), json!(null)] {
+            let mut big = whole.clone();
+            big["matrix:image:size"] = size;
+            assert!(preview_picture(&json!({PREVIEWS: [big]})).is_none());
+            assert!(of(json!([big])).is_some());
+        }
+        // What is written here reads the same.
+        let written = preview_content(&expected, Some((MediaSource::Plain("mxc://x/p".into()), 1000)));
+        assert_eq!(of(json!([written])), Some(expected));
+        assert!(preview_picture(&json!({PREVIEWS: [written]})).is_some());
+    }
+
+    #[test]
+    fn a_message_profile_changes_the_name() {
+        let of = |profile: Value, body: &str| {
+            mapped(event("m.room.message", "@ana:x", json!({"msgtype": "m.text", "body": body, PROFILE: profile})))
+        };
+        let message = of(json!({"id": "bot 1", "displayname": "News", "has_fallback": true}), "News: hello");
+        assert_eq!((message.sender_name.as_str(), message.sender.as_str()), ("News", "@ana:x#bot 1"));
+        assert_eq!(author(&message.sender), "@ana:x");
+        assert_eq!(message.content, Content::Text { body: "hello".into() });
+        // The name stays when it is not said to be only for other programs.
+        let message = of(json!({"id": "1", "displayname": "News"}), "News: hello");
+        assert_eq!(message.content, Content::Text { body: "News: hello".into() });
+        let message = of(json!({}), "hello");
+        assert_eq!((message.sender_name.as_str(), message.sender.as_str()), ("Ana", "@ana:x"));
+        for plain in ["@ana:x", "@a#b:x", "net:x:1", "", "@ana"] {
+            assert_eq!(author(plain), plain);
+        }
+    }
+
+    #[test]
+    fn gif_and_round_flags() {
+        let video = |info: Value| {
+            json!({"msgtype": "m.video", "body": "a.mp4", "url": "mxc://x/v", "info": info})
+        };
+        let plain = media_of(video(json!({"mimetype": "video/mp4"})));
+        assert!(!plain.gif && !plain.round);
+        let gif = media_of(video(json!({"mimetype": "video/mp4", "fi.mau.gif": true})));
+        assert!(gif.gif && !gif.round);
+        let mut round = video(json!({"mimetype": "video/mp4"}));
+        round["org.matrix.msc3245.voice"] = json!({});
+        assert!(media_of(round).round);
+        let picture = json!({"msgtype": "m.image", "body": "a", "url": "mxc://x/i", "info": {"fi.mau.gif": true}});
+        assert!(!media_of(picture).gif);
+    }
+
+    #[test]
+    fn view_once_is_marked() {
+        let picture = |count: Value| {
+            media_of(json!({"msgtype": "m.image", "body": "a", "url": "mxc://x/i",
+                "com.beeper.view_limited": {"type": "view_once", "count": count}}))
+        };
+        assert!(picture(json!(1)).view_once);
+        assert!(!picture(json!(2)).view_once && !picture(json!(null)).view_once);
+        // Once it was opened, there is nothing to open.
+        let update = json!({"m.relates_to": {"rel_type": "m.reference", "event_id": "$0"},
+            "com.beeper.view_limited": {"remaining_count": 0}});
+        let spent = map_in(false, event("com.beeper.view_limited_update", "@ana:x", update), false);
+        assert_eq!(spent, Mapped::Viewed("$0".into()));
+        // A file that the bridge has not fetched is there all the same.
+        let waiting = json!({"msgtype": "m.image", "body": "a", UNRESOLVED: {"id": "1"},
+            "info": {"mimetype": "image/jpeg"}});
+        assert_eq!(media_of(waiting.clone()).path, None);
+        assert!(sources(&event("m.room.message", "@ana:x", waiting)).is_none());
+    }
+
+    #[test]
+    fn a_text_keeps_its_formatting() {
+        let content = |msgtype: &str, body: &str, html: &str| {
+            json!({"msgtype": msgtype, "body": body, "format": "org.matrix.custom.html", "formatted_body": html})
+        };
+        let said = |content: Value| {
+            let message = mapped(event("m.room.message", "@ana:x", content));
+            let Content::Text { body } = message.content else { panic!() };
+            let entity = |e: TextEntity| (e.start, e.len, e.kind, e.value);
+            (body, message.entities.into_iter().map(entity).collect::<Vec<_>>())
+        };
+        let bold = |start, len| vec![(start, len, "bold".to_string(), None)];
+        assert_eq!(said(content("m.text", "a **b**", "a <b>b</b>")), ("a b".into(), bold(2, 1)));
+        assert_eq!(said(content("m.emote", "waves", "<b>waves</b>")), ("* Ana waves".into(), bold(6, 5)));
+        // Nothing in it, or another form: the plain text.
+        assert_eq!(said(content("m.text", "plain", " ")), ("plain".into(), vec![]));
+        let mut other = content("m.text", "plain", "<b>x</b>");
+        other["format"] = json!("other");
+        assert_eq!(said(other), ("plain".into(), vec![]));
+        // A mention shows how the person is called here.
+        let html = "<a href=\"https://matrix.to/#/@bob:x\">bobby</a> hi";
+        let mention = vec![(0, 4, "mention".to_string(), Some("@bob:x".to_string()))];
+        assert_eq!(said(content("m.text", "bobby hi", html)), ("@Bob hi".into(), mention));
+    }
+
+    #[test]
+    fn a_caption_keeps_its_formatting() {
+        let picture = json!({"msgtype": "m.image", "body": "look *here*", "filename": "a.jpg", "url": "mxc://x/i",
+            "format": "org.matrix.custom.html", "formatted_body": "look <em>here</em>"});
+        let message = mapped(event("m.room.message", "@ana:x", picture));
+        let Content::Media(media) = &message.content else { panic!() };
+        assert_eq!(media.caption.as_deref(), Some("look here"));
+        let italic = TextEntity { start: 5, len: 4, kind: "italic".into(), ..Default::default() };
+        assert_eq!(message.entities, [italic]);
+    }
+
+    #[test]
+    fn an_unknown_event_without_text_is_nothing() {
+        assert_eq!(body(event("org.custom", "@ana:x", json!({"body": "words"}))), "words");
+        assert_eq!(map_in(false, event("org.custom", "@ana:x", json!({"x": 1})), false), Mapped::Ignored);
+        assert_eq!(map_in(false, event("org.custom", "@ana:x", json!({"body": " "})), false), Mapped::Ignored);
+        let unknown = event("m.room.message", "@ana:x", json!({"msgtype": "org.new"}));
+        assert_eq!(map_in(false, unknown, false), Mapped::Ignored);
+        let custom = state("org.custom", "@ana:x", json!({"body": "x"}), json!({}));
+        assert_eq!(map_in(false, custom, false), Mapped::Ignored);
+    }
+
+    #[test]
+    fn a_nudge_is_a_mention_in_a_group() {
+        let nudge = json!({"msgtype": "m.text", "body": "!", "com.beeper.nudge": true});
+        let nudge = event("m.room.message", "@ana:x", nudge);
+        assert!(mapped(nudge.clone()).mention);
+        let Mapped::Message { message, .. } = map_in(true, nudge, false) else { panic!() };
+        assert!(!message.mention);
+    }
+
+    #[test]
+    fn the_time_a_message_stays_is_read() {
+        let of = |kind: &str| {
+            let timer = json!({"type": kind, "timer": 5000});
+            let content = json!({"msgtype": "m.text", "body": "x", "com.beeper.disappearing_timer": timer});
+            match map_in(false, event("m.room.message", "@ana:x", content), false) {
+                Mapped::Message { message, timer, .. } => (message.expires, timer),
+                other => panic!("not a message: {other:?}"),
+            }
+        };
+        assert_eq!(of("after_send"), (Some(6000), None));
+        assert_eq!((of("after_read"), of("after_read_by_recipient")), ((None, Some(5000)), (None, Some(5000))));
+        assert_eq!(of("other"), (None, None));
     }
 
     #[test]
@@ -1318,10 +2052,9 @@ mod tests {
     }
 
     #[test]
-    fn malformed_and_unknown_events_are_ignored() {
+    fn malformed_events_are_ignored() {
         assert_eq!(map_in(false, json!({}), false), Mapped::Ignored);
         assert_eq!(map_in(false, json!([1]), false), Mapped::Ignored);
-        assert_eq!(map_in(false, event("org.custom", "@ana:x", json!({"body": "x"})), false), Mapped::Ignored);
         assert_eq!(map_in(false, event("m.reaction", "@ana:x", json!({})), false), Mapped::Ignored);
     }
 

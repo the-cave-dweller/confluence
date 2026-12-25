@@ -10,11 +10,12 @@ use matrix_sdk::Room;
 use matrix_sdk::media::{MediaFormat, MediaThumbnailSettings};
 use matrix_sdk::room::edit::EditedContent;
 use matrix_sdk::ruma::events::room::MediaSource;
-use matrix_sdk::ruma::events::room::message::{FormattedBody, MessageFormat, RoomMessageEventContentWithoutRelation};
+use matrix_sdk::ruma::events::room::message::RoomMessageEventContentWithoutRelation;
 use matrix_sdk::ruma::{EventId, OwnedMxcUri, TransactionId, UInt};
 use serde_json::{Value, json};
 
 use crate::backend::{Session, event_id};
+use crate::compose::Prepared;
 use crate::links::ReactionRow;
 use crate::mapping::{self, Mapped};
 use crate::sync::now;
@@ -23,6 +24,8 @@ use crate::{errors, format, media, raw, say};
 
 /// Answered messages looked up for one page of a chat.
 const QUOTES: usize = 20;
+/// Pictures of emoji fetched for the texts of a chat that is opened.
+const TEXT_EMOJI: usize = 100;
 /// Side of the picture of a reaction, in pixels.
 const REACTION_SIZE: u32 = 96;
 
@@ -39,22 +42,21 @@ fn bare(emoji: &str) -> String {
 /// The new text of a message, of the kind the message was sent as. Nothing for
 /// what is only shown as text, such as a place, an emote or a poll: the edit
 /// would turn it into plain text for everybody.
-fn replacement_text(
-    original: &Value,
-    body: &str,
-    html: Option<String>,
-) -> Option<RoomMessageEventContentWithoutRelation> {
+fn replacement_text(original: &Value, new: &Prepared) -> Option<RoomMessageEventContentWithoutRelation> {
     use RoomMessageEventContentWithoutRelation as Text;
     if original["type"] != "m.room.message" {
         return None;
     }
-    match (original["content"]["msgtype"].as_str()?, html) {
-        ("m.text", None) => Some(Text::text_plain(body)),
-        ("m.text", Some(html)) => Some(Text::text_html(body, html)),
-        ("m.notice", None) => Some(Text::notice_plain(body)),
-        ("m.notice", Some(html)) => Some(Text::notice_html(body, html)),
-        _ => None,
-    }
+    let text = match (original["content"]["msgtype"].as_str()?, &new.html) {
+        ("m.text", _) => new.text(),
+        ("m.notice", None) => Text::notice_plain(&new.body),
+        ("m.notice", Some(html)) => Text::notice_html(&new.body, html),
+        _ => return None,
+    };
+    Some(match &new.mentions {
+        Some(mentions) => text.add_mentions(mentions.clone()),
+        None => text,
+    })
 }
 
 impl Session {
@@ -73,11 +75,17 @@ impl Session {
             self.reread(room, id);
         }
         for address in wanted.pictures {
-            self.fetch_reaction(address);
+            self.fetch_emoji(address);
+        }
+        let chat = self.chat_of(room);
+        for (call, until) in wanted.rings {
+            self.watch_ring(chat.clone(), call, until);
+        }
+        if self.is_watched(&chat) {
+            wanted.emoji.into_iter().for_each(|address| self.fetch_emoji(address));
         }
         // An old conversation is full of answers to older messages, so only
         // those of the chat that is being looked at are worth a request.
-        let chat = self.chat_of(room);
         if self.is_watched(&chat) && !wanted.quotes.is_empty() {
             let (session, room) = (self.clone(), room.clone());
             self.spawn(async move {
@@ -102,7 +110,15 @@ impl Session {
         });
     }
 
-    fn fetch_reaction(self: &Arc<Self>, address: String) {
+    /// Fetches the pictures that the texts of a chat lack.
+    pub fn fetch_text_emoji(self: &Arc<Self>, chat: &str) {
+        for address in self.links.emoji_wanted(chat, TEXT_EMOJI) {
+            self.fetch_emoji(address);
+        }
+    }
+
+    /// Fetches the picture of an emoji, for reactions and texts.
+    fn fetch_emoji(self: &Arc<Self>, address: String) {
         if !self.first_attempt(&address) {
             return;
         }
@@ -119,12 +135,17 @@ impl Session {
                 result = media::download(&session.client, source(), MediaFormat::File, &path, |_, _| ()).await;
             }
             if let Err(e) = result {
-                log::debug!("[matrix] picture of a reaction: {e:#}");
+                log::debug!("[matrix] picture of an emoji: {e:#}");
                 return;
             }
             for (chat, message) in session.links.reacted_with(&address) {
                 let mut batch = session.batch(&chat);
                 batch.refresh_reactions(&message);
+                batch.finish(false);
+            }
+            for (chat, message) in session.links.take_emoji_uses(&address) {
+                let mut batch = session.batch(&chat);
+                batch.refresh_emoji(&message);
                 batch.finish(false);
             }
         });
@@ -143,8 +164,8 @@ impl Session {
         };
         let names = self.names(room, mapping::mentioned_users(&event)).await;
         let bridge = self.bridge(room).await;
-        let context = self.context(chat, false, bridge.bot.as_deref(), &names);
-        let Mapped::Message { message, .. } = mapping::map_event(&context, &event, false) else { return };
+        let context = self.context(chat, false, &bridge, &names);
+        let Mapped::Message { message, .. } = mapping::map_event(&context, &event, None) else { return };
         if let Some(mut answer) = self.host.get_message(&self.account, chat, id) {
             answer.reply = Some(crate::timeline::preview(&message));
             self.host.upsert_message(answer, false);
@@ -170,7 +191,14 @@ impl Session {
             Content::Media(media) if media.kind != MediaKind::Sticker => Some(media.kind),
             _ => bail!(say::NOT_TEXT),
         };
-        if let Some(features) = self.bridge(&room).await.features {
+        let entities = match entities {
+            Some(entities) => entities.to_vec(),
+            None => format::carried(words(&stored.content), &stored.entities, body),
+        };
+        let features = self.bridge(&room).await.features;
+        let new = self.prepared(&room, features.as_deref(), body, &entities).await;
+        let body = new.body.as_str();
+        if let Some(features) = features {
             let edits = self.links.edits_of(chat, message, self.me.as_str()).len();
             let most = features.edit_max_count as usize;
             if too_late(stored.ts, features.edit_max_age) || (most > 0 && edits >= most) {
@@ -184,19 +212,13 @@ impl Session {
                 return Err(Refused(say::TOO_LONG.into()).into());
             }
         }
-        let entities = match entities {
-            Some(entities) => entities.to_vec(),
-            None => format::carried(words(&stored.content), &stored.entities, body),
-        };
-        let html = format::to_html(body, &entities);
 
         let target = event_id(message)?;
         let (edited, shown) = match stored.content {
             Content::Media(media) => {
                 let caption = Some(body.to_string()).filter(|body| !body.trim().is_empty());
-                let formatted_caption = html.map(|body| FormattedBody { format: MessageFormat::Html, body });
-                let edited =
-                    EditedContent::MediaCaption { caption: caption.clone(), formatted_caption, mentions: None };
+                let (formatted_caption, mentions) = (new.formatted(), new.mentions.clone());
+                let edited = EditedContent::MediaCaption { caption: caption.clone(), formatted_caption, mentions };
                 (edited, Content::Media(confluence_core::model::Media { caption, ..media }))
             }
             _ => {
@@ -206,7 +228,7 @@ impl Session {
                     bail!(say::NOT_EDITED);
                 }
                 let original: Value = original.raw().deserialize_as_unchecked()?;
-                let text = replacement_text(&original, body, html).context(say::NOT_TEXT)?;
+                let text = replacement_text(&original, &new).context(say::NOT_TEXT)?;
                 (EditedContent::RoomMessage(text), Content::Text { body: body.to_string() })
             }
         };
@@ -214,7 +236,7 @@ impl Session {
         let edit = edit.map_err(errors::edit_refused).context(say::NOT_EDITED)?;
         room.send(edit).await.map_err(errors::refused).context(say::NOT_EDITED)?;
         let mut batch = self.batch(chat);
-        batch.show_edit(message, shown, entities);
+        batch.show_edit(message, shown, new.entities);
         self.settle(&room, batch, false);
         Ok(())
     }

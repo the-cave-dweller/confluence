@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::backend::{Session, event_id};
 use crate::links::ReadUpTo;
-use crate::mapping::{is_bridge_bot, localpart};
+use crate::mapping::{author, is_bridge_bot, localpart};
 use crate::rooms::tidy;
 use crate::sync::now;
 use crate::timeline::{ADDRESS, CUSTOM};
@@ -212,7 +212,7 @@ impl Session {
         for (receipt, (.., key)) in reacted.iter_mut().zip(reactions) {
             receipt.emoji = Some(if key.starts_with(ADDRESS) { format!("{CUSTOM}{key}") } else { key });
         }
-        let edits = self.links.edits_of(chat, id, &stored.sender);
+        let edits = self.links.edits_of(chat, id, author(&stored.sender));
         let mut info = MessageInfo {
             account: self.account.clone(),
             chat: chat.to_string(),

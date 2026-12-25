@@ -81,3 +81,35 @@ This address leads nowhere	Esta dirección no lleva a ninguna parte
 You need an invitation	Necesitas una invitación
 You are not in this chat	No estás en este chat
 There is no chat with this person yet	Aún no hay un chat con esta persona
+The group was created	Se creó el grupo
+The name was changed	Se cambió el nombre
+The name was removed	Se quitó el nombre
+The picture was changed	Se cambió la foto
+The picture was removed	Se quitó la foto
+The description was changed	Se cambió la descripción
+Somebody joined	Alguien se unió
+Somebody was added	Se añadió a alguien
+Somebody left	Alguien salió
+Somebody was removed	Se sacó a alguien
+A ban was lifted	Se levantó un veto
+An invitation was declined	Se rechazó una invitación
+An invitation was taken back	Se retiró una invitación
+Somebody changed their name	Alguien cambió su nombre
+Somebody is an administrator now	Alguien es ahora administrador
+Somebody is no longer an administrator	Alguien ya no es administrador
+The settings of the group were changed	Se cambiaron los ajustes del grupo
+A message was pinned	Se fijó un mensaje
+A message was unpinned	Se dejó de fijar un mensaje
+Messages are end-to-end encrypted	Los mensajes están cifrados de extremo a extremo
+The time for disappearing messages was changed	Se cambió el tiempo de los mensajes temporales
+This chat continues in another room	Este chat continúa en otra sala
+A call has started	Empezó una llamada
+Decline	Rechazar
+This call has ended	Esta llamada ya terminó
+The sender did not share the key with this device	Quien lo envió no compartió la clave con este dispositivo
+Sent before this device was added	Se envió antes de añadir este dispositivo
+Waiting for this message's key	Esperando la clave de este mensaje
+Open this on your phone	Ábrelo en tu teléfono
+This pack cannot be found	No se encuentra este paquete
+This account cannot keep packs of its own	Esta cuenta no puede guardar paquetes propios
+The sticker pack could not be changed	No se pudo cambiar el paquete de stickers

@@ -222,7 +222,7 @@ impl Session {
         raw.ok().flatten()?.get_field("content").ok().flatten()
     }
 
-    async fn write_room_data(&self, room: &Room, kind: &str, content: Value) -> Result<()> {
+    pub async fn write_room_data(&self, room: &Room, kind: &str, content: Value) -> Result<()> {
         let raw = Raw::new(&content)?.cast_unchecked();
         let written = room.set_account_data_raw(RoomAccountDataEventType::from(kind), raw).await;
         written.map_err(errors::refused).context(say::NOT_CHANGED)?;

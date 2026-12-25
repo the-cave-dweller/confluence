@@ -4,14 +4,17 @@
 //! The addresses hold the number of the account in that network and the answers
 //! hold people: of either, only a status or a reason goes to the log.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use confluence_core::backend::Refused;
 use confluence_core::network;
 use futures_util::future::join_all;
+use matrix_sdk::Room;
+use matrix_sdk::ruma::events::room::{EncryptedFile, MediaSource};
 use matrix_sdk::ruma::{OwnedMxcUri, OwnedRoomId, OwnedUserId, RoomId, UserId};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
@@ -20,7 +23,7 @@ use crate::contacts::{detail, is_wanted};
 use crate::mapping::{localpart, network_of_user};
 use crate::people::{IDENTIFIERS, Person, SERVICE};
 use crate::raw::{Failed, Method};
-use crate::{raw, say};
+use crate::{mapping, raw, say};
 
 /// Before the bridge, the account and the id of somebody who has no id of
 /// Matrix yet.
@@ -48,6 +51,8 @@ pub struct Abilities {
     search: bool,
     number: bool,
     username: bool,
+    /// It brings the sticker packs of its network.
+    packs: bool,
     /// What it knows of the groups it makes, by their kind.
     groups: Map<String, Value>,
 }
@@ -68,6 +73,8 @@ pub struct Found {
 pub struct Bridges {
     /// The connected accounts, once the server has told of them.
     pub logins: Option<Vec<Login>>,
+    /// The networks with an account that is not connected now.
+    away: HashSet<String>,
     abilities: HashMap<Login, Abilities>,
     contacts: HashMap<Login, (Instant, Vec<Found>)>,
     /// How to name to their bridges the people that these told of, by the id
@@ -79,6 +86,12 @@ impl Bridges {
     /// A new connection may find other programs there.
     pub fn forget(&mut self) {
         *self = Self { names: std::mem::take(&mut self.names), ..Self::default() };
+    }
+
+    /// Takes what the server tells of them.
+    pub fn read(&mut self, answer: &Value) {
+        let (logins, away) = logins(answer);
+        (self.logins, self.away) = (Some(logins), away);
     }
 
     fn remember(&mut self, found: &[Found]) {
@@ -108,6 +121,7 @@ impl Abilities {
             search: looks_up("search"),
             number: looks_up("lookup_phone"),
             username: looks_up("lookup_username"),
+            packs: answer["image_pack_import"].as_bool().unwrap_or_default(),
             groups: answer["group_creation"].as_object().cloned().unwrap_or_default(),
         }
     }
@@ -123,6 +137,45 @@ impl Abilities {
 fn words(name: &Value) -> Option<&str> {
     let words = name.as_str().or_else(|| name["text"].as_str()).or_else(|| name["name"].as_str());
     words.map(str::trim).filter(|words| !words.is_empty())
+}
+
+/// A sticker pack that an account has in another network.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Offer {
+    pub url: String,
+    pub network: String,
+    pub title: Option<String>,
+    pub count: u32,
+}
+
+/// The packs of an answer of the bridge of a network. How it writes them is not
+/// told anywhere: like the packs that it saves, or as a list of addresses.
+fn offers(network: &str, answer: &Value) -> Vec<Offer> {
+    let lists = ["packs", "image_packs"].into_iter().filter_map(|key| answer[key].as_array());
+    let read = |entry: &Value| {
+        let origin = [&entry["fi.mau.bridged_pack"], &entry["pack"]["fi.mau.bridged_pack"]];
+        let text = |of: &Value, keys: &[&str]| keys.iter().find_map(|key| words(&of[*key])).map(str::to_string);
+        let url = entry.as_str().map(str::to_string).or_else(|| text(entry, &["url", "pack_url"]));
+        let url = url.or_else(|| origin.into_iter().find_map(|origin| text(origin, &["url"])))?;
+        let names = ["title", "display_name", "name"];
+        let title = text(entry, &names).or_else(|| text(&entry["pack"], &names));
+        let images = entry["images"].as_object().map_or(0, |images| images.len() as u64);
+        let count = ["count", "sticker_count"].iter().find_map(|key| entry[*key].as_u64()).unwrap_or(images);
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        Some(Offer { url, network: network.to_string(), title, count })
+    };
+    lists.flatten().filter_map(read).collect()
+}
+
+/// The network that an address of a sticker pack is of.
+fn network_of_pack(url: &str) -> Option<&'static str> {
+    let host = url.split_once("://")?.1.split(['/', '?', '#']).next()?;
+    match host {
+        "t.me" | "telegram.me" => Some("telegram"),
+        "signal.art" => Some("signal"),
+        "wa.me" | "whatsapp.com" | "api.whatsapp.com" | "www.whatsapp.com" => Some("whatsapp"),
+        _ => None,
+    }
 }
 
 /// Reads somebody in an answer of the bridge of `login`.
@@ -188,11 +241,134 @@ impl Session {
         path: &[&str],
         body: Option<&Value>,
     ) -> Result<Value, Failed> {
+        self.ask_login_about(login, method, path, None, body).await
+    }
+
+    /// The same with something more after the address.
+    async fn ask_login_about(
+        &self,
+        login: &Login,
+        method: Method,
+        path: &[&str],
+        about: Option<(&str, &str)>,
+        body: Option<&Value>,
+    ) -> Result<Value, Failed> {
         let mut whole =
             vec!["_matrix", "client", "unstable", "com.beeper.bridge", &login.bridge, "_matrix", "provision", "v3"];
         whole.extend_from_slice(path);
         let query = [("user_id", self.me.as_str()), ("login_id", login.id.as_str())];
+        let query: Vec<_> = query.into_iter().chain(about).collect();
         raw::ask(&self.client, method, &whole, &query, body).await
+    }
+
+    /// Asks the bridge of a room for a file that its message does not have, or
+    /// that can be opened once. Nothing for a message like any other.
+    pub async fn held_file(&self, room: &Room, event: &Value) -> Result<Option<MediaSource>> {
+        let content = &event["content"];
+        let unresolved = content.get(mapping::UNRESOLVED).filter(|held| held.is_object());
+        let (path, body) = match (unresolved, event["event_id"].as_str()) {
+            (Some(held), _) => (vec!["resolve_media"], json!({mapping::UNRESOLVED: held})),
+            (None, Some(id)) if mapping::is_view_once(content) => (vec!["view_limited_media", id], json!({})),
+            _ => return Ok(None),
+        };
+        let network = self.bridge(room).await.network;
+        let logins = self.logins().await.into_iter().filter(|login| Some(&login.network) == network.as_ref());
+        for login in logins {
+            match self.ask_login(&login, Method::POST, &path, Some(&body)).await {
+                // It may only say that the file can be fetched now.
+                Ok(answer) => match file_in(&answer).or_else(|| Some(mapping::sources(event)?.file)) {
+                    Some(file) => return Ok(Some(file)),
+                    None => log::info!("[matrix] a bridge has no file for a message"),
+                },
+                Err(e) if e.answered() => log::info!("[matrix] a bridge does not give a file: {e}"),
+                Err(e) => return Err(e.refused().context(say::NOT_DOWNLOADED)),
+            }
+        }
+        Err(Refused(say::OPEN_ON_PHONE.into()).into())
+    }
+
+    /// The accounts whose bridges bring sticker packs, of the network of an
+    /// address if it tells it.
+    async fn pack_logins(&self, url: &str) -> Vec<Login> {
+        let network = network_of_pack(url);
+        let mut found = Vec::new();
+        for login in self.logins().await {
+            if network.is_none_or(|network| login.network == network)
+                && self.abilities(&login).await.is_some_and(|abilities| abilities.packs)
+            {
+                found.push(login);
+            }
+        }
+        found
+    }
+
+    /// The sticker packs that the account has in its networks, and whether all
+    /// those that are connected answered. One that did not answer or that is not
+    /// connected still has the ones that are known of it.
+    pub async fn offered_packs(&self, known: Vec<Offer>) -> (Vec<Offer>, bool) {
+        let logins = self.logins().await;
+        let mut silent = {
+            let networks = lock(&self.networks);
+            if networks.logins.is_none() {
+                return (known, false);
+            }
+            networks.away.clone()
+        };
+        let answers = logins.iter().map(async |login| match self.abilities(login).await {
+            Some(Abilities { packs: false, .. }) => Ok(Value::Null),
+            Some(_) => self.ask_soon(login, Method::GET, &["image_pack", "list"], None).await,
+            None => Err(Failed::without_answer()),
+        });
+        let answers = join_all(answers).await;
+        let (mut found, mut complete) = (Vec::new(), true);
+        for (login, answer) in logins.iter().zip(answers) {
+            match answer {
+                Ok(answer) => found.extend(offers(&login.network, &answer)),
+                // It brings packs, and does not tell of any.
+                Err(e) if e.absent() => {}
+                Err(e) => {
+                    log::debug!("[matrix] no sticker packs from the bridge {}: {e}", login.bridge);
+                    silent.insert(login.network.clone());
+                    complete = false;
+                }
+            }
+        }
+        found.extend(known.into_iter().filter(|offer| silent.contains(&offer.network)));
+        let mut seen = HashSet::new();
+        found.retain(|offer| seen.insert(offer.url.clone()));
+        (found, complete)
+    }
+
+    /// What is in a pack of another network, and the network. Nothing when no
+    /// bridge knows it.
+    pub async fn pack_preview(&self, url: &str) -> Result<Option<(String, Value)>> {
+        for login in self.pack_logins(url).await {
+            let about = Some(("pack_url", url));
+            match self.ask_login_about(&login, Method::GET, &["image_pack", "import"], about, None).await {
+                Ok(answer) => {
+                    let places = [&answer, &answer["content"], &answer["image_pack"]];
+                    if let Some(content) = places.into_iter().find(|place| place["images"].is_object()) {
+                        return Ok(Some((login.network, content.clone())));
+                    }
+                }
+                Err(e) if e.answered() => log::info!("[matrix] a bridge does not show a sticker pack: {e}"),
+                Err(e) => return Err(e.refused().context(say::NOT_DOWNLOADED)),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Has a bridge bring a pack of its network into the account.
+    pub async fn import_pack(&self, url: &str) -> Result<()> {
+        for login in self.pack_logins(url).await {
+            let about = Some(("pack_url", url));
+            match self.ask_login_about(&login, Method::POST, &["image_pack", "import"], about, None).await {
+                Ok(_) => return Ok(()),
+                Err(e) if e.answered() => log::info!("[matrix] a bridge does not bring a sticker pack: {e}"),
+                Err(e) => return Err(e.refused().context(say::PACK_UNCHANGED)),
+            }
+        }
+        Err(Refused(say::NO_PACK.into()).into())
     }
 
     /// The same for something that somebody waits for while they write.
@@ -402,23 +578,39 @@ fn room_in(answer: &Value, key: &str) -> Result<OwnedRoomId> {
     room.ok_or_else(|| anyhow!("the bridge names no room")).context(say::NOT_CHANGED)
 }
 
-/// The connected accounts of an answer of `whoami`.
-pub fn logins(answer: &Value) -> Vec<Login> {
-    let mut found = Vec::new();
+/// The file that an answer names, which looks like the content of a message.
+fn file_in(answer: &Value) -> Option<MediaSource> {
+    let places = [answer, &answer["content"], &answer["media"]];
+    places.into_iter().find_map(|place| {
+        if let Ok(file) = EncryptedFile::deserialize(&place["file"]) {
+            return Some(MediaSource::Encrypted(Box::new(file)));
+        }
+        let address = ["url", "mxc"].iter().find_map(|key| place[key].as_str()).map(OwnedMxcUri::from);
+        address.filter(|address| address.is_valid()).map(MediaSource::Plain)
+    })
+}
+
+/// The connected accounts of an answer of `whoami`, and the networks of those
+/// that are not connected now.
+fn logins(answer: &Value) -> (Vec<Login>, HashSet<String>) {
+    let (mut found, mut away) = (Vec::new(), HashSet::new());
     for (bridge, state) in answer.pointer("/user/bridges").and_then(Value::as_object).into_iter().flatten() {
-        if state.pointer("/bridgeState/stateEvent").and_then(Value::as_str) != Some("RUNNING") {
+        let event = state.pointer("/bridgeState/stateEvent").and_then(Value::as_str);
+        if event == Some("DELETED") {
             continue;
         }
         let kind = state.pointer("/bridgeState/bridgeType").and_then(Value::as_str).filter(|kind| !kind.is_empty());
         let network = network::normalize(kind.unwrap_or(bridge));
         for (id, login) in state["remoteState"].as_object().into_iter().flatten() {
-            if matches!(login["state_event"].as_str(), Some("CONNECTED" | "BACKFILLING")) {
+            if event == Some("RUNNING") && matches!(login["state_event"].as_str(), Some("CONNECTED" | "BACKFILLING")) {
                 let id = login["remote_id"].as_str().filter(|id| !id.is_empty()).unwrap_or(id);
                 found.push(Login { bridge: bridge.clone(), id: id.to_string(), network: network.clone() });
+            } else {
+                away.insert(network.clone());
             }
         }
     }
-    found
+    (found, away)
 }
 
 #[cfg(test)]
@@ -433,8 +625,10 @@ mod tests {
     fn only_connected_accounts_are_asked() {
         let answer = serde_json::from_str(crate::beeper::tests::WHOAMI).unwrap();
         let discord = Login { bridge: "discordgo".into(), id: "1000".into(), network: "discord".into() };
-        assert_eq!(logins(&answer), [discord, whatsapp()]);
-        assert!(logins(&json!({"error": "no"})).is_empty());
+        let (connected, away) = logins(&answer);
+        assert_eq!(connected, [discord, whatsapp()]);
+        assert_eq!(away, HashSet::from(["whatsapp", "telegram", "slack"].map(String::from)));
+        assert_eq!(logins(&json!({"error": "no"})), (Vec::new(), HashSet::new()));
     }
 
     #[test]

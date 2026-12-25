@@ -12,7 +12,7 @@ use futures_util::StreamExt;
 use futures_util::pin_mut;
 use matrix_sdk::config::{SyncSettings, SyncToken};
 use matrix_sdk::cross_process_lock::MappedCrossProcessLockState;
-use matrix_sdk::deserialized_responses::{TimelineEvent, TimelineEventKind};
+use matrix_sdk::deserialized_responses::{TimelineEvent, TimelineEventKind, UnableToDecryptReason};
 use matrix_sdk::encryption::recovery::RecoveryState;
 use matrix_sdk::event_cache::{DecryptionRetryRequest, EventCacheError, RedecryptorReport};
 use matrix_sdk::linked_chunk::{ChunkContent, LinkedChunkId};
@@ -27,17 +27,17 @@ use matrix_sdk::store::StateStoreDataKey;
 use matrix_sdk::sync::{JoinedRoomUpdate, State, SyncResponse};
 use matrix_sdk::{Room, RoomState};
 use serde_json::Value;
-use confluence_core::model::{AccountState, ChatKind, Content, MediaKind, Membership, Timestamp};
+use confluence_core::model::{AccountState, ChatKind, Content, MediaKind, Membership, Message, Timestamp};
 
 use crate::backend::Session;
 use crate::inbox;
 use crate::links::{Gap, Marks};
-use crate::mapping::{self, Mapped, RoomContext};
-use crate::media;
+use crate::mapping::{self, Bridge, Mapped, RoomContext};
 use crate::packs;
 use crate::pins::PINNED;
 use crate::rooms::Counted;
-use crate::timeline::apply_marks;
+use crate::timeline::{apply_marks, start_timers};
+use crate::{calls, media, say};
 
 /// Set once the first sync has been stored.
 const SYNCED: &str = "synced";
@@ -344,7 +344,7 @@ impl Session {
             }
         }
         if kinds.iter().any(|kind| packs::is_pack_data(kind)) {
-            self.pack_wake.notify_one();
+            self.packs_changed();
         }
         if phase == Phase::First {
             return;
@@ -381,7 +381,7 @@ impl Session {
             self.forget_bridge(chat);
         }
         if changes.iter().any(|(kind, _)| packs::is_room_pack(kind)) {
-            self.pack_wake.notify_one();
+            self.packs_changed();
         }
         for (_, user) in changes.iter().filter(|(kind, _)| kind == "m.room.member") {
             self.forget_person(user);
@@ -440,6 +440,9 @@ impl Session {
         };
         self.ingest(room, kind == ChatKind::Direct, events, phase == Phase::First, notify).await;
         self.ephemeral(room, &update).await;
+        if let Some(read) = &read_now {
+            start_timers(&*self.host, &self.links, &self.account, chat, read.ts, false);
+        }
         if changes.iter().any(|(kind, _)| kind == PINNED) {
             self.show_pins(room);
             if self.is_watched(chat) {
@@ -486,10 +489,31 @@ impl Session {
         &'a self,
         chat: &'a str,
         direct: bool,
-        bot: Option<&'a str>,
+        bridge: &'a Bridge,
         names: &'a HashMap<String, String>,
     ) -> RoomContext<'a> {
-        RoomContext { account: &self.account, chat, me: self.me.as_str(), direct, bot, names }
+        let (bot, bridged) = (bridge.bot.as_deref(), bridge.network.is_some());
+        RoomContext { account: &self.account, chat, me: self.me.as_str(), direct, bot, bridged, names }
+    }
+
+    /// Why a message cannot be read.
+    async fn why_locked(&self, reason: &UnableToDecryptReason, ts: Timestamp) -> &'static str {
+        if matches!(reason, UnableToDecryptReason::MissingMegolmSession { withheld_code: Some(_) }) {
+            return say::KEY_WITHHELD;
+        }
+        let here_since = Timestamp::from(self.client.encryption().device_creation_timestamp().await.get());
+        if ts < here_since { say::BEFORE_DEVICE } else { say::KEY_AWAITED }
+    }
+
+    /// The event with which somebody started a call in a room, among those that
+    /// just came: the first who joined it, when nobody else was in it.
+    fn call_start(&self, room: &Room, events: &[Value]) -> Option<usize> {
+        let joined: Vec<(usize, &str)> =
+            events.iter().enumerate().filter_map(|(at, event)| Some((at, calls::joins(event)?))).collect();
+        let first = joined.first()?.0;
+        let there = room.active_room_call_participants();
+        let new = |user: &str| joined.iter().any(|(_, one)| *one == user);
+        (!there.is_empty() && there.iter().all(|user| new(user.as_str()))).then_some(first)
     }
 
     /// The same, with the names of people that are not in the store.
@@ -514,28 +538,50 @@ impl Session {
         if chat == id {
             self.note_order(chat, &parsed);
         }
-        let context = self.context(chat, direct, bridge.bot.as_deref(), &names);
+        let context = self.context(chat, direct, &bridge, &names);
+        let started = if history { None } else { self.call_start(room, &parsed) };
         let mut batch = self.batch(chat).in_room(id);
-        for (event, json) in events.iter().zip(&parsed) {
+        for (place, (event, json)) in events.iter().zip(&parsed).enumerate() {
             let session = match &event.kind {
                 TimelineEventKind::UnableToDecrypt { utd_info, .. } => {
                     Some(utd_info.session_id.as_deref().unwrap_or_default())
                 }
                 _ => None,
             };
-            let mut mapped = mapping::map_event(&context, json, session.is_some());
-            if let Mapped::Message { message, .. } = &mut mapped
-                && !matches!(message.content, Content::Notice { .. })
-            {
-                message.mention |= highlighted(event);
+            let locked = match &event.kind {
+                TimelineEventKind::UnableToDecrypt { utd_info, .. } => {
+                    let ts = event.timestamp().map_or(0, |ts| ts.get().into());
+                    Some(self.why_locked(&utd_info.reason, ts).await)
+                }
+                _ => None,
+            };
+            let mut mapped = match started {
+                Some(first) if first == place => calls::started(&context, json),
+                _ => mapping::map_event(&context, json, locked),
+            };
+            let mut news = notify(event);
+            if let Mapped::Message { message, .. } = &mut mapped {
+                message.mention |= highlighted(event) && !matches!(message.content, Content::Service(_));
+                // What a call is, only the event tells: the push rules may have
+                // left its notice out with all the others.
+                news |= !history && matches!(message.content, Content::Call { .. });
+                if let Content::Media(media) = &mut message.content
+                    && media.kind == MediaKind::Sticker
+                {
+                    media.pack = self.pack_of(&json["content"]).await;
+                    if !message.outgoing {
+                        self.note_received_pack(&json["content"], bridge.network.as_deref(), message.ts);
+                    }
+                }
             }
-            batch.apply(mapped, session, notify(event));
+            batch.apply(mapped, session, news);
         }
         let added = self.settle(room, batch, history);
         // The first sync covers every room; previews can wait for a visit.
         if self.links.flag(SYNCED) {
             for json in &parsed {
                 self.fetch_preview(chat, json);
+                self.fetch_link_picture(chat, json);
             }
         }
         added
@@ -547,7 +593,9 @@ impl Session {
         let Some(source) = mapping::sources(event).and_then(|s| s.thumbnail) else { return };
         let missing = self.host.get_message(&self.account, chat, id).is_some_and(|message| match message.content {
             Content::Media(m) => {
-                matches!(m.kind, MediaKind::Image | MediaKind::Video) && m.thumbnail.is_none() && m.path.is_none()
+                // One that can be opened once is not shown before, nor after.
+                let shows = matches!(m.kind, MediaKind::Image | MediaKind::Video) && !m.view_once;
+                shows && m.thumbnail.is_none() && m.path.is_none()
             }
             _ => false,
         });
@@ -575,6 +623,34 @@ impl Session {
             self.host.upsert_message(message, false);
         }
         Ok(())
+    }
+
+    /// Downloads the picture of the address in a message.
+    fn fetch_link_picture(self: &Arc<Self>, chat: &str, event: &Value) {
+        let Some(id) = event.get("event_id").and_then(Value::as_str) else { return };
+        let Some(source) = event.get("content").and_then(mapping::preview_picture) else { return };
+        let missing = |message: &Message| message.preview.as_ref().is_some_and(|preview| preview.image.is_none());
+        let stored = self.host.get_message(&self.account, chat, id);
+        if !stored.is_some_and(|message| missing(&message)) || !self.first_attempt(id) {
+            return;
+        }
+        let (session, chat, id) = (self.clone(), chat.to_string(), id.to_string());
+        self.spawn(async move {
+            let Ok(_permit) = session.downloads.acquire().await else { return };
+            let name = format!("{}-link-preview", media::file_stem(&id));
+            let path = session.host.media_dir(&session.account).join(name);
+            if !path.exists()
+                && let Err(e) = media::download_small(&session.client, source, &path, mapping::LARGEST_PREVIEW).await
+            {
+                return log::debug!("[matrix] picture of an address in {id}: {e:#}");
+            }
+            if let Some(mut message) = session.host.get_message(&session.account, &chat, &id)
+                && let Some(preview) = &mut message.preview
+            {
+                preview.image = path.to_str().map(str::to_string);
+                session.host.upsert_message(message, false);
+            }
+        });
     }
 
     async fn ephemeral(&self, room: &Room, update: &JoinedRoomUpdate) {

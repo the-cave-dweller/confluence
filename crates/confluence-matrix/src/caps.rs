@@ -25,7 +25,7 @@ pub const AUDIO: &str = "m.audio";
 pub const FILE: &str = "m.file";
 pub const VOICE: &str = "org.matrix.msc3245.voice";
 pub const STICKER: &str = "m.sticker";
-const GIF: &str = "fi.mau.gif";
+pub const GIF: &str = "fi.mau.gif";
 
 pub fn features() -> Features {
     Features {
@@ -47,8 +47,8 @@ pub fn features() -> Features {
 }
 
 /// What works for the account, whatever the chat.
-pub fn account_caps() -> Vec<String> {
-    let names = [
+pub fn account_caps(own_packs: bool) -> Vec<String> {
+    let mut names = vec![
         cap::CHAT_ARCHIVE,
         cap::CHAT_PIN,
         cap::CHAT_ORDER,
@@ -60,8 +60,12 @@ pub fn account_caps() -> Vec<String> {
         cap::SEND_TOKEN,
         cap::NEW_GROUP,
         cap::NEW_JOIN,
+        cap::PACKS,
     ];
-    names.map(str::to_string).into()
+    if own_packs {
+        names.push(cap::PACKS_OWN);
+    }
+    names.into_iter().map(str::to_string).collect()
 }
 
 /// The capabilities of a chat that this backend has a function for. One that
@@ -77,6 +81,10 @@ const BUILT: &[&str] = &[
     cap::CHAT_BLOCK,
     cap::CHAT_REPORT,
     cap::SEND_TEXT,
+    cap::SEND_FORMAT,
+    cap::SEND_MENTION,
+    cap::SEND_CUSTOM_EMOJI,
+    cap::SEND_PREVIEW,
     cap::SEND_REPLY,
     cap::SEND_PHOTO,
     cap::SEND_VIDEO,
@@ -84,6 +92,7 @@ const BUILT: &[&str] = &[
     cap::SEND_FILE,
     cap::SEND_VOICE,
     cap::SEND_STICKER,
+    cap::SEND_GIF,
     cap::MSG_REACT,
     cap::MSG_REACT_ANY,
     cap::MSG_EDIT,
@@ -638,7 +647,7 @@ pub fn chat_caps(facts: &Facts) -> (Vec<String>, ChatLimits) {
             send && said(true, &|f| f.formatting.get("custom_emoji").is_some_and(|level| *level >= 1)),
         ),
         (cap::SEND_SPOILER, send && !bridged),
-        (cap::SEND_PREVIEW, beeper),
+        (cap::SEND_PREVIEW, send && beeper),
         (cap::SEND_VIEW_ONCE, send && said(false, &|f| f.file.values().any(FileFeatures::view_once))),
         (cap::MSG_REACT, react),
         (cap::MSG_REACT_ANY, react && said(true, &|f| f.allowed_reactions.is_empty() && !f.reactions_unlisted)),
@@ -1025,8 +1034,9 @@ pub mod tests {
     fn what_has_no_function_yet_is_not_offered() {
         let features = read(whatsapp_group());
         let (caps, limits) = offered(&bridged(Some(&features)));
-        let there = ["send.voice", "msg.edit", "chat.archive", "chat.leave", "chat.delete", "msg.around"];
-        check(&caps, &there, &["send.poll", "send.location", "send.format"]);
+        let there =
+            ["send.voice", "msg.edit", "chat.archive", "send.format", "send.mention", "send.gif", "send.preview"];
+        check(&caps, &there, &["send.poll", "send.location", "send.custom_emoji", "send.view_once"]);
         assert_eq!(limits.poll_options, Some(12));
     }
 }

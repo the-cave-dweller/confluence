@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::backend::Session;
 use crate::caps::{Own, RoomFeatures, TIMER, Timers};
-use crate::mapping::{is_bridge_bot, is_said, is_stand_in, network_of_user};
+use crate::mapping::{author, is_bridge_bot, is_said, is_stand_in, network_of_user};
 use crate::{errors, say};
 
 const LEVELS: &str = "m.room.power_levels";
@@ -519,7 +519,7 @@ impl Session {
         for id in self.links.window(chat) {
             let message = self.host.get_message(&self.account, chat, &id);
             let theirs = message.is_some_and(|message| {
-                users.contains(&message.sender) && message.content != confluence_core::model::Content::Deleted
+                users.contains(author(&message.sender)) && message.content != confluence_core::model::Content::Deleted
             });
             if theirs && let Ok(id) = matrix_sdk::ruma::EventId::parse(id) && !found.contains(&id) {
                 found.push(id);

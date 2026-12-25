@@ -328,10 +328,10 @@ impl Session {
     /// Keeps what a bridge says in the last events of a room for who waits for
     /// it. Nothing else of them is needed any more.
     async fn keep_reports(&self, room: &Room, events: &[TimelineEvent]) {
-        let (bot, names) = (self.bridge(room).await.bot, HashMap::new());
-        let context = self.context(room.room_id().as_str(), false, bot.as_deref(), &names);
+        let (bridge, names) = (self.bridge(room).await, HashMap::new());
+        let context = self.context(room.room_id().as_str(), false, &bridge, &names);
         for event in events {
-            if let Mapped::Status(report) = mapping::map_event(&context, &event_json(event), false) {
+            if let Mapped::Status(report) = mapping::map_event(&context, &event_json(event), None) {
                 self.links.keep_report(report);
             }
         }

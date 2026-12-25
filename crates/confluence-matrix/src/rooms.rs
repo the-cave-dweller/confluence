@@ -11,6 +11,7 @@ use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState;
 use matrix_sdk::media::{MediaFormat, MediaThumbnailSettings};
 use matrix_sdk::notification_settings::RoomNotificationMode;
 use matrix_sdk::ruma::events::StateEventType;
+use matrix_sdk::ruma::events::tag::TagName;
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::room::JoinRule;
 use matrix_sdk::ruma::{MxcUri, OwnedMxcUri, OwnedUserId, UInt, UserId};
@@ -95,6 +96,12 @@ struct Other {
 }
 
 impl Session {
+    /// Whether a room is the one where the server tells the account something.
+    async fn is_notices(&self, room: &Room) -> bool {
+        let tags = room.tags().await.ok().flatten();
+        !self.beeper && tags.is_some_and(|tags| tags.contains_key(&TagName::ServerNotice))
+    }
+
     /// The state events of one type, or nothing when the store fails.
     async fn state(&self, room: &Room, kind: &str) -> Option<Vec<StateItem>> {
         let events = room.get_state_events(StateEventType::from(kind)).await;
@@ -165,6 +172,7 @@ impl Session {
             || room.create_content().is_some_and(|create| create.room_type.is_some())
             || self.beeper && HIDDEN.contains(&room.room_id().as_str())
             || matches!(self.bridge(room).await.kind.as_deref(), Some("space" | "personal_filtering_space"))
+            || self.is_pack_room(room).await
     }
 
     /// Tells the log, once, of a network that has no name here.
@@ -212,7 +220,10 @@ impl Session {
         };
         let levels = room.power_levels().await.ok();
         // Until the server tells them, nothing is taken away.
-        let own = levels.as_ref().map_or_else(Own::default, |levels| Own::of(levels, &self.me));
+        let mut own = levels.as_ref().map_or_else(Own::default, |levels| Own::of(levels, &self.me));
+        // The server itself writes there, and reads nothing.
+        let notices = self.is_notices(room).await;
+        own.send_message &= !notices;
         let read_only = levels.is_some_and(|levels| levels.events_default > levels.users_default);
         let bridged = bridge.network.is_some();
         let kind = if direct {
@@ -227,7 +238,7 @@ impl Session {
         let alone = !bridged && others.is_empty() && only_me;
         let shape = if bridge.notes || alone || bridge.own && direct {
             shape::SAVED
-        } else if bridge.service {
+        } else if bridge.service || notices {
             shape::SERVICE
         } else {
             match others.first().filter(|_| direct) {
@@ -255,7 +266,8 @@ impl Session {
         };
         let (caps, limits) = caps::offered(&facts);
         let network_down = bridge.network.as_deref().is_some_and(|network| self.network_down(network));
-        let closed = closed(&bridge, &facts, blocked, room.is_tombstoned(), kind, network_down);
+        let read = if notices { ChatKind::Channel } else { kind };
+        let closed = closed(&bridge, &facts, blocked, room.is_tombstoned(), read, network_down);
 
         let avatar =
             room.avatar_url().or_else(|| others.first().filter(|_| direct).and_then(|person| person.avatar.clone()));
