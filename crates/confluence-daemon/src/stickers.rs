@@ -8,13 +8,13 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
 use confluence_core::model::{Protocol, Sticker, StickerInfo, Timestamp};
 use confluence_core::paths;
 
 use crate::hub::lock;
-use crate::store::Store;
+use crate::store::{Removal, Store};
 
 /// Side of the square a converted sticker is drawn on; what WhatsApp uses.
 pub const SIDE: u32 = 512;
@@ -41,10 +41,24 @@ fn is_image_name(name: &str) -> bool {
     [".webp", ".png", ".jpg", ".jpeg", ".gif"].iter().any(|ext| lower.ends_with(ext))
 }
 
+const NOT_READ: &str = "The file cannot be read";
+const NOT_WRITTEN: &str = "The file cannot be written";
+const TOO_LARGE: &str = "the sticker is too large";
+const NOT_A_PICTURE: &str = "not a picture";
+const NOT_A_PACK: &str = "not a sticker pack";
+
+/// An error in words for the user. What was behind it is for the log.
+fn said<E: std::fmt::Display>(words: &'static str) -> impl FnOnce(E) -> anyhow::Error {
+    move |e| {
+        log::info!("[stickers] {words}: {e}");
+        anyhow!(words)
+    }
+}
+
 /// Turns any picture into a sticker: fitted into a transparent square and
 /// stored as lossless WebP.
-fn to_webp(bytes: &[u8]) -> Result<Vec<u8>> {
-    let picture = image::load_from_memory(bytes).context("not a picture")?;
+pub fn to_webp(bytes: &[u8]) -> Result<Vec<u8>> {
+    let picture = image::load_from_memory(bytes).map_err(said(NOT_A_PICTURE))?;
     let fitted = picture.resize(SIDE, SIDE, image::imageops::FilterType::Lanczos3).to_rgba8();
     let mut canvas = image::RgbaImage::new(SIDE, SIDE);
     let x = (SIDE - fitted.width()) / 2;
@@ -87,41 +101,63 @@ fn merge_keywords(known: &mut Vec<String>, new: &[String]) -> bool {
     changed
 }
 
+/// An account by its id, with its network.
+pub type Linked = (String, Protocol);
+
+/// Who reports a sticker.
+pub struct Report<'a> {
+    pub network: Protocol,
+    /// The accounts of the network that hold it.
+    pub accounts: &'a [String],
+    /// `mirror_is_favorite` of them. Of copies from before that was otherwise
+    /// the store knows (`is_starred_copy`).
+    pub mirror_is_favorite: bool,
+    /// Every account there is.
+    pub linked: &'a [Linked],
+}
+
 /// Applies what an account reports about a sticker: adds it or updates the
-/// entry, and records the account's network as an origin. Returns the
+/// entry, and records the account and its network as an origin. Returns the
 /// entry and whether the library changed.
 ///
 /// A sticker the user removed stays out when an account reports it again;
 /// only the user asking for it (`asked`) brings it back.
-pub fn sync(store: &Mutex<Store>, file: &Path, info: &StickerInfo, network: Protocol, asked: bool) -> Result<Option<(Sticker, bool)>> {
-    let id = id_of(&std::fs::read(file).with_context(|| format!("reading {}", file.display()))?)?;
-    let known = {
+pub fn sync(store: &Mutex<Store>, file: &Path, info: &StickerInfo, from: &Report, asked: bool) -> Result<Option<(Sticker, bool)>> {
+    let (network, linked) = (from.network, from.linked);
+    let id = id_of(&std::fs::read(file).map_err(said(NOT_READ))?)?;
+    let is_theirs = |account: &String| from.accounts.contains(account);
+    // Where the sticker sync put it among the favourites, the account
+    // calling it a favourite only echoes that copy. And one that is still to
+    // be told that it is none any more says what was.
+    let echo = {
         let store = lock(store);
         if !asked && store.sticker_removed(&id)? {
             return Ok(None);
         }
-        store.sticker(&id)?
+        let mut copied = store.sticker(&id)?.map(|s| copied_to(&s, network, linked)).unwrap_or_default();
+        copied.retain(is_theirs);
+        let is_one = |account: &String| from.mirror_is_favorite || store.is_starred_copy(&id, account).unwrap_or(false);
+        copied.iter().any(is_one) || store.removals(Some(&id))?.iter().any(|r| r.favorite && is_theirs(&r.account))
     };
-    // Where the sticker sync put it among the favourites, the account
-    // calling it a favourite only echoes that copy.
-    let echo = mirror_is_favorite(network) && known.is_some_and(|s| s.mirrored.contains(&network));
     let favorite = info.favorite && (asked || !echo);
     let (sticker, mut changed) = add_file(store, file, favorite, info.used_ts, info.pack.as_deref())?;
     let store = lock(store);
     // Read again: the entry may have changed since it was added.
     let mut sticker = store.sticker(&sticker.id)?.unwrap_or(sticker);
-    let mut touched = merge_keywords(&mut sticker.keywords, &info.keywords);
-    if asked && sticker.excluded.contains(&network) {
-        sticker.excluded.retain(|n| *n != network);
-        touched = true;
+    let before = sticker.clone();
+    merge_keywords(&mut sticker.keywords, &info.keywords);
+    if asked {
+        take_in(&store, &mut sticker, network, linked)?;
+        if favorite {
+            store.forget_starred_copy(&sticker.id, None)?;
+        }
     }
     // Taken out of this network by the user: its account still having it
     // does not file it there again.
-    if !sticker.networks.contains(&network) && !sticker.excluded.contains(&network) {
-        sticker.networks.push(network);
-        touched = true;
+    if !sticker.excluded.contains(&network) {
+        hold(&mut sticker, network, from.accounts, false, linked);
     }
-    if touched {
+    if sticker != before {
         store.save_sticker(&sticker)?;
         changed = true;
     }
@@ -129,31 +165,115 @@ pub fn sync(store: &Mutex<Store>, file: &Path, info: &StickerInfo, network: Prot
 }
 
 /// The copies the sticker sync still has to make: each sticker paired
-/// with each linked network that does not hold it, in library order.
-pub fn missing(all: &[Sticker], linked: &[Protocol]) -> Vec<(Sticker, Protocol)> {
+/// with each of the given accounts that does not hold it, in library order.
+pub fn missing(all: &[Sticker], accounts: &[Linked], linked: &[Linked]) -> Vec<(Sticker, Linked)> {
     let mut out = Vec::new();
     for sticker in all {
-        for network in linked {
-            if lacks(sticker, *network) {
-                out.push((sticker.clone(), *network));
+        for account in accounts {
+            if lacks(sticker, account, linked) {
+                out.push((sticker.clone(), account.clone()));
             }
         }
     }
     out
 }
 
-/// Whether the sticker sync should copy a sticker to a network.
-pub fn lacks(sticker: &Sticker, network: Protocol) -> bool {
-    !sticker.networks.contains(&network) && !sticker.excluded.contains(&network)
+/// Whether the sticker sync should copy a sticker to an account.
+pub fn lacks(sticker: &Sticker, (account, network): &Linked, linked: &[Linked]) -> bool {
+    !sticker.excluded.contains(network) && !holders(sticker, *network, linked).contains(account)
 }
 
-/// Whether a network keeps the copies of the sticker sync among the
-/// account's favourites, for want of another place: there the copy and a
-/// favourite of the user's are one and the same entry. Telegram has sticker
-/// sets of the account for the copies, so its favourites are always the
-/// user's.
-pub fn mirror_is_favorite(network: Protocol) -> bool {
-    network != Protocol::Telegram
+/// The accounts of a network that hold a sticker.
+pub fn holders(sticker: &Sticker, network: Protocol, linked: &[Linked]) -> Vec<String> {
+    listed(&sticker.networks, &sticker.accounts, network, linked)
+}
+
+/// The accounts among them whose copy was made by the sticker sync, or
+/// because the user asked for it.
+pub fn copied_to(sticker: &Sticker, network: Protocol, linked: &[Linked]) -> Vec<String> {
+    listed(&sticker.mirrored, &sticker.mirrored_accounts, network, linked)
+}
+
+/// The accounts of a network that are in a list. When the network is recorded
+/// and none of its accounts is, nobody wrote down which: it is all of them.
+fn listed(networks: &[Protocol], accounts: &[String], network: Protocol, linked: &[Linked]) -> Vec<String> {
+    let of_it = || linked.iter().filter(|(_, n)| *n == network).map(|(id, _)| id);
+    let listed: Vec<String> = of_it().filter(|id| accounts.contains(id)).cloned().collect();
+    if listed.is_empty() && networks.contains(&network) { of_it().cloned().collect() } else { listed }
+}
+
+/// Writes down by their ids the accounts of a network that hold a sticker,
+/// where only the network is recorded.
+pub fn settle(sticker: &mut Sticker, network: Protocol, linked: &[Linked]) {
+    let (held, copied) = (holders(sticker, network, linked), copied_to(sticker, network, linked));
+    add(&mut sticker.accounts, &held);
+    add(&mut sticker.mirrored_accounts, &copied);
+}
+
+/// Records that accounts of a network hold a sticker, as a copy that was made
+/// there or not.
+pub fn hold(sticker: &mut Sticker, network: Protocol, accounts: &[String], copy: bool, linked: &[Linked]) {
+    let is_known = |known: Vec<String>| accounts.iter().all(|account| known.contains(account));
+    if !is_known(holders(sticker, network, linked)) || (copy && !is_known(copied_to(sticker, network, linked))) {
+        settle(sticker, network, linked);
+        add(&mut sticker.accounts, accounts);
+        if copy {
+            add(&mut sticker.mirrored_accounts, accounts);
+        }
+    }
+    add(&mut sticker.networks, &[network]);
+    if copy {
+        add(&mut sticker.mirrored, &[network]);
+    }
+}
+
+/// Records that an account of a network has no copy of a sticker any more, and
+/// with `whole` that it does not hold it at all.
+pub fn let_go(sticker: &mut Sticker, (account, network): &Linked, whole: bool, linked: &[Linked]) {
+    settle(sticker, *network, linked);
+    sticker.mirrored_accounts.retain(|id| id != account);
+    if whole {
+        sticker.accounts.retain(|id| id != account);
+    }
+    // A network is recorded as long as one of its accounts is.
+    let is_left = |accounts: &[String]| linked.iter().any(|(id, n)| n == network && accounts.contains(id));
+    if !is_left(&sticker.mirrored_accounts) {
+        sticker.mirrored.retain(|n| n != network);
+    }
+    if whole && !is_left(&sticker.accounts) {
+        sticker.networks.retain(|n| n != network);
+    }
+}
+
+/// The user wants a sticker on a network again: what was still to be taken off
+/// its accounts stays there.
+pub fn take_in(store: &Store, sticker: &mut Sticker, network: Protocol, linked: &[Linked]) -> Result<()> {
+    sticker.excluded.retain(|n| *n != network);
+    for removal in store.removals(Some(&sticker.id))?.into_iter().filter(|r| r.network == network) {
+        store.save_removal(&Removal { copy: false, favorite: false, ..removal })?;
+    }
+    let copied = copied_to(sticker, network, linked);
+    if !copied.is_empty() {
+        hold(sticker, network, &copied, true, linked);
+    }
+    Ok(())
+}
+
+fn add<T: PartialEq + Clone>(list: &mut Vec<T>, new: &[T]) {
+    for one in new {
+        if !list.contains(one) {
+            list.push(one.clone());
+        }
+    }
+}
+
+/// Whether a network keeps the copies made there among the account's
+/// favourites, for want of another place: there the copy and a favourite of
+/// the user's are one and the same entry. `apart` is what the account's
+/// backend said of it last (`Features::copies_apart`). Until one has, it is
+/// known of these two that they have a place of their own for the copies.
+pub fn mirror_is_favorite(apart: Option<bool>, network: Protocol) -> bool {
+    !apart.unwrap_or(matches!(network, Protocol::Telegram | Protocol::Matrix))
 }
 
 /// Adds keywords to a sticker already in the library. Returns whether
@@ -179,7 +299,7 @@ pub fn tag(store: &Mutex<Store>, file: &Path, keywords: &[String]) -> Result<boo
 /// is being converted.
 pub fn add_bytes(store: &Mutex<Store>, bytes: &[u8], favorite: bool, used_ts: Timestamp, pack: Option<&str>) -> Result<(Sticker, bool)> {
     if bytes.len() as u64 > MAX_BYTES {
-        bail!("the sticker is too large");
+        bail!(TOO_LARGE);
     }
     let converted;
     let webp = if is_webp(bytes) {
@@ -207,8 +327,8 @@ pub fn add_bytes(store: &Mutex<Store>, bytes: &[u8], favorite: bool, used_ts: Ti
     let dir = dir();
     crate::private_dir(&dir);
     let path = dir.join(format!("{id}.webp"));
-    std::fs::write(&path, webp).with_context(|| format!("writing {}", path.display()))?;
-    let sticker = Sticker {
+    std::fs::write(&path, webp).map_err(said(NOT_WRITTEN))?;
+    let mut sticker = Sticker {
         id,
         path: path.to_string_lossy().into_owned(),
         favorite,
@@ -224,6 +344,12 @@ pub fn add_bytes(store: &Mutex<Store>, bytes: &[u8], favorite: bool, used_ts: Ti
         pack_id: None,
         position: 0,
     };
+    // Back before every network was told that it went: what is still there
+    // stays, and is known.
+    for removal in store.removals(Some(&sticker.id))? {
+        hold(&mut sticker, removal.network, std::slice::from_ref(&removal.account), removal.copy, &[]);
+        store.save_removal(&Removal { copy: false, favorite: false, ..removal })?;
+    }
     store.save_sticker(&sticker)?;
     // Added on purpose again: it is no longer one the user removed.
     store.set_sticker_removed(&sticker.id, false)?;
@@ -231,15 +357,15 @@ pub fn add_bytes(store: &Mutex<Store>, bytes: &[u8], favorite: bool, used_ts: Ti
 }
 
 pub fn add_file(store: &Mutex<Store>, file: &Path, favorite: bool, used_ts: Timestamp, pack: Option<&str>) -> Result<(Sticker, bool)> {
-    let size = std::fs::metadata(file).with_context(|| format!("reading {}", file.display()))?.len();
+    let size = std::fs::metadata(file).map_err(said(NOT_READ))?.len();
     if size > MAX_BYTES {
-        bail!("the sticker is too large");
+        bail!(TOO_LARGE);
     }
-    add_bytes(store, &std::fs::read(file)?, favorite, used_ts, pack)
+    add_bytes(store, &std::fs::read(file).map_err(said(NOT_READ))?, favorite, used_ts, pack)
 }
 
 fn import_archive(store: &Mutex<Store>, file: &Path) -> Result<u32> {
-    let mut archive = zip::ZipArchive::new(std::fs::File::open(file)?).context("not a sticker pack")?;
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(file).map_err(said(NOT_READ))?).map_err(said(NOT_A_PACK))?;
     let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     // WhatsApp sticker packs carry their name in title.txt.
     let mut pack = stem;
@@ -340,7 +466,7 @@ const LOOSE_PACK: &str = "Confluence";
 /// Returns how many were written.
 pub fn export(stickers: &[Sticker], file: &Path) -> Result<u32> {
     use std::io::Write;
-    let mut zip = zip::ZipWriter::new(std::fs::File::create(file).with_context(|| format!("creating {}", file.display()))?);
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(file).map_err(said(NOT_WRITTEN))?);
     // WebP is compressed already.
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let mut packs: Vec<(String, Vec<serde_json::Value>)> = Vec::new();
@@ -377,7 +503,8 @@ pub fn export(stickers: &[Sticker], file: &Path) -> Result<u32> {
 pub fn import(store: &Mutex<Store>, path: &Path) -> Result<u32> {
     if path.is_dir() {
         let pack = path.file_name().map(|n| n.to_string_lossy().into_owned());
-        let mut files: Vec<PathBuf> = std::fs::read_dir(path)?
+        let mut files: Vec<PathBuf> = std::fs::read_dir(path)
+            .map_err(said(NOT_READ))?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.is_file() && is_image_name(&p.to_string_lossy()))
             .collect();
@@ -398,38 +525,47 @@ pub fn import(store: &Mutex<Store>, path: &Path) -> Result<u32> {
     add_file(store, path, false, 0, None).map(|_| 1)
 }
 
-/// Takes a sticker out of the library and leaves its file, which the
-/// accounts need to name the sticker, for `remove_file`.
-pub fn forget(store: &Mutex<Store>, id: &str) -> Result<Option<Sticker>> {
-    let store = lock(store);
-    let Some(sticker) = store.sticker(id)? else { return Ok(None) };
-    store.delete_sticker(id)?;
-    store.set_sticker_removed(id, true)?;
-    Ok(Some(sticker))
+/// Adds to what is to be taken off an account.
+pub fn owe(store: &Store, new: Removal) -> Result<()> {
+    let known = store.removals(Some(&new.sticker))?.into_iter().find(|r| r.account == new.account);
+    store.save_removal(&match known {
+        Some(r) => Removal { copy: r.copy || new.copy, favorite: r.favorite || new.favorite, undo: r.undo && new.undo, ..new },
+        None => new,
+    })
 }
 
 /// Deletes the file of a sticker that left the library, unless the sticker
-/// has come back meanwhile.
-pub fn remove_file(store: &Mutex<Store>, sticker: &Sticker) {
+/// has come back meanwhile or an account still has to be told.
+pub fn remove_file(store: &Mutex<Store>, id: &str, path: &str) {
     // Held while deleting: adding the sticker again writes the same file.
     let store = lock(store);
-    if !matches!(store.sticker(&sticker.id), Ok(None)) {
+    if !matches!(store.sticker(id), Ok(None)) || !store.removals(Some(id)).is_ok_and(|left| left.is_empty()) {
         return;
     }
     // Only files of the library itself are ever deleted.
-    let path = PathBuf::from(&sticker.path);
+    let path = PathBuf::from(path);
     if path.starts_with(dir()) {
         let _ = std::fs::remove_file(&path);
     }
 }
 
-/// Removes a sticker and its file.
-pub fn remove(store: &Mutex<Store>, id: &str) -> Result<Option<Sticker>> {
-    let removed = forget(store, id)?;
-    if let Some(sticker) = &removed {
-        remove_file(store, sticker);
-    }
-    Ok(removed)
+/// Takes a sticker out of the library. Its file goes too, unless the accounts
+/// it is still to be taken off, as `owed` has them, need it to name it.
+pub fn remove(store: &Mutex<Store>, id: &str, owed: impl FnOnce(&Sticker) -> Vec<Removal>) -> Result<Option<Sticker>> {
+    let removed = {
+        let store = lock(store);
+        let Some(sticker) = store.sticker(id)? else { return Ok(None) };
+        store.together(|store| {
+            for removal in owed(&sticker) {
+                owe(store, removal)?;
+            }
+            store.delete_sticker(id)?;
+            store.set_sticker_removed(id, true)
+        })?;
+        sticker
+    };
+    remove_file(store, &removed.id, &removed.path);
+    Ok(Some(removed))
 }
 
 /// A drawn sticker for the demo account.
@@ -473,6 +609,47 @@ pub(crate) mod tests {
 
     fn all(store: &Mutex<Store>) -> Vec<Sticker> {
         lock(store).stickers().unwrap()
+    }
+
+    /// One account of each network that has any.
+    fn one_each() -> Vec<Linked> {
+        [Protocol::Matrix, Protocol::Whatsapp, Protocol::Telegram].map(|n| (format!("{}-1", n.as_str()), n)).into()
+    }
+
+    /// What the one account of a network reports, of those only Telegram
+    /// telling copies and favourites apart.
+    fn sync(store: &Mutex<Store>, file: &Path, info: &StickerInfo, network: Protocol, asked: bool) -> Result<Option<(Sticker, bool)>> {
+        let accounts = [format!("{}-1", network.as_str())];
+        let mirror_is_favorite = network != Protocol::Telegram;
+        super::sync(store, file, info, &Report { network, accounts: &accounts, mirror_is_favorite, linked: &one_each() }, asked)
+    }
+
+    /// What the one account of each of these networks lacks.
+    fn missing(all: &[Sticker], networks: &[Protocol]) -> Vec<(Sticker, Protocol)> {
+        let accounts: Vec<Linked> = one_each().into_iter().filter(|(_, n)| networks.contains(n)).collect();
+        super::missing(all, &accounts, &one_each()).into_iter().map(|(sticker, (_, network))| (sticker, network)).collect()
+    }
+
+    /// Removes a sticker that no account has to be told of.
+    fn remove(store: &Mutex<Store>, id: &str) -> Result<Option<Sticker>> {
+        super::remove(store, id, |_| Vec::new())
+    }
+
+    /// Removes one that is still to be taken off an account.
+    fn forget(store: &Mutex<Store>, id: &str) -> Result<Option<Sticker>> {
+        super::remove(store, id, |s| vec![waiting(s)])
+    }
+
+    fn waiting(s: &Sticker) -> Removal {
+        let (sticker, path) = (s.id.clone(), s.path.clone());
+        Removal { sticker, account: "matrix-1".into(), network: Protocol::Matrix, path, copy: true, favorite: false, undo: false }
+    }
+
+    /// A still sticker of another size.
+    pub(crate) fn webp_of(width: u32, height: u32) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(width, height, image::Rgba([10, 200, 30, 255])).write_to(&mut out, image::ImageFormat::WebP).unwrap();
+        out.into_inner()
     }
 
     pub(crate) fn png(color: [u8; 4], width: u32, height: u32) -> Vec<u8> {
@@ -697,11 +874,18 @@ pub(crate) mod tests {
         // were told, unless the sticker is back by then.
         let gone = forget(&store, &imported[0].id).unwrap().unwrap();
         assert!(Path::new(&gone.path).exists() && all(&store).len() == 1);
-        remove_file(&store, &gone);
+        remove_file(&store, &gone.id, &gone.path);
+        assert!(Path::new(&gone.path).exists());
+        lock(&store).save_removal(&Removal { copy: false, ..waiting(&gone) }).unwrap();
+        remove_file(&store, &gone.id, &gone.path);
         assert!(!Path::new(&gone.path).exists());
         let kept = forget(&store, &imported[1].id).unwrap().unwrap();
         assert_eq!(import(&store, &pack).unwrap(), 2);
-        remove_file(&store, &kept);
+        // Its copy, which was still there, stays there and is known.
+        let back = all(&store).into_iter().find(|s| s.id == kept.id).unwrap();
+        assert_eq!((back.networks, back.mirrored_accounts), (vec![Protocol::Matrix], vec!["matrix-1".to_string()]));
+        assert!(lock(&store).removals(None).unwrap().is_empty());
+        remove_file(&store, &kept.id, &kept.path);
         assert!(Path::new(&kept.path).exists() && all(&store).len() == 2);
 
         // A folder takes every picture in it, converting what is not WebP.

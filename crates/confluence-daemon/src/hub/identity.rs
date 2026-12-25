@@ -203,6 +203,15 @@ fn is_late(new: &Media, old: &Media, sought: bool) -> bool {
     is_copy && !(took_away || knows || sought)
 }
 
+/// Says of a sticker whose file here is the one of `old` what that file is:
+/// what left may have been made of it, a video even.
+fn describe(new: &mut Media, old: &Media) {
+    if new.kind == MediaKind::Sticker {
+        new.mime.clone_from(&old.mime);
+        new.size = old.size;
+    }
+}
+
 /// Puts into what is told of a file what there is of it here.
 fn keep_file(account: &str, new: &mut Media, old: &Media, edited: bool, sought: bool, unused: &mut Vec<String>) {
     if rank(new.quality) == 0 && rank(old.quality) > 0 && is_late(new, old, sought) {
@@ -235,6 +244,9 @@ fn keep_file(account: &str, new: &mut Media, old: &Media, edited: bool, sought: 
         Some(_) if !same && new.kind != old.kind => {}
         path => {
             new.path = path.clone().filter(|path| Path::new(path).is_file());
+            if !same && new.path.is_some() {
+                describe(new, old);
+            }
             if same {
                 // Without its file a better copy was taken away, and the plain
                 // one may come back.
@@ -433,6 +445,9 @@ impl Hub {
         if let (Content::Media(told), Content::Media(ours)) = (&mut message.content, ours.content)
             && told.kind == ours.kind
         {
+            if told.path.is_none() && ours.path.is_some() {
+                describe(told, &ours);
+            }
             told.path = told.path.take().or(ours.path);
             told.thumbnail = told.thumbnail.take().or(ours.thumbnail);
             told.motion_path = told.motion_path.take().or(ours.motion_path);
@@ -869,6 +884,7 @@ mod tests {
     };
     use super::*;
     use crate::stickers::tests::{ENV, Folder};
+    use crate::store::Removal;
 
     fn chat(id: &str) -> Chat {
         Chat { account: "demo-1".into(), id: id.into(), name: "Ana".into(), ..Default::default() }
@@ -1869,12 +1885,23 @@ mod tests {
             hub.delete_message(account, "c", "m2", false).await.unwrap();
             hub.empty(account, "c", 500, false).unwrap();
             hub.save_secret(account, "key", "value");
+            let removal = Removal {
+                sticker: "s".into(),
+                account: account.into(),
+                network: Protocol::Demo,
+                path: "/s.webp".into(),
+                copy: true,
+                favorite: false,
+                undo: false,
+            };
+            lock(&hub.store).save_removal(&removal).unwrap();
             let known = lock(&hub.accounts).iter().find(|e| e.account.id == account).unwrap().account.clone();
             lock(&hub.store).save_account(&known).unwrap();
         }
         let filled = |account: &str| lock(&hub.store).tables_with(account).unwrap();
         let before = filled("demo-1");
-        let expected = ["accounts", "aliases", "chat_local", "chats", "hidden", "messages", "repaired", "secrets"];
+        let expected =
+            ["accounts", "aliases", "chat_local", "chats", "hidden", "messages", "repaired", "secrets", "sticker_removals"];
         assert_eq!(before, expected);
         hub.remove_account("demo-1").await.unwrap();
         assert_eq!((filled("demo-1").len(), filled("demo-2")), (0, before));

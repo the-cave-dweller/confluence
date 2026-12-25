@@ -268,6 +268,68 @@ async fn the_copy_goes_when_the_original_is_still_there() {
     assert!(path_of(&hub, &sent[1].0) == copies[1] && copies[1].is_file());
 }
 
+/// Sends a sticker of the library to the chat, which that network's bridge
+/// brought, and says what its account was given of it.
+async fn over_to(hub: &Hub, fake: &Fake, network: &str, sticker: &Sticker) -> (Message, OutgoingMedia) {
+    ana(hub, |chat| chat.network = Some(network.into()));
+    let request = Request::SendSticker { account: "demo-1".into(), chat: "ana".into(), sticker: sticker.id.clone(), reply_to: None };
+    let Reply::Sent { message } = hub.arc().handle(request).await else { panic!() };
+    is_given(fake, &message).await;
+    let given = lock(&fake.given).last().cloned();
+    let Some((Outgoing::Media(file), _)) = given else { panic!("{given:?}") };
+    (message, file)
+}
+
+#[tokio::test]
+async fn a_sticker_becomes_what_is_taken_behind_the_bridge() {
+    let _guard = lock(&ENV);
+    let (hub, fake, _dir) = queue_with("queue-sticker", true, quick());
+    let sides = |path: &str| image::image_dimensions(path).unwrap();
+    let small = crate::stickers::tests::webp_of(100, 40);
+    let (small, _) = crate::stickers::add_bytes(&hub.store, &small, false, 0, None).unwrap();
+    let (sent, given) = over_to(&hub, &fake, "whatsapp", &small).await;
+    assert_eq!((sides(&given.path), given.mime.as_deref()), ((512, 512), Some("image/webp")));
+    // What is shown is what left, and the library has its own still.
+    assert_eq!(path_of(&hub, &sent), Path::new(&given.path));
+    assert_eq!(sides(&small.path), (100, 40));
+    fake.answer(&sent.id, Ok("m1".into()));
+    is_sent(&hub, &sent).await;
+    // Matrix itself takes it as it is.
+    let (sent, given) = over_to(&hub, &fake, "matrix", &small).await;
+    assert_eq!(sides(&given.path), (100, 40));
+    fake.answer(&sent.id, Ok("m2".into()));
+    is_sent(&hub, &sent).await;
+
+    if !outgoing::tests::makes_videos() {
+        return;
+    }
+    let moving = outgoing::tests::noisy(128, 3);
+    let (moving, _) = crate::stickers::add_bytes(&hub.store, &moving, false, 0, None).unwrap();
+    let (sent, given) = over_to(&hub, &fake, "telegram", &moving).await;
+    assert_eq!(given.mime.as_deref(), Some("video/webm"));
+    let shows = |m: &Message| {
+        let m = now_of(&hub, m);
+        let media = file_of(&m);
+        (media.path.clone().unwrap(), media.mime.clone(), media.size)
+    };
+    let webp = (moving.path.clone(), "image/webp".to_string(), std::fs::metadata(&moving.path).ok().map(|about| about.len()));
+    assert_eq!(shows(&sent), webp);
+    // As long as it waits its video stays, however old it is.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400);
+    std::fs::File::open(&given.path).unwrap().set_modified(old).unwrap();
+    storage::pass(&hub.store, &storage::Roots::of_this_user(), &StorageSettings::default()).unwrap();
+    assert!(Path::new(&given.path).is_file());
+    // Its network tells of the video, and the picture goes on being shown.
+    let told = Media { kind: MediaKind::Sticker, mime: "video/webm".into(), size: Some(9), ..Media::default() };
+    hub.upsert_message(echo("ana", "m3", Content::Media(told), Some(&sent)), false);
+    fake.answer(&sent.id, Ok("m3".into()));
+    is_sent(&hub, &sent).await;
+    assert_eq!(shows(&sent), webp);
+    hub.forget_sent(now_ms() + quick().settle + MINUTE);
+    until("the video to go", || !Path::new(&given.path).exists()).await;
+    assert_eq!(shows(&sent), webp);
+}
+
 #[tokio::test]
 async fn the_copy_stays_when_the_original_is_gone() {
     let _guard = lock(&ENV);

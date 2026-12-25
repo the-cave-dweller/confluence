@@ -18,7 +18,7 @@ use tokio::task::AbortHandle;
 use crate::demo_calls::{self, Calls, Plot};
 use crate::demo_people::{self as people, ME, People, STARGAZER};
 use crate::hub::{lock, now_ms};
-use crate::rules;
+use crate::{links, rules};
 use crate::samples::{self, Sample};
 use crate::stickers;
 
@@ -37,6 +37,8 @@ const HEARD: &str = "demo-heard";
 const HAS_STICKERS: &str = "demo-has-stickers";
 /// Where the run of the service is kept in which it was last disconnected.
 const PARTED: &str = "demo-parted";
+/// Set once the message with a link was told, and its id.
+const LINK: &str = "demo-link";
 /// The stickers of its own: the name of the file, and the colour.
 const STICKERS: [(&str, [u8; 3]); 2] = [("sticker-own-blue.webp", [98, 160, 234]), ("sticker-own-green.webp", [87, 227, 137])];
 /// Where the time is kept at which the account got its conversations.
@@ -494,6 +496,19 @@ impl Demo {
         });
         self.host.upsert_messages(messages.collect());
         Ok(())
+    }
+
+    /// Tells a message with a link, whose page is made up as well. An account
+    /// that was linked before there was one gets it too, once.
+    fn add_link(&self) {
+        if self.host.load_secret(&self.account, LINK).is_some_and(|told| !told.is_empty()) {
+            return;
+        }
+        let Some(chat) = self.host.get_chat(&self.account, "luis").filter(|chat| chat.last_ts > 0) else { return };
+        let body = format!("This is the place: {}", links::EXAMPLE);
+        let told = self.message("luis", "Luis", false, chat.last_ts - 5 * MINUTE, text(&body));
+        self.host.upsert_messages(vec![Message { id: LINK.into(), ..told }]);
+        self.host.save_secret(&self.account, LINK, "told");
     }
 
     /// Makes the conversation with the albums, below all the others.
@@ -993,6 +1008,7 @@ impl Backend for Demo {
             if missing(PHOTOS) {
                 self.add_photos().await?;
             }
+            self.add_link();
         } else {
             if self.host.load_secret(&self.account, START).is_none() {
                 self.host.save_secret(&self.account, START, &now_ms().to_string());
@@ -1447,6 +1463,17 @@ pub(crate) mod tests {
         assert_eq!(list().await, expected);
         assert_eq!(messages().await.len(), ids.len());
         assert_eq!(hub.get_chat(ACCOUNT, "ana").unwrap(), before);
+        // So it is with the message that has a link, which is not the last one.
+        let of_luis = || lock(&hub.store).messages(ACCOUNT, "luis", None, 100).unwrap().0;
+        let with_link = of_luis();
+        assert_eq!((with_link[1].id.as_str(), with_link.len()), (LINK, 3));
+        assert!(matches!(&with_link[1].content, Content::Text { body, .. } if body.ends_with(links::EXAMPLE)));
+        lock(&hub.store).delete_message(ACCOUNT, "luis", LINK).unwrap();
+        backend.connect().await.unwrap();
+        assert_eq!(of_luis().len(), 2);
+        hub.save_secret(ACCOUNT, LINK, "");
+        backend.connect().await.unwrap();
+        assert_eq!(of_luis(), with_link);
     }
 
     #[tokio::test]
@@ -1705,7 +1732,7 @@ pub(crate) mod tests {
         let before = count("ana");
         assert!(old().is_none());
         assert!(backend.load_older("ana", 50).await.unwrap());
-        assert_eq!((count("ana"), count("luis")), (before + 21, 42));
+        assert_eq!((count("ana"), count("luis")), (before + 21, 43));
         let there = old().unwrap();
         let Content::Media(photo) = &there.content else { panic!() };
         assert_eq!((photo.kind, photo.caption.as_deref(), there.sender_name.as_str()), (MediaKind::Image, Some(VIEW), "Ana"));

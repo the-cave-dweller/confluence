@@ -22,6 +22,7 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::chats::BAD_REQUEST;
+use crate::hub::copies::NO_STICKER;
 use crate::hub::identity::{Origin, is_twin};
 use crate::hub::{BEING_SENT, FILE_GONE, Hub, NO_ACCOUNT, NO_CHAT, NO_DELETING, NOT_FAILED, NOT_KEPT, PAUSED, lock, now_ms};
 use crate::outgoing;
@@ -210,7 +211,7 @@ impl Row {
     }
 
     /// The files it carries, each with the id its message was made with.
-    fn files(&self) -> Vec<(&str, &OutgoingMedia)> {
+    pub(crate) fn files(&self) -> Vec<(&str, &OutgoingMedia)> {
         let files: &[OutgoingMedia] = match &self.item {
             Some(Outgoing::Media(media)) => std::slice::from_ref(media),
             Some(Outgoing::Album { items }) => items,
@@ -722,6 +723,16 @@ impl Flight {
     }
 }
 
+/// A file that can leave.
+struct Made {
+    /// What its message shows from now on.
+    media: Media,
+    /// Where the file was before.
+    before: Option<String>,
+    /// What leaves, when that is another file.
+    given: Option<outgoing::Given>,
+}
+
 /// How the work of a backend ended.
 enum Given<T> {
     Answer(Result<T>),
@@ -880,7 +891,7 @@ impl Hub {
     pub(crate) fn of_library(&self, item: Outgoing) -> Result<Outgoing> {
         let Outgoing::Sticker { sticker } = item else { return Ok(item) };
         let store = lock(&self.store);
-        let mut known = store.sticker(&sticker)?.ok_or_else(|| anyhow!("no such sticker"))?;
+        let mut known = store.sticker(&sticker)?.ok_or_else(|| anyhow!(NO_STICKER))?;
         known.last_used = now_ms();
         store.save_sticker(&known)?;
         Ok(Outgoing::Media(OutgoingMedia {
@@ -996,7 +1007,10 @@ impl Hub {
     fn look_at_files(&self, account: &Account, chat: &Chat, rows: &[Row]) -> Result<()> {
         let most = [chat.limits.as_ref().and_then(|limits| limits.file), account.limits.file].into_iter().flatten().min();
         for (_, file) in rows.iter().flat_map(Row::files) {
-            let about = std::fs::metadata(&file.path).map_err(|e| anyhow!("{}: {e}", file.path))?;
+            let about = std::fs::metadata(&file.path).map_err(|e| {
+                log::info!("[outbox] {}: {e}", file.path);
+                anyhow!(sentence(fail::FILE_MISSING))
+            })?;
             if most.is_some_and(|most| about.len() > most) {
                 bail!(say::TOO_LARGE);
             }
@@ -1151,11 +1165,13 @@ impl Hub {
         written
     }
 
-    /// What the files of a row are once they can leave, and where each was
-    /// before. An error is why they cannot. Blocks.
-    fn make_files(&self, row: &Row) -> Result<Vec<(Media, Option<String>)>, String> {
+    /// What the files of a row are once they can leave. An error is why they
+    /// cannot. Blocks.
+    fn make_files(&self, row: &Row) -> Result<Vec<Made>, String> {
         let dir = self.media_dir(&row.account).join(storage::OUTGOING);
         let network = self.network_of(&row.account, &row.chat);
+        // These make their stickers themselves.
+        let is_direct = matches!(self.protocol_of(&row.account), Some(Protocol::Whatsapp | Protocol::Telegram));
         let mut made = Vec::new();
         for (local, file) in row.files() {
             let name = row.name_of(local).unwrap_or(local);
@@ -1168,7 +1184,10 @@ impl Hub {
             if outgoing::make_fit(&mut media, &network, &dir, local).map_err(|e| e.to_string())? {
                 self.note_converter();
             }
-            if let Some(path) = media.path.clone() {
+            let is_sticker = media.kind == MediaKind::Sticker && !is_direct;
+            let given = if is_sticker { outgoing::fit_sticker(&mut media, &network, &dir, local) } else { None };
+            // What does not leave needs no copy.
+            if let Some(path) = media.path.clone().filter(|_| given.is_none()) {
                 let source = Path::new(&path);
                 let shared = source.parent() == Some(&*dir) && lock(&self.store).files_named(&path).unwrap_or(2) > 1;
                 match keep(source, &dir.join(local), &dir, shared) {
@@ -1177,13 +1196,13 @@ impl Hub {
                     Err(e) => log::warn!("[outbox] a file that is to be sent was not copied: {e:#}"),
                 }
             }
-            made.push((media, before));
+            made.push(Made { media, before, given });
         }
         Ok(made)
     }
 
     /// Writes down what the files of a row have become.
-    fn are_ready(&self, row: &Row, made: Result<Vec<(Media, Option<String>)>, String>) -> bool {
+    fn are_ready(&self, row: &Row, made: Result<Vec<Made>, String>) -> bool {
         let made = match made {
             Ok(made) => made,
             // It did not leave, and does not as long as the file is as it is.
@@ -1196,14 +1215,18 @@ impl Hub {
         let Some(mut row) = now else {
             drop(store);
             // It was deleted, and nobody will send them.
-            self.drop_unused(made.into_iter().filter_map(|(media, _)| media.path).collect());
+            let files = made.into_iter().flat_map(|made| [made.media.path, made.given.map(|given| given.path)]);
+            self.drop_unused(files.flatten().collect());
             return true;
         };
         let names: Vec<String> = row.names().into_iter().map(str::to_string).collect();
         let mut changed = Vec::new();
-        for (at, (media, _)) in made.iter().enumerate() {
+        for (at, Made { media, given, .. }) in made.iter().enumerate() {
             if let Some(file) = row.file_mut(at) {
                 outgoing::follow(file, media);
+                if let Some(given) = given {
+                    (file.path, file.mime) = (given.path.clone(), Some(given.mime.into()));
+                }
             }
             let stored = names.get(at).and_then(|name| store.message(&row.account, &row.chat, name).ok().flatten());
             let Some(stored) = stored.filter(|m| matches!(m.content, Content::Media(_))) else { continue };
@@ -1212,7 +1235,7 @@ impl Hub {
                 changed.push(message);
             }
         }
-        row.origin = Some(made.into_iter().map(|(_, before)| before).collect());
+        row.origin = Some(made.into_iter().map(|made| made.before).collect());
         let kept = store.together(|store| {
             store.outbox_save(&row)?;
             store.save_messages(&changed)
@@ -2232,6 +2255,11 @@ impl Hub {
         let mut copies = Vec::new();
         for row in &old {
             for (at, (local, file)) in row.files().into_iter().enumerate() {
+                // One that was made for the network alone.
+                if self.is_copy(&row.account, &file.path) && lock(&self.store).files_named(&file.path).is_ok_and(|n| n == 0) {
+                    copies.push(file.path.clone());
+                    continue;
+                }
                 let Some(before) = row.origin.as_ref().and_then(|origin| origin.get(at)?.clone()) else { continue };
                 if before == file.path || size(&before).is_none() || size(&before) != size(&file.path) {
                     continue;

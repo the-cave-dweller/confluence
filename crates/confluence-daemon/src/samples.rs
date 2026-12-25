@@ -252,6 +252,11 @@ fn unless_there(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// The picture of the page that the demo's link leads to.
+pub fn card() -> Vec<u8> {
+    jpeg(&hills(640, 336, &VIEWS[0].1))
+}
+
 const VIEW_NAMES: [&str; VIEWS.len()] = ["view-1.jpg", "view-2.jpg", "view-3.jpg", "view-4.jpg", "view-5.jpg", "view-6.jpg"];
 
 /// The pictures of the albums, each with its small one.

@@ -55,8 +55,8 @@ pub struct Timing {
     pub report: Duration,
     /// Before each new attempt of a download that nobody asked for.
     pub retries: [Duration; 3],
-    /// Least and longest wait when the network asks for one: it may name none
-    /// at all, or one without an end.
+    /// The network is asked again exactly when it said. These stand for a wait
+    /// when it names no time, and for one that no clock can hold.
     pub asked: (Duration, Duration),
     /// Longest silence of a download that has reported something.
     pub stalled: Duration,
@@ -77,7 +77,7 @@ impl Default for Timing {
         Timing {
             report: Duration::from_millis(250),
             retries: [30, 120, 600].map(Duration::from_secs),
-            asked: (Duration::from_secs(5), Duration::from_secs(86_400)),
+            asked: (Duration::from_secs(5), Duration::from_secs(365 * 86_400)),
             stalled: Duration::from_secs(90),
             silent: Duration::from_secs(600),
             offline: Duration::from_secs(600),
@@ -1005,8 +1005,8 @@ impl Hub {
             return Some(End::Failed(format!("{error:#}")));
         }
         let wait = if let Some(RetryAfter(wait)) = error.downcast_ref::<RetryAfter>() {
-            let (least, longest) = self.transfers.timing.asked;
-            ((*wait).clamp(least, longest), true)
+            let (none, longest) = self.transfers.timing.asked;
+            (if wait.is_zero() { none } else { (*wait).min(longest) }, true)
         } else {
             item.failures += 1;
             match self.transfers.timing.retries.get(item.failures - 1) {
@@ -1932,7 +1932,8 @@ mod tests {
     #[tokio::test]
     async fn a_network_that_asks_to_wait_or_refuses_is_obeyed() {
         let _guard = lock(&ENV);
-        let mut rig = Rig::new("transfers-wait", quick());
+        // Neither is any wait made longer than it was named.
+        let mut rig = Rig::new("transfers-wait", Timing { asked: (Duration::from_secs(60), Duration::from_secs(60)), ..quick() });
         rig.arrives(media("m", MediaKind::Image, BIG));
         // More often than it would be tried again.
         for _ in 0..5 {
@@ -1962,7 +1963,7 @@ mod tests {
     #[tokio::test]
     async fn a_wait_of_nothing_or_without_end_is_kept_in_bounds() {
         let _guard = lock(&ENV);
-        assert_eq!(Timing::default().asked, (Duration::from_secs(5), Duration::from_secs(86_400)));
+        assert_eq!(Timing::default().asked, (Duration::from_secs(5), Duration::from_secs(365 * 86_400)));
         let timing = Timing { asked: (Duration::from_millis(60), Duration::from_millis(300)), ..quick() };
         let mut rig = Rig::new("transfers-bounds", timing);
         rig.arrives(media("m", MediaKind::Image, BIG));

@@ -51,6 +51,27 @@ pub struct StoredAccount {
     pub caps: Vec<String>,
     pub limits: AccountLimits,
     pub saved_chat: Option<String>,
+    /// `Features::copies_apart` as its backend said last; nothing when none
+    /// ever did.
+    pub copies_apart: Option<bool>,
+}
+
+/// A sticker that is still to be taken off an account.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Removal {
+    pub sticker: String,
+    pub account: String,
+    pub network: Protocol,
+    /// The file, which names the sticker to its network. It stays until then,
+    /// also when the sticker has left the library.
+    pub path: String,
+    /// The copy that was made there is to go.
+    pub copy: bool,
+    /// The favourite is to go.
+    pub favorite: bool,
+    /// Only because the user wants all copies gone, which ends when the sticker
+    /// sync is turned on again.
+    pub undo: bool,
 }
 
 /// Where a page of a list that goes back in time begins: at the messages before
@@ -268,6 +289,12 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Nothing can be written from now on, as with a full disk, or it can again.
+    #[cfg(test)]
+    pub fn only_read(&self, only: bool) {
+        self.db.pragma_update(None, "query_only", only).unwrap();
+    }
+
     /// The tables that hold something of an account.
     #[cfg(test)]
     pub fn tables_with(&self, account: &str) -> Result<Vec<String>> {
@@ -317,8 +344,9 @@ impl Store {
     }
 
     pub fn accounts(&self) -> Result<Vec<StoredAccount>> {
-        let mut st =
-            self.db.prepare("SELECT id, protocol, label, display_name, saved_chat, caps, limits FROM accounts ORDER BY rowid")?;
+        let mut st = self.db.prepare(
+            "SELECT id, protocol, label, display_name, saved_chat, caps, limits, copies_apart FROM accounts ORDER BY rowid",
+        )?;
         let mut rows = st.query([])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
@@ -332,6 +360,7 @@ impl Store {
                     caps: serde_json::from_str(row.get_ref(5)?.as_str()?).unwrap_or_default(),
                     limits: serde_json::from_str(row.get_ref(6)?.as_str()?).unwrap_or_default(),
                     saved_chat: row.get(4)?,
+                    copies_apart: row.get(7)?,
                 });
             }
         }
@@ -357,9 +386,28 @@ impl Store {
         Ok(())
     }
 
+    /// Keeps whether its network tells the copies made there from the
+    /// favourites, for the time an account has no backend to be asked.
+    pub fn save_copies_apart(&self, account: &str, apart: bool) -> Result<()> {
+        self.db.execute("UPDATE accounts SET copies_apart = ?2 WHERE id = ?1", params![account, apart])?;
+        Ok(())
+    }
+
     pub fn delete_account(&self, account: &str) -> Result<()> {
         self.together(|s| {
-            for table in ["messages", "chats", "secrets", "aliases", "hidden", "chat_local", "repaired", "outbox"] {
+            const TABLES: [&str; 10] = [
+                "messages",
+                "chats",
+                "secrets",
+                "aliases",
+                "hidden",
+                "chat_local",
+                "repaired",
+                "outbox",
+                "sticker_removals",
+                "starred_copies",
+            ];
+            for table in TABLES {
                 s.db.execute(&format!("DELETE FROM {table} WHERE account = ?1"), params![account])?;
             }
             s.db.execute("DELETE FROM accounts WHERE id = ?1", params![account])?;
@@ -1101,6 +1149,27 @@ impl Store {
         Ok(out)
     }
 
+    /// The files that still have to leave, each with the message it was given
+    /// for, which may show another one.
+    pub fn files_to_send(&self) -> Result<Vec<MediaFile>> {
+        let mut out = Vec::new();
+        for row in self.outbox_open()? {
+            for (local, file) in row.files() {
+                out.push(MediaFile {
+                    account: row.account.clone(),
+                    chat: row.chat.clone(),
+                    id: local.to_string(),
+                    ts: row.created,
+                    kind: file.kind,
+                    outgoing: true,
+                    status: Delivery::Pending,
+                    path: file.path.clone(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
     /// The small pictures the interfaces show: those that stand for a file
     /// that is not here, and those of the chats.
     pub fn pictures(&self) -> Result<Vec<String>> {
@@ -1401,11 +1470,6 @@ impl Store {
         Ok(())
     }
 
-    pub fn delete_secret(&self, account: &str, key: &str) -> Result<()> {
-        self.db.execute("DELETE FROM secrets WHERE account = ?1 AND key = ?2", params![account, key])?;
-        Ok(())
-    }
-
     pub fn sticker(&self, id: &str) -> Result<Option<Sticker>> {
         let data: Option<String> =
             self.db.query_row("SELECT data FROM stickers WHERE id = ?1", params![id], |r| r.get(0)).optional()?;
@@ -1439,6 +1503,67 @@ impl Store {
 
     pub fn sticker_removed(&self, id: &str) -> Result<bool> {
         Ok(self.db.query_row("SELECT 1 FROM removed_stickers WHERE id = ?1", params![id], |_| Ok(())).optional()?.is_some())
+    }
+
+    /// What is still to be taken off the accounts, of one sticker or of all,
+    /// the oldest first.
+    pub fn removals(&self, sticker: Option<&str>) -> Result<Vec<Removal>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT sticker, account, network, path, copy, favorite, undo FROM sticker_removals
+             WHERE ?1 IS NULL OR sticker = ?1 ORDER BY rowid",
+        )?;
+        let mut rows = st.query([sticker])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            if let Some(network) = Protocol::parse(row.get_ref(2)?.as_str()?) {
+                out.push(Removal {
+                    sticker: row.get(0)?,
+                    account: row.get(1)?,
+                    network,
+                    path: row.get(3)?,
+                    copy: row.get(4)?,
+                    favorite: row.get(5)?,
+                    undo: row.get(6)?,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Writes down what is still to be taken off an account, in place of what
+    /// was. With nothing left to take it is over.
+    pub fn save_removal(&self, r: &Removal) -> Result<()> {
+        if !r.copy && !r.favorite {
+            self.db.execute("DELETE FROM sticker_removals WHERE sticker = ?1 AND account = ?2", params![r.sticker, r.account])?;
+            return Ok(());
+        }
+        self.db.execute(
+            "INSERT INTO sticker_removals(sticker, account, network, path, copy, favorite, undo) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(sticker, account) DO UPDATE SET path = ?4, copy = ?5, favorite = ?6, undo = ?7",
+            params![r.sticker, r.account, r.network.as_str(), r.path, r.copy, r.favorite, r.undo],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the copy an account has of a sticker is one that its network
+    /// took for a favourite and still calls that, though it keeps those that
+    /// are made now apart.
+    pub fn is_starred_copy(&self, sticker: &str, account: &str) -> Result<bool> {
+        let mut st = self.db.prepare_cached("SELECT 1 FROM starred_copies WHERE sticker = ?1 AND account = ?2")?;
+        Ok(st.exists([sticker, account])?)
+    }
+
+    /// The copy an account had like that is gone, or, for all of them, the user
+    /// made the sticker a favourite, which its entry is from then on.
+    pub fn forget_starred_copy(&self, sticker: &str, account: Option<&str>) -> Result<()> {
+        self.db.execute("DELETE FROM starred_copies WHERE sticker = ?1 AND (?2 IS NULL OR account = ?2)", params![sticker, account])?;
+        Ok(())
+    }
+
+    /// The copies that were only to go because all of them were stay.
+    pub fn keep_copies(&self) -> Result<()> {
+        self.db.execute("DELETE FROM sticker_removals WHERE undo = 1", [])?;
+        Ok(())
     }
 
     /// The whole library, most recently used first, then in the order added.
@@ -1734,9 +1859,6 @@ mod tests {
         assert_eq!(s.secret("a", "k").unwrap().as_deref(), Some("v"));
         s.set_meta("job", "5").unwrap();
         s.set_meta("job", "6").unwrap();
-        s.save_secret("a", "gone", "v").unwrap();
-        s.delete_secret("a", "gone").unwrap();
-        assert!(s.secret("a", "gone").unwrap().is_none());
         s.delete_account("a").unwrap();
         assert!(s.secret("a", "k").unwrap().is_none());
         assert_eq!((s.meta("job").unwrap().as_deref(), s.meta("none").unwrap()), (Some("6"), None));

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde_json::Value;
 
 use crate::fold::fold;
 
@@ -35,8 +36,14 @@ type Step = fn(&Transaction) -> Result<()>;
 /// is here stays as it is: databases that went through it do not do so again.
 /// Each may meet a database that already has what it adds, and none deletes
 /// anything a user would miss.
-const STEPS: &[Step] =
-    &[order_within_one_time, listened_to_before, own_last_messages, one_row_for_one_message, what_is_to_be_sent];
+const STEPS: &[Step] = &[
+    order_within_one_time,
+    listened_to_before,
+    own_last_messages,
+    one_row_for_one_message,
+    what_is_to_be_sent,
+    stickers_of_each_account,
+];
 
 /// Facts kept in `meta`. When the copy of the database was made, in
 /// milliseconds.
@@ -197,6 +204,68 @@ fn what_is_to_be_sent(tx: &Transaction) -> Result<()> {
     Ok(())
 }
 
+/// Which account holds which sticker, and what is still to be taken off them.
+/// Until now it was only known which network does, which said that all of its
+/// accounts do, but for those that were noted to lack the copies made there.
+fn stickers_of_each_account(tx: &Transaction) -> Result<()> {
+    if !has_column(tx, "accounts", "copies_apart")? {
+        // Nothing: no backend has said so far.
+        tx.execute_batch("ALTER TABLE accounts ADD COLUMN copies_apart INTEGER")?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sticker_removals(
+             sticker TEXT NOT NULL, account TEXT NOT NULL, network TEXT NOT NULL,
+             -- The file, which names the sticker to its network.
+             path TEXT NOT NULL,
+             -- What is to go: the copy, the favourite, or both.
+             copy INTEGER NOT NULL, favorite INTEGER NOT NULL,
+             -- Only because all copies are to go, which can be taken back.
+             undo INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY(sticker, account));
+         -- Copies from when WhatsApp took them for favourites. It cannot tell
+         -- them from those of the user, and goes on calling them that.
+         CREATE TABLE IF NOT EXISTS starred_copies(
+             sticker TEXT NOT NULL, account TEXT NOT NULL, PRIMARY KEY(sticker, account)) WITHOUT ROWID",
+    )?;
+    const OWED: &str = "sticker-copies-owed";
+    let mut accounts = tx.prepare(
+        "SELECT id, protocol, EXISTS(SELECT 1 FROM secrets WHERE account = accounts.id AND key = ?1) FROM accounts ORDER BY rowid",
+    )?;
+    let accounts = accounts.query_map([OWED], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let accounts = accounts.collect::<rusqlite::Result<Vec<(String, String, bool)>>>()?;
+    let mut rows = tx.prepare("SELECT rowid, data FROM stickers WHERE json_valid(data)")?;
+    let rows = rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+    let mut changed = tx.prepare("UPDATE stickers SET data = ?2 WHERE rowid = ?1")?;
+    let mut starred = tx.prepare("INSERT OR IGNORE INTO starred_copies(sticker, account) VALUES(?1, ?2)")?;
+    for (row, data) in rows {
+        let mut sticker: Value = serde_json::from_str(&data)?;
+        if ["accounts", "mirrored_accounts"].iter().any(|name| sticker[*name].as_array().is_some_and(|all| !all.is_empty())) {
+            continue;
+        }
+        let lists = |name: &str, network: &str| sticker[name].as_array().is_some_and(|all| all.iter().any(|n| n == network));
+        let (mut held, mut copied) = (Vec::new(), Vec::new());
+        for (account, network, owed) in &accounts {
+            let (holds, copy) = (lists("networks", network), lists("mirrored", network));
+            // With nobody else there, it is the one the copies were made for.
+            let lacks = *owed && copy && accounts.iter().any(|(_, other, owed)| other == network && !owed);
+            if !lacks {
+                held.extend(holds.then_some(account.as_str()));
+                copied.extend(copy.then_some(account.as_str()));
+                if copy && network == "whatsapp" {
+                    starred.execute(params![sticker["id"].as_str(), account])?;
+                }
+            }
+        }
+        if !held.is_empty() || !copied.is_empty() {
+            let (held, copied) = (Value::from(held), Value::from(copied));
+            (sticker["accounts"], sticker["mirrored_accounts"]) = (held, copied);
+            changed.execute(params![row, sticker.to_string()])?;
+        }
+    }
+    tx.execute("DELETE FROM secrets WHERE key = ?1", [OWED])?;
+    Ok(())
+}
+
 pub fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
     let mut found = false;
     db.pragma(None, "table_info", table, |row| {
@@ -348,7 +417,7 @@ pub fn set_meta(db: &Connection, key: &str, value: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
@@ -359,7 +428,7 @@ mod tests {
 
     /// A database as 0.1.0 made it, with an account, two chats, messages, a
     /// sticker and a secret.
-    fn old_database(folder: &Folder) -> PathBuf {
+    pub(crate) fn old_database(folder: &Folder) -> PathBuf {
         let path = folder.join("confluence.db");
         let db = Connection::open(&path).unwrap();
         db.pragma_update(None, "journal_mode", "WAL").unwrap();
@@ -662,5 +731,52 @@ mod tests {
         one_row_for_one_message(&tx).unwrap();
         tx.commit().unwrap();
         assert_eq!(db.query_row("SELECT reply_to FROM messages WHERE id = 'answer'", [], |r| r.get::<_, String>(0)).unwrap(), "plain");
+    }
+
+    #[test]
+    fn stickers_of_a_network_are_of_each_of_its_accounts() {
+        let dir = folder("sticker-accounts");
+        let path = old_database(&dir);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO accounts VALUES('demo-2', 'demo', '', NULL), ('whatsapp-1', 'whatsapp', '', NULL);
+            INSERT INTO secrets VALUES('demo-2', 'sticker-copies-owed', '1'), ('whatsapp-1', 'sticker-copies-owed', '1');
+            INSERT INTO stickers VALUES('own', 0, '{"id":"own","path":"/own.webp","networks":["demo"]}');
+            INSERT INTO stickers VALUES('copy', 7,
+                '{"id":"copy","path":"/copy.webp","networks":["matrix","demo","whatsapp"],"mirrored":["demo","whatsapp"],"favorite":true}');
+            INSERT INTO stickers VALUES('broken', 0, 'not a sticker');"#,
+        )
+        .unwrap();
+        drop(db);
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let check = || {
+            let store = Store::open(&path).unwrap();
+            let sticker = |id: &str| store.sticker(id).unwrap().unwrap();
+            // Copied when the second account was not there: only that is known
+            // of it. The one of WhatsApp was the only one that can have it.
+            let copy = sticker("copy");
+            assert_eq!((copy.accounts, copy.mirrored_accounts), (ids(&["demo-1", "whatsapp-1"]), ids(&["demo-1", "whatsapp-1"])));
+            assert_eq!((copy.networks.len(), copy.mirrored.len(), copy.last_used, copy.favorite), (3, 2, 0, true));
+            let own = sticker("own");
+            assert_eq!((own.accounts, own.mirrored_accounts), (ids(&["demo-1", "demo-2"]), ids(&[])));
+            assert!(sticker("s1").accounts.is_empty());
+            assert!(store.secret("demo-2", "sticker-copies-owed").unwrap().is_none());
+            assert_eq!(store.secret("demo-1", "session").unwrap().as_deref(), Some(SECRET));
+            assert!(store.accounts().unwrap().iter().all(|a| a.copies_apart.is_none()) && store.removals(None).unwrap().is_empty());
+            // Only there a copy was a favourite like any other.
+            let starred = ["demo-1", "demo-2", "whatsapp-1"].map(|account| store.is_starred_copy("copy", account).unwrap());
+            assert!(starred == [false, false, true] && !store.is_starred_copy("own", "whatsapp-1").unwrap());
+        };
+        check();
+        // Another run of the step finds everything there and leaves it so.
+        let mut db = Connection::open(&path).unwrap();
+        let tx = db.transaction().unwrap();
+        stickers_of_each_account(&tx).unwrap();
+        tx.commit().unwrap();
+        drop(db);
+        check();
+        let store = Store::open(&path).unwrap();
+        store.delete_account("whatsapp-1").unwrap();
+        assert!(!store.is_starred_copy("copy", "whatsapp-1").unwrap());
     }
 }

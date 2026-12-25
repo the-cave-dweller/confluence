@@ -101,3 +101,120 @@ To send and receive new messages in this chat, use your primary phone.	Para envi
 The limit of pinned chats is reached	Se alcanzó el límite de chats fijados
 New message	Mensaje nuevo
 Invitation	Invitación
+account {} is not connected	la cuenta {} no está conectada
+this build has no {} support	esta compilación no admite {}
+cancelled	cancelado
+no such login	no existe ese inicio de sesión
+deadline has elapsed	se agotó el tiempo de espera
+Bad cursor	Posición no válida
+bad frame: {}	petición ilegible: {}
+Preparing the demo account	Preparando la cuenta de demostración
+no such sticker	Ese sticker no existe
+that message is not a sticker	Ese mensaje no es un sticker
+the sticker could not be saved	No se pudo guardar el sticker
+the sticker is too large	El sticker es demasiado grande
+not a picture	No es una imagen
+not a sticker pack	No es un paquete de stickers
+No account of that network is connected	No hay ninguna cuenta de esa red conectada
+The file cannot be read	No se puede leer el archivo
+The file cannot be written	No se puede escribir el archivo
+The network asks to wait 1 second	La red pide esperar 1 segundo
+The network asks to wait {} seconds	La red pide esperar {} segundos
+The network asks to wait {} minutes	La red pide esperar {} minutos
+The network asks to wait {} hours	La red pide esperar {} horas
+The phone has been offline for 14 days	El teléfono lleva 14 días sin conexión
+an album of nothing	un álbum vacío
+nothing to download	no hay nada que descargar
+not supported here	aquí no se puede
+This network cannot store a mute	Esta red no puede guardar el silencio
+This network cannot pin chats from here	Esta red no permite fijar chats desde aquí
+This network cannot archive chats from here	Esta red no permite archivar chats desde aquí
+This network cannot delete chats from here	Esta red no permite borrar chats desde aquí
+This network cannot start a chat from here	Esta red no permite iniciar un chat desde aquí
+This network cannot create groups from here	Esta red no permite crear grupos desde aquí
+this account needs no verification	esta cuenta no necesita verificación
+this is not supported here	esto no se admite aquí
+this kind of message is not supported here	este tipo de mensaje no se admite aquí
+this part of the file is not supported here	esta parte del archivo no se admite aquí
+this list is not supported here	esta lista no se admite aquí
+this page is not supported here	esta página no se admite aquí
+adding options is not supported here	aquí no se pueden añadir opciones
+adding to checklists is not supported here	aquí no se puede añadir a las listas de tareas
+administration is not supported here	aquí no se puede administrar
+assigning chats is not supported here	aquí no se pueden asignar chats
+blocking is not supported here	aquí no se puede bloquear
+boosts are not supported here	aquí no se admiten impulsos
+buttons are not supported here	aquí no se admiten botones
+call links are not supported here	aquí no se admiten enlaces de llamada
+call routes are not supported here	aquí no se puede elegir la salida de la llamada
+calls are not supported here	aquí no se admiten llamadas
+catalogues are not supported here	aquí no se admiten catálogos
+changing events is not supported here	aquí no se pueden cambiar eventos
+changing stories is not supported here	aquí no se pueden cambiar historias
+chat backgrounds are not supported here	aquí no se admiten fondos de chat
+chat information is not supported here	aquí no hay información del chat
+checklists are not supported here	aquí no se admiten listas de tareas
+clearing a chat is not supported here	aquí no se puede vaciar un chat
+connecting a network is not supported here	aquí no se puede conectar una red
+copying sticker packs is not supported here	aquí no se pueden copiar paquetes de stickers
+creating chats is not supported here	aquí no se pueden crear chats
+deleting a chat for everyone is not supported here	aquí no se puede eliminar un chat para todos
+deleting for oneself is not supported here	aquí no se puede eliminar solo para ti
+deleting stories is not supported here	aquí no se pueden eliminar historias
+disconnecting a network is not supported here	aquí no se puede desconectar una red
+drafts are not supported here	aquí no se admiten borradores
+effects are not supported here	aquí no se admiten efectos
+events are not supported here	aquí no se admiten eventos
+folders are not supported here	aquí no se admiten carpetas
+forwarding is not supported here	aquí no se puede reenviar
+GIFs are not supported here	aquí no se admiten GIF
+history around a message is not supported here	aquí no se puede cargar lo que rodea a un mensaje
+importing history is not supported here	aquí no se puede importar el historial
+inline bots are not supported here	aquí no se admiten bots en línea
+invitations are not supported here	aquí no se admiten invitaciones
+joining is not supported here	aquí no se puede entrar
+keeping messages is not supported here	aquí no se pueden conservar mensajes
+keeping stories is not supported here	aquí no se pueden conservar historias
+leaving a chat is not supported here	aquí no se puede salir de un chat
+live location is not supported here	aquí no se admite la ubicación en tiempo real
+locking chats is not supported here	aquí no se pueden proteger chats
+marking as unread is not supported here	aquí no se puede marcar como no leído
+member lists are not supported here	aquí no se admiten listas de miembros
+message addresses are not supported here	aquí los mensajes no tienen dirección
+message information is not supported here	aquí no hay información del mensaje
+muting mentions of everybody is not supported here	aquí no se pueden silenciar las menciones a todos
+muting stories is not supported here	aquí no se pueden silenciar historias
+notification sounds are not supported here	aquí no se admiten sonidos de notificación
+older pictures are not supported here	aquí no hay fotos anteriores
+ordering packs is not supported here	aquí no se pueden ordenar los paquetes
+ordering pinned chats is not supported here	aquí no se pueden ordenar los chats fijados
+orders are not supported here	aquí no se admiten pedidos
+origins are not supported here	aquí no se admiten procedencias
+pinning messages is not supported here	aquí no se pueden fijar mensajes
+polls are not supported here	aquí no se admiten encuestas
+posting stories is not supported here	aquí no se pueden publicar historias
+putting packs away is not supported here	aquí no se pueden archivar paquetes
+quick replies are not supported here	aquí no se admiten respuestas rápidas
+reactions are not supported here	aquí no se admiten reacciones
+reactions to stories are not supported here	aquí no se puede reaccionar a las historias
+reading pages is not supported here	aquí no se pueden leer páginas
+recovery is not supported here	aquí no se admite la recuperación
+removing contacts is not supported here	aquí no se pueden quitar contactos
+removing options is not supported here	aquí no se pueden quitar opciones
+reporting is not supported here	aquí no se puede reportar
+saving contacts is not supported here	aquí no se pueden guardar contactos
+saving GIFs is not supported here	aquí no se pueden guardar GIF
+searching packs is not supported here	aquí no se pueden buscar paquetes
+searching stickers is not supported here	aquí no se pueden buscar stickers
+searching the network is not supported here	aquí no se puede buscar en la red
+sending packs is not supported here	aquí no se pueden enviar paquetes
+shared folders are not supported here	aquí no se admiten carpetas compartidas
+starring is not supported here	aquí no se pueden destacar mensajes
+statistics are not supported here	aquí no hay estadísticas
+sticker packs are not supported here	aquí no se admiten paquetes de stickers
+stickers of a picture are not supported here	aquí no se pueden ver los stickers de una imagen
+stories are not supported here	aquí no se admiten historias
+transcripts are not supported here	aquí no se admiten transcripciones
+translation is not supported here	aquí no se puede traducir
+verification is not supported here	aquí no se admite la verificación
+viewers are not supported here	aquí no se puede ver quién lo vio

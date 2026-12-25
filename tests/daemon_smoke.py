@@ -291,6 +291,49 @@ def files_below(directory):
     return found
 
 
+def link_previews(c, account, env):
+    """What a link looks like: nothing while the user does not want it, a card
+    that is made up for the link of the demo, and nothing of this device."""
+    assert "link_previews" in c.call("hello")["features"]
+    links = os.path.join(env["XDG_CACHE_HOME"], "confluence", "links")
+    page = c.call("get_messages", account=account, chat="luis", before=None, limit=200)["messages"]
+    body = next(m for m in page if m["id"] == "demo-link")["content"]["body"]
+    link = body.split()[-1]
+    assert link == "https://example.org/", body
+
+    def preview(url):
+        return c.call("link_preview", url=url)["preview"]
+
+    def wants(it):
+        privacy = c.call("set_settings", changes={"privacy": {"link_previews": it}})["settings"]["privacy"]
+        assert privacy["link_previews"] is it, privacy
+
+    assert c.call("get_settings")["settings"]["privacy"]["link_previews"] is False
+    assert preview(link) is None and not os.path.exists(links)
+    wants(True)
+    card = preview(link)
+    assert card["url"] == link and card["site"] and card["title"] and card["description"], card
+    assert os.path.dirname(card["image"]) == links and os.path.isfile(card["image"]), card
+    assert preview("https://example.org") == {**card, "url": "https://example.org"}
+    # Nobody is asked here, nor about what is no page.
+    with socket.create_server(("127.0.0.1", 0)) as nobody:
+        port = nobody.getsockname()[1]
+        for url in (f"http://127.0.0.1:{port}/", f"http://localhost:{port}/", f"ftp://127.0.0.1:{port}/", "file:///etc/hostname", "x"):
+            assert preview(url) is None, url
+        nobody.settimeout(0.2)
+        try:
+            nobody.accept()
+            raise AssertionError("something was asked of this device")
+        except TimeoutError:
+            pass
+    other = next(i for i in c.call("storage_usage")["usage"]["items"] if i["class"] == "other")
+    assert other["files"] >= 1 and other["bytes"] >= os.path.getsize(card["image"]), other
+    c.call("clear_storage", classes=["other"], older_than_days=0, account=None)
+    assert not os.path.exists(card["image"]) and preview(link) == card and os.path.isfile(card["image"])
+    wants(False)
+    assert preview(link) is None
+
+
 def downloads_and_storage(c, env):
     """What comes by itself, what is asked for, what was listened to, and how
     the files are counted and deleted. `c`: a service without accounts."""
@@ -1475,6 +1518,7 @@ def main():
         assert done["status"]["pending"] == [{"network": "demo", "count": 0}], done
         copied = sticker(red["id"])
         assert copied["networks"] == ["demo"] and copied["mirrored"] == ["demo"] and not copied["favorite"], copied
+        assert copied["accounts"] == [account] and copied["mirrored_accounts"] == [account], copied
         with open(os.path.join(env["XDG_CONFIG_HOME"], "confluence", "daemon.json")) as f:
             assert json.load(f)["sticker_sync"] is True
 
@@ -1500,6 +1544,16 @@ def main():
         undone = sticker(red["id"])
         assert undone["networks"] == [] and undone["mirrored"] == [], undone
         assert sticker(saved[0]["id"])["networks"] == ["demo"]
+        assert undone["accounts"] == [] and undone["mirrored_accounts"] == [], undone
+        # One that is asked for is copied also while the sync is off.
+        c.events.clear()
+        c.call("file_sticker", sticker=red["id"], network="demo", favorite=False)
+        c.wait_event(lambda e: e["event"] == "sticker_sync" and e["status"]["asked"] == 1 and not e["status"]["enabled"])
+        c.wait_event(lambda e: e["event"] == "sticker_sync" and e["status"]["asked"] == 0)
+        assert sticker(red["id"])["mirrored_accounts"] == [account], sticker(red["id"])
+        c.call("unfile_sticker", sticker=red["id"], network="demo")
+        assert sticker(red["id"])["accounts"] == [], sticker(red["id"])
+        refused(c, "No account of that network is connected", "file_sticker", sticker=red["id"], network="telegram", favorite=False)
         stickers_left = len(c.call("list_stickers")["stickers"])
 
         try:
@@ -1604,6 +1658,7 @@ def main():
         proc = start(daemon, env)
         c = Client(sock)
         account, note = downloads_and_storage(c, env)
+        link_previews(c, account, env)
         # What was listened to and what is kept is known after a restart.
         stop(proc)
         proc = start(daemon, env)

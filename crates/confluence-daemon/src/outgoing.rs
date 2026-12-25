@@ -1,15 +1,21 @@
 //! What happens to a file before its network gets it: a voice note leaves as
 //! mono Opus in Ogg or not at all, and an audio file for WhatsApp in a format
-//! that is played there.
+//! that is played there. A sticker for a chat behind a bridge becomes what the
+//! network on the other side takes.
 
-use std::path::Path;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use anyhow::{Context, Result as Done, ensure};
 use confluence_convert::voice::{self, VoiceError};
+use confluence_convert::{Animated, WHATSAPP_ANIMATED_BYTES, WHATSAPP_STILL_BYTES, still, to_webp, webp_to_webm};
 use confluence_core::model::*;
+use image::AnimationDecoder;
+use image::codecs::webp::WebPDecoder;
 
 use crate::hub::lock;
-use crate::storage;
+use crate::{stickers, storage};
 
 /// Tells which program converts audio, when there is one. Blocks.
 type Look = Box<dyn Fn() -> Option<&'static str> + Send + Sync>;
@@ -89,6 +95,126 @@ pub fn make_fit(media: &mut Media, network: &str, dir: &Path, id: &str) -> Resul
             }
         }
         _ => Ok(false),
+    }
+}
+
+/// The file that leaves in the place of the one a message shows, where nobody
+/// here could show it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Given {
+    pub path: String,
+    pub mime: &'static str,
+}
+
+/// Makes a sticker fit for the network behind a bridge, as an account of that
+/// network does it by itself: a bridge hands on what it gets. WhatsApp takes
+/// WebP of 512 pixels up to a size, which the message then shows as well. For
+/// Telegram one that moves is a video: that is the answer, and the message
+/// goes on showing the WebP. What is made is put into a folder in `dir` that is
+/// called as the message, `id`. One that cannot be converted leaves as it is.
+/// Blocks.
+pub fn fit_sticker(media: &mut Media, network: &str, dir: &Path, id: &str) -> Option<Given> {
+    let path = PathBuf::from(media.path.as_ref()?);
+    let folder = dir.join(id);
+    let made = match network {
+        "whatsapp" => for_whatsapp(&path, &folder).map(|webp| webp.map(|webp| (webp, "image/webp"))),
+        "telegram" => for_telegram(&path),
+        _ => return None,
+    };
+    let put = made.and_then(|made| {
+        let Some((bytes, mime)) = made else { return Ok(None) };
+        let ending = if mime == "video/webm" { "webm" } else { "webp" };
+        let file = folder.join(path.file_name().context("a file without a name")?).with_extension(ending);
+        write(&file, &bytes)?;
+        Ok(Some((file, mime)))
+    });
+    let (file, mime) = match put {
+        Ok(put) => put?,
+        Err(e) => {
+            log::warn!("[hub] a sticker leaves for {network} as it is: {e:#}");
+            return None;
+        }
+    };
+    let path = file.to_string_lossy().into_owned();
+    if network == "telegram" {
+        return Some(Given { path, mime });
+    }
+    media.size = std::fs::metadata(&file).ok().map(|about| about.len());
+    (media.path, media.mime) = (Some(path), mime.into());
+    None
+}
+
+/// Writes a file that is to be sent, readable by the user alone.
+fn write(file: &Path, bytes: &[u8]) -> Done<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(folder) = file.parent() {
+        crate::private_dir(folder);
+    }
+    if let Err(e) = std::fs::write(file, bytes) {
+        let _ = std::fs::remove_file(file);
+        storage::drop_folder_of(file);
+        return Err(e).context("writing the sticker");
+    }
+    let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
+    Ok(())
+}
+
+/// The sides of a WebP, and whether it moves.
+fn webp_about(bytes: &[u8]) -> Option<((u32, u32), bool)> {
+    use image::ImageDecoder;
+    let decoder = WebPDecoder::new(Cursor::new(bytes)).ok()?;
+    Some((decoder.dimensions(), decoder.has_animation()))
+}
+
+/// A sticker as WhatsApp takes it. Nothing, when it already is.
+fn for_whatsapp(path: &Path, folder: &Path) -> Done<Option<Vec<u8>>> {
+    let bytes = std::fs::read(path)?;
+    let about = webp_about(&bytes);
+    let moves = about.is_some_and(|(_, moves)| moves);
+    let limit = if moves { WHATSAPP_ANIMATED_BYTES } else { WHATSAPP_STILL_BYTES };
+    if about.is_some_and(|(sides, _)| sides == (stickers::SIDE, stickers::SIDE)) && bytes.len() <= limit {
+        return Ok(None);
+    }
+    // What the converter reads is a video, and it writes one of its own.
+    let smaller = || {
+        let step = folder.join("sticker.webm.part");
+        write(&step, &webp_to_webm(path)?)?;
+        let made = if moves { to_webp(&step, Animated::Webm) } else { still(&step, Animated::Webm) };
+        let _ = storage::delete(&step);
+        let made = made?;
+        ensure!(made.len() <= limit, "it stays too large");
+        Ok(made)
+    };
+    if moves {
+        return smaller().map(Some);
+    }
+    let square = stickers::to_webp(&bytes)?;
+    if square.len() <= limit {
+        return Ok(Some(square));
+    }
+    Ok(Some(smaller().unwrap_or_else(|e| {
+        log::info!("[hub] a sticker for WhatsApp stays larger than it should: {e:#}");
+        square
+    })))
+}
+
+/// A sticker as Telegram takes it, with its type: one that moves is a video
+/// there, or its first picture where that cannot be made. Nothing, when it is
+/// taken as it is.
+fn for_telegram(path: &Path) -> Done<Option<(Vec<u8>, &'static str)>> {
+    let bytes = std::fs::read(path)?;
+    if !webp_about(&bytes).is_some_and(|(_, moves)| moves) {
+        return Ok(None);
+    }
+    match webp_to_webm(path) {
+        Ok(webm) => Ok(Some((webm, "video/webm"))),
+        Err(e) => {
+            log::info!("[hub] a sticker for Telegram does not move: {e:#}");
+            let first = WebPDecoder::new(Cursor::new(&bytes))?.into_frames().next().context("no frames")??;
+            let mut still = Vec::new();
+            first.into_buffer().write_to(&mut Cursor::new(&mut still), image::ImageFormat::WebP)?;
+            Ok(Some((still, "image/webp")))
+        }
     }
 }
 
@@ -331,6 +457,117 @@ pub(crate) mod tests {
         let mut media = broken.clone();
         assert!(!make_fit(&mut media, "whatsapp", &dir.join("out"), "local-1").unwrap());
         assert_eq!(media, Media { kind: MediaKind::File, ..broken });
+    }
+
+    /// A sticker of that size whose picture hardly gets smaller, moving or not.
+    pub(crate) fn noisy(side: u32, frames: usize) -> Vec<u8> {
+        let mut state = 7_u32;
+        let mut noise = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        };
+        let mut picture = || image::RgbaImage::from_fn(side, side, |_, _| image::Rgba([noise(), noise(), noise(), 255]));
+        let lossless = |picture: image::RgbaImage| {
+            let mut out = Vec::new();
+            picture.write_to(&mut Cursor::new(&mut out), image::ImageFormat::WebP).unwrap();
+            out
+        };
+        if frames == 1 {
+            return lossless(picture());
+        }
+        let chunk = |name: &[u8], data: &[u8]| {
+            let mut out = [name, &(data.len() as u32).to_le_bytes(), data].concat();
+            out.resize(out.len().next_multiple_of(2), 0);
+            out
+        };
+        let three = |n: u32| n.to_le_bytes()[..3].to_vec();
+        let sides = [three(side - 1), three(side - 1)].concat();
+        let mut body = [b"WEBP".to_vec(), chunk(b"VP8X", &[vec![0x02, 0, 0, 0], sides.clone()].concat()), chunk(b"ANIM", &[0; 6])].concat();
+        for _ in 0..frames {
+            // Without the header of the file it is in.
+            let frame = lossless(picture())[12..].to_vec();
+            body.extend(chunk(b"ANMF", &[vec![0; 6], sides.clone(), three(100), vec![0], frame].concat()));
+        }
+        chunk(b"RIFF", &body)
+    }
+
+    /// Whether stickers that move can be converted here, as with [`converts`].
+    pub(crate) fn makes_videos() -> bool {
+        let can = confluence_convert::capabilities();
+        if can.webp_to_webm && can.webm_to_webp {
+            return true;
+        }
+        let required = std::env::var_os("CONFLUENCE_REQUIRE_TOOLS").is_some_and(|value| !value.is_empty() && value != "0");
+        assert!(!required, "nothing converts VP9 here");
+        println!("skipped: nothing converts VP9 here");
+        false
+    }
+
+    #[test]
+    fn a_sticker_that_fits_leaves_as_it_is() {
+        let dir = folder("sticker-fits");
+        let given = file(&dir, "a.webp", &stickers::sample().unwrap(), MediaKind::Sticker, "image/webp");
+        let moving = file(&dir, "b.webp", &noisy(64, 2), MediaKind::Sticker, "image/webp");
+        for (network, sticker) in [("whatsapp", &given), ("telegram", &given), ("matrix", &given), ("signal", &moving), ("matrix", &moving)] {
+            let mut media = sticker.clone();
+            assert_eq!(fit_sticker(&mut media, network, &dir.join("out"), "local-1"), None);
+            assert_eq!(media, *sticker, "{network}");
+        }
+        // Nor is something changed that cannot be read.
+        let broken = file(&dir, "c.webp", b"RIFF and nothing else", MediaKind::Sticker, "image/webp");
+        for network in ["whatsapp", "telegram"] {
+            let mut media = broken.clone();
+            assert_eq!(fit_sticker(&mut media, network, &dir.join("out"), "local-1"), None);
+            assert_eq!(media, broken);
+        }
+        assert!(!dir.join("out").exists());
+    }
+
+    #[test]
+    fn a_still_sticker_for_whatsapp_has_its_size() {
+        let dir = folder("sticker-still");
+        let small = file(&dir, "small.webp", &stickers::tests::webp_of(100, 40), MediaKind::Sticker, "image/webp");
+        let mut media = small.clone();
+        assert_eq!(fit_sticker(&mut media, "whatsapp", &dir.join("out"), "local-1"), None);
+        let made = dir.join("out/local-1/small.webp");
+        let bytes = std::fs::read(&made).unwrap();
+        assert_eq!(webp_about(&bytes), Some(((512, 512), false)));
+        // The message shows what left.
+        assert_eq!(media, Media { path: Some(made.to_string_lossy().into_owned()), size: Some(bytes.len() as u64), ..small });
+
+        if !makes_videos() {
+            return;
+        }
+        let heavy = file(&dir, "heavy.webp", &noisy(512, 1), MediaKind::Sticker, "image/webp");
+        assert!(heavy.size.unwrap() > WHATSAPP_STILL_BYTES as u64);
+        let mut media = heavy.clone();
+        assert_eq!(fit_sticker(&mut media, "whatsapp", &dir.join("out"), "local-2"), None);
+        let bytes = std::fs::read(media.path.unwrap()).unwrap();
+        assert_eq!(webp_about(&bytes), Some(((512, 512), false)));
+        assert!(bytes.len() <= WHATSAPP_STILL_BYTES);
+        // Nothing of the way there is left.
+        assert_eq!(std::fs::read_dir(dir.join("out/local-2")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_moving_sticker_becomes_what_the_other_side_takes() {
+        if !makes_videos() {
+            return;
+        }
+        let dir = folder("sticker-moving");
+        let sticker = file(&dir, "moving.webp", &noisy(128, 3), MediaKind::Sticker, "image/webp");
+        let mut media = sticker.clone();
+        assert_eq!(fit_sticker(&mut media, "whatsapp", &dir.join("out"), "local-1"), None);
+        let bytes = std::fs::read(media.path.unwrap()).unwrap();
+        assert_eq!(webp_about(&bytes), Some(((512, 512), true)));
+        assert!(bytes.len() <= WHATSAPP_ANIMATED_BYTES);
+
+        // A video there, and here still what can be shown.
+        let mut media = sticker.clone();
+        let given = fit_sticker(&mut media, "telegram", &dir.join("out"), "local-2").unwrap();
+        assert_eq!((given.mime, &media), ("video/webm", &sticker));
+        assert_eq!(given.path, dir.join("out/local-2/moving.webm").to_string_lossy());
+        assert_eq!(std::fs::read(&given.path).unwrap()[..4], [0x1A, 0x45, 0xDF, 0xA3]);
     }
 
     #[test]

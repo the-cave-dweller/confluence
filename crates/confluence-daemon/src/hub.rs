@@ -26,6 +26,7 @@ use crate::demo;
 #[cfg(not(all(feature = "matrix", feature = "whatsapp", feature = "telegram")))]
 use crate::demo_linking;
 use crate::idle::Presence;
+use crate::links::Links;
 use crate::network::Network;
 use crate::notify::{self, Note};
 use crate::outbox::{self, Outbox};
@@ -37,30 +38,15 @@ use crate::storage::{self, Order, Removed, Roots};
 use crate::store::{Before, LOCAL, Store};
 use crate::transfers::{NO_MESSAGE, Transfers, UploadEnd};
 
+pub(crate) mod copies;
 pub(crate) mod identity;
 
+use copies::Copies;
 use identity::{Admit, Gathering, Keeps, Origin};
 
 /// Messages of one chat sent to clients in a single event. Clients page the
 /// rest from the store.
 const EVENT_BATCH: usize = 50;
-/// Pause between two copies of the sticker sync, to stay well clear of the
-/// networks' rate limits.
-const COPY_PAUSE: Duration = Duration::from_millis(1500);
-/// Longest one copy may take: it can include a conversion, an upload and
-/// the waits a network asks for between requests, which the backends sit
-/// out themselves for some minutes before they give up.
-const COPY_TIMEOUT: Duration = Duration::from_secs(600);
-/// How long a network's copies wait after one failed. Doubled for every
-/// further failure in a row, up to `COPY_BACKOFF_MAX`.
-const COPY_BACKOFF: Duration = Duration::from_secs(30);
-const COPY_BACKOFF_MAX: Duration = Duration::from_secs(1800);
-/// Failures after which a network is taken to refuse a sticker.
-const COPY_TRIES: u32 = 3;
-/// Kept with an account's secrets while the account lacks copies of the
-/// sticker sync that its network is recorded to hold: it was linked after
-/// they were made, or could not take them then.
-const COPIES_OWED: &str = "sticker-copies-owed";
 /// How much earlier than here, in milliseconds, the clock of a network may say
 /// that a message was sent.
 const CLOCKS: i64 = 300_000;
@@ -104,6 +90,7 @@ pub const FEATURES: &[&str] = &[
     feature::CHATS,
     feature::CONTACTS,
     feature::DETAILS,
+    feature::LINK_PREVIEWS,
     feature::CAPS,
     feature::CHAT_ACTIONS,
     feature::IDENTITY,
@@ -187,6 +174,7 @@ pub const NOT_FORWARDABLE: &str = "Nothing here can be forwarded";
 pub const NOT_KEPT: &str = "Could not save the message";
 pub const NO_CHAT: &str = "no such chat";
 pub const NO_ACCOUNT: &str = "no such account";
+const NO_LOGIN: &str = "no such login";
 /// `Settings::connects` is false.
 pub const PAUSED: &str = "The account is paused";
 
@@ -235,6 +223,7 @@ fn able(backend: &BackendRef) -> impl FnOnce(&mut Entry) + use<> {
         entry.account.caps = caps_among(CAPS, can.clone());
         entry.account.limits = limits;
         entry.can = can;
+        entry.copies_apart = Some(features.copies_apart);
     }
 }
 
@@ -243,6 +232,9 @@ struct Entry {
     /// What its backend can do in its own words, also what there is no request
     /// for here.
     can: Vec<String>,
+    /// `Features::copies_apart` as a backend of it said last, also while it has
+    /// none; nothing when none ever did.
+    copies_apart: Option<bool>,
     backend: Option<BackendRef>,
     /// Being linked: not stored, not listed, no events.
     provisional: bool,
@@ -251,7 +243,7 @@ struct Entry {
 
 impl Entry {
     fn new(account: Account, provisional: bool) -> Self {
-        Entry { account, can: Vec::new(), backend: None, provisional, link: Arc::default() }
+        Entry { account, can: Vec::new(), copies_apart: None, backend: None, provisional, link: Arc::default() }
     }
 
     /// Takes the backend away: the account does without it from now on. It is
@@ -358,14 +350,8 @@ pub struct Hub {
     /// Wakes the sticker sync: something may need copying or removing.
     sync_kick: Notify,
     sync_running: AtomicBool,
-    /// How often each copy failed. At `COPY_TRIES` the network is taken to
-    /// refuse the sticker, which is left alone until the daemon restarts.
-    sync_failed: Mutex<HashMap<(String, Protocol), u32>>,
-    /// Networks whose copies wait after a failure: until when, and how many
-    /// failed in a row.
-    sync_paused: Mutex<HashMap<Protocol, (Instant, u32)>>,
-    /// Stickers being removed are taken off the networks one at a time.
-    sticker_drops: tokio::sync::Mutex<()>,
+    copies: Copies,
+    pub(crate) links: Links,
     /// A mute that ends was put on a chat here.
     mutes: Notify,
     /// What was written and not sent, as far as a network is still to be told.
@@ -486,9 +472,8 @@ impl Hub {
             sync_undoing: AtomicBool::new(false),
             sync_kick: Notify::new(),
             sync_running: AtomicBool::new(false),
-            sync_failed: Mutex::new(HashMap::new()),
-            sync_paused: Mutex::new(HashMap::new()),
-            sticker_drops: tokio::sync::Mutex::new(()),
+            copies: Copies::default(),
+            links: Links::default(),
             mutes: Notify::new(),
             drafts: Drafts::default(),
             pending: AtomicUsize::new(0),
@@ -588,19 +573,21 @@ impl Hub {
     }
 
     fn update_entry(&self, account: &str, change: impl FnOnce(&mut Entry), persist: bool) {
-        let (updated, can) = {
+        let (updated, able) = {
             let mut accounts = lock(&self.accounts);
             let Some(entry) = accounts.iter_mut().find(|e| e.account.id == account) else { return };
-            let (before, could) = (entry.account.clone(), entry.can.clone());
+            let before = entry.account.clone();
+            let could = (entry.can.clone(), entry.copies_apart);
             change(entry);
             let now = &entry.account;
-            let is_news = entry.can != could || now.limits != before.limits || now.saved_chat != before.saved_chat;
+            let can = (entry.can.clone(), entry.copies_apart);
+            let is_news = can != could || now.limits != before.limits || now.saved_chat != before.saved_chat;
             if entry.provisional || (*now == before && !is_news) {
                 return;
             }
-            (Some(now.clone()).filter(|now| *now != before), is_news.then(|| (entry.can.clone(), now.clone())))
+            (Some(now.clone()).filter(|now| *now != before), is_news.then(|| (now.clone(), can)))
         };
-        if let Some((can, account)) = can {
+        if let Some((account, can)) = able {
             self.keep_able(&account, &can);
         }
         let Some(updated) = updated else { return };
@@ -612,8 +599,13 @@ impl Hub {
 
     /// Keeps what an account can do, for the time before its backend has
     /// connected the next time.
-    fn keep_able(&self, account: &Account, can: &[String]) {
-        if let Err(e) = lock(&self.store).save_account_caps(&account.id, can, &account.limits, account.saved_chat.as_deref()) {
+    fn keep_able(&self, account: &Account, (can, copies_apart): &(Vec<String>, Option<bool>)) {
+        let store = lock(&self.store);
+        let saved = store.together(|store| {
+            store.save_account_caps(&account.id, can, &account.limits, account.saved_chat.as_deref())?;
+            copies_apart.map_or(Ok(()), |apart| store.save_copies_apart(&account.id, apart))
+        });
+        if let Err(e) = saved {
             log::error!("[hub] saving what {} can do: {e:#}", account.id);
         }
     }
@@ -769,361 +761,6 @@ impl Hub {
         .await
     }
 
-    /// The networks the sticker sync can copy to right now: those with an
-    /// account connected and none still on its way. What a network holds is
-    /// kept per network, so a copy has to reach all of its accounts; those
-    /// that have to be linked again, failed or are paused are not waited for
-    /// and get their copies later (`catch_up`).
-    fn online_networks(&self) -> Vec<Protocol> {
-        let settings = self.settings();
-        let mut out = Vec::new();
-        let mut waiting = Vec::new();
-        for e in lock(&self.accounts).iter().filter(|e| !e.provisional && settings.connects(&e.account.id)) {
-            match e.account.state {
-                AccountState::Online if e.backend.is_some() => {
-                    if !out.contains(&e.account.protocol) {
-                        out.push(e.account.protocol);
-                    }
-                }
-                AccountState::Online | AccountState::Offline | AccountState::Connecting => waiting.push(e.account.protocol),
-                AccountState::NeedsLogin | AccountState::Error { .. } => {}
-            }
-        }
-        out.retain(|network| !waiting.contains(network));
-        out
-    }
-
-    fn sync_status(&self) -> StickerSyncStatus {
-        let all = lock(&self.store).stickers().unwrap_or_default();
-        let online = self.online_networks();
-        let failed = lock(&self.sync_failed);
-        let refused = |s: &Sticker, network: Protocol| failed.get(&(s.id.clone(), network)).is_some_and(|n| *n >= COPY_TRIES);
-        let pending = online
-            .into_iter()
-            .map(|network| StickerSyncCount {
-                network,
-                count: all.iter().filter(|s| stickers::lacks(s, network) && !refused(s, network)).count() as u32,
-            })
-            .collect();
-        StickerSyncStatus {
-            enabled: self.sticker_sync.load(Ordering::Relaxed),
-            running: self.sync_running.load(Ordering::Relaxed) || self.sync_undo.load(Ordering::Relaxed),
-            pending,
-            copied: all.iter().map(|s| s.mirrored.len() as u32).sum(),
-            failed: failed.values().filter(|n| **n >= COPY_TRIES).count() as u32,
-            ..Default::default()
-        }
-    }
-
-    fn emit_sync_status(&self) {
-        self.emit(Event::StickerSync { status: self.sync_status() });
-    }
-
-    /// Waits for an account's answer about a sticker, for as long as a copy
-    /// may take. True when it did what was asked.
-    async fn answered(sticker: &Sticker, network: Protocol, work: impl Future<Output = Result<()>>) -> bool {
-        match tokio::time::timeout(COPY_TIMEOUT, work).await {
-            Ok(Ok(())) => true,
-            Ok(Err(e)) => {
-                log::warn!("[stickers] {} for sticker {}: {e:#}", network.as_str(), sticker.id);
-                false
-            }
-            Err(_) => {
-                log::warn!("[stickers] {} timed out for sticker {}", network.as_str(), sticker.id);
-                false
-            }
-        }
-    }
-
-    /// Asks every account of a network to keep, or to drop, a sticker.
-    /// True when all of them did.
-    async fn mirror(&self, sticker: &Sticker, network: Protocol, keep: bool) -> bool {
-        let file = PathBuf::from(&sticker.path);
-        // An account that has to be linked again, failed or is paused cannot
-        // take a copy and must not make the copy fail for the others.
-        let (backends, left_out) = if keep { self.copy_targets(network) } else { (self.backends(&[network]), Vec::new()) };
-        // With nobody to ask, nothing was copied.
-        let mut done = !(keep && backends.is_empty());
-        for backend in backends {
-            let work = async {
-                if keep { backend.mirror_sticker(&file, &sticker.keywords).await } else { backend.unmirror_sticker(&file).await }
-            };
-            done &= Self::answered(sticker, network, work).await;
-        }
-        if done {
-            for account in left_out {
-                self.owe_copies(&account);
-            }
-        }
-        done
-    }
-
-    /// Notes that an account lacks copies its network is recorded to hold.
-    fn owe_copies(&self, account: &str) {
-        if self.load_secret(account, COPIES_OWED).is_none() {
-            self.save_secret(account, COPIES_OWED, "1");
-        }
-    }
-
-    /// Takes a sticker off the accounts of a network: the copy the sticker
-    /// sync made there (`copy`), the favourite (`favorite`), or both.
-    async fn release(&self, sticker: &Sticker, network: Protocol, copy: bool, favorite: bool) {
-        let file = PathBuf::from(&sticker.path);
-        for backend in self.backends(&[network]) {
-            // Each on its own: one may work without a connection where the
-            // other does not.
-            if copy {
-                Self::answered(sticker, network, backend.unmirror_sticker(&file)).await;
-            }
-            if favorite {
-                Self::answered(sticker, network, backend.sticker_favorite(&file, false)).await;
-            }
-        }
-    }
-
-    /// Changes a stored sticker and tells clients.
-    fn update_sticker(&self, id: &str, change: impl FnOnce(&mut Sticker)) {
-        {
-            let store = lock(&self.store);
-            let Ok(Some(mut sticker)) = store.sticker(id) else { return };
-            change(&mut sticker);
-            if let Err(e) = store.save_sticker(&sticker) {
-                log::error!("[hub] saving sticker: {e:#}");
-                return;
-            }
-        }
-        self.emit(Event::Stickers);
-    }
-
-    /// Forgets that a network holds stickers, when its last account is
-    /// gone: one linked later starts without them, and the sticker sync
-    /// copies them there again.
-    fn unfile_network(&self, network: Protocol) {
-        let changed = {
-            let store = lock(&self.store);
-            let mut changed = false;
-            for mut sticker in store.stickers().unwrap_or_default() {
-                if !sticker.networks.contains(&network) && !sticker.mirrored.contains(&network) {
-                    continue;
-                }
-                sticker.networks.retain(|n| *n != network);
-                sticker.mirrored.retain(|n| *n != network);
-                match store.save_sticker(&sticker) {
-                    Ok(()) => changed = true,
-                    Err(e) => log::error!("[hub] saving sticker: {e:#}"),
-                }
-            }
-            changed
-        };
-        if changed {
-            self.emit(Event::Stickers);
-            self.emit_sync_status();
-        }
-    }
-
-    /// The sticker sync: while it is on, copies every sticker of the
-    /// library to each connected network that lacks it, one at a time. It
-    /// also takes the copies back when asked, so that the two never run side
-    /// by side.
-    async fn sync_worker(self: Arc<Hub>) {
-        loop {
-            self.sync_kick.notified().await;
-            if !self.sync_undo.load(Ordering::Relaxed) && !self.sticker_sync.load(Ordering::Relaxed) {
-                continue;
-            }
-            self.sync_running.store(true, Ordering::Relaxed);
-            loop {
-                // Asked for during a copy, the undo starts when that copy ends.
-                // One of the two says so at every moment until it is over.
-                self.sync_undoing.store(true, Ordering::SeqCst);
-                let undo = self.sync_undo.swap(false, Ordering::SeqCst);
-                if undo {
-                    self.undo_sync().await;
-                }
-                self.sync_undoing.store(false, Ordering::SeqCst);
-                if undo {
-                    self.presence.look_again();
-                } else if !self.sticker_sync.load(Ordering::Relaxed) || !(self.catch_up().await || self.copy_next().await) {
-                    break;
-                }
-            }
-            self.sync_running.store(false, Ordering::Relaxed);
-            self.emit_sync_status();
-        }
-    }
-
-    /// Gives an account the copies its network is recorded to hold and it
-    /// lacks. False when no account waits for that right now.
-    async fn catch_up(&self) -> bool {
-        let online: Vec<(String, Protocol, BackendRef)> = lock(&self.accounts)
-            .iter()
-            .filter(|e| !e.provisional && e.account.state == AccountState::Online)
-            .filter_map(|e| Some((e.account.id.clone(), e.account.protocol, e.backend.clone()?)))
-            .collect();
-        let now = Instant::now();
-        let owed = online.into_iter().find(|(account, network, _)| {
-            self.load_secret(account, COPIES_OWED).is_some()
-                && !lock(&self.sync_paused).get(network).is_some_and(|(until, _)| *until > now)
-        });
-        let Some((account, network, backend)) = owed else { return false };
-        let all = lock(&self.store).stickers().unwrap_or_default();
-        for sticker in all.iter().filter(|s| s.mirrored.contains(&network)) {
-            // An undo, or the sync turned off, comes first: this starts
-            // over when the sync is on again.
-            if self.sync_undo.load(Ordering::Relaxed) || !self.sticker_sync.load(Ordering::Relaxed) {
-                return true;
-            }
-            // Read again: this takes a while, and the copy may be gone.
-            let current = lock(&self.store).sticker(&sticker.id).ok().flatten();
-            let Some(current) = current.filter(|s| s.mirrored.contains(&network)) else { continue };
-            if lock(&self.sync_failed).get(&(current.id.clone(), network)).is_some_and(|n| *n >= COPY_TRIES) {
-                continue;
-            }
-            let file = PathBuf::from(&current.path);
-            if !Self::answered(&current, network, backend.mirror_sticker(&file, &current.keywords)).await {
-                // Started over after a wait, or once the account is back.
-                if self.is_online(&account) {
-                    self.copy_failed(&current.id, network);
-                }
-                return true;
-            }
-            if network != Protocol::Demo {
-                tokio::time::sleep(COPY_PAUSE).await;
-            }
-        }
-        match lock(&self.store).delete_secret(&account, COPIES_OWED) {
-            Ok(()) => true,
-            Err(e) => {
-                // Not "done something": the same copies must not go out
-                // again right away.
-                log::error!("[hub] saving account {account}: {e:#}");
-                false
-            }
-        }
-    }
-
-    /// Makes the next copy the sticker sync owes. False when there is none
-    /// to make right now.
-    async fn copy_next(&self) -> bool {
-        let next = {
-            let all = lock(&self.store).stickers().unwrap_or_default();
-            let online = self.online_networks();
-            let failed = lock(&self.sync_failed);
-            let paused = lock(&self.sync_paused);
-            let now = Instant::now();
-            stickers::missing(&all, &online).into_iter().find(|(s, network)| {
-                !paused.get(network).is_some_and(|(until, _)| *until > now)
-                    && !failed.get(&(s.id.clone(), *network)).is_some_and(|n| *n >= COPY_TRIES)
-            })
-        };
-        let Some((sticker, network)) = next else { return false };
-        if self.mirror(&sticker, network, true).await {
-            lock(&self.sync_paused).remove(&network);
-            lock(&self.sync_failed).remove(&(sticker.id.clone(), network));
-            self.update_sticker(&sticker.id, |s| {
-                if !s.networks.contains(&network) {
-                    s.networks.push(network);
-                }
-                if !s.mirrored.contains(&network) {
-                    s.mirrored.push(network);
-                }
-            });
-        } else if self.online_networks().contains(&network) {
-            self.copy_failed(&sticker.id, network);
-        }
-        // Otherwise the connection went away under the copy, which says
-        // nothing about the sticker: it is tried again once the network is back.
-        self.emit_sync_status();
-        if network != Protocol::Demo {
-            tokio::time::sleep(COPY_PAUSE).await;
-        }
-        true
-    }
-
-    /// Notes a copy that failed. The cause may be the network's trouble of
-    /// the moment (it asks for a long wait, the connection is poor) as well
-    /// as the sticker, so the network's copies wait a while, longer after
-    /// each failure in a row, and a sticker is only given up when it failed
-    /// `COPY_TRIES` times.
-    fn copy_failed(&self, sticker: &str, network: Protocol) {
-        *lock(&self.sync_failed).entry((sticker.to_string(), network)).or_insert(0) += 1;
-        let wait = {
-            let mut paused = lock(&self.sync_paused);
-            let streak = paused.get(&network).map_or(0, |(_, streak)| *streak);
-            let wait = COPY_BACKOFF.saturating_mul(1 << streak.min(16)).min(COPY_BACKOFF_MAX);
-            paused.insert(network, (Instant::now() + wait, streak + 1));
-            wait
-        };
-        // Nothing else wakes the sync when the wait is over.
-        let hub = self.arc();
-        tokio::spawn(async move {
-            tokio::time::sleep(wait).await;
-            hub.sync_kick.notify_one();
-        });
-    }
-
-    /// Whether a network has accounts that cannot be asked for anything now
-    /// but will be back: they are paused, or being connected.
-    fn has_away(&self, network: Protocol) -> bool {
-        lock(&self.accounts).iter().any(|e| {
-            let down = matches!(e.account.state, AccountState::NeedsLogin | AccountState::Error { .. });
-            !e.provisional && e.account.protocol == network && e.backend.is_none() && !down
-        })
-    }
-
-    /// Removes from the networks every copy the sticker sync made. Stops
-    /// when the user turns the sync on again.
-    ///
-    /// An account that is away keeps its copies. They stay recorded for its
-    /// network, so that they are still counted and go when the user asks for
-    /// it again once the account is back.
-    async fn undo_sync(&self) {
-        self.emit_sync_status();
-        let all = lock(&self.store).stickers().unwrap_or_default();
-        for sticker in all.iter().filter(|s| !s.mirrored.is_empty()) {
-            for network in sticker.mirrored.clone() {
-                if self.sticker_sync.load(Ordering::Relaxed) {
-                    return;
-                }
-                // Read again: this takes a while, and the user may have
-                // changed the sticker meanwhile.
-                let current = lock(&self.store).sticker(&sticker.id).ok().flatten();
-                let Some(current) = current.filter(|s| s.mirrored.contains(&network)) else { continue };
-                // Where the copy is an entry among the favourites and the
-                // user made the sticker a favourite, the entry is theirs now.
-                let theirs = current.favorite && stickers::mirror_is_favorite(network);
-                let mut kept = false;
-                if !theirs {
-                    // Looked at on both sides of the wait: it may go or come back
-                    // meanwhile.
-                    kept = self.has_away(network);
-                    // A copy that could not be removed is forgotten all the same:
-                    // the user asked for the networks to be told apart again.
-                    self.mirror(&current, network, false).await;
-                    kept |= self.has_away(network);
-                }
-                if kept {
-                    // The others lack from now on what is recorded, and get it
-                    // when the sync is turned on again.
-                    for account in self.connected_to(network) {
-                        self.owe_copies(&account);
-                    }
-                } else {
-                    self.update_sticker(&sticker.id, |s| {
-                        s.mirrored.retain(|n| *n != network);
-                        if !theirs {
-                            s.networks.retain(|n| *n != network);
-                        }
-                    });
-                }
-                self.emit_sync_status();
-                if !theirs && network != Protocol::Demo {
-                    tokio::time::sleep(COPY_PAUSE).await;
-                }
-            }
-        }
-    }
-
     /// Loads the stored accounts and connects each in the background.
     pub fn start(&self) {
         tokio::spawn(self.arc().sync_worker());
@@ -1155,7 +792,7 @@ impl Hub {
                 log::info!("[hub] {} is paused", s.id);
                 account.state = AccountState::Offline;
             }
-            let entry = Entry { can: s.caps, ..Entry::new(account, false) };
+            let entry = Entry { can: s.caps, copies_apart: s.copies_apart, ..Entry::new(account, false) };
             let link = entry.link.clone();
             lock(&self.accounts).push(entry);
             tokio::spawn(self.arc().settle(s.id, link));
@@ -1260,7 +897,7 @@ impl Hub {
                 e.backend = Some(backend.clone());
             }
             able(e);
-            (e.account.clone(), e.can.clone())
+            (e.account.clone(), (e.can.clone(), e.copies_apart))
         });
         if let Some((account, can)) = known {
             self.keep_able(&account, &can);
@@ -1383,8 +1020,14 @@ impl Hub {
         lock(&self.renames).retain(|(of, _, _)| of != account);
         lock(&self.albums).retain(|(of, _, _, _), _| of != account);
         self.outbox.forget_account(account);
+        self.forget_copies_of(account);
+        let kept = lock(&self.store).removals(None).unwrap_or_default();
         if let Err(e) = lock(&self.store).delete_account(account) {
             log::error!("[hub] deleting account {account}: {e:#}");
+        }
+        // Nobody needs these any more.
+        for removal in kept.iter().filter(|r| r.account == account) {
+            stickers::remove_file(&self.store, &removal.sticker, &removal.path);
         }
         for dir in [paths::data_dir().join("accounts").join(account), paths::cache_dir().join("media").join(account)] {
             if dir.exists()
@@ -1417,6 +1060,7 @@ impl Hub {
                     let link = lock(&hub.accounts).iter().find(|e| e.account.id == account).map(|e| e.link.clone());
                     let Some(link) = link else { return };
                     let _turn = link.turn.lock().await;
+                    hub.make_room_in(protocol);
                     let linked = {
                         let mut accounts = lock(&hub.accounts);
                         accounts.iter_mut().find(|e| e.account.id == account).map(|e| {
@@ -1426,7 +1070,7 @@ impl Hub {
                             if e.account.label.is_empty() {
                                 e.account.label = account.clone();
                             }
-                            (e.account.clone(), e.can.clone())
+                            (e.account.clone(), (e.can.clone(), e.copies_apart))
                         })
                     };
                     let Some((linked, can)) = linked else { return };
@@ -1435,9 +1079,6 @@ impl Hub {
                     }
                     hub.keep_able(&linked, &can);
                     log::info!("[hub] linked {account}");
-                    // The copies the sticker sync made on this network are
-                    // on its other accounts, not on this one.
-                    hub.owe_copies(&account);
                     hub.emit(Event::Account { account: linked });
                     hub.login_step(flow, LoginStep::Done { account: account.clone() });
                     hub.connect(&account, &backend).await;
@@ -1473,14 +1114,12 @@ impl Hub {
 
     async fn remove_account(&self, account: &str) -> Result<()> {
         let _pending = self.is_pending();
-        let (removed, last) = {
+        let removed = {
             let mut accounts = lock(&self.accounts);
             let Some(pos) = accounts.iter().position(|e| e.account.id == account && !e.provisional) else {
                 bail!(NO_ACCOUNT);
             };
-            let removed = accounts.remove(pos);
-            let last = !accounts.iter().any(|e| !e.provisional && e.account.protocol == removed.account.protocol);
-            (removed, last)
+            accounts.remove(pos)
         };
         // What is still being downloaded would come back after its data went.
         self.drop_transfers_of_account(account).await;
@@ -1493,14 +1132,10 @@ impl Hub {
         self.end_calls_of(account);
         // Before its id is free again, which it is without its data.
         self.forget_switches(account).await;
+        self.forget_stickers_of(account, removed.account.protocol);
         self.drop_account_data(account);
         if let Err(e) = lock(&self.store).drop_copy() {
             log::error!("[hub] deleting the copy of the database: {e:#}");
-        }
-        if last {
-            // No account of the network holds the stickers any more: one
-            // linked later starts without them.
-            self.unfile_network(removed.account.protocol);
         }
         self.emit(Event::AccountRemoved { account: account.to_string() });
         Ok(())
@@ -1608,8 +1243,9 @@ impl Hub {
     }
 
     /// Whether something is under way that the service does not end before:
-    /// what is being sent, a login, a call, or the removal of an account or of
-    /// the copies of the sticker sync. `alone`: for how long no interface has
+    /// what is being sent, a login, a call, a sticker the user wants on another
+    /// network, or the removal of an account or of the copies of the sticker
+    /// sync. `alone`: for how long no interface has
     /// been connected.
     pub fn is_busy(&self, alone: Duration) -> bool {
         self.pending.load(Ordering::SeqCst) > 0
@@ -1618,6 +1254,7 @@ impl Hub {
             || !lock(&self.calls).is_empty()
             || self.sync_undo.load(Ordering::SeqCst)
             || self.sync_undoing.load(Ordering::SeqCst)
+            || self.has_copies_to_make()
     }
 
     /// Tells the interfaces of messages of one chat, and that those are gone
@@ -1777,51 +1414,22 @@ impl Hub {
         }
     }
 
-    /// The connected backends of the given networks.
-    fn backends(&self, networks: &[Protocol]) -> Vec<BackendRef> {
-        lock(&self.accounts)
-            .iter()
-            .filter(|e| !e.provisional && networks.contains(&e.account.protocol))
-            .filter_map(|e| e.backend.clone())
-            .collect()
-    }
-
-    /// The accounts of a network that have a backend.
-    fn connected_to(&self, network: Protocol) -> Vec<String> {
-        lock(&self.accounts)
-            .iter()
-            .filter(|e| !e.provisional && e.account.protocol == network && e.backend.is_some())
-            .map(|e| e.account.id.clone())
-            .collect()
-    }
-
-    /// The backends of a network's accounts that can take a copy from the
-    /// sticker sync, and the accounts that cannot: those that have to be
-    /// linked again, failed or are paused.
-    fn copy_targets(&self, network: Protocol) -> (Vec<BackendRef>, Vec<String>) {
-        let mut able = Vec::new();
-        let mut unable = Vec::new();
-        for e in lock(&self.accounts).iter().filter(|e| !e.provisional && e.account.protocol == network) {
-            let down = matches!(e.account.state, AccountState::NeedsLogin | AccountState::Error { .. });
-            match &e.backend {
-                Some(backend) if !down => able.push(backend.clone()),
-                _ => unable.push(e.account.id.clone()),
-            }
-        }
-        (able, unable)
-    }
-
     pub(crate) fn is_online(&self, account: &str) -> bool {
         lock(&self.accounts).iter().any(|e| e.account.id == account && e.account.state == AccountState::Online)
     }
 
-    fn protocol_of(&self, account: &str) -> Option<Protocol> {
+    pub(crate) fn protocol_of(&self, account: &str) -> Option<Protocol> {
         lock(&self.accounts).iter().find(|e| e.account.id == account).map(|e| e.account.protocol)
     }
 
     /// What an account's network can do, as it was last told.
     pub(crate) fn features_of(&self, account: &str) -> Features {
         lock(&self.accounts).iter().find(|e| e.account.id == account).map(|e| e.account.features).unwrap_or_default()
+    }
+
+    /// Whether an account of the demo is linked.
+    pub(crate) fn has_demo(&self) -> bool {
+        lock(&self.accounts).iter().any(|e| !e.provisional && e.account.protocol == Protocol::Demo)
     }
 
     /// The network that what is written in a chat ends up in, which behind a
@@ -1924,24 +1532,10 @@ impl Hub {
         Ok(Reply::Storage { usage, freed })
     }
 
-    /// Tells the accounts of the given networks, which may keep favourites
-    /// on their servers, about a change made here, in the background.
-    fn sync_favorite(&self, sticker: &Sticker, favorite: bool, networks: &[Protocol]) {
-        let file = PathBuf::from(&sticker.path);
-        for backend in self.backends(networks) {
-            let file = file.clone();
-            tokio::spawn(async move {
-                if let Err(e) = backend.sticker_favorite(&file, favorite).await {
-                    log::warn!("[hub] syncing a favourite sticker: {e:#}");
-                }
-            });
-        }
-    }
-
     pub async fn handle(&self, request: Request) -> Reply {
         match self.dispatch(request).await {
             Ok(reply) => reply,
-            Err(e) => Reply::Error { message: format!("{e:#}") },
+            Err(e) => Reply::Error { message: in_words(&e) },
         }
     }
 
@@ -1986,7 +1580,7 @@ impl Hub {
             Request::Login { start } => Reply::Flow { flow: self.begin_login(start) },
             Request::LoginInput { flow, text } => {
                 let input = lock(&self.flows).get(&flow).map(|f| f.input.clone());
-                input.ok_or_else(|| anyhow!("no such login"))?.try_send(text)?;
+                input.ok_or_else(|| anyhow!(NO_LOGIN))?.try_send(text).map_err(|_| anyhow!(NO_LOGIN))?;
                 Reply::Ok
             }
             Request::LoginCancel { flow } => {
@@ -2103,6 +1697,7 @@ impl Hub {
                 self.mark_played(&account, &chat, &message).await?;
                 Reply::Ok
             }
+            Request::LinkPreview { url } => Reply::LinkPreview { preview: self.link_preview(&url).await },
             Request::StorageUsage => self.storage_reply(0).await?,
             Request::ClearStorage { classes, older_than_days, account } => {
                 let order = Order { classes, older_than_days, account };
@@ -2200,15 +1795,7 @@ impl Hub {
             Request::SaveSticker { account, chat, message, network } => {
                 let file = self.sticker_source(&account, &chat, &message).await?;
                 let network = network.or_else(|| self.protocol_of(&account)).ok_or_else(|| anyhow!(NO_ACCOUNT))?;
-                let info = StickerInfo { favorite: true, ..StickerInfo::default() };
-                let (sticker, _) = self
-                    .blocking(move |hub| stickers::sync(&hub.store, &file, &info, network, true))
-                    .await?
-                    .ok_or_else(|| anyhow!("the sticker could not be saved"))?;
-                self.emit(Event::Stickers);
-                self.sync_favorite(&sticker, true, &[network]);
-                // The other networks may lack it now.
-                self.sync_kick.notify_one();
+                self.save_sticker(file, network).await?;
                 Reply::Ok
             }
             Request::ImportStickers { path } => {
@@ -2220,33 +1807,7 @@ impl Hub {
                 Reply::Imported { count }
             }
             Request::FileSticker { sticker, network, favorite } => {
-                let known = lock(&self.store).sticker(&sticker)?.ok_or_else(|| anyhow!("no such sticker"))?;
-                if favorite {
-                    self.update_sticker(&sticker, |s| {
-                        s.excluded.retain(|n| *n != network);
-                        if !s.networks.contains(&network) {
-                            s.networks.push(network);
-                        }
-                        s.favorite = true;
-                    });
-                    self.sync_favorite(&known, true, &[network]);
-                } else {
-                    // Kept there as the sticker sync would, in the background.
-                    self.update_sticker(&sticker, |s| s.excluded.retain(|n| *n != network));
-                    let hub = self.arc();
-                    tokio::spawn(async move {
-                        if hub.mirror(&known, network, true).await {
-                            hub.update_sticker(&known.id, |s| {
-                                if !s.networks.contains(&network) {
-                                    s.networks.push(network);
-                                }
-                                if !s.mirrored.contains(&network) {
-                                    s.mirrored.push(network);
-                                }
-                            });
-                        }
-                    });
-                }
+                self.file_sticker(&sticker, network, favorite)?;
                 Reply::Ok
             }
             Request::ExportStickers { stickers: wanted, path } => {
@@ -2260,20 +1821,7 @@ impl Hub {
                 Reply::Imported { count }
             }
             Request::UnfileSticker { sticker, network } => {
-                let known = lock(&self.store).sticker(&sticker)?.ok_or_else(|| anyhow!("no such sticker"))?;
-                self.update_sticker(&sticker, |s| {
-                    s.networks.retain(|n| *n != network);
-                    s.mirrored.retain(|n| *n != network);
-                    if !s.excluded.contains(&network) {
-                        s.excluded.push(network);
-                    }
-                });
-                let hub = self.arc();
-                tokio::spawn(async move {
-                    // Where favourites are kept apart from the copies of the
-                    // sticker sync, the sticker may be held as either.
-                    hub.release(&known, network, true, !stickers::mirror_is_favorite(network)).await;
-                });
+                self.unfile_sticker(&sticker, network)?;
                 Reply::Ok
             }
             Request::TelegramApi => {
@@ -2287,10 +1835,7 @@ impl Hub {
             Request::SetStickerSync { enabled } => {
                 self.save_sticker_sync(enabled).await?;
                 if enabled {
-                    // A new start gives refused copies another chance.
-                    lock(&self.sync_failed).clear();
-                    lock(&self.sync_paused).clear();
-                    self.sync_kick.notify_one();
+                    self.start_sync();
                 }
                 let status = self.sync_status();
                 self.emit(Event::StickerSync { status: status.clone() });
@@ -2305,67 +1850,11 @@ impl Hub {
                 Reply::StickerSync { status: self.sync_status() }
             }
             Request::SetStickerFavorite { sticker, favorite } => {
-                let changed = {
-                    let store = lock(&self.store);
-                    let mut s = store.sticker(&sticker)?.ok_or_else(|| anyhow!("no such sticker"))?;
-                    if s.favorite == favorite {
-                        None
-                    } else {
-                        s.favorite = favorite;
-                        store.save_sticker(&s)?;
-                        Some(s)
-                    }
-                };
-                if let Some(s) = changed {
-                    self.emit(Event::Stickers);
-                    // Where the copy of the sticker sync is an entry among
-                    // the account's favourites, taking the favourite back
-                    // would take the copy away.
-                    let copy = |n: &Protocol| s.mirrored.contains(n) && stickers::mirror_is_favorite(*n);
-                    let told: Vec<Protocol> = s.networks.iter().copied().filter(|n| favorite || !copy(n)).collect();
-                    self.sync_favorite(&s, favorite, &told);
-                }
+                self.set_sticker_favorite(&sticker, favorite)?;
                 Reply::Ok
             }
             Request::RemoveSticker { sticker } => {
-                let known = lock(&self.store).sticker(&sticker)?.ok_or_else(|| anyhow!("no such sticker"))?;
-                // What each network holds of it: the copy of the sticker
-                // sync, the favourite, or one entry that is both.
-                let held: Vec<(Protocol, bool, bool)> = known
-                    .networks
-                    .iter()
-                    .map(|n| {
-                        let copy = known.mirrored.contains(n);
-                        (*n, copy, known.favorite && !(copy && stickers::mirror_is_favorite(*n)))
-                    })
-                    .filter(|(n, copy, favorite)| (*copy || *favorite) && !self.backends(&[*n]).is_empty())
-                    .collect();
-                if held.is_empty() {
-                    stickers::remove(&self.store, &sticker)?;
-                } else {
-                    // The accounts need the file to name the sticker, so it
-                    // stays until they were told. That can take a while, and
-                    // the user may be removing many: it is not waited for.
-                    stickers::forget(&self.store, &sticker)?;
-                    let hub = self.arc();
-                    tokio::spawn(async move {
-                        let _turn = hub.sticker_drops.lock().await;
-                        let mut pause = false;
-                        for (network, copy, favorite) in held {
-                            // Added again meanwhile: it is wanted after all.
-                            if !matches!(lock(&hub.store).sticker(&known.id), Ok(None)) {
-                                break;
-                            }
-                            hub.release(&known, network, copy, favorite).await;
-                            pause |= network != Protocol::Demo;
-                        }
-                        stickers::remove_file(&hub.store, &known);
-                        if pause {
-                            tokio::time::sleep(COPY_PAUSE).await;
-                        }
-                    });
-                }
-                self.emit(Event::Stickers);
+                self.remove_sticker(&sticker)?;
                 Reply::Ok
             }
             Request::SendSticker { account, chat, sticker, reply_to } => {
@@ -2605,12 +2094,25 @@ impl Hub {
             self.account_moved(account, online);
         }
         if online {
-            // A network just became reachable for the sticker sync.
+            // An account just became reachable for the sticker sync, and for
+            // what is still to be taken off it.
             self.sync_kick.notify_one();
+            if !was_online {
+                self.retry_removals(account);
+            }
+            self.clear_off();
             self.tell_failed_drafts(account);
         }
         // What waits to be sent goes, or says what it waits for.
         self.kick_account(Some(account));
+    }
+}
+
+/// What an interface is told of an error. A send that failed has a sentence.
+fn in_words(error: &anyhow::Error) -> String {
+    match error.downcast_ref::<SendFailed>() {
+        Some(failed) => failed.detail.clone().unwrap_or_else(|| outbox::sentence(failed.code).into()),
+        None => format!("{error:#}"),
     }
 }
 
@@ -2943,7 +2445,7 @@ impl Host for Hub {
 
     fn sync_sticker(&self, account: &str, file: &std::path::Path, info: StickerInfo) {
         let Some(network) = self.protocol_of(account) else { return };
-        match stickers::sync(&self.store, file, &info, network, false) {
+        match self.take_sticker(file, &info, (&[account.to_string()], network), false) {
             // A sync that changes nothing must not make clients reload.
             Ok(Some((_, true))) => {
                 self.emit(Event::Stickers);
@@ -3050,6 +2552,9 @@ pub(crate) mod tests {
         refuses: bool,
         /// How long a copy or an upload takes.
         slow: Duration,
+        /// What it answers first when it is asked for something about a sticker,
+        /// in order.
+        says: Mutex<Vec<anyhow::Error>>,
         pub(crate) features: Mutex<Features>,
         pub(crate) caps: Mutex<Vec<String>>,
         /// What it is asked for about a chat or its people fails when it is
@@ -3093,6 +2598,16 @@ pub(crate) mod tests {
             Fake { breaks: true, ..Fake::default() }
         }
 
+        /// One that keeps its copies apart from the favourites.
+        pub(crate) fn with_sets() -> Self {
+            Fake { own_sets: true, ..Fake::default() }
+        }
+
+        /// One that takes this long for a copy.
+        pub(crate) fn slow(slow: Duration) -> Self {
+            Fake { slow, ..Fake::default() }
+        }
+
         pub(crate) fn with_downloads() -> Self {
             Fake { downloads: Some(Mutex::default()), ..Fake::default() }
         }
@@ -3107,6 +2622,17 @@ pub(crate) mod tests {
         /// One whose every message is sent when the test says so.
         pub(crate) fn that_waits() -> Self {
             Fake { holds_texts: true, ..Fake::with_uploads() }
+        }
+
+        /// Has it answer with this, after what it is to answer already, when it
+        /// is asked for something about a sticker.
+        pub(crate) fn says(&self, error: impl Into<anyhow::Error>) {
+            lock(&self.says).push(error.into());
+        }
+
+        fn said(&self) -> Result<()> {
+            let mut says = lock(&self.says);
+            if says.is_empty() { Ok(()) } else { Err(says.remove(0)) }
         }
 
         /// The messages whose files are being sent.
@@ -3342,7 +2868,7 @@ pub(crate) mod tests {
 
         async fn sticker_favorite(&self, _file: &std::path::Path, favorite: bool) -> Result<()> {
             self.note(if favorite { "star" } else { "unstar" });
-            Ok(())
+            self.said()
         }
 
         async fn mirror_sticker(&self, file: &std::path::Path, _keywords: &[String]) -> Result<()> {
@@ -3354,7 +2880,7 @@ pub(crate) mod tests {
                 return self.sticker_favorite(file, true).await;
             }
             self.note("mirror");
-            Ok(())
+            self.said()
         }
 
         async fn unmirror_sticker(&self, file: &std::path::Path) -> Result<()> {
@@ -3362,7 +2888,7 @@ pub(crate) mod tests {
                 return self.sticker_favorite(file, false).await;
             }
             self.note("unmirror");
-            Ok(())
+            self.said()
         }
     }
 
@@ -3444,14 +2970,14 @@ pub(crate) mod tests {
     }
 
     /// Adds a sticker to the library, filed as the test wants it.
-    fn sticker(hub: &Hub, shade: u8, file: impl FnOnce(&mut Sticker)) -> Sticker {
+    pub(crate) fn sticker(hub: &Hub, shade: u8, file: impl FnOnce(&mut Sticker)) -> Sticker {
         let (mut sticker, _) = stickers::add_bytes(&hub.store, &png([shade, 0, 0, 255], 8, 8), false, 0, None).unwrap();
         file(&mut sticker);
         lock(&hub.store).save_sticker(&sticker).unwrap();
         sticker
     }
 
-    fn stored(hub: &Hub, sticker: &Sticker) -> Sticker {
+    pub(crate) fn stored(hub: &Hub, sticker: &Sticker) -> Sticker {
         lock(&hub.store).sticker(&sticker.id).unwrap().unwrap()
     }
 
@@ -4389,11 +3915,13 @@ pub(crate) mod tests {
         link(&hub, "demo-2", Protocol::Demo, Some(second.clone()));
         set(&hub, connect("demo-2", false)).await.unwrap();
         until("the connection to end", || second.asked().contains(&"disconnect".to_string())).await;
-        assert_eq!(hub.online_networks(), [Protocol::Demo]);
+        tokio::spawn(hub.clone().sync_worker());
         let one = sticker(&hub, 1, |_| {});
-        assert!(hub.mirror(&one, Protocol::Demo, true).await);
+        hub.handle(Request::SetStickerSync { enabled: true }).await;
+        until("the copy", || hub.sync_status().copied == 1).await;
         assert!(first.asked().contains(&"star".to_string()) && !second.asked().contains(&"star".to_string()));
-        assert!(hub.load_secret("demo-2", COPIES_OWED).is_some());
+        // It is known to lack it.
+        assert_eq!(stored(&hub, &one).accounts, ["demo-1"]);
     }
 
     #[tokio::test]
@@ -4416,16 +3944,15 @@ pub(crate) mod tests {
         // Its copy is not forgotten: it is counted, and can be removed later.
         let kept = stored(&hub, &one);
         assert!(kept.networks == [Protocol::Demo] && kept.mirrored == [Protocol::Demo], "{kept:?}");
-        assert_eq!(hub.sync_status().copied, 1);
+        let status = hub.sync_status();
+        assert!(status.copied == 1 && status.removing && !status.running, "{status:?}");
         // The other one gets its copy again if the sync is turned on.
-        assert!(hub.load_secret("demo-1", COPIES_OWED).is_some() && hub.load_secret("demo-2", COPIES_OWED).is_none());
+        assert_eq!((&kept.accounts, &kept.mirrored_accounts), (&vec!["demo-2".to_string()], &vec!["demo-2".to_string()]));
 
-        // Back, it is asked too, and then no copy is left.
+        // Back, it is asked too without another word, and then no copy is left.
         set(&hub, connect("demo-2", true)).await.unwrap();
-        until("the account to be Online", || hub.is_online("demo-2")).await;
-        lock(&hub.accounts)[1].backend = Some(second.clone());
-        hub.undo_sync().await;
-        assert_eq!(removed(&second), 1);
+        until("the copy to go", || !hub.sync_status().removing).await;
+        assert!(hub.is_online("demo-2"));
         let gone = stored(&hub, &one);
         assert!(gone.networks.is_empty() && gone.mirrored.is_empty(), "{gone:?}");
         assert_eq!(hub.sync_status().copied, 0);
@@ -5918,6 +5445,86 @@ pub(crate) mod tests {
         }
     }
 
+    /// Every sentence the program refuses something with, of its own or of the
+    /// contract its networks fill in, but for those that nobody is told.
+    #[test]
+    fn every_error_can_be_translated() {
+        fn sources(dir: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    sources(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("tests.rs") {
+                    found.push(std::fs::read_to_string(&path).unwrap());
+                }
+            }
+        }
+        const INTERNAL: [&str; 9] = [
+            // Said to the log.
+            "nobody to block",
+            "no answer",
+            "a file without a name",
+            "the site answers {}",
+            "client fell {} events behind",
+            "another daemon is already running on {}",
+            "this database was written by a newer version of the service",
+            // Another sentence takes the place of these.
+            "the changes are not an object",
+            "{} takes an object",
+        ];
+        let texts = include_str!("../TEXTS.md");
+        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut found = vec![std::fs::read_to_string(here.join("../confluence-core/src/backend.rs")).unwrap()];
+        sources(&here.join("src"), &mut found);
+        // Without the tests at the end of each.
+        let found = found.iter().map(|text| text.split("\nmod tests").next().unwrap().split("\npub(crate) mod tests").next().unwrap());
+        let found: Vec<&str> = found.collect();
+        let quoted = |text: &str| text.trim_start().strip_prefix('"').and_then(|text| text.split_once('"')).map(|(text, _)| text.to_string());
+        // Two may have the same name.
+        let mut names: HashMap<&str, Vec<String>> = HashMap::new();
+        for text in &found {
+            for line in text.split("const ").skip(1) {
+                if let Some((name, said)) = line.split_once(": &str =") {
+                    names.entry(name).or_default().extend(quoted(said));
+                }
+            }
+        }
+        let mut checked = 0;
+        for text in &found {
+            for call in text.split("bail!(").skip(1).chain(text.split("anyhow!(").skip(1)) {
+                let word = || call.split([')', ',']).next()?.rsplit("::").next();
+                let said = quoted(call).map(|said| vec![said]).or_else(|| names.get(word()?.trim()).cloned());
+                for said in said.unwrap_or_default() {
+                    // What stands for something else has no name in the list.
+                    let mut parts = said.split(['{', '}']);
+                    let mut plain = parts.next().unwrap_or_default().to_string();
+                    while let (Some(_), Some(after)) = (parts.next(), parts.next()) {
+                        plain = format!("{plain}{{}}{after}");
+                    }
+                    assert!(texts.contains(&format!("\n{plain}\t")) || INTERNAL.contains(&plain.as_str()), "{plain}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 150, "{checked}");
+        // A send that failed is told as its message tells it.
+        let failed = |detail: Option<&str>| SendFailed { code: fail::OFFLINE, detail: detail.map(Into::into), retry_at: None };
+        assert_eq!(in_words(&anyhow::Error::new(failed(None)).context("asking")), outbox::sentence(fail::OFFLINE));
+        assert_eq!(in_words(&failed(Some("why")).into()), "why");
+        for (wait, said) in [(1, "1 second"), (90, "{} seconds"), (150, "{} minutes"), (7200, "{} hours")] {
+            let text = confluence_core::backend::RetryAfter(Duration::from_secs(wait)).to_string();
+            let text = if said.starts_with('1') { text } else { text.replace(char::is_numeric, "").replace("wait  ", "wait {} ") };
+            assert!(text.ends_with(said) && texts.contains(&format!("\n{text}\t")), "{text}");
+        }
+        // Each once, with something in Spanish that has as many gaps.
+        let mut seen = std::collections::HashSet::new();
+        for line in texts.lines().filter(|line| line.contains('\t')) {
+            let (english, spanish) = line.split_once('\t').unwrap();
+            assert!(!spanish.is_empty() && !spanish.contains('\t') && seen.insert(english), "{line}");
+            assert_eq!(english.matches("{}").count(), spanish.matches("{}").count(), "{line}");
+        }
+    }
+
     #[tokio::test]
     async fn everybody_hears_of_the_converter() {
         let _guard = lock(&ENV);
@@ -6079,7 +5686,7 @@ pub(crate) mod tests {
         link(&hub, "demo-1", Protocol::Demo, Some(demo));
         tokio::spawn(hub.clone().sync_worker());
         let all: Vec<Sticker> = (1..=3).map(|shade| sticker(&hub, shade, |_| {})).collect();
-        let failures = |sticker: &Sticker| lock(&hub.sync_failed).get(&(sticker.id.clone(), Protocol::Demo)).copied().unwrap_or(0);
+        let failures = |s: &Sticker| lock(&hub.copies.failed).get(&(s.id.clone(), "demo-1".to_string())).copied().unwrap_or(0);
         let settled = |tries: u32| failures(&all[0]) + failures(&all[1]) == tries && !hub.sync_status().running;
         let pending = |count| vec![StickerSyncCount { network: Protocol::Demo, count }];
 
@@ -6093,18 +5700,18 @@ pub(crate) mod tests {
         // Each time the wait is over the same sticker is tried again, until
         // the network is taken to refuse it and the next one has its turn.
         let wait_over = || {
-            lock(&hub.sync_paused).get_mut(&Protocol::Demo).unwrap().0 = Instant::now();
+            lock(&hub.copies.paused).get_mut("demo-1").unwrap().0 = Instant::now();
             hub.sync_kick.notify_one();
         };
-        for tries in 2..=COPY_TRIES + 1 {
+        for tries in 2..=copies::TRIES + 1 {
             wait_over();
             until("the next failure", || settled(tries)).await;
         }
-        assert_eq!((failures(&all[0]), failures(&all[1]), failures(&all[2])), (COPY_TRIES, 1, 0));
+        assert_eq!((failures(&all[0]), failures(&all[1]), failures(&all[2])), (copies::TRIES, 1, 0));
         let status = hub.sync_status();
         assert_eq!((status.failed, status.pending), (1, pending(2)));
         // The waits grew with each failure in a row.
-        assert_eq!(lock(&hub.sync_paused)[&Protocol::Demo].1, COPY_TRIES + 1);
+        assert_eq!(lock(&hub.copies.paused)["demo-1"].1, copies::TRIES + 1);
     }
 
     #[tokio::test]
@@ -6151,20 +5758,23 @@ pub(crate) mod tests {
         let second = Arc::new(Fake::default());
         link(&hub, "demo-1", Protocol::Demo, Some(first.clone()));
         link(&hub, "demo-2", Protocol::Demo, Some(second.clone()));
+        tokio::spawn(hub.clone().sync_worker());
 
         // An account that has to be linked again gets no copy, and does not
-        // make the copy fail for the other: it is owed the copy.
+        // make the copy fail for the other.
         set_state(&hub, "demo-2", AccountState::NeedsLogin);
         let one = sticker(&hub, 1, |_| {});
-        assert_eq!(hub.online_networks(), [Protocol::Demo]);
-        assert!(hub.mirror(&one, Protocol::Demo, true).await);
+        hub.handle(Request::SetStickerSync { enabled: true }).await;
+        until("the copy", || hub.sync_status().copied == 1 && !hub.sync_status().running).await;
         assert_eq!((first.asked(), second.asked()), (vec!["star".to_string()], Vec::new()));
-        assert!(hub.load_secret("demo-2", COPIES_OWED).is_some() && hub.load_secret("demo-1", COPIES_OWED).is_none());
-        // One on its way is waited for: the copy is for all of the network.
+        assert_eq!(stored(&hub, &one).mirrored_accounts, ["demo-1"]);
+        // One on its way is not waited for either.
         set_state(&hub, "demo-2", AccountState::Connecting);
-        assert!(hub.online_networks().is_empty());
+        let count = |hub: &Hub| hub.sync_status().pending.iter().map(|p| p.count).collect::<Vec<_>>();
+        assert_eq!(count(&hub), [0]);
         set_state(&hub, "demo-2", AccountState::Online);
-        assert_eq!(hub.online_networks(), [Protocol::Demo]);
+        assert_eq!(count(&hub), [1]);
+        hub.handle(Request::SetStickerSync { enabled: false }).await;
 
         // With the last account of a network gone, nothing is held there.
         let copied = sticker(&hub, 2, |s| {
@@ -6179,8 +5789,8 @@ pub(crate) mod tests {
         let copied = stored(&hub, &copied);
         assert!(copied.networks == [Protocol::Whatsapp] && copied.mirrored.is_empty(), "{copied:?}");
         assert!(stored(&hub, &own).networks.is_empty());
-        // No account at all: no copy is taken for made.
-        assert!(!hub.mirror(&one, Protocol::Demo, true).await);
+        let one = stored(&hub, &one);
+        assert!(one.networks.is_empty() && one.accounts.is_empty() && one.mirrored_accounts.is_empty(), "{one:?}");
     }
 
     #[tokio::test]
@@ -6195,10 +5805,15 @@ pub(crate) mod tests {
             s.networks = vec![Protocol::Demo];
             s.mirrored = vec![Protocol::Demo];
         });
-        // Held by the network as it came from there: not known per account.
+        // Held by the network as it came from there: by all of its accounts, as
+        // far as anybody knows.
         sticker(&hub, 2, |s| s.networks = vec![Protocol::Demo]);
         // The second account was down when the copy was made.
-        hub.owe_copies("demo-2");
+        hub.change_sticker(&copied.id, |_, s| {
+            stickers::let_go(s, &("demo-2".into(), Protocol::Demo), true, &hub.linked());
+            Ok(())
+        })
+        .unwrap();
         set_state(&hub, "demo-2", AccountState::Error { message: "down".into() });
         tokio::spawn(hub.clone().sync_worker());
         hub.handle(Request::SetStickerSync { enabled: true }).await;
@@ -6208,16 +5823,18 @@ pub(crate) mod tests {
         // Back, it gets the copy; what is recorded for the network stays, so
         // an undo still finds every copy.
         hub.account_state("demo-2", AccountState::Online);
-        until("the copy owed", || hub.load_secret("demo-2", COPIES_OWED).is_none()).await;
+        until("the copy it lacks", || stored(&hub, &copied).mirrored_accounts.len() == 2).await;
         assert_eq!((first.asked(), second.asked()), (Vec::new(), vec!["star".to_string()]));
         assert_eq!(stored(&hub, &copied).mirrored, [Protocol::Demo]);
 
-        // An account linked now is owed the copies as well.
+        // An account linked now lacks everything, also what came from the
+        // others of its network.
         let linked = login(&hub).await;
-        // The demo account takes its copy without a trace; that it was
-        // offered one shows in the note being gone.
         until("the new account to be Online", || hub.is_online(&linked)).await;
-        until("the copy owed", || hub.load_secret(&linked, COPIES_OWED).is_none()).await;
+        until("its copies", || {
+            lock(&hub.store).stickers().unwrap().iter().filter(|s| s.mirrored_accounts.contains(&linked)).count() == 2
+        })
+        .await;
     }
 
     #[tokio::test]

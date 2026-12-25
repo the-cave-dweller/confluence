@@ -11,6 +11,7 @@ mod demo_people;
 mod fold;
 mod hub;
 mod idle;
+mod links;
 mod network;
 mod notify;
 mod outbox;

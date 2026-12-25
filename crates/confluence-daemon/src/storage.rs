@@ -14,6 +14,7 @@ use confluence_core::model::*;
 use confluence_core::paths;
 
 use crate::hub::lock;
+use crate::links;
 use crate::store::{MediaFile, Store};
 use crate::transfers::{NO_FILE, NO_MESSAGE};
 
@@ -35,6 +36,8 @@ const NOT_OURS: &str = "This file cannot be deleted from here";
 pub struct Roots {
     /// Holds a folder per account.
     pub media: PathBuf,
+    /// Holds what pages say of themselves.
+    pub links: PathBuf,
     pub library: PathBuf,
     /// Everything that is kept, the library included.
     pub data: PathBuf,
@@ -43,7 +46,7 @@ pub struct Roots {
 impl Roots {
     pub fn of_this_user() -> Self {
         let data = paths::data_dir();
-        Roots { media: paths::cache_dir().join("media"), library: data.join("stickers"), data }
+        Roots { media: paths::cache_dir().join("media"), links: links::dir(), library: data.join("stickers"), data }
     }
 }
 
@@ -75,6 +78,8 @@ enum Role {
     Unsent,
     /// In no message.
     Loose,
+    /// The preview of a link, or its picture.
+    Link,
 }
 
 struct Found {
@@ -91,7 +96,7 @@ impl Found {
         match &self.role {
             Role::Media(messages) => newest(messages).map_or(StorageClass::Other, |m| class_of(m.kind)),
             Role::Preview => StorageClass::Previews,
-            Role::Part { .. } | Role::Unsent | Role::Loose => StorageClass::Other,
+            Role::Part { .. } | Role::Unsent | Role::Loose | Role::Link => StorageClass::Other,
         }
     }
 
@@ -226,21 +231,34 @@ fn files_below(dir: &Path, found: &mut Vec<(PathBuf, std::fs::Metadata)>) {
     }
 }
 
-/// The files in the media folders, and what each is there for.
+/// The files in the media folders, and what each is there for, and what is
+/// kept of links.
 fn look(store: &Mutex<Store>, roots: &Roots) -> Result<Vec<Found>> {
+    let used = |about: &std::fs::Metadata| about.modified().unwrap_or_else(|_| SystemTime::now());
     let mut files = Vec::new();
-    let Ok(media) = roots.media.canonicalize() else { return Ok(Vec::new()) };
+    files_below(&roots.links, &mut files);
+    let of_link = |(path, about): (PathBuf, std::fs::Metadata)| {
+        Found { account: String::new(), bytes: about.len(), used: used(&about), role: Role::Link, path }
+    };
+    let links: Vec<Found> = files.drain(..).map(of_link).collect();
+    let Ok(media) = roots.media.canonicalize() else { return Ok(links) };
     files_below(&media, &mut files);
     // After the folders: a download that ends meanwhile has its message then,
     // and is not taken for a file nobody wants.
-    let (messages, pictures) = {
+    let (messages, waiting, pictures) = {
         let store = lock(store);
-        (store.media_files()?, store.pictures()?)
+        (store.media_files()?, store.files_to_send()?, store.pictures()?)
     };
     let mut shown: HashMap<PathBuf, Vec<MediaFile>> = HashMap::new();
     for m in messages {
         if let Some(path) = inside(&media, Path::new(&m.path)) {
             shown.entry(path).or_default().push(m);
+        }
+    }
+    // What was made for a network alone is in no message, and still needed.
+    for m in waiting {
+        if let Some(path) = inside(&media, Path::new(&m.path)) {
+            shown.entry(path).or_insert_with(|| vec![m]);
         }
     }
     let pictures: HashSet<PathBuf> = pictures.iter().filter_map(|path| inside(&media, Path::new(path))).collect();
@@ -261,9 +279,9 @@ fn look(store: &Mutex<Store>, roots: &Roots) -> Result<Vec<Found>> {
         } else {
             Role::Loose
         };
-        Found { account, bytes: about.len(), used: about.modified().unwrap_or_else(|_| SystemTime::now()), role, path }
+        Found { account, bytes: about.len(), used: used(&about), role, path }
     });
-    Ok(found.collect())
+    Ok(found.chain(links).collect())
 }
 
 /// What the files on this device take, and which conversations take the most.
@@ -329,7 +347,7 @@ pub fn clear(store: &Mutex<Store>, roots: &Roots, order: &Order, downloading: im
             // Perhaps it is about to be sent.
             Role::Unsent | Role::Part { to_send: true } if file.age() < IN_USE => false,
             Role::Part { .. } => other && !downloading(&file.account),
-            Role::Unsent | Role::Loose => other,
+            Role::Unsent | Role::Loose | Role::Link => other,
         };
         mine && role && file.age() >= age
     });
@@ -369,6 +387,7 @@ pub fn pass(store: &Mutex<Store>, roots: &Roots, settings: &StorageSettings) -> 
             }
             Role::Part { .. } if age > LEFT_BEHIND => going.push(file),
             Role::Unsent if age > NEVER_SENT => going.push(file),
+            Role::Link if age > links::KEPT => going.push(file),
             _ => {}
         }
     }
@@ -501,7 +520,8 @@ mod tests {
         fn new(name: &str) -> Self {
             let dir = folder(name);
             let data = dir.join("data");
-            let roots = Roots { media: dir.join("cache").join("media"), library: data.join("stickers"), data };
+            let cache = dir.join("cache");
+            let roots = Roots { media: cache.join("media"), links: cache.join("links"), library: data.join("stickers"), data };
             Disk { store: Mutex::new(Store::in_memory()), roots, dir }
         }
 
@@ -596,6 +616,30 @@ mod tests {
         assert!(both.exists());
         disk.pass(StorageSettings { images_days: 7, files_days: 8, ..Default::default() });
         assert!(!both.exists() && disk.media("both.jpg").path.is_none() && disk.media("as-file").path.is_none());
+    }
+
+    #[test]
+    fn what_is_kept_of_links_is_counted_and_goes_after_a_week() {
+        let disk = Disk::new("storage-links");
+        let link = |name: &str, age: Duration| {
+            let path = disk.roots.links.join(name);
+            std::fs::create_dir_all(&disk.roots.links).unwrap();
+            std::fs::write(&path, [0; 10]).unwrap();
+            std::fs::File::open(&path).unwrap().set_modified(SystemTime::now() - age).unwrap();
+            path
+        };
+        let (old, new) = (link("a.json", 8 * DAY), link("b.jpg", 6 * DAY));
+        // There need not be another file.
+        assert!(!disk.roots.media.exists());
+        assert_eq!(disk.item(Other), (20, 2));
+        assert_eq!(disk.pass(StorageSettings::default()), Removed { freed: 10, files: 1 });
+        assert!(!old.exists() && new.exists());
+        let of = |account: Option<&str>| Order { classes: vec![Other], older_than_days: 0, account: account.map(Into::into) };
+        assert_eq!(disk.clear(&[Images]).files, 0);
+        // They are of no account.
+        assert_eq!(clear(&disk.store, &disk.roots, &of(Some("demo-1")), |_| false).unwrap().files, 0);
+        assert_eq!(clear(&disk.store, &disk.roots, &of(None), |_| false).unwrap().files, 1);
+        assert_eq!(disk.item(Other), (0, 0));
     }
 
     #[test]
