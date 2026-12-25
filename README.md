@@ -10,7 +10,7 @@ Hay dos interfaces sobre el mismo servicio: **GTK 4 con libadwaita** para Phosh,
 para Plasma, Plasma Mobile, LXQt y Lomiri. Las dos son una columna en el teléfono y lista con conversación lado a
 lado en pantallas anchas, y comparten cuentas, historial, stickers y apariencia. Un servicio de fondo
 (`confluenced`) mantiene las cuentas conectadas, guarda el historial y avisa de los mensajes nuevos aunque la
-ventana esté cerrada.
+ventana esté cerrada; si no lo quieres así, se apaga en los ajustes ([docs/BACKGROUND.md](docs/BACKGROUND.md)).
 
 > No está afiliado a WhatsApp, Meta, Telegram, Beeper ni Matrix.org, ni tiene relación con el producto Confluence
 > de Atlassian. Usar un cliente no oficial puede ir contra las condiciones de WhatsApp y acabar en la suspensión de
@@ -66,6 +66,27 @@ Menú → **Añadir cuenta** y se elige el protocolo.
   número y el código que Telegram envía. Telegram exige que cada programa tenga credenciales propias; quien
   compila el paquete las pone una vez ([docs/TELEGRAM.md](docs/TELEGRAM.md)) y a quien lo usa no se le pide nada.
 
+### Un WhatsApp de Android en otro idioma
+
+Para teclear el código, Confluence busca los botones de WhatsApp por su texto, y trae los de español e inglés. Los de
+otro idioma se le dan en `/etc/confluence/android-labels.json`. Por ejemplo, en alemán:
+
+```json
+{
+  "more_options": ["Weitere Optionen"],
+  "linked_devices": ["Verknüpfte Geräte"],
+  "link_device": ["Gerät hinzufügen"],
+  "ok": ["OK", "Weiter"],
+  "with_number": ["Stattdessen mit Telefonnummer verknüpfen"]
+}
+```
+
+Son los botones que se tocan, en orden: el menú de los tres puntos, *Dispositivos vinculados*, *Vincular un dispositivo*,
+el de la explicación que enseñan algunas versiones y *Vincular con el número de teléfono*. Cada uno lleva una lista, y
+vale una parte del texto, con mayúsculas o sin ellas. Los textos cambian con la versión de WhatsApp: cópialos de la
+pantalla. Los que falten siguen siendo los de español e inglés, y un archivo mal escrito no se usa. Sin nada de esto, el
+código se puede teclear siempre a mano.
+
 ## Instalar
 
 Hay un paquete por interfaz y arquitectura: `confluence-gtk` y `confluence-qt`, para `arm64` y `amd64`. Llevan el
@@ -82,28 +103,30 @@ ejemplo en el teléfono con Phosh (el paquete se compila para la versión de Deb
 Debian «forky»):
 
 ```bash
-sudo apt install ./confluence-gtk_0.1.0_arm64.deb
+sudo apt install ./confluence-gtk_*_arm64.deb
 ```
 
-Después, cerrar sesión y volver a entrar para que arranque el servicio, o iniciarlo a mano:
+`apt` trae lo que hace falta, y también lo recomendado, salvo que el sistema esté configurado para no hacerlo:
+`gstreamer1.0-pipewire` (las cámaras del teléfono en las videollamadas), `gstreamer1.0-plugins-bad` (quita el eco de
+las llamadas), `gstreamer1.0-libav` (la mayoría de los vídeos) y `ffmpeg` (convierte stickers y audios).
 
-```bash
-systemctl --user start confluenced.service
-```
+Después, basta con abrir la app: si el servicio no está en marcha, lo inicia. Desde el siguiente inicio de sesión
+arranca solo, con systemd o, donde no lo hay, por `/etc/xdg/autostart`. En *Ajustes → General → Segundo plano* se puede
+quitar eso, y también que siga conectado con la ventana cerrada. Cómo funciona, y cómo iniciarlo y pararlo a mano, está
+en [docs/BACKGROUND.md](docs/BACKGROUND.md).
 
-En sistemas sin systemd de usuario el servicio arranca con la sesión por `/etc/xdg/autostart`, y la app lo lanza
-si no lo encuentra. Al actualizar el paquete, el servicio de quien tenga la sesión abierta se reinicia solo con la
-versión nueva si lo lleva systemd; si lo lanzó la app o el arranque de la sesión, sigue el anterior hasta cerrar
-sesión.
+Al actualizar el paquete, el servicio de quien tenga la sesión abierta se reinicia solo con la versión nueva si lo
+lleva systemd. Si en *Segundo plano* hay algo apagado, en vez de reiniciarse se para, y vuelve al abrir la app. Si lo
+lanzó la app o el arranque de la sesión, sigue el anterior hasta que se abre la app nueva, que lo cambia por el suyo.
 
 ## Compilar
 
-Hace falta Rust 1.96 o posterior, `cmake`, un compilador de C y C++ y los paquetes de desarrollo de GTK 4
-(≥ 4.12), libadwaita (≥ 1.5) y GStreamer; para la interfaz Qt, Qt 6.8 o posterior. En Debian:
-`build-essential cmake pkg-config libgtk-4-dev libadwaita-1-dev libgstreamer1.0-dev
-libgstreamer-plugins-base1.0-dev qt6-base-dev qt6-declarative-dev qt6-svg-dev`.
+Hace falta Rust 1.96 o posterior, `cmake`, un compilador de C y C++, Python 3 y los paquetes de desarrollo de GTK 4
+(≥ 4.12), libadwaita (≥ 1.5) y GStreamer, que también usan el servicio y la interfaz Qt; para esta última, Qt 6.8 o
+posterior. En Debian: `build-essential cmake pkg-config python3 libgtk-4-dev libadwaita-1-dev libgstreamer1.0-dev
+libgstreamer-plugins-base1.0-dev qt6-base-dev qt6-declarative-dev qt6-svg-dev qt6-multimedia-dev`.
 
-El servicio y la interfaz GTK:
+El servicio, el programa que dibuja los stickers Lottie y la interfaz GTK:
 
 ```bash
 cargo build --release
@@ -140,11 +163,12 @@ binarios de otra arquitectura que la pedida.
 | `crates/confluence-matrix` | Matrix sobre `matrix-sdk`, con el acceso de Beeper |
 | `crates/confluence-whatsapp` | WhatsApp web sobre `whatsapp-rust`, con llamadas |
 | `crates/confluence-telegram` | Telegram sobre `grammers` |
-| `crates/confluence-convert` | Conversión de stickers animados entre Lottie, WebM y WebP |
+| `crates/confluence-convert` | Conversión de stickers animados entre Lottie, WebM y WebP, y de audios y notas de voz; `confluence-lottie`, el programa que dibuja los Lottie para el servicio |
 | `crates/confluence-app` | `confluence`: la interfaz GTK 4 con libadwaita |
 | `qt` | La interfaz Qt 6 Quick, cliente del mismo servicio |
+| `third_party` | `rasterlottie` con una corrección, dicha en su `CONFLUENCE.md` |
 | `packaging` | Paquetes `.deb` y ayudante de vinculación con Android |
-| `tools` | `install.sh`: instala el paquete que corresponde al escritorio |
+| `tools` | `install.sh`: instala el paquete que corresponde al escritorio. `third_party_notices.py`: las licencias de las bibliotecas, para los paquetes |
 | `tests` | Pruebas del servicio y del empaquetado y capturas de la interfaz, en carpetas aisladas |
 
 Los datos de las cuentas y los stickers están en `~/.local/share/confluence`, los ajustes en `~/.config/confluence`,
@@ -161,6 +185,10 @@ python3 tests/packaging_smoke.py
 ```
 
 ```bash
+python3 tests/android_link_test.py
+```
+
+```bash
 python3 tests/daemon_smoke.py
 ```
 
@@ -168,7 +196,8 @@ python3 tests/daemon_smoke.py
 python3 tests/ui_shots.py /var/tmp/confluence-capturas 400x760
 ```
 
-La segunda prueba los scripts de empaquetado e instalación sin instalar nada. Las dos últimas usan una cuenta de
+La segunda prueba los scripts de empaquetado e instalación sin instalar nada, y la tercera el ayudante de vinculación
+con un Android fingido. Las dos últimas usan una cuenta de
 demostración sin red (`CONFLUENCE_DEMO=1` la muestra también en *Añadir cuenta*) y los programas ya compilados:
 `cargo test` no los compila, así que antes hace falta `cargo build` o `cargo build --release`. Usan el que se haya
 compilado más tarde de los dos y dicen cuál; para elegir otro, `python3 tests/daemon_smoke.py RUTA/confluenced`, o

@@ -4,7 +4,9 @@ Name=Confluence service
 Name[es]=Servicio de Confluence
 Comment=Keeps Matrix, WhatsApp and Telegram connected in the background
 Comment[es]=Mantiene Matrix, WhatsApp y Telegram conectados en segundo plano
-Exec=confluenced
+# With --session it ends at once when the settings say not to start with the
+# session or not to run in the background.
+Exec=confluenced --session
 NoDisplay=true
 Terminal=false
 # Sessions that start user units from systemd use confluenced.service instead:

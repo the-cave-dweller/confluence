@@ -1,5 +1,6 @@
 #!/bin/sh
 set -e
 # The service of each logged-in user stops with their session; accounts and
-# history under ~/.local/share/confluence are left alone.
+# history under ~/.local/share/confluence are left alone. On an upgrade it goes
+# on until postinst restarts it, when the new files are in place.
 exit 0

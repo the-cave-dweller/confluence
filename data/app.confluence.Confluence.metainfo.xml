@@ -11,6 +11,28 @@
     <p xml:lang="es">Confluence es una app de chat hecha para teléfonos con Phosh que también sirve en el escritorio. Cada cuenta es de Matrix (Beeper incluido), un WhatsApp vinculado directamente como dispositivo, o Telegram. Un servicio de fondo mantiene las cuentas conectadas y avisa de los mensajes nuevos con la ventana cerrada. Una sola biblioteca de stickers sirve a todas las cuentas, y se pueden cambiar los colores, las burbujas y el fondo del chat.</p>
   </description>
   <launchable type="desktop-id">app.confluence.Confluence.desktop</launchable>
+  <releases>
+    <release version="0.2.0" date="2026-12-24">
+      <description>
+        <p>Chats are sorted by network and can be managed, and everything the app does by itself has a switch.</p>
+        <p xml:lang="es">Los chats se ordenan por red y se pueden gestionar, y todo lo que la app hace por su cuenta tiene un interruptor.</p>
+        <ul>
+          <li>A tab for each network, an archive, and chats that can be pinned, muted, cleared, left or deleted</li>
+          <li xml:lang="es">Una pestaña por red, un archivo, y chats que se fijan, silencian, vacían, abandonan o borran</li>
+          <li>A menu for every message: reply, edit, forward and delete; a photo and its better copy are one</li>
+          <li xml:lang="es">Un menú para cada mensaje: responder, editar, reenviar y borrar; una foto y su copia mejor son una sola</li>
+          <li>Messages wait for the connection and leave by themselves, and one that fails says why</li>
+          <li xml:lang="es">Los mensajes esperan a que haya conexión y salen solos, y el que falla dice por qué</li>
+          <li>Stickers by packs, which can be put on another network whole</li>
+          <li xml:lang="es">Stickers por paquetes, que se pueden llevar enteros a otra red</li>
+          <li>Calls with sound inside the app, and a choice of cameras</li>
+          <li xml:lang="es">Llamadas con el sonido dentro de la app, y cámara a elegir</li>
+          <li>Settings for notifications, downloads, storage, privacy and running in the background</li>
+          <li xml:lang="es">Ajustes de avisos, descargas, almacenamiento, privacidad y funcionamiento en segundo plano</li>
+        </ul>
+      </description>
+    </release>
+  </releases>
   <content_rating type="oars-1.1">
     <content_attribute id="social-chat">intense</content_attribute>
   </content_rating>

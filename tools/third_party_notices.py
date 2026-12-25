@@ -5,7 +5,8 @@
 
 The crates are the ones `cargo` resolves for the machine it runs on (normal and
 build dependencies of the workspace). Each distinct text is written once, with
-the crates it comes with.
+the crates it comes with. A crate that is built from a changed copy is named as
+modified, and what was changed goes with the texts.
 """
 import hashlib
 import json
@@ -17,6 +18,10 @@ import sys
 WANTED = re.compile(r"^(licen[cs]e|copying|copyright|notice|unlicense|patents)([-_.].*)?$", re.I)
 SKIPPED = {"tests", "test", "benches", "examples", "docs", "doc", "fuzz", "target", ".git", "node_modules"}
 DEPTH = 3
+# The crates that are not built as published, and what was changed in a few
+# words. Their copies are in third_party/, each with a file that says it all.
+MODIFIED = {"rasterlottie": "keyframes of sibling properties"}
+CHANGES = "CONFLUENCE.md"
 
 
 def host():
@@ -48,6 +53,19 @@ def built_in(meta):
     return seen - ours
 
 
+def changes(crates):
+    """What was changed in each crate that is a copy of ours: name -> text."""
+    # Crates from a registry name it as their source; a copy has none.
+    copies = {crate["name"]: os.path.dirname(crate["manifest_path"]) for crate in crates if not crate["source"]}
+    if set(copies) != set(MODIFIED):
+        sys.exit("built from a copy: %s; named as modified: %s" % (sorted(copies), sorted(MODIFIED)))
+    found = {}
+    for name, folder in copies.items():
+        with open(os.path.join(folder, CHANGES), encoding="utf-8") as file:
+            found[name] = file.read().strip()
+    return found
+
+
 def texts(folder):
     """The license files of a crate, vendored code included: (relative path, text)."""
     found = []
@@ -71,6 +89,7 @@ def main():
     meta = metadata()
     wanted = built_in(meta)
     crates = sorted((p for p in meta["packages"] if p["id"] in wanted), key=lambda p: (p["name"].lower(), p["version"]))
+    changed = changes(crates)
     by_text, order, bare = {}, [], []
     for crate in crates:
         label = "%s %s" % (crate["name"], crate["version"])
@@ -88,12 +107,23 @@ def main():
     out.write("Confluence is built with the following third-party crates. Each one keeps its\n")
     out.write("own license; the texts that come with them follow the list.\n\n")
     for crate in crates:
-        out.write("%s %s  [%s]  %s\n" % (
-            crate["name"], crate["version"], crate.get("license") or "see its files",
+        name = "%s %s" % (crate["name"], crate["version"])
+        if crate["name"] in changed:
+            name += ", modified by Confluence (%s)" % MODIFIED[crate["name"]]
+        out.write("%s  [%s]  %s\n" % (
+            name, crate.get("license") or "see its files",
             crate.get("repository") or crate.get("homepage") or ""))
+    if changed:
+        out.write("\nThe crates named as modified are not as their authors published them. Their\n")
+        out.write("licenses still apply; what was changed is said before the license texts.\n")
     if bare:
         out.write("\nThese crates carry no license file of their own; the expression above applies:\n")
         out.write("".join("  %s\n" % label for label in bare))
+    for crate in crates:
+        if crate["name"] in changed:
+            out.write("\n" + "=" * 78 + "\n")
+            out.write("%s %s, modified by Confluence\n" % (crate["name"], crate["version"]))
+            out.write("-" * 78 + "\n" + changed[crate["name"]] + "\n")
     for key in order:
         text, users = by_text[key]
         out.write("\n" + "=" * 78 + "\n")

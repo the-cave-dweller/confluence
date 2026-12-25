@@ -8,8 +8,15 @@ if [ "$1" = configure ]; then
         update-desktop-database -q /usr/share/applications || true
     fi
     # A running service keeps the old binary until restarted: do that for
-    # every user who is logged in, through their own systemd. A service that
-    # was started outside systemd is not reached and stays until logout.
+    # every user who is logged in, through their own systemd. Only a unit that
+    # runs is restarted (`try-restart`). Nothing is started here: where the unit
+    # does not run, the user does not want it, or the service was started by
+    # the app or the autostart entry, and a second one would end with an error.
+    # That one is not reached from here. The app replaces it: when it connects
+    # to a service of another version it asks it to quit and starts the new one.
+    # The unit looks at the user's settings each time it starts. If one of the
+    # switches was turned off while it ran, it ends at once here, and the
+    # service is back when a window is opened.
     if command -v systemctl >/dev/null 2>&1; then
         for uid in $(systemctl list-units 'user@*.service' --state=active --plain --no-legend 2>/dev/null |
             sed -n 's/^user@\([0-9][0-9]*\)\.service.*/\1/p'); do

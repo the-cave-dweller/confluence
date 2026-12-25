@@ -16,7 +16,8 @@ License: Reserved-Commerce-Covenant-1.0
  The libraries built into the programs keep their own licenses, which are in
  /usr/share/doc/confluence/THIRD-PARTY-LICENSES.txt.gz.
 
-Files: (libwebp, linked statically into /usr/bin/confluenced)
+Files: (libwebp, linked statically into /usr/bin/confluenced and
+ /usr/bin/confluence-lottie)
 Copyright: 2010 Google Inc.
 License: BSD-3-clause
  Redistribution and use in source and binary forms, with or without
@@ -46,3 +47,38 @@ License: BSD-3-clause
  THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
  (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Files: (rasterlottie 0.3.0, modified, built into /usr/bin/confluenced and
+ /usr/bin/confluence-lottie)
+Copyright: 2026 neodyland contributors
+License: Expat or Apache-2.0
+Comment: This is not rasterlottie as its authors published it. Confluence
+ changed src/render/values.rs and src/render/drawing_paths.rs in December 2026,
+ so that sibling animated properties are not drawn with the keyframes of one
+ another. What was changed is told in full in
+ /usr/share/doc/confluence/THIRD-PARTY-LICENSES.txt.gz. The original is at
+ https://github.com/neodyland/rasterlottie, and its authors have no part in the
+ change.
+
+License: Expat
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+
+License: Apache-2.0
+ The full text is in /usr/share/doc/confluence/THIRD-PARTY-LICENSES.txt.gz and,
+ on Debian systems, in /usr/share/common-licenses/Apache-2.0.

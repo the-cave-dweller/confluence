@@ -28,18 +28,24 @@ jobs:
       - name: Install build dependencies
         run: |
           apt-get update
+          # The GStreamer libraries are for the sound of calls in the service
+          # and for the cameras in both interfaces, the Qt one included.
           apt-get install -y --no-install-recommends ca-certificates curl git build-essential cmake ninja-build \
             pkg-config python3 libgtk-4-dev libadwaita-1-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             qt6-base-dev qt6-declarative-dev qt6-svg-dev qt6-multimedia-dev
-          # The programs that sticker conversion and call audio run: without
-          # them the tests of both skip themselves and prove nothing.
+          # What the tests of sticker conversion, call audio and cameras run:
+          # without it they skip themselves and prove nothing. The encoder of
+          # the cameras (openh264enc) is in plugins-bad.
           apt-get install -y --no-install-recommends ffmpeg gstreamer1.0-tools gstreamer1.0-plugins-base \
-            gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
-      - uses: actions/checkout@v4
+            gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-pipewire
+      - uses: actions/checkout@v6
       - name: Install Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      # Every program of the workspace: both `confluence` and `confluenced`, and
+      # `confluence-lottie`, which goes into the packages with them. The changed
+      # library in third_party/ comes with the checkout.
       - name: Build
         run: cargo build --release --locked
       - name: Test
@@ -50,10 +56,14 @@ jobs:
         run: |
           cargo test --release --locked --workspace
           python3 tests/packaging_smoke.py
+          python3 tests/android_link_test.py
       - name: Build the Qt interface
         run: |
           cmake -S qt -B qt/build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build qt/build
+      # They draw off screen: no display is needed.
+      - name: Test the Qt interface
+        run: ctest --test-dir qt/build --output-on-failure
       - name: Package
         run: |
           packaging/build-deb.sh gtk ${{ matrix.arch }} target/release
@@ -62,7 +72,7 @@ jobs:
           cp tools/install.sh dist/
       - name: Checksums
         run: cd dist && sha256sum *.deb > SHA256SUMS-${{ matrix.arch }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: deb-${{ matrix.arch }}
           path: dist/*
