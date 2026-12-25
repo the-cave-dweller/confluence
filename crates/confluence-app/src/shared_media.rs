@@ -355,7 +355,7 @@ impl SharedMedia {
         stamp.add_css_class("dim-label");
         stamp.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let row = if kind == Kind::Sounds {
-            voice_widget::build(&context, m, media, stamp.upcast_ref())
+            voice_widget::build(&context, m, media, Some(stamp.upcast_ref()))
         } else {
             media_tile::file(&context, m, media, kind_name(media.kind), Some(stamp.upcast_ref()))
         };

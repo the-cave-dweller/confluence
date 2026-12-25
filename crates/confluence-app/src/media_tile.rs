@@ -1,18 +1,20 @@
-//! Pictures, videos, files and stickers in a conversation, in every state
-//! their file can be in. A tap always does something: it opens, asks for the
-//! file, asks again or stops asking.
+//! Pictures, videos, albums of them, files and stickers in a conversation, in
+//! every state their file can be in. A tap always does something: it opens,
+//! asks for the file, asks again or stops asking.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
 use gtk::prelude::*;
-use gtk::{glib, pango};
+use gtk::{gdk, glib, pango};
 use confluence_core::ipc::feature;
 use confluence_core::model::*;
 
+use crate::album;
 use crate::bubbles::{Action, Context, duration, size_text};
-use crate::fit::{Fit, Size};
+use crate::fit::{Fit, Lies, Mosaic, Size, Wrap};
 use crate::i18n::{tr, trf2};
 use crate::ring::Ring;
 use crate::transfers::{self, Key, View};
@@ -26,6 +28,23 @@ const FRAME_SIDE: u32 = 480;
 /// Longest side of a sticker, and the square that waits for one.
 const STICKER_SIDE: f64 = 130.0;
 const STICKER_WAITS: i32 = 120;
+/// Style class of what shows one part of an album. Its name is the id of the
+/// message.
+pub const PART: &str = "album-part";
+
+thread_local! {
+    /// The picture each message shows. A bubble that is made again begins with
+    /// it, also when its file is another one by now.
+    static SHOWN: RefCell<HashMap<Key, glib::WeakRef<gdk::Texture>>> = RefCell::default();
+}
+
+/// The mark on the better copy of a picture or a video.
+pub fn quality_mark(quality: MediaQuality) -> Option<&'static str> {
+    match quality {
+        MediaQuality::Hd => Some("HD"),
+        MediaQuality::Standard | MediaQuality::Original => None,
+    }
+}
 
 fn percent_text(view: View) -> Option<String> {
     view.percent().map(|percent| format!("{percent} %"))
@@ -67,11 +86,25 @@ pub fn upload_icon(stops: bool, otherwise: &'static str) -> &'static str {
     if stops { "media-playback-stop-symbolic" } else { otherwise }
 }
 
+/// Where a picture is shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Form {
+    /// It fills a bubble.
+    Alone,
+    /// In an album, with others beside it. In a small place there is no room
+    /// for words.
+    Part { small: bool },
+    /// The last one of an album that has a place, over which stands how many
+    /// more there are.
+    Last(u32),
+}
+
 /// A picture, or a video behind its preview.
 struct Tile {
     ctx: Rc<Context>,
     key: Key,
     media: Media,
+    form: Form,
     /// It is on its way out, and whether its account tells how far it is.
     up: Option<bool>,
     /// The button stops the upload.
@@ -86,6 +119,8 @@ struct Tile {
     view: Cell<View>,
     /// The file that is on show, or on its way to be.
     shown: RefCell<Option<String>>,
+    /// It began with the picture of the bubble before it.
+    follows: bool,
 }
 
 impl Tile {
@@ -105,14 +140,18 @@ impl Tile {
             }
             None => {
                 self.ring.show(tile_icon(view), view);
-                self.button.set_tooltip_text(Some(hint(view, tr("Play"))));
-                note(view, &self.media)
+                let hint = hint(view, tr("Play"));
+                let note = note(view, &self.media);
+                let untold = self.form == Form::Part { small: true } && matches!(view, View::Failed | View::Gone);
+                self.button.set_tooltip_text(Some(&if untold { format!("{note}. {hint}") } else { hint.to_string() }));
+                note
             }
         };
-        self.note.set_visible(!note.is_empty());
+        self.note.set_visible(!note.is_empty() && self.form != Form::Part { small: true });
         self.note.set_text(&note);
         // A picture that is here needs nothing over it.
-        self.centre.set_visible(video || view != View::Here || self.up.is_some());
+        let bare = !video && view == View::Here && self.up.is_none();
+        self.centre.set_visible(!bare && !matches!(self.form, Form::Last(_)));
         if view == View::Here
             && !video
             && let Some(path) = &self.media.path
@@ -136,7 +175,10 @@ impl Tile {
             match picture {
                 Some(picture) => {
                     this.set(&path, &picture);
-                    motion::fade(&this.picture);
+                    // A better copy takes the place of the plain one unseen.
+                    if !this.follows {
+                        motion::fade(&this.picture);
+                    }
                 }
                 // Then it is a file like any other.
                 None => (this.ctx.on_action)(Action::Unreadable(this.key.2.clone())),
@@ -146,8 +188,13 @@ impl Tile {
 
     fn set(&self, path: &str, picture: &pictures::Fitted) {
         self.picture.set_paintable(Some(&picture.texture));
-        let Some(frame) = self.frame.upgrade() else { return };
-        frame.set_size(Size::Picture { width: picture.width, height: picture.height });
+        SHOWN.with_borrow_mut(|shown| {
+            shown.retain(|_, texture| texture.upgrade().is_some());
+            shown.insert(self.key.clone(), picture.texture.downgrade());
+        });
+        if let Some(frame) = self.frame.upgrade() {
+            frame.set_size(Size::Picture { width: picture.width, height: picture.height });
+        }
         if pictures::is_animated(path) {
             stage::animate_at(&self.picture, path, stage::Role::Listed, FRAME_SIDE);
             if let Some(over) = self.picture.parent().and_downcast::<gtk::Overlay>() {
@@ -162,7 +209,11 @@ impl Tile {
     }
 
     fn tapped(&self) {
-        if self.view.get().is_coming() {
+        if matches!(self.form, Form::Last(_)) {
+            // The rest of the album is behind it, whether this one is here or
+            // not.
+            (self.ctx.on_action)(Action::Look(self.key.2.clone()));
+        } else if self.view.get().is_coming() {
             self.ctx.transfers.cancel(self.key.clone());
         } else if self.view.get() != View::Here || !stage::tapped(&self.picture) {
             (self.ctx.on_action)(Action::Open(self.key.2.clone()));
@@ -182,15 +233,82 @@ fn add_play_mark(over: &gtk::Overlay, picture: &gtk::Picture) {
     over.add_overlay(&mark);
 }
 
+/// Lays the time and the marks of a message on its pictures.
+fn lay_stamp(over: &gtk::Overlay, stamp: &gtk::Widget) {
+    stamp.add_css_class("media-pill");
+    stamp.set_halign(gtk::Align::End);
+    stamp.set_valign(gtk::Align::End);
+    stamp.set_can_target(false);
+    over.add_overlay(stamp);
+}
+
 /// Builds the place of a picture or a video. `stamp`, its time and marks,
 /// lies on it when there is no text under it to go with.
 pub fn picture(ctx: &Rc<Context>, m: &Message, media: &Media, stamp: Option<&gtk::Widget>) -> gtk::Widget {
+    let (over, tile) = tile(ctx, m, media, Form::Alone);
+    if let Some(stamp) = stamp {
+        lay_stamp(&over, stamp);
+    }
+    let size = Size::Picture { width: media.width.unwrap_or(0), height: media.height.unwrap_or(0) };
+    let frame = Fit::new(&over, size);
+    tile.frame.set(Some(&frame));
+    tile.refresh();
+    frame.upcast()
+}
+
+/// Marks what shows one part of an album.
+pub fn as_part(widget: gtk::Widget, m: &Message) -> gtk::Widget {
+    widget.set_widget_name(&m.id);
+    widget.add_css_class(PART);
+    widget
+}
+
+/// Builds the pictures and videos of an album, more than one, each in its own
+/// state. `stamp` lies on them as on a single one.
+pub fn pictures(ctx: &Rc<Context>, parts: &[(&Message, &Media)], stamp: Option<&gtk::Widget>) -> gtk::Widget {
+    let mosaic = Mosaic::new(parts.len());
+    // Any width tells which of them go three in a line.
+    let width = 300;
+    let cells = album::layout(parts.len(), width, width);
+    let lowest = cells.last().map(|cell| cell.y).filter(|_| stamp.is_some());
+    for ((m, media), cell) in parts.iter().zip(cells) {
+        let form = match cell.more {
+            Some(more) => Form::Last(more),
+            None => Form::Part { small: cell.w * 3 < width },
+        };
+        let (over, tile) = tile(ctx, m, media, form);
+        if form == (Form::Part { small: true }) && lowest == Some(cell.y) {
+            // The time lies on these, or on the last of them.
+            tile.centre.add_css_class("over-stamp");
+        }
+        mosaic.append(&as_part(over.upcast(), m));
+        tile.refresh();
+    }
+    let over = gtk::Overlay::new();
+    over.set_child(Some(&mosaic));
+    over.add_css_class("media-album");
+    over.set_overflow(gtk::Overflow::Hidden);
+    if let Some(stamp) = stamp {
+        lay_stamp(&over, stamp);
+    }
+    over.upcast()
+}
+
+/// Builds a picture or a video for its place in a bubble or in an album. It
+/// shows nothing before its first `refresh`.
+fn tile(ctx: &Rc<Context>, m: &Message, media: &Media, form: Form) -> (gtk::Overlay, Rc<Tile>) {
     let video = media.kind == MediaKind::Video;
+    let key = transfers::key_of(m);
     let picture = gtk::Picture::new();
     picture.set_can_shrink(true);
     picture.set_content_fit(gtk::ContentFit::Cover);
-    // The small preview the network sent stands in until the file is here.
-    if let Some(preview) = media.thumbnail.as_deref().and_then(pictures::load) {
+    // The picture that was here a moment ago stays until its better copy is
+    // read; otherwise the small preview the network sent stands in until the
+    // file is here.
+    let here = !video && ctx.transfers.view(&key, media) == View::Here;
+    let before = SHOWN.with_borrow(|shown| shown.get(&key).and_then(|texture| texture.upgrade())).filter(|_| here);
+    let follows = before.is_some();
+    if let Some(preview) = before.or_else(|| media.thumbnail.as_deref().and_then(pictures::load)) {
         picture.set_paintable(Some(&preview));
     }
     let over = gtk::Overlay::new();
@@ -198,11 +316,19 @@ pub fn picture(ctx: &Rc<Context>, m: &Message, media: &Media, stamp: Option<&gtk
     over.add_css_class("media-tile");
     over.set_overflow(gtk::Overflow::Hidden);
 
-    let ring = Ring::new(if video { 52 } else { 44 }, 20);
+    let small = form == Form::Part { small: true };
+    let ring = match (small, video) {
+        (true, _) => Ring::new(32, 16),
+        (false, true) => Ring::new(52, 20),
+        (false, false) => Ring::new(44, 20),
+    };
     let button = gtk::Button::new();
     button.set_child(Some(&ring.root));
     button.add_css_class("circular");
     button.add_css_class("media-button");
+    if small {
+        button.add_css_class("small");
+    }
     button.set_halign(gtk::Align::Center);
     let text = gtk::Label::new(None);
     text.add_css_class("media-note");
@@ -217,33 +343,46 @@ pub fn picture(ctx: &Rc<Context>, m: &Message, media: &Media, stamp: Option<&gtk
     centre.append(&text);
     over.add_overlay(&centre);
 
+    if let Form::Last(more) = form {
+        let count = gtk::Label::new(Some(&format!("+{more}")));
+        count.add_css_class("album-more");
+        count.set_can_target(false);
+        over.add_overlay(&count);
+    }
+
+    // What it is, in the corner at the top left. In an album the button is
+    // right under it.
+    let corner = Wrap::new(4, if form == Form::Alone { Lies::AtStart } else { Lies::InOneLine });
+    corner.add_css_class("media-corner");
+    corner.set_halign(gtk::Align::Start);
+    corner.set_valign(gtk::Align::Start);
+    corner.set_can_target(false);
+    if let Some(mark) = quality_mark(media.quality) {
+        let mark = gtk::Label::new(Some(mark));
+        mark.add_css_class("media-mark");
+        corner.append(&mark);
+    }
     if let Some(length) = media.duration_ms.filter(|ms| video && *ms > 0) {
-        let pill = gtk::Label::new(Some(&format!("▶ {}", duration(length))));
+        // In a small place there is room for no more than that.
+        let text = if small { duration(length) } else { format!("▶ {}", duration(length)) };
+        let pill = gtk::Label::new(Some(&text));
         pill.add_css_class("media-pill");
         pill.add_css_class("caption");
         pill.add_css_class("numeric");
-        pill.set_halign(gtk::Align::Start);
-        pill.set_valign(gtk::Align::Start);
-        pill.set_can_target(false);
-        over.add_overlay(&pill);
+        corner.append(&pill);
     }
-    if let Some(stamp) = stamp {
-        stamp.add_css_class("media-pill");
-        stamp.set_halign(gtk::Align::End);
-        stamp.set_valign(gtk::Align::End);
-        stamp.set_can_target(false);
-        over.add_overlay(stamp);
+    if corner.first_child().is_some() {
+        over.add_overlay(&corner);
     }
 
-    let size = Size::Picture { width: media.width.unwrap_or(0), height: media.height.unwrap_or(0) };
-    let frame = Fit::new(&over, size);
     let tile = Rc::new(Tile {
         ctx: ctx.clone(),
-        key: transfers::key_of(m),
+        key,
         media: media.clone(),
+        form,
         up: ctx.going_up(m),
         stops: Cell::new(false),
-        frame: frame.downgrade(),
+        frame: glib::WeakRef::new(),
         picture,
         centre,
         button,
@@ -251,6 +390,7 @@ pub fn picture(ctx: &Rc<Context>, m: &Message, media: &Media, stamp: Option<&gtk
         note: text,
         view: Cell::new(View::NotHere),
         shown: RefCell::new(None),
+        follows,
     });
     let weak = Rc::downgrade(&tile);
     tile.button.connect_clicked(move |_| {
@@ -268,15 +408,15 @@ pub fn picture(ctx: &Rc<Context>, m: &Message, media: &Media, stamp: Option<&gtk
     // On all of it: what lies around the button is not the picture's.
     over.add_controller(click);
     let weak = Rc::downgrade(&tile);
-    ctx.transfers.listen(tile.key.clone(), &frame, move |_| {
+    ctx.transfers.listen(tile.key.clone(), &over, move |_| {
         if let Some(tile) = weak.upgrade() {
             tile.refresh();
         }
     });
-    tile.refresh();
-    // The frame keeps what works it; nothing in there holds the frame.
-    frame.connect_map(move |_| tile.refresh());
-    frame.upcast()
+    // It keeps what works it; nothing in there holds it.
+    let works = tile.clone();
+    over.connect_map(move |_| works.refresh());
+    (over, tile)
 }
 
 /// The icon for a kind of file.
@@ -361,11 +501,11 @@ pub fn file(ctx: &Rc<Context>, m: &Message, media: &Media, fallback: &str, stamp
     line.add_css_class("numeric");
     let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
     text.set_valign(gtk::Align::Center);
-    let under = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    text.set_hexpand(true);
+    // The time goes in another line where both do not fit.
+    let under = Wrap::new(8, if stamp.is_some() { Lies::Apart } else { Lies::AtStart });
     under.append(&line);
     if let Some(stamp) = stamp {
-        stamp.set_hexpand(true);
-        stamp.set_halign(gtk::Align::End);
         under.append(stamp);
     }
     text.append(&name);
@@ -565,6 +705,13 @@ mod tests {
         assert_eq!(file_tile_icon(View::Waiting, "application/pdf"), "media-playback-stop-symbolic");
         assert_eq!(file_tile_icon(View::Failed, "application/pdf"), "view-refresh-symbolic");
         assert_eq!(file_tile_icon(View::Gone, "application/pdf"), "dialog-warning-symbolic");
+    }
+
+    #[test]
+    fn only_the_better_copy_has_a_mark() {
+        assert_eq!(quality_mark(MediaQuality::Hd), Some("HD"));
+        assert_eq!(quality_mark(MediaQuality::Standard), None);
+        assert_eq!(quality_mark(MediaQuality::Original), None);
     }
 
     #[test]

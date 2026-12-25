@@ -14,6 +14,7 @@ use gtk::{gdk, gio, glib};
 use confluence_core::ipc::{Reply, Request, feature};
 use confluence_core::model::*;
 
+use crate::album;
 use crate::audio::{self, Player, Queue, Recorder, Recording, Track};
 use crate::bubbles::{self, Action};
 use crate::chat_search::ChatSearch;
@@ -68,12 +69,22 @@ type ToForward = Rc<dyn Fn(Key)>;
 
 struct Item {
     msg: Message,
-    /// Holds the optional day header and the bubble.
+    /// Holds the optional day header and the bubble. That of a message shown
+    /// in the bubble of another one is hidden.
     row: gtk::Box,
     header: Option<gtk::Label>,
-    bubble: gtk::Widget,
+    bubble: Option<Bubble>,
     /// Whether the media's file was there when the bubble was built.
     has_file: bool,
+    /// The message is another than when its bubble was built.
+    stale: bool,
+}
+
+/// What a message is shown in, together with the rest of its album.
+struct Bubble {
+    widget: gtk::Widget,
+    /// The ids of the messages in it.
+    parts: Vec<String>,
 }
 
 /// What the daemon reported while the first page of a chat was on its way.
@@ -119,6 +130,10 @@ struct State {
     /// chat. A chat can be left without the user asking for it, when a
     /// notification or a call brings another one up.
     drafts: HashMap<(String, String), Draft>,
+    /// The chats that got another id, and which: something may still be on
+    /// its way to one of them. A chat that is opened under an old id is
+    /// another one.
+    moved: HashMap<(String, String), (String, String)>,
     /// Bumped every time the chat is loaded so late replies are dropped.
     generation: u64,
 }
@@ -126,6 +141,68 @@ struct State {
 impl State {
     fn oldest(&self) -> Option<Timestamp> {
         self.items.first().map(|i| i.msg.ts)
+    }
+
+    fn messages(&self) -> Vec<&Message> {
+        self.items.iter().map(|i| &i.msg).collect()
+    }
+
+    /// The id that a chat has now, given one it had.
+    fn called_now(&self, key: &(String, String)) -> (String, String) {
+        let mut key = key;
+        while let Some(now) = self.moved.get(key) {
+            key = now;
+        }
+        key.clone()
+    }
+
+    /// The chat `old` is this one from now on, with what was being written in
+    /// it, answered and changed. When its messages are on screen, returns what
+    /// waited in either of the two and goes in the entry now.
+    fn renamed(&mut self, old: &str, chat: &Chat) -> Option<Draft> {
+        let key = |id: &str| (chat.account.clone(), id.to_string());
+        let (before, now) = (key(old), key(&chat.id));
+        self.moved.remove(&now);
+        self.moved.insert(before.clone(), now.clone());
+        if let Some(left) = self.drafts.remove(&before) {
+            let there = self.drafts.entry(now.clone()).or_default();
+            there.text = unsent_first(&left.text, &there.text);
+            if there.edit.is_none() {
+                there.edit = left.edit;
+            }
+        }
+        for (_, edit) in self.drafts.iter_mut().filter(|(key, _)| **key == now) {
+            edit.edit.iter_mut().for_each(|(m, _)| m.chat = now.1.clone());
+        }
+        let shown = self.chat.as_ref().map(|c| (c.account.clone(), c.id.clone()));
+        if shown.as_ref() == Some(&before) {
+            self.chat = Some(chat.clone());
+            let about = self.reply_to.iter_mut().chain(self.editing.iter_mut().map(|editing| &mut editing.message));
+            about.for_each(|m| m.chat = now.1.clone());
+            if let Some((told, _)) = self.recording_told.as_mut() {
+                *told = now.clone();
+            }
+        } else if shown.as_ref() != Some(&now) {
+            return None;
+        }
+        // The two may have been told of as two, and what was left in the one
+        // that is not open would never be seen again.
+        let mut left = self.drafts.remove(&now).unwrap_or_default();
+        if let Some(editing) = self.editing.as_mut() {
+            // While a message is being changed the entry has its text.
+            editing.before = unsent_first(&left.text, &editing.before);
+            left = Draft::default();
+        }
+        Some(left)
+    }
+
+    /// Whether the bubble of these items shows them all as they are now.
+    fn is_drawn(&self, run: &std::ops::Range<usize>) -> bool {
+        let items = &self.items[run.clone()];
+        let Some(bubble) = &items[0].bubble else { return false };
+        bubble.parts.iter().eq(items.iter().map(|i| &i.msg.id))
+            && items.iter().all(|i| !i.stale)
+            && items[1..].iter().all(|i| i.bubble.is_none())
     }
 }
 
@@ -138,7 +215,17 @@ fn retry_pause(tries: u32) -> Duration {
 /// The text of an entry after a message that could not be sent is put
 /// back in it: the message, and after it what was written since.
 fn unsent_first(unsent: &str, written: &str) -> String {
-    if written.trim().is_empty() { unsent.to_string() } else { format!("{unsent}\n{written}") }
+    match (unsent.trim().is_empty(), written.trim().is_empty()) {
+        (true, false) => written.to_string(),
+        (_, true) => unsent.to_string(),
+        (false, false) => format!("{unsent}\n{written}"),
+    }
+}
+
+/// Whether two messages are the same one, told of under another id when its
+/// chat changed its own.
+fn is_same(a: &Message, b: &Message) -> bool {
+    a.id == b.id || (a.ts, a.order, &a.sender, &a.content) == (b.ts, b.order, &b.sender, &b.content)
 }
 
 /// Calls go to one person: the networks that have them do not place them
@@ -200,8 +287,10 @@ pub struct ChatView {
     /// Least width the messages asked for at the last look.
     least: Cell<i32>,
     stick: Cell<bool>,
-    /// Height of the list before older messages were inserted above.
+    /// Height of the list before something changed above what is on screen.
     prepend_from: Cell<Option<f64>>,
+    /// Counts those times.
+    held: Cell<u64>,
     /// Movements of the list that are about to happen.
     moving: Cell<u32>,
     /// Set while the program itself puts text in the entry.
@@ -214,6 +303,32 @@ fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
     button.set_tooltip_text(Some(tooltip));
     button.set_valign(gtk::Align::End);
     button
+}
+
+/// Brings what has the focus into view, for who goes through the messages with
+/// the keyboard. The viewport does that by itself, but also when the focus goes
+/// from a message to what lies over the conversation, like the viewer or a
+/// menu: it then scrolls to where that is, and the messages jump.
+fn follow_focus(scroller: &gtk::ScrolledWindow) {
+    let Some(viewport) = scroller.child().and_downcast::<gtk::Viewport>() else { return };
+    viewport.set_scroll_to_focus(false);
+    let heard: RefCell<Option<(glib::WeakRef<gtk::Window>, glib::SignalHandlerId)>> = RefCell::default();
+    viewport.connect_root_notify(move |viewport| {
+        if let Some((window, id)) = heard.take()
+            && let Some(window) = window.upgrade()
+        {
+            window.disconnect(id);
+        }
+        let Some(window) = viewport.root().and_downcast::<gtk::Window>() else { return };
+        let weak = viewport.downgrade();
+        let id = window.connect_focus_widget_notify(move |window| {
+            let Some(viewport) = weak.upgrade() else { return };
+            if let Some(focused) = gtk::prelude::GtkWindowExt::focus(window).filter(|focused| focused.is_ancestor(&viewport)) {
+                viewport.scroll_to(&focused, None);
+            }
+        });
+        heard.replace(Some((window.downgrade(), id)));
+    });
 }
 
 impl ChatView {
@@ -265,6 +380,7 @@ impl ChatView {
         scroller.set_vexpand(true);
         scroller.set_child(Some(&clamp));
         scroller.add_css_class("chat-background");
+        follow_focus(&scroller);
         let hunting = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         hunting.append(&motion::busy(20));
         hunting.add_css_class("hunting");
@@ -475,6 +591,7 @@ impl ChatView {
             least: Cell::new(0),
             stick: Cell::new(true),
             prepend_from: Cell::new(None),
+            held: Cell::new(0),
             moving: Cell::new(0),
             filling: Cell::new(false),
             me: me.clone(),
@@ -655,6 +772,12 @@ impl ChatView {
         self.state.borrow().chat.as_ref().is_some_and(|c| c.account == account && c.id == chat)
     }
 
+    /// The same of a chat that something was asked for a moment ago, when it
+    /// may have had another id.
+    fn is_still_current(&self, key: &(String, String)) -> bool {
+        self.key().is_some_and(|now| now == self.state.borrow().called_now(key))
+    }
+
     fn text(&self) -> String {
         let buffer = self.entry.buffer();
         buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string()
@@ -687,6 +810,7 @@ impl ChatView {
                     Action::Quoted(id) => this.scroll_to(&id),
                     Action::Play { message, from } => this.play(&message, from),
                     Action::Open(id) => this.open_media(&id),
+                    Action::Look(id) => this.look_at_media(&id),
                     Action::Unreadable(id) => this.unreadable(&id),
                 }
             }),
@@ -710,6 +834,13 @@ impl ChatView {
         self.state.borrow().items.iter().find(|i| i.msg.id == id).map(|i| i.msg.clone())
     }
 
+    /// Shows the picture of a message over the window, and from there the
+    /// others of the conversation. One that is not here comes there.
+    fn look_at_media(&self, id: &str) {
+        let messages: Vec<Message> = self.state.borrow().messages().into_iter().cloned().collect();
+        self.viewer.open(messages, id);
+    }
+
     /// Opens the media of a message. One that is not here is asked for; a
     /// video and a file then open by themselves, once, unless the user went
     /// elsewhere meanwhile.
@@ -722,8 +853,7 @@ impl ChatView {
         if self.transfers.view(&key, media) == View::Here {
             let Some(path) = media.path.clone() else { return };
             if looks && !pictures::is_refused(&path) {
-                let messages: Vec<Message> = self.state.borrow().items.iter().map(|i| i.msg.clone()).collect();
-                self.viewer.open(messages, id);
+                self.look_at_media(id);
             } else {
                 viewer::launch(&path, false, &self.page, &self.toast);
             }
@@ -766,20 +896,89 @@ impl ChatView {
         let Content::Media(Media { path: Some(path), .. }) = &m.content else { return };
         log::info!("[ui] a picture cannot be drawn and is shown as a file");
         pictures::refuse(path);
-        self.rebuild(id);
+        for item in self.state.borrow_mut().items.iter_mut().filter(|i| i.msg.id == id) {
+            item.stale = true;
+        }
+        self.draw();
     }
 
-    /// Gives a message a new bubble for what it is now.
-    fn rebuild(&self, id: &str) {
-        let Some(m) = self.message(id) else { return };
-        let bubble = self.build_bubble(&m);
-        let mut st = self.state.borrow_mut();
-        if let Some(item) = st.items.iter_mut().find(|i| i.msg.id == id) {
-            item.row.remove(&item.bubble);
-            item.row.append(&bubble);
-            item.bubble = bubble;
-            item.has_file = bubbles::has_file(&m);
+    /// Gives a new bubble to every message that is another by now, and one to
+    /// all the messages of an album, in the row of the first.
+    fn draw(&self) {
+        let runs: Vec<_> = {
+            let st = self.state.borrow();
+            album::runs(&st.messages()).into_iter().filter(|run| !st.is_drawn(run)).collect()
+        };
+        if runs.is_empty() {
+            return;
         }
+        let ctx = self.context();
+        let bubbles: Vec<gtk::Widget> = {
+            let st = self.state.borrow();
+            let all = st.messages();
+            let build = |run: &std::ops::Range<usize>| {
+                let parts = &all[run.clone()];
+                let answered = parts.iter().find_map(|m| m.reply_to.as_ref());
+                let quoted = answered.and_then(|id| all.iter().find(|m| m.id == *id)).copied();
+                bubbles::build(parts, &ctx, quoted)
+            };
+            runs.iter().map(build).collect()
+        };
+        for (run, bubble) in runs.into_iter().zip(bubbles) {
+            let first = run.start;
+            self.hold_above(&self.state.borrow().items[first].row);
+            let mut st = self.state.borrow_mut();
+            let parts = st.items[run.clone()].iter().map(|i| i.msg.id.clone()).collect();
+            for (at, item) in st.items[run].iter_mut().enumerate() {
+                if let Some(old) = item.bubble.take() {
+                    item.row.remove(&old.widget);
+                }
+                item.row.set_visible(at == 0);
+                item.has_file = bubbles::has_file(&item.msg);
+                item.stale = false;
+            }
+            st.items[first].row.append(&bubble);
+            st.items[first].bubble = Some(Bubble { widget: bubble, parts });
+        }
+    }
+
+    /// Keeps what is on screen where it is when a row above it is about to
+    /// change its height.
+    fn hold_above(&self, row: &gtk::Box) {
+        let top = row.compute_bounds(&self.list).filter(|place| place.height() > 0.0).map(|place| place.y());
+        if row.is_mapped() && top.is_some_and(|top| ((top as f64) + (self.list.margin_top() as f64)) < self.scroller.vadjustment().value()) {
+            self.hold_place();
+        }
+    }
+
+    /// Whether what comes after these items goes above everything on screen:
+    /// the last of them that has a place ends there, or none has one. What goes
+    /// further down moves only what is under it.
+    fn is_out_above(&self, items: &[Item]) -> bool {
+        let place = |item: &Item| item.row.compute_bounds(&self.list).filter(|place| item.row.get_visible() && place.height() > 0.0);
+        let end = items.iter().rev().find_map(place).map(|place| (place.y() + place.height()) as f64);
+        end.is_none_or(|end| end + (self.list.margin_top() as f64) <= self.scroller.vadjustment().value())
+    }
+
+    /// Keeps what is on screen where it is while the list changes above it. A
+    /// change that leaves the list as high as it was tells nobody, so this is
+    /// over by itself once the list was laid out.
+    fn hold_place(&self) {
+        let turn = self.held.get() + 1;
+        self.held.set(turn);
+        if self.prepend_from.get().is_none() {
+            self.prepend_from.set(Some(self.scroller.vadjustment().upper()));
+        }
+        let (weak, frames) = (self.me.clone(), Cell::new(0));
+        self.list.add_tick_callback(move |_, _| {
+            let Some(this) = weak.upgrade().filter(|this| this.held.get() == turn) else { return glib::ControlFlow::Break };
+            // The first one comes before the list is laid out.
+            if frames.replace(frames.get() + 1) == 0 {
+                return glib::ControlFlow::Continue;
+            }
+            this.prepend_from.set(None);
+            glib::ControlFlow::Break
+        });
     }
 
     /// Files were deleted in bulk: what is shown of them is not here any
@@ -788,14 +987,11 @@ impl ChatView {
         if let Some(shared) = self.shared.borrow().as_ref() {
             shared.media_removed();
         }
-        let gone: Vec<String> = {
-            let st = self.state.borrow();
-            let lost = |i: &&Item| i.has_file && !bubbles::has_file(&i.msg) && !self.player.holds(&transfers::key_of(&i.msg));
-            st.items.iter().filter(lost).map(|i| i.msg.id.clone()).collect()
-        };
-        for id in gone {
-            self.rebuild(&id);
+        for item in &mut self.state.borrow_mut().items {
+            let lost = item.has_file && !bubbles::has_file(&item.msg);
+            item.stale |= lost && !self.player.holds(&transfers::key_of(&item.msg));
         }
+        self.draw();
     }
 
     /// The window changed between phone and desktop: pictures take another
@@ -844,7 +1040,9 @@ impl ChatView {
             st.target = None;
             st.typing_users.clear();
             st.recording_users.clear();
-            st.drafts.remove(&(chat.account.clone(), chat.id.clone())).unwrap_or_default()
+            let key = (chat.account.clone(), chat.id.clone());
+            st.moved.remove(&key);
+            st.drafts.remove(&key).unwrap_or_default()
         };
         self.stack.set_visible_child_name("chat");
         self.sticker_toggle.set_active(false);
@@ -871,12 +1069,69 @@ impl ChatView {
         }
     }
 
-    /// Takes every message off the list.
-    fn clear(&self) {
-        let mut st = self.state.borrow_mut();
-        for item in st.items.drain(..) {
+    /// The chat `old` is this one from now on. When it is on screen it stays
+    /// there, with what is being written or recorded; its messages, which may
+    /// go by other ids as well, come again in their place.
+    pub fn renamed(&self, old: &str, chat: &Chat, account: Option<&Account>) {
+        let left = self.state.borrow_mut().renamed(old, chat);
+        let Some(left) = left else { return };
+        log::info!("[ui] the conversation goes on under another id");
+        self.calls.set(can_call(account, chat));
+        self.update_header(chat);
+        if !left.text.trim().is_empty() {
+            let written = self.text();
+            self.fill_entry(&unsent_first(&left.text, &written));
+        }
+        if let Some((message, text)) = left.edit {
+            self.start_edit(message, &text);
+        }
+        self.search.renamed((chat.account.clone(), chat.id.clone()));
+        let (loaded, opening) = {
+            let st = self.state.borrow();
+            (st.items.len() as u32, st.opening)
+        };
+        self.load(loaded.max(PAGE), !opening);
+        if self.shared.borrow().is_some() {
+            self.open_shared();
+        }
+    }
+
+    /// The messages came again after their chat was renamed: what is being
+    /// answered, changed or looked at goes by the ids they have now. `before`
+    /// are those that were here.
+    fn follow_ids(&self, before: &[Message]) {
+        let moved: Vec<Message> = {
+            let mut st = self.state.borrow_mut();
+            let now: Vec<Message> = st.items.iter().map(|i| i.msg.clone()).collect();
+            let State { reply_to, editing, target, .. } = &mut *st;
+            for m in reply_to.iter_mut().chain(editing.iter_mut().map(|editing| &mut editing.message)) {
+                if let Some(same) = now.iter().find(|now| is_same(m, now)) {
+                    *m = same.clone();
+                }
+            }
+            let named = |old: &Message| {
+                let now = now.iter().find(|now| now.id != old.id && is_same(old, now))?;
+                if let Some(hunt) = target.as_mut().filter(|hunt| hunt.id == old.id) {
+                    hunt.id = now.id.clone();
+                }
+                Some(Message { replaces: Some(old.id.clone()), ..now.clone() })
+            };
+            before.iter().filter_map(named).collect()
+        };
+        if let Some((account, chat)) = self.key().filter(|_| !moved.is_empty()) {
+            self.viewer.messages(&account, &chat, &moved);
+            self.player.messages(&account, &chat, &moved);
+        }
+    }
+
+    /// Takes every message off the list. Their widgets last as long as what
+    /// is returned: those that come after them take over their pictures.
+    fn clear(&self) -> Vec<Item> {
+        let items = std::mem::take(&mut self.state.borrow_mut().items);
+        for item in &items {
             self.take_off(&item.row);
         }
+        items
     }
 
     /// Takes a row off the list, and what it has open with it.
@@ -892,14 +1147,20 @@ impl ChatView {
         self.list.remove(row);
     }
 
+    /// Asks the store for the newest messages of the chat.
+    fn load_newest(&self) {
+        self.load(PAGE, false);
+    }
+
     /// Asks the store for the newest messages of the chat. They replace
     /// whatever is on the list; what the daemon reports until they are in
-    /// is applied after them.
-    fn load_newest(&self) {
+    /// is applied after them. `again`: they are the ones that are here, and
+    /// what is on screen stays where it is.
+    fn load(&self, limit: u32, again: bool) {
         let (request, generation) = {
             let mut st = self.state.borrow_mut();
             let Some(chat) = st.chat.as_ref() else { return };
-            let request = Request::GetMessages { account: chat.account.clone(), chat: chat.id.clone(), before: None, limit: PAGE };
+            let request = Request::GetMessages { account: chat.account.clone(), chat: chat.id.clone(), before: None, limit };
             st.loading = true;
             st.opening = true;
             st.early.clear();
@@ -916,17 +1177,26 @@ impl ChatView {
             let short = match reply {
                 Ok(Reply::Messages { messages, more }) => {
                     let short = messages.len() < PAGE as usize && !more;
-                    this.clear();
+                    let before = this.clear();
                     {
                         let mut st = this.state.borrow_mut();
                         st.store_more = more;
-                        st.net_more = true;
+                        // What the network said of its own is still so.
+                        st.net_more |= !again;
                         st.history_error = None;
                         st.history_tries = 0;
                     }
-                    this.stick.set(true);
-                    this.prepend_from.set(None);
+                    if again {
+                        this.hold_place();
+                    } else {
+                        this.stick.set(true);
+                        this.prepend_from.set(None);
+                    }
                     this.add_page(messages);
+                    if again {
+                        let before: Vec<Message> = before.iter().map(|i| i.msg.clone()).collect();
+                        this.follow_ids(&before);
+                    }
                     short
                 }
                 Ok(_) => false,
@@ -1113,39 +1383,36 @@ impl ChatView {
                 self.place(m, Way::Reported);
             }
         }
+        self.draw();
     }
 
     /// Takes a message off the list.
     fn forget(&self, id: &str) {
+        self.drop_item(id);
+        self.draw();
+    }
+
+    /// The same, with the bubbles still to be drawn.
+    fn drop_item(&self, id: &str) {
         self.leave_edit_of(id);
         let mut st = self.state.borrow_mut();
         if let Some(pos) = st.items.iter().position(|i| i.msg.id == id) {
             let item = st.items.remove(pos);
             log::debug!("[ui] the list holds {} messages", st.items.len());
             drop(st);
+            self.hold_above(&item.row);
             self.take_off(&item.row);
             self.fix_header(pos);
             self.requote(id);
         }
     }
 
-    /// Shows again the messages that answer this one, which quote it.
+    /// The messages that answer this one, which quote it, are to be drawn
+    /// again.
     fn requote(&self, id: &str) {
-        let answers: Vec<String> = {
-            let st = self.state.borrow();
-            let answers = st.items.iter().filter(|i| i.msg.reply_to.as_deref() == Some(id));
-            answers.map(|i| i.msg.id.clone()).collect()
-        };
-        for id in answers {
-            self.rebuild(&id);
+        for item in &mut self.state.borrow_mut().items {
+            item.stale |= item.msg.reply_to.as_deref() == Some(id);
         }
-    }
-
-    fn build_bubble(&self, m: &Message) -> gtk::Widget {
-        let ctx = self.context();
-        let st = self.state.borrow();
-        let quoted = m.reply_to.as_ref().and_then(|id| st.items.iter().find(|i| i.msg.id == *id)).map(|i| &i.msg);
-        bubbles::build(m, &ctx, quoted)
     }
 
     /// Shows a page of the store, which comes oldest first in the store's
@@ -1157,10 +1424,12 @@ impl ChatView {
             self.place(m, Way::Paged(previous.as_deref()));
             previous = Some(id);
         }
+        self.draw();
     }
 
-    /// Shows a message. One that is loaded already, or that takes the place of
-    /// a pending one, keeps its row and gets a new bubble in it.
+    /// Puts a message in the list, with its bubble still to be drawn. One that
+    /// is loaded already, or that takes the place of a pending one, keeps its
+    /// row.
     fn place(&self, m: Message, way: Way) {
         let (id, has_file) = (m.id.clone(), bubbles::has_file(&m));
         // Some networks keep a deleted message as a line that says so.
@@ -1170,7 +1439,7 @@ impl ChatView {
         // Both the pending one and the sent one may be loaded, by a page that
         // was read in between: they are one message.
         if let Some(pending) = m.replaces.as_ref().filter(|_| self.state.borrow().items.iter().any(|i| i.msg.id == id)) {
-            self.forget(pending);
+            self.drop_item(pending);
         }
         let put = {
             let st = self.state.borrow();
@@ -1194,13 +1463,10 @@ impl ChatView {
                 return;
             }
         }
-        let bubble = self.build_bubble(&m);
         {
             let mut st = self.state.borrow_mut();
             let mut item = st.items.remove(from);
-            item.row.remove(&item.bubble);
-            item.row.append(&bubble);
-            (item.bubble, item.msg, item.has_file) = (bubble, m, has_file);
+            (item.msg, item.stale) = (m, true);
             if from != to {
                 let after = to.checked_sub(1).map(|at| st.items[at].row.clone());
                 self.list.reorder_child_after(&item.row, after.as_ref());
@@ -1215,19 +1481,16 @@ impl ChatView {
 
     /// Gives a new message its row.
     fn insert(&self, at: usize, m: Message, has_file: bool) {
-        let bubble = self.build_bubble(&m);
         let row = gtk::Box::new(gtk::Orientation::Vertical, 6);
         row.add_css_class("message");
-        row.append(&bubble);
         {
             let mut st = self.state.borrow_mut();
-            if at < st.items.len() {
-                // Not at the end: keep what is on screen where it is.
-                self.prepend_from.set(Some(self.scroller.vadjustment().upper()));
+            if at < st.items.len() && self.is_out_above(&st.items[..at]) {
+                self.hold_place();
             }
             let after = at.checked_sub(1).map(|at| st.items[at].row.clone());
             self.list.insert_child_after(&row, after.as_ref());
-            st.items.insert(at, Item { msg: m, row, header: None, bubble, has_file });
+            st.items.insert(at, Item { msg: m, row, header: None, bubble: None, has_file, stale: true });
             log::debug!("[ui] the list holds {} messages", st.items.len());
         }
         self.fix_header(at);
@@ -1438,7 +1701,7 @@ impl ChatView {
             let st = self.state.borrow();
             st.reply_to.is_none() && st.editing.is_none()
         };
-        if replied.is_some() && free && self.is_current(&key.0, &key.1) {
+        if replied.is_some() && free && self.is_still_current(key) {
             self.set_reply(replied);
         }
     }
@@ -1484,10 +1747,11 @@ impl ChatView {
     /// Puts a text that did not leave back where it was written, before what
     /// was written since.
     fn put_back(&self, key: &(String, String), body: &str) {
-        if !self.is_current(&key.0, &key.1) {
+        if !self.is_still_current(key) {
             // That chat was left meanwhile: it waits there as its draft.
             let mut st = self.state.borrow_mut();
-            let draft = st.drafts.entry(key.clone()).or_default();
+            let key = st.called_now(key);
+            let draft = st.drafts.entry(key).or_default();
             draft.text = unsent_first(body, &draft.text);
             return;
         }
@@ -1521,9 +1785,10 @@ impl ChatView {
                 let st = this.state.borrow();
                 st.recorder.is_none() && st.unsent.is_none()
             };
-            if free && this.is_current(&account, &chat) {
+            let key = (account, chat);
+            if free && this.is_still_current(&key) {
                 this.hold_recording(media);
-                this.reply_again(&(account, chat), replied);
+                this.reply_again(&key, replied);
             } else {
                 // Nothing refers to the file and there is nowhere to offer it.
                 let _ = std::fs::remove_file(&media.path);
@@ -1681,6 +1946,92 @@ mod tests {
         assert_eq!(unsent_first("see you at 8", ""), "see you at 8");
         assert_eq!(unsent_first("see you at 8", "  \n"), "see you at 8");
         assert_eq!(unsent_first("see you at 8", "or at 9"), "see you at 8\nor at 9");
+        assert_eq!(unsent_first("", "or at 9"), "or at 9");
+    }
+
+    #[test]
+    fn a_renamed_chat_keeps_the_open_conversation() {
+        let key = |id: &str| ("a".to_string(), id.to_string());
+        let chat = |id: &str| Chat { account: "a".into(), id: id.into(), name: id.into(), ..Chat::default() };
+        let of = |chat: &str, id: &str| Message { account: "a".into(), chat: chat.into(), id: id.into(), ..Default::default() };
+        let draft = |text: &str| Draft { text: text.into(), edit: None };
+        let mut state = State { chat: Some(chat("old")), reply_to: Some(of("old", "m")), ..Default::default() };
+        state.editing = Some(Editing { message: of("old", "n"), before: "half".into() });
+        state.recording_told = Some((key("old"), Instant::now()));
+        state.drafts = HashMap::from([(key("other"), draft("later"))]);
+
+        assert!(state.renamed("old", &chat("new")).is_some());
+        assert_eq!(state.chat.as_ref().map(|c| c.id.as_str()), Some("new"));
+        assert_eq!(state.reply_to.as_ref().map(|m| m.chat.as_str()), Some("new"));
+        assert_eq!(state.editing.as_ref().map(|e| (e.message.chat.as_str(), e.before.as_str())), Some(("new", "half")));
+        assert_eq!(state.recording_told.as_ref().map(|told| &told.0), Some(&key("new")));
+        assert_eq!(state.drafts.keys().collect::<Vec<_>>(), [&key("other")]);
+        // What comes back for the old id belongs to the new one, also when it
+        // changes once more and back.
+        assert_eq!(state.called_now(&key("old")), key("new"));
+        assert_eq!(state.called_now(&key("other")), key("other"));
+        assert!(state.renamed("new", &chat("newer")).is_some() && state.called_now(&key("old")) == key("newer"));
+        assert!(state.renamed("newer", &chat("new")).is_some() && state.called_now(&key("old")) == key("new"));
+
+        // One that is not on screen has its draft.
+        assert!(state.renamed("other", &chat("another")).is_none());
+        assert_eq!(state.chat.as_ref().map(|c| c.id.as_str()), Some("new"));
+        assert_eq!(state.drafts.remove(&key("another")).map(|d| d.text).as_deref(), Some("later"));
+        // Of two that are one now, what was written in both.
+        state.drafts = HashMap::from([(key("one"), draft("first")), (key("two"), draft("second"))]);
+        assert!(state.renamed("one", &chat("two")).is_none());
+        assert_eq!(state.drafts.remove(&key("two")).map(|d| d.text).as_deref(), Some("first\nsecond"));
+        // The one on screen takes another one in: its messages are more now.
+        assert!(state.renamed("three", &chat("new")).is_some());
+    }
+
+    #[test]
+    fn what_was_left_in_a_chat_goes_on_in_the_open_one_that_it_is_now() {
+        let key = |id: &str| ("a".to_string(), id.to_string());
+        let chat = |id: &str| Chat { account: "a".into(), id: id.into(), ..Chat::default() };
+        let of = |chat: &str, id: &str| Message { account: "a".into(), chat: chat.into(), id: id.into(), ..Default::default() };
+        let left = |text: &str, edit: Option<&str>| Draft { text: text.into(), edit: edit.map(|text| (of("luis", "m"), text.into())) };
+        let open = |id: &str, drafts: Vec<(&str, Draft)>| State {
+            chat: Some(chat(id)),
+            drafts: drafts.into_iter().map(|(id, draft)| (key(id), draft)).collect(),
+            ..Default::default()
+        };
+        // Luis turns out to be Ana, whose conversation is open.
+        let mut state = open("ana", vec![("luis", left("for Luis", Some("changed")))]);
+        let goes_on = state.renamed("luis", &chat("ana")).unwrap();
+        assert_eq!(goes_on.text, "for Luis");
+        let (message, text) = goes_on.edit.unwrap();
+        assert_eq!((message.id.as_str(), message.chat.as_str(), text.as_str()), ("m", "ana", "changed"));
+        assert!(state.drafts.is_empty());
+
+        // His is the one that is open, and hers was left.
+        let mut state = open("luis", vec![("ana", left("for Ana", None))]);
+        let goes_on = state.renamed("luis", &chat("ana")).unwrap();
+        assert_eq!((goes_on.text.as_str(), goes_on.edit.is_none()), ("for Ana", true));
+        assert_eq!(state.chat.as_ref().map(|c| c.id.as_str()), Some("ana"));
+        assert!(state.drafts.is_empty());
+        // It is told of once more.
+        let again = state.renamed("luis", &chat("ana")).unwrap();
+        assert!(again.text.is_empty() && again.edit.is_none());
+
+        // The entry has the text of a message that is being changed: the rest
+        // comes after that.
+        let mut state = open("ana", vec![("luis", left("for Luis", Some("changed")))]);
+        state.editing = Some(Editing { message: of("ana", "n"), before: "for Ana".into() });
+        let goes_on = state.renamed("luis", &chat("ana")).unwrap();
+        assert!(goes_on.text.is_empty() && goes_on.edit.is_none());
+        let editing = state.editing.unwrap();
+        assert_eq!((editing.message.id.as_str(), editing.before.as_str()), ("n", "for Luis\nfor Ana"));
+    }
+
+    #[test]
+    fn a_message_is_known_under_the_id_it_has_in_another_chat() {
+        let text = |body: &str| Content::Text { body: body.into() };
+        let m = |id: &str, ts, body: &str| Message { id: id.into(), sender: "ana".into(), ts, content: text(body), ..Default::default() };
+        assert!(is_same(&m("57", 1000, "one"), &m("g57", 1000, "one")));
+        assert!(is_same(&m("57", 1000, "one"), &m("57", 1000, "changed")));
+        assert!(!is_same(&m("57", 1000, "one"), &m("g58", 1000, "two")));
+        assert!(!is_same(&m("57", 1000, "one"), &m("g58", 2000, "one")));
     }
 
     #[test]

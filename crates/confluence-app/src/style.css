@@ -53,11 +53,26 @@
   border-radius: 13px;
   background-color: alpha(currentColor, 0.12);
 }
-.bubble.mine .media-tile {
+.media-album {
+  border-radius: 13px;
+}
+.bubble.mine .media-tile,
+.bubble.mine .media-album {
   border-bottom-right-radius: 3px;
 }
-.bubble.theirs .media-tile {
+.bubble.theirs .media-tile,
+.bubble.theirs .media-album {
   border-bottom-left-radius: 3px;
+}
+/* Only the album has round corners, and not each picture in it. */
+.bubble .media-album .media-tile {
+  border-radius: 0;
+}
+.album-more {
+  font-size: 1.5em;
+  font-weight: bold;
+  color: white;
+  background-color: alpha(black, 0.5);
 }
 /* Everything on a picture is white on dark, whatever the picture is. */
 .media-note,
@@ -69,6 +84,25 @@
 }
 .media-pill {
   margin: 6px;
+}
+.media-corner {
+  margin: 6px;
+}
+.media-corner .media-pill {
+  margin: 0;
+}
+.media-mark {
+  padding: 2px 5px;
+  border-radius: 4px;
+  font-size: 0.68em;
+  font-weight: bold;
+  color: white;
+  background-color: alpha(black, 0.55);
+}
+/* What a tap does goes above the time where there is little room, however large
+ * the text is. */
+.over-stamp {
+  margin-bottom: 1.1em;
 }
 .media-pill .dim-label {
   opacity: 1;
@@ -82,6 +116,10 @@ button.media-button {
   padding: 0;
   color: white;
   background-color: rgba(0, 0, 0, 0.5);
+}
+button.media-button.small {
+  min-width: 32px;
+  min-height: 32px;
 }
 button.media-button:hover {
   background-color: rgba(0, 0, 0, 0.62);

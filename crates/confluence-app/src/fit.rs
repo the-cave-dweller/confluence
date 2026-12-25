@@ -1,6 +1,6 @@
-//! Two containers for the conversation, which must never be wider than the
-//! window: a box of a size of its own that gives way where there is less
-//! room, and a row that goes on in a second line.
+//! Containers for the conversation, which must never be wider than the window:
+//! a box of a size of its own that gives way where there is less room, a row
+//! that goes on in a second line, and the pictures of an album.
 
 use std::cell::Cell;
 
@@ -8,8 +8,10 @@ use gtk::glib;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 
-/// Style class of a `Fit`, to find them all when the window changes between
-/// phone and desktop.
+use crate::album;
+
+/// Style class of what has another size on a phone than on the desktop, to
+/// find it all when the window changes between the two.
 pub const FIT: &str = "fit";
 
 thread_local! {
@@ -32,6 +34,10 @@ const NARROW_BOX: (f64, f64, f64) = (240.0, 300.0, 340.0);
 const WIDE_BOX: (f64, f64, f64) = (240.0, 320.0, 400.0);
 /// Least height: a button with a line of text under it has to go in.
 const LEAST_HEIGHT: f64 = 96.0;
+/// Width of the pictures of an album, on a phone and on a wide window, and the
+/// least they go down to.
+const ALBUM: (i32, i32) = (260, 320);
+const ALBUM_LEAST: i32 = 150;
 /// What stands in for a picture nobody knows the size of.
 const UNKNOWN: (f64, f64) = (240.0, 180.0);
 
@@ -46,6 +52,10 @@ pub fn picture_box(width: u32, height: u32, wide: bool) -> (i32, i32) {
     let ratio = height as f64 / width as f64;
     let shown = (width as f64).clamp(least, most).min(tall / ratio).max(least);
     (shown.round() as i32, (shown * ratio).clamp(LEAST_HEIGHT, tall).round() as i32)
+}
+
+fn album_width() -> i32 {
+    if is_wide() { ALBUM.1 } else { ALBUM.0 }
 }
 
 /// The size of a `Fit`.
@@ -126,7 +136,9 @@ mod imp {
                     child.measure(orientation, if for_size < 0 { -1 } else { for_size.max(needs) });
                 }
                 let height = size.height(for_size);
-                (height, height, -1, -1)
+                // At no width in particular the least is that of the narrowest.
+                let least = if for_size < 0 { size.height(size.width().0.max(needs)) } else { height };
+                (least, height, -1, -1)
             }
         }
 
@@ -141,8 +153,7 @@ mod imp {
     pub struct Wrap {
         /// Between two in a line, and between two lines.
         pub gap: Cell<i32>,
-        /// Whether lines end at the right edge.
-        pub at_end: Cell<bool>,
+        pub lies: Cell<Lies>,
     }
 
     #[glib::object_subclass]
@@ -173,10 +184,12 @@ mod imp {
             all
         }
 
-        /// Each child with its natural width and height.
-        fn sizes(&self) -> Vec<(gtk::Widget, i32, i32)> {
+        /// Each child with its width, the natural one where there is `room`
+        /// for that, and its height then.
+        fn sizes(&self, room: i32) -> Vec<(gtk::Widget, i32, i32)> {
             let measured = |child: gtk::Widget| {
-                let width = child.measure(gtk::Orientation::Horizontal, -1).1;
+                let (least, natural, ..) = child.measure(gtk::Orientation::Horizontal, -1);
+                let width = natural.min(room).max(least);
                 let height = child.measure(gtk::Orientation::Vertical, width).1;
                 (child, width, height)
             };
@@ -190,31 +203,50 @@ mod imp {
         }
 
         fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
-            let sizes = self.sizes();
+            let room = if for_size < 0 || orientation == gtk::Orientation::Horizontal { i32::MAX } else { for_size };
+            let sizes = self.sizes(room);
             let gap = self.gap.get();
+            if orientation == gtk::Orientation::Horizontal && self.lies.get() == Lies::InOneLine {
+                return (0, sizes.iter().map(|s| s.1).sum::<i32>() + gap * (sizes.len() as i32 - 1).max(0), -1, -1);
+            }
             if orientation == gtk::Orientation::Horizontal {
                 let least = self.children().iter().map(|c| c.measure(gtk::Orientation::Horizontal, -1).0).max().unwrap_or(0);
                 let all: i32 = sizes.iter().map(|s| s.1).sum::<i32>() + gap * (sizes.len() as i32 - 1).max(0);
                 return (least, all.max(least), -1, -1);
             }
             let widths: Vec<i32> = sizes.iter().map(|s| s.1).collect();
-            let lines = lines(&widths, gap, if for_size < 0 { i32::MAX } else { for_size });
+            let mut lines = lines(&widths, gap, room);
+            if self.lies.get() == Lies::InOneLine {
+                lines.truncate(1);
+            }
             let tall = |line: &std::ops::Range<usize>| sizes[line.clone()].iter().map(|s| s.2).max().unwrap_or(0);
             let height = lines.iter().map(tall).sum::<i32>() + gap * (lines.len() as i32 - 1).max(0);
             (height, height, -1, -1)
         }
 
         fn size_allocate(&self, width: i32, _height: i32, _baseline: i32) {
-            let sizes = self.sizes();
+            let sizes = self.sizes(width);
             let gap = self.gap.get();
-            let widths: Vec<i32> = sizes.iter().map(|s| s.1.min(width)).collect();
+            let widths: Vec<i32> = sizes.iter().map(|s| s.1).collect();
             let mut y = 0;
-            for line in lines(&widths, gap, width) {
+            let mut lines = lines(&widths, gap, width);
+            if self.lies.get() == Lies::InOneLine {
+                let fit = that_fit(&widths, gap, width);
+                for (i, (child, ..)) in sizes.iter().enumerate() {
+                    child.set_child_visible(i < fit);
+                }
+                lines.truncate(usize::from(fit > 0));
+            }
+            for line in lines {
                 let taken = widths[line.clone()].iter().sum::<i32>() + gap * (line.len() as i32 - 1);
                 let tall = sizes[line.clone()].iter().map(|s| s.2).max().unwrap_or(0);
-                let mut x = if self.at_end.get() { (width - taken).max(0) } else { 0 };
+                let spare = (width - taken).max(0);
+                let mut x = if self.lies.get() == Lies::AtEnd { spare } else { 0 };
                 for i in line {
                     let (child, _, height) = &sizes[i];
+                    if self.lies.get() == Lies::Apart && i + 1 == sizes.len() {
+                        x += spare;
+                    }
                     let place = gtk::Allocation::new(x, y + (tall - height) / 2, widths[i], *height);
                     child.size_allocate(&place, -1);
                     x += widths[i] + gap;
@@ -223,6 +255,84 @@ mod imp {
             }
         }
     }
+
+    #[derive(Default)]
+    pub struct Mosaic {
+        /// How many pictures the album has. Not all of them may be in here.
+        pub of: Cell<usize>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Mosaic {
+        const NAME: &'static str = "ConfluenceMosaic";
+        type Type = super::Mosaic;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for Mosaic {
+        fn dispose(&self) {
+            while let Some(child) = self.obj().first_child() {
+                child.unparent();
+            }
+        }
+    }
+
+    impl Mosaic {
+        /// Each picture with its place, when there is this much room.
+        fn places(&self, width: i32) -> Vec<(gtk::Widget, album::Cell)> {
+            let children = std::iter::successors(self.obj().first_child(), |child| child.next_sibling());
+            children.zip(album::layout(self.of.get(), width, album_width())).collect()
+        }
+    }
+
+    impl WidgetImpl for Mosaic {
+        fn request_mode(&self) -> gtk::SizeRequestMode {
+            gtk::SizeRequestMode::HeightForWidth
+        }
+
+        fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
+            let wanted = album_width();
+            if orientation == gtk::Orientation::Horizontal {
+                // The pictures take what they are given, but want to be asked.
+                for (child, _) in self.places(wanted) {
+                    child.measure(orientation, -1);
+                }
+                return (ALBUM_LEAST, wanted, -1, -1);
+            }
+            let height = |width: i32| {
+                let places = self.places(width);
+                for (child, cell) in &places {
+                    child.measure(orientation, cell.w);
+                }
+                album::height(&places.into_iter().map(|(_, cell)| cell).collect::<Vec<_>>())
+            };
+            let own = height(if for_size < 0 { wanted } else { for_size.max(ALBUM_LEAST) });
+            // At no width in particular the least is that of the narrowest.
+            let least = if for_size < 0 { height(ALBUM_LEAST) } else { own };
+            (least, own, -1, -1)
+        }
+
+        fn size_allocate(&self, width: i32, _height: i32, _baseline: i32) {
+            for (child, cell) in self.places(width) {
+                child.size_allocate(&gtk::Allocation::new(cell.x, cell.y, cell.w, cell.h), -1);
+            }
+        }
+    }
+}
+
+/// How the widgets of a `Wrap` lie in its lines.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum Lies {
+    /// Each line begins at the left edge.
+    #[default]
+    AtStart,
+    /// Each line ends at the right one.
+    AtEnd,
+    /// They begin at the left, and the last widget of all is at the right.
+    Apart,
+    /// There is one line, from the left edge. What it has no room for is not
+    /// shown.
+    InOneLine,
 }
 
 /// Which children share a line, given their widths.
@@ -275,10 +385,10 @@ glib::wrapper! {
 }
 
 impl Wrap {
-    pub fn new(gap: i32, at_end: bool) -> Wrap {
+    pub fn new(gap: i32, lies: Lies) -> Wrap {
         let wrap: Wrap = glib::Object::new();
         wrap.imp().gap.set(gap);
-        wrap.imp().at_end.set(at_end);
+        wrap.imp().lies.set(lies);
         wrap
     }
 
@@ -287,9 +397,47 @@ impl Wrap {
     }
 }
 
+glib::wrapper! {
+    /// The pictures of an album, each in the place `album::layout` gives it.
+    pub struct Mosaic(ObjectSubclass<imp::Mosaic>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl Mosaic {
+    /// For an album of this many pictures. Those without a place of their own
+    /// stay out.
+    pub fn new(of: usize) -> Mosaic {
+        let mosaic: Mosaic = glib::Object::new();
+        mosaic.imp().of.set(of);
+        mosaic.add_css_class(FIT);
+        mosaic
+    }
+
+    pub fn append(&self, child: &impl IsA<gtk::Widget>) {
+        child.set_parent(self);
+    }
+}
+
+/// How many children go in the first line, given their widths. None if not
+/// even the first one does.
+fn that_fit(widths: &[i32], gap: i32, width: i32) -> usize {
+    let first = lines(widths, gap, width).first().map_or(0, |line| line.end);
+    if first == 1 && widths[0] > width { 0 } else { first }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_line_holds_what_fits_in_it() {
+        assert_eq!(that_fit(&[26, 42], 4, 73), 2);
+        assert_eq!(that_fit(&[26, 48], 4, 73), 1);
+        assert_eq!(that_fit(&[90], 4, 73), 0);
+        assert_eq!(that_fit(&[90, 10], 4, 73), 0);
+        assert_eq!(that_fit(&[], 4, 73), 0);
+    }
 
     #[test]
     fn picture_box_keeps_aspect_within_limits() {

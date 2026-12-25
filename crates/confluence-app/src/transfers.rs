@@ -58,16 +58,17 @@ fn percent(done: u64, total: Option<u64>) -> Option<u32> {
 }
 
 /// What to show, from the transfer of the message if there is one, what the
-/// message says and whether the file it names is there. A download under way
-/// says more than the message; an upload says nothing about the file.
+/// message says and whether the file it names is there. A file that is there is
+/// shown also while a better copy of it comes. A download under way says more
+/// than the message; an upload says nothing about the file.
 pub fn view_of(transfer: Option<&Transfer>, media: &Media, file_exists: bool) -> View {
+    if media.path.is_some() && file_exists {
+        return View::Here;
+    }
     match transfer.filter(|t| !t.upload).map(|t| (t.state, t.done, t.total)) {
         Some((TransferState::Waiting, ..)) => return View::Waiting,
         Some((TransferState::Running, done, total)) => return View::Downloading { done, total },
         _ => {}
-    }
-    if media.path.is_some() && file_exists {
-        return View::Here;
     }
     match media.state {
         MediaState::Gone => View::Gone,
@@ -251,17 +252,20 @@ mod tests {
     }
 
     #[test]
-    fn what_is_shown_follows_the_transfer_then_the_file_then_the_message() {
+    fn what_is_shown_follows_the_file_then_the_transfer_then_the_message() {
         let remote = media(None, MediaState::Remote);
-        // 1 and 2: a transfer wins over everything else, a path included.
+        // 1: the file is there, whatever its message said before.
         let here = media(Some("/x"), MediaState::Remote);
-        for m in [&remote, &here, &media(None, MediaState::Gone), &media(None, MediaState::Failed)] {
-            assert_eq!(view_of(Some(&transfer(TransferState::Waiting)), m, true), View::Waiting);
-            assert_eq!(view_of(Some(&transfer(TransferState::Running)), m, true), View::Downloading { done: 45, total: Some(100) });
-        }
-        // 3: the file is there, whatever its message said before.
         assert_eq!(view_of(None, &here, true), View::Here);
         assert_eq!(view_of(None, &media(Some("/x"), MediaState::Failed), true), View::Here);
+        // What comes then is a better copy of it.
+        assert_eq!(view_of(Some(&transfer(TransferState::Waiting)), &here, true), View::Here);
+        assert_eq!(view_of(Some(&transfer(TransferState::Running)), &here, true), View::Here);
+        // 2 and 3: a transfer wins over the rest, a path to nothing included.
+        for m in [&remote, &here, &media(None, MediaState::Gone), &media(None, MediaState::Failed)] {
+            assert_eq!(view_of(Some(&transfer(TransferState::Waiting)), m, false), View::Waiting);
+            assert_eq!(view_of(Some(&transfer(TransferState::Running)), m, false), View::Downloading { done: 45, total: Some(100) });
+        }
         // 4 and 5.
         assert_eq!(view_of(None, &media(None, MediaState::Gone), false), View::Gone);
         assert_eq!(view_of(None, &media(None, MediaState::Failed), false), View::Failed);

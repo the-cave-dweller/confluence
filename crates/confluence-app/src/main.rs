@@ -1,6 +1,7 @@
 //! `confluence`: the libadwaita interface. It holds no connections itself; the
 //! `confluenced` service does, so closing the window loses nothing.
 
+mod album;
 mod appearance;
 mod ask;
 mod audio;

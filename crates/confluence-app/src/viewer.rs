@@ -17,7 +17,7 @@ use crate::canvas::Canvas;
 use crate::client::Client;
 use crate::clip::{Clip, Trouble};
 use crate::i18n::tr;
-use crate::media_tile::PICTURE_SIDE;
+use crate::media_tile::{PICTURE_SIDE, quality_mark};
 use crate::paging::{self, Back};
 use crate::ring::Ring;
 use crate::seek_line::{SeekLine, Shape, Touch};
@@ -89,7 +89,7 @@ fn take_in(pages: &mut Vec<Message>, at: usize, messages: &[Message]) -> usize {
                 *known = m.clone();
             }
         } else if is_page(m) {
-            let place = pages.partition_point(|p| p.ts <= m.ts);
+            let place = pages.partition_point(|p| (p.ts, p.order) <= (m.ts, m.order));
             pages.insert(place, m.clone());
         }
     }
@@ -98,20 +98,24 @@ fn take_in(pages: &mut Vec<Message>, at: usize, messages: &[Message]) -> usize {
 }
 
 /// Puts a page of older messages, the newest first, before the ones that are
-/// here. Returns how many there are now before them.
-fn before_these(pages: &mut Vec<Message>, older: Vec<Message>) -> usize {
+/// here, and returns where the one on show is now.
+fn before_these(pages: &mut Vec<Message>, at: usize, older: Vec<Message>) -> usize {
+    let shown = pages.get(at).map(|m| m.id.clone());
     let new = |m: &Message| is_page(m) && !pages.iter().any(|p| p.id == m.id);
     let older: Vec<Message> = older.into_iter().filter(new).rev().collect();
-    let added = older.len();
     pages.splice(0..0, older);
-    added
+    // The service goes by the ids of those of one time, as the pictures of an
+    // album often are, and may have parted them between two of its pages.
+    pages.sort_by_key(|m| (m.ts, m.order));
+    shown.and_then(|id| pages.iter().position(|p| p.id == id)).unwrap_or(0)
 }
 
 /// The page on show.
 struct Page {
     /// It changes when the message gets its name on the network.
     key: RefCell<Key>,
-    media: Media,
+    /// A better copy can take the place of the one it began with.
+    media: RefCell<Media>,
     canvas: Canvas,
     clip: RefCell<Option<Rc<Clip>>>,
     /// Its own picture or video is there, and stays until the user leaves
@@ -129,8 +133,18 @@ impl Page {
     }
 
     fn is_video(&self) -> bool {
-        self.media.kind == MediaKind::Video
+        self.media.borrow().kind == MediaKind::Video
     }
+
+    fn path(&self) -> Option<String> {
+        self.media.borrow().path.clone()
+    }
+}
+
+/// Whether a file came that shows more than the one on show: the better copy
+/// of a picture. One that was deleted takes nothing away.
+fn is_newer(shown: &Media, now: &Media) -> bool {
+    now.path.is_some() && now.path != shown.path
 }
 
 struct Bars {
@@ -138,6 +152,8 @@ struct Bars {
     bottom: gtk::Revealer,
     sender: gtk::Label,
     time: gtk::Label,
+    /// Says that it is the better copy.
+    mark: gtk::Label,
     close: gtk::Button,
     more: gtk::MenuButton,
     full: gtk::Button,
@@ -232,11 +248,17 @@ impl Bars {
         time.set_xalign(0.0);
         time.set_ellipsize(pango::EllipsizeMode::End);
         time.add_css_class("caption");
+        let mark = gtk::Label::new(None);
+        mark.set_valign(gtk::Align::Center);
+        mark.add_css_class("media-mark");
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        line.append(&time);
+        line.append(&mark);
         let who = gtk::Box::new(gtk::Orientation::Vertical, 0);
         who.set_valign(gtk::Align::Center);
         who.set_hexpand(true);
         who.append(&sender);
-        who.append(&time);
+        who.append(&line);
         let full = bar_button("view-fullscreen-symbolic", tr("Full screen"));
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         row.add_css_class("viewer-bar");
@@ -302,6 +324,7 @@ impl Bars {
             bottom: bar(&column, gtk::Align::End),
             sender,
             time,
+            mark,
             close,
             more,
             full,
@@ -314,6 +337,12 @@ impl Bars {
             before: side("go-previous-symbolic", tr("Previous"), gtk::Align::Start),
             after: side("go-next-symbolic", tr("Next"), gtk::Align::End),
         }
+    }
+
+    fn show_quality(&self, quality: MediaQuality) {
+        let mark = quality_mark(quality);
+        self.mark.set_text(mark.unwrap_or_default());
+        self.mark.set_visible(mark.is_some());
     }
 
     fn show(&self, shown: bool) {
@@ -823,7 +852,7 @@ impl Viewer {
         }
         let page = Rc::new(Page {
             key: RefCell::new(transfers::key_of(&m)),
-            media,
+            media: RefCell::new(media),
             canvas,
             clip: RefCell::new(None),
             open: Cell::new(false),
@@ -839,6 +868,14 @@ impl Viewer {
         self.bars.sender.set_text(name);
         self.bars.time.set_text(&format!("{}, {}", day_label(m.ts), clock(m.ts)));
         self.dress(&page);
+        self.follow_transfer(&page);
+        self.refresh();
+        self.stir();
+        self.look_back();
+    }
+
+    /// Shows how the file of a page comes, for as long as it is on show.
+    fn follow_transfer(&self, page: &Page) {
         let weak = self.me.clone();
         self.transfers.listen(page.key(), &page.canvas, move |canvas| {
             if let Some(this) = weak.upgrade()
@@ -847,9 +884,6 @@ impl Viewer {
                 this.refresh();
             }
         });
-        self.refresh();
-        self.stir();
-        self.look_back();
     }
 
     fn dress_bars(&self) {
@@ -861,7 +895,9 @@ impl Viewer {
     /// Sets the bars for a page.
     fn dress(&self, page: &Page) {
         self.dress_bars();
-        let caption = page.media.caption.as_deref().filter(|caption| !caption.is_empty());
+        let media = page.media.borrow();
+        self.bars.show_quality(media.quality);
+        let caption = media.caption.as_deref().filter(|caption| !caption.is_empty());
         self.bars.caption.set_text(caption.unwrap_or_default());
         self.bars.caption.set_visible(caption.is_some());
         self.bars.controls.set_visible(false);
@@ -881,12 +917,12 @@ impl Viewer {
     /// What can be done with the file of a page: nothing until it is here.
     fn dress_menu(&self, page: &Page) {
         let message = self.pages.borrow().get(self.at.get()).cloned();
-        let here = page.open.get() || self.transfers.view(&page.key(), &page.media) == View::Here;
+        let here = page.open.get() || self.transfers.view(&page.key(), &page.media.borrow()) == View::Here;
         let leaves = here && message.is_some_and(|m| one_file::may_leave(&m));
-        let path = page.media.path.as_deref();
+        let path = page.path();
         self.menu.save.set_enabled(leaves);
         self.menu.open.set_enabled(leaves);
-        let ours = here && self.client.has(feature::STORAGE) && path.is_some_and(one_file::is_ours);
+        let ours = here && self.client.has(feature::STORAGE) && path.as_deref().is_some_and(one_file::is_ours);
         self.menu.drop.set_enabled(ours && !page.key().2.starts_with(LOCAL));
         let any = [&self.menu.save, &self.menu.open, &self.menu.drop].iter().any(|action| action.is_enabled());
         self.bars.more.set_visible(any);
@@ -933,8 +969,8 @@ impl Viewer {
             match reply {
                 Ok(Reply::Messages { messages, more }) => {
                     this.back.borrow_mut().took(&messages, more);
-                    let added = before_these(&mut this.pages.borrow_mut(), messages);
-                    this.at.set(this.at.get() + added);
+                    let at = before_these(&mut this.pages.borrow_mut(), this.at.get(), messages);
+                    this.at.set(at);
                     this.dress_sides();
                 }
                 Ok(_) => this.back.borrow_mut().end(),
@@ -952,12 +988,13 @@ impl Viewer {
         if page.open.get() {
             return self.follow_clip();
         }
-        let view = self.transfers.view(&page.key(), &page.media);
+        let view = self.transfers.view(&page.key(), &page.media.borrow());
         self.trouble.set_visible(false);
         self.dress_menu(&page);
         if view == View::Here {
             page.open.set(true);
-            // Its age counts from when it is looked at.
+            // Its age counts from when it is looked at, and a better copy of
+            // it comes now if there is one.
             if self.client.has(feature::TRANSFERS) {
                 self.client.send(transfers::fetch(page.key()));
             }
@@ -983,7 +1020,7 @@ impl Viewer {
                 Some(percent) => format!("{percent} %"),
                 None => tr("Downloading…").to_string(),
             },
-            View::Here | View::NotHere => page.media.size.filter(|bytes| *bytes > 0).map(size_text).unwrap_or_default(),
+            View::Here | View::NotHere => page.media.borrow().size.filter(|bytes| *bytes > 0).map(size_text).unwrap_or_default(),
         };
         self.note.set_text(&note);
         self.note.set_visible(!note.is_empty());
@@ -1008,7 +1045,7 @@ impl Viewer {
         let Some(page) = self.page.borrow().clone() else { return };
         if page.open.get() {
             self.toggle_play();
-        } else if self.transfers.view(&page.key(), &page.media).is_coming() {
+        } else if self.transfers.view(&page.key(), &page.media.borrow()).is_coming() {
             self.transfers.cancel(page.key());
         } else {
             self.fetch(&page);
@@ -1016,11 +1053,12 @@ impl Viewer {
     }
 
     fn open_picture(&self, page: &Rc<Page>) {
-        let Some(path) = page.media.path.clone() else { return };
+        let Some(path) = page.path() else { return };
         let (weak, toast) = (Rc::downgrade(page), self.toast.clone());
         glib::spawn_future_local(async move {
             let picture = pictures::fitted(&path, CLOSE_SIDE).await;
-            let Some(page) = weak.upgrade() else { return };
+            // A better copy may have come while this one was read.
+            let Some(page) = weak.upgrade().filter(|page| page.path().as_ref() == Some(&path)) else { return };
             let Some(picture) = picture else {
                 log::warn!("[viewer] a picture cannot be drawn");
                 return toast(tr("Could not open the file").to_string());
@@ -1034,7 +1072,7 @@ impl Viewer {
     }
 
     fn open_clip(&self, page: &Rc<Page>) {
-        let Some(path) = page.media.path.clone() else { return };
+        let Some(path) = page.path() else { return };
         self.bars.controls.set_visible(true);
         self.bars.bottom.set_visible(true);
         self.bars.seek.set(0.0);
@@ -1122,7 +1160,7 @@ impl Viewer {
     }
 
     fn open_elsewhere(&self) {
-        let path = self.page.borrow().as_ref().and_then(|page| page.media.path.clone());
+        let path = self.page.borrow().as_ref().and_then(|page| page.path());
         if let Some(path) = path {
             launch(&path, false, &self.root, &self.toast);
         }
@@ -1172,24 +1210,36 @@ impl Viewer {
             page.key.borrow_mut().2 = m.id.clone();
         }
         self.dress_sides();
-        if page.open.get() {
+        let now = self.pages.borrow().get(at).and_then(media_of).cloned();
+        let Some(now) = now else { return };
+        self.bars.show_quality(now.quality);
+        if !page.open.get() {
+            // Its file came, or did not.
+            *page.media.borrow_mut() = now;
+            return self.refresh();
+        }
+        let newer = is_newer(&page.media.borrow(), &now);
+        if newer {
+            *page.media.borrow_mut() = now;
+            self.dress_menu(&page);
+            // In its place and as large as it is looked at. A video goes on
+            // with the copy that plays.
+            if !page.is_video() {
+                self.open_picture(&page);
+            }
+        }
+    }
+
+    /// A conversation has another id now.
+    pub fn renamed(&self, account: &str, old: &str, new: &str) {
+        let Some(page) = self.page.borrow().clone() else { return };
+        let key = page.key();
+        if key.0 != account || key.1 != old {
             return;
         }
-        // Its file came, or did not: the page is built with what is known.
-        let now = self.pages.borrow().get(at).and_then(media_of).cloned();
-        if let Some(media) = now.filter(|media| *media != page.media) {
-            let fresh = Rc::new(Page {
-                key: RefCell::new(page.key()),
-                media,
-                canvas: page.canvas.clone(),
-                clip: RefCell::new(None),
-                open: Cell::new(false),
-                starts: Cell::new(page.starts.get()),
-                asked: Cell::new(page.asked.get()),
-            });
-            *self.page.borrow_mut() = Some(fresh);
-        }
-        self.refresh();
+        page.key.borrow_mut().1 = new.to_string();
+        self.pages.borrow_mut().iter_mut().for_each(|m| m.chat = new.to_string());
+        self.follow_transfer(&page);
     }
 
     /// A message was deleted. The one on show stays until the user goes on.
@@ -1265,6 +1315,47 @@ mod tests {
         // The one on show is the same after others came before it.
         assert_eq!(take_in(&mut pages, 1, &reported), 2);
         assert_eq!(ids(&pages), ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn the_parts_of_an_album_are_in_the_order_of_their_network() {
+        // They share their time.
+        let part = |id: &str, order| Message { order, ..message(id, 10, Some(MediaKind::Image)) };
+        let mut pages = vec![part("one", 1), part("three", 3)];
+        assert_eq!(take_in(&mut pages, 1, &[part("four", 4), part("two", 2)]), 2);
+        assert_eq!(ids(&pages), ["one", "two", "three", "four"]);
+    }
+
+    #[test]
+    fn an_older_album_is_in_the_order_of_its_network_too() {
+        // They share their time, and the service sorts them by their ids.
+        let part = |id: &str, order| Message { order, ..message(id, 10, Some(MediaKind::Image)) };
+        let mut pages = vec![message("z", 20, Some(MediaKind::Image))];
+        let first = vec![part("mD", 3), part("mC", 1), message("t", 10, None), part("mB", 4)];
+        assert_eq!(before_these(&mut pages, 0, first), 3);
+        assert_eq!(ids(&pages), ["mC", "mD", "mB", "z"]);
+        // The rest of it comes with the next page, and the one on show is among
+        // them.
+        assert_eq!(before_these(&mut pages, 1, vec![part("mA", 2), message("b", 5, Some(MediaKind::Video))]), 3);
+        assert_eq!(ids(&pages), ["b", "mC", "mA", "mD", "mB", "z"]);
+        // One that is here already comes once more, and nothing else.
+        assert_eq!(before_these(&mut pages, 3, vec![part("mA", 2)]), 3);
+        assert_eq!(pages.len(), 6);
+        // Without a number they stay as the service has them.
+        let mut pages = vec![message("z", 20, Some(MediaKind::Image))];
+        assert_eq!(before_these(&mut pages, 0, vec![part("c", 0), part("b", 0), part("a", 0)]), 3);
+        assert_eq!(ids(&pages), ["a", "b", "c", "z"]);
+    }
+
+    #[test]
+    fn a_better_copy_takes_the_place_of_the_plain_one() {
+        let of = |path: Option<&str>, quality| Media { path: path.map(str::to_string), quality, ..Default::default() };
+        let plain = of(Some("/plain"), MediaQuality::Standard);
+        // Told of, and still on its way.
+        assert!(!is_newer(&plain, &of(Some("/plain"), MediaQuality::Hd)));
+        assert!(is_newer(&plain, &of(Some("/better"), MediaQuality::Hd)));
+        // Deleted: what is on show stays.
+        assert!(!is_newer(&plain, &of(None, MediaQuality::Hd)));
     }
 
     #[test]

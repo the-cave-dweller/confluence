@@ -10,7 +10,7 @@ use confluence_core::model::*;
 
 use crate::audio::{PlayState, speed_label};
 use crate::bubbles::{Action, Context, duration, size_text};
-use crate::fit::{Fit, Size};
+use crate::fit::{Fit, Lies, Size, Wrap};
 use crate::i18n::{decimal_mark, tr};
 use crate::media_tile::upload_icon;
 use crate::ring::Ring;
@@ -179,8 +179,8 @@ fn face(ctx: &Context, m: &Message, voice: bool) -> gtk::Widget {
 }
 
 /// Builds the player for a message. `stamp`, its time and marks, goes at the
-/// end of the line under the bars.
-pub fn build(ctx: &Rc<Context>, m: &Message, media: &Media, stamp: &gtk::Widget) -> gtk::Widget {
+/// end of the line under the bars, or in another one where both do not fit.
+pub fn build(ctx: &Rc<Context>, m: &Message, media: &Media, stamp: Option<&gtk::Widget>) -> gtk::Widget {
     let voice = media.kind == MediaKind::Voice;
     let ring = Ring::new(BUTTON, 20);
     let button = gtk::Button::new();
@@ -204,7 +204,7 @@ pub fn build(ctx: &Rc<Context>, m: &Message, media: &Media, stamp: &gtk::Widget)
     caption.set_ellipsize(pango::EllipsizeMode::End);
     caption.add_css_class("caption");
     caption.add_css_class("numeric");
-    let under = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let under = Wrap::new(6, if stamp.is_some() { Lies::Apart } else { Lies::AtStart });
     under.append(&caption);
     if voice && !m.outgoing && !m.played {
         let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -212,9 +212,9 @@ pub fn build(ctx: &Rc<Context>, m: &Message, media: &Media, stamp: &gtk::Widget)
         dot.set_valign(gtk::Align::Center);
         under.append(&dot);
     }
-    stamp.set_hexpand(true);
-    stamp.set_halign(gtk::Align::End);
-    under.append(stamp);
+    if let Some(stamp) = stamp {
+        under.append(stamp);
+    }
 
     let middle = gtk::Box::new(gtk::Orientation::Vertical, 0);
     middle.set_valign(gtk::Align::Center);

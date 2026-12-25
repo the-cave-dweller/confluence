@@ -216,6 +216,7 @@ impl ChatView {
                 let Some(this) = weak.upgrade() else { return Err(anyhow!("the conversation is gone")) };
                 // The first one answers the message, and no other does.
                 let replied = reply.borrow_mut().take();
+                let key = this.state.borrow().called_now(&key);
                 if this.is_current(&key.0, &key.1) {
                     this.stick.set(true);
                     let same = this.state.borrow().reply_to.as_ref().map(|m| &m.id) == replied.as_ref().map(|m| &m.id);
@@ -282,7 +283,7 @@ impl ChatView {
             let Some(this) = weak.upgrade() else { return };
             match taken {
                 Some(Taken::Items(items)) => this.preview(to, items, false),
-                Some(Taken::Text(text)) if this.is_current(&to.key.0, &to.key.1) => this.write(&text),
+                Some(Taken::Text(text)) if this.is_still_current(&to.key) => this.write(&text),
                 Some(Taken::Text(_)) => {}
                 None => this.preview(to, Vec::new(), false),
             }

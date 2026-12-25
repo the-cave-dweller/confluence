@@ -336,7 +336,7 @@ impl NewChat {
 
     fn group_page(&self, account: &str) -> Rc<GroupPage> {
         let people = People::new(self.client.clone(), true);
-        let chips = fit::Wrap::new(6, false);
+        let chips = fit::Wrap::new(6, fit::Lies::AtStart);
         chips.add_css_class("person-chips");
         let chips_scroll = gtk::ScrolledWindow::new();
         chips_scroll.set_hscrollbar_policy(gtk::PolicyType::Never);

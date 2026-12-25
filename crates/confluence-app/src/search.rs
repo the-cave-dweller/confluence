@@ -342,6 +342,19 @@ impl Found {
         self.fill();
     }
 
+    /// Looks for the same once more: a chat goes by another name now, and so
+    /// may what was found in it.
+    pub fn look_again(&self) {
+        let (query, accounts) = {
+            let mut st = self.state.borrow_mut();
+            let accounts: Vec<String> = st.merge.0.iter().map(|source| source.account.clone()).collect();
+            (std::mem::take(&mut st.query), accounts)
+        };
+        if !query.is_empty() {
+            self.look_for(&query, accounts);
+        }
+    }
+
     /// Whether nothing was found, as far as is known.
     pub fn is_empty(&self) -> bool {
         self.state.borrow().rows.is_empty()

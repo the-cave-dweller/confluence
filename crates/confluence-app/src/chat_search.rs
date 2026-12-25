@@ -189,6 +189,20 @@ impl ChatSearch {
         self.look_for("");
     }
 
+    /// The chat that is searched has another id now, and what was found in it
+    /// may have others as well: it is looked for again.
+    pub fn renamed(&self, place: (String, String)) {
+        let query = {
+            let mut st = self.state.borrow_mut();
+            if st.place.is_none() {
+                return;
+            }
+            st.place = Some(place);
+            std::mem::take(&mut st.query)
+        };
+        self.look_for(&query);
+    }
+
     fn look_for(&self, query: &str) {
         {
             let mut st = self.state.borrow_mut();

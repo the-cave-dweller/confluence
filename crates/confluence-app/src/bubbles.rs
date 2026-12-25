@@ -1,6 +1,6 @@
-//! Widgets for one message: bubble, quote, body, footer and what stands under
-//! it. Its media are built in `media_tile` and `voice_widget`, and its menu in
-//! `message_menu`.
+//! Widgets for one message, or for an album of several: bubble, quote, body,
+//! footer and what stands under it. Its media are built in `media_tile` and
+//! `voice_widget`, and its menu in `message_menu`.
 
 use std::rc::Rc;
 
@@ -9,9 +9,10 @@ use gtk::{gdk, glib, pango};
 use confluence_core::ipc::feature;
 use confluence_core::model::*;
 
+use crate::album;
 use crate::audio::Player;
 use crate::client::Client;
-use crate::fit::{Fit, Size, Wrap};
+use crate::fit::{Fit, Lies, Size, Wrap};
 use crate::i18n::{decimal_mark, tr, tr_dyn, trf};
 use crate::message_menu;
 use crate::transfers::{self, Transfers};
@@ -35,6 +36,9 @@ pub enum Action {
     Play { message: String, from: f64 },
     /// See the media of a message, or have its file come first.
     Open(String),
+    /// See the media of a message, and with it the others around it, whether
+    /// its file is here or not.
+    Look(String),
     /// The picture of a message cannot be drawn.
     Unreadable(String),
 }
@@ -182,13 +186,27 @@ pub fn has_file(m: &Message) -> bool {
     matches!(&m.content, Content::Media(media) if local_file(media).is_some())
 }
 
+/// Whether the media of a message are a picture to look at. One that nobody
+/// can draw is a file.
+fn is_picture(media: &Media) -> bool {
+    matches!(media.kind, MediaKind::Image | MediaKind::Video) && !media.path.as_deref().is_some_and(pictures::is_refused)
+}
+
+/// Puts the caption of a message under its media.
+fn with_caption(body: gtk::Widget, caption: &str) -> gtk::Widget {
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    column.append(&body);
+    let text = text_label(caption);
+    text.add_css_class("media-caption");
+    column.append(&text);
+    column.upcast()
+}
+
 fn media_widget(ctx: &Rc<Context>, m: &Message, media: &Media, stamp: &gtk::Widget) -> Body {
-    let caption = media.caption.as_ref().filter(|c| !c.is_empty());
-    // A picture nobody can draw is a file.
-    let refused = media.path.as_deref().is_some_and(pictures::is_refused);
+    let caption = album::caption_of(m);
     let (body, stamped): (gtk::Widget, bool) = match media.kind {
-        MediaKind::Voice | MediaKind::Audio => (voice_widget::build(ctx, m, media, stamp), true),
-        MediaKind::Image | MediaKind::Video if !refused => {
+        MediaKind::Voice | MediaKind::Audio => (voice_widget::build(ctx, m, media, Some(stamp)), true),
+        MediaKind::Image | MediaKind::Video if is_picture(media) => {
             (media_tile::picture(ctx, m, media, caption.is_none().then_some(stamp)), caption.is_none())
         }
         MediaKind::Sticker => {
@@ -199,13 +217,43 @@ fn media_widget(ctx: &Rc<Context>, m: &Message, media: &Media, stamp: &gtk::Widg
             (row, caption.is_none())
         }
     };
-    let Some(caption) = caption else { return Body { widget: body, stamped } };
-    let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    column.append(&body);
-    let text = text_label(caption);
-    text.add_css_class("media-caption");
-    column.append(&text);
-    Body { widget: column.upcast(), stamped }
+    match caption {
+        Some(caption) => Body { widget: with_caption(body, caption), stamped },
+        None => Body { widget: body, stamped },
+    }
+}
+
+/// The parts of an album, which `whole` stands for: its pictures side by side
+/// and its files one under the other.
+fn album_widget(ctx: &Rc<Context>, parts: &[&Message], whole: &Message, stamp: &gtk::Widget) -> Body {
+    let with_media = parts.iter().filter_map(|m| match &m.content {
+        Content::Media(media) => Some((*m, media)),
+        _ => None,
+    });
+    let (pictures, files): (Vec<_>, Vec<_>) = with_media.partition(|(_, media)| is_picture(media));
+    let caption = album::caption_of(whole);
+    // The time goes on the last of them, or under the caption.
+    let bare = caption.is_none().then_some(stamp);
+    let column = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).accessible_role(gtk::AccessibleRole::Group).build();
+    column.update_property(&[gtk::accessible::Property::Label(&trf("Album, {} items", &parts.len().to_string()))]);
+    let last = bare.filter(|_| files.is_empty());
+    match pictures[..] {
+        [] => {}
+        [(m, media)] => column.append(&media_tile::as_part(media_tile::picture(ctx, m, media, last), m)),
+        _ => column.append(&media_tile::pictures(ctx, &pictures, last)),
+    }
+    for (at, (m, media)) in files.iter().enumerate() {
+        let stamp = bare.filter(|_| at + 1 == files.len());
+        let row = match media.kind {
+            MediaKind::Voice | MediaKind::Audio => voice_widget::build(ctx, m, media, stamp),
+            _ => media_tile::file(ctx, m, media, kind_name(media.kind), stamp),
+        };
+        column.append(&media_tile::as_part(row, m));
+    }
+    match caption {
+        Some(caption) => Body { widget: with_caption(column.upcast(), caption), stamped: false },
+        None => Body { widget: column.upcast(), stamped: true },
+    }
 }
 
 /// What a message says, and whether its time went in there.
@@ -220,17 +268,22 @@ impl From<gtk::Widget> for Body {
     }
 }
 
-/// The time of a message, and for one's own what became of it.
+/// The time of a message, and for one's own what became of it. That it was
+/// edited goes above that where there is little room.
 fn stamp(m: &Message) -> gtk::Widget {
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    let mut text = clock(m.ts);
+    let small = |text: &str| {
+        let label = gtk::Label::new(Some(text));
+        label.add_css_class("caption");
+        label.add_css_class("dim-label");
+        label
+    };
+    let whole = Wrap::new(4, Lies::AtEnd);
     if m.edited {
-        text = format!("{} · {text}", tr("edited"));
+        whole.append(&small(&format!("{} ·", tr("edited"))));
     }
-    let time = gtk::Label::new(Some(&text));
-    time.add_css_class("caption");
-    time.add_css_class("dim-label");
-    row.append(&time);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    whole.append(&row);
+    row.append(&small(&clock(m.ts)));
     if m.outgoing && matches!(&m.content, Content::Media(media) if media.kind == MediaKind::Voice) {
         // It lights up once the other side has listened.
         let heard = gtk::Image::from_icon_name("audio-input-microphone-symbolic");
@@ -241,7 +294,7 @@ fn stamp(m: &Message) -> gtk::Widget {
     if let Some(mark) = status_mark(m) {
         row.append(&mark);
     }
-    row.upcast()
+    whole.upcast()
 }
 
 /// A small line under a bubble of one's own.
@@ -254,12 +307,15 @@ fn line_beneath(text: &str, class: &str) -> gtk::Label {
     label
 }
 
-/// That a message did not leave, and why, as far as anybody knows. A tap
-/// sends it again where that is possible.
-fn not_sent(ctx: &Context, m: &Message) -> gtk::Widget {
+/// That a message did not leave, or some parts of an album, and why, as far as
+/// anybody knows. A tap sends it again where that is possible.
+fn not_sent(ctx: &Context, parts: &[&Message]) -> gtk::Widget {
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
     column.add_css_class("beneath");
-    if message_menu::can_retry(m, ctx.client.has(feature::RESEND)) {
+    let failed = || parts.iter().filter(|m| m.status == Delivery::Failed);
+    let again: Vec<String> =
+        failed().filter(|m| message_menu::can_retry(m, ctx.client.has(feature::RESEND))).map(|m| m.id.clone()).collect();
+    if !again.is_empty() {
         let label = gtk::Label::new(Some(tr("Not sent. Tap to retry")));
         label.set_wrap(true);
         label.set_wrap_mode(pango::WrapMode::WordChar);
@@ -272,13 +328,13 @@ fn not_sent(ctx: &Context, m: &Message) -> gtk::Widget {
         for class in ["flat", "error", "retry"] {
             button.add_css_class(class);
         }
-        let (on_action, id) = (ctx.on_action.clone(), m.id.clone());
-        button.connect_clicked(move |_| on_action(Action::Retry(id.clone())));
+        let on_action = ctx.on_action.clone();
+        button.connect_clicked(move |_| again.iter().for_each(|id| on_action(Action::Retry(id.clone()))));
         column.append(&button);
     } else {
         column.append(&line_beneath(tr("Not sent"), "error"));
     }
-    if let Some(reason) = m.error.as_deref().filter(|reason| !reason.is_empty()) {
+    if let Some(reason) = failed().find_map(|m| m.error.as_deref().filter(|reason| !reason.is_empty())) {
         column.append(&line_beneath(&tr_dyn(reason), "dim-label"));
     }
     column.upcast()
@@ -473,12 +529,31 @@ fn quote_box(ctx: &Context, m: &Message, id: &str, quoted: Option<&Message>) -> 
     quote.upcast()
 }
 
+/// The part of an album at a point of its bubble.
+fn part_at(bubble: &gtk::Widget, x: f64, y: f64) -> Option<String> {
+    let mut at = bubble.pick(x, y, gtk::PickFlags::DEFAULT);
+    while let Some(widget) = at.filter(|widget| widget != bubble) {
+        if widget.has_css_class(media_tile::PART) {
+            return Some(widget.widget_name().to_string());
+        }
+        at = widget.parent();
+    }
+    None
+}
+
 /// Has a long press and the other button of a mouse open the menu of a
-/// message.
-fn opens_menu(widget: &impl IsA<gtk::Widget>, ctx: &Context, m: &Message) {
+/// message. In an album it is that of the part under the pointer, and beside
+/// them of the one that has the caption.
+fn opens_menu(widget: &impl IsA<gtk::Widget>, ctx: &Context, parts: &[&Message]) {
     let open = {
-        let (on_action, id) = (ctx.on_action.clone(), m.id.clone());
-        move |x, y| on_action(Action::Menu { message: id.clone(), x, y })
+        let told = parts.iter().find(|m| album::caption_of(m).is_some()).or(parts.first());
+        let (on_action, told, bubble) = (ctx.on_action.clone(), told.map(|m| m.id.clone()), widget.as_ref().downgrade());
+        move |x, y| {
+            let part = bubble.upgrade().and_then(|bubble| part_at(&bubble, x, y));
+            if let Some(message) = part.or_else(|| told.clone()) {
+                on_action(Action::Menu { message, x, y });
+            }
+        }
     };
     let long_press = gtk::GestureLongPress::new();
     // Before the buttons in there, which take a finger at once and leave
@@ -518,9 +593,17 @@ fn reaction(r: &Reaction) -> gtk::Widget {
     chip.upcast()
 }
 
-/// Builds the row for a message. `quoted` is the message it replies to, when
-/// that one is loaded.
-pub fn build(m: &Message, ctx: &Rc<Context>, quoted: Option<&Message>) -> gtk::Widget {
+/// Builds what shows a message, or the album of several. `quoted` is the
+/// message it replies to, when that one is loaded.
+pub fn build(parts: &[&Message], ctx: &Rc<Context>, quoted: Option<&Message>) -> gtk::Widget {
+    let whole;
+    let m = match parts {
+        [m] => *m,
+        _ => {
+            whole = album::together(parts);
+            &whole
+        }
+    };
     // Service lines sit centred, without a bubble.
     let service = match &m.content {
         Content::Notice { body } => Some(body.clone()),
@@ -550,16 +633,13 @@ pub fn build(m: &Message, ctx: &Rc<Context>, quoted: Option<&Message>) -> gtk::W
 
     let bubble = gtk::Box::new(gtk::Orientation::Vertical, 4);
     bubble.add_css_class("bubble");
-    if let Content::Media(media) = &m.content {
-        match media.kind {
-            // A sticker stands on its own, without the bubble's background.
-            MediaKind::Sticker => bubble.add_css_class("sticker"),
-            // A picture goes up to the edges.
-            MediaKind::Image | MediaKind::Video if !media.path.as_deref().is_some_and(pictures::is_refused) => {
-                bubble.add_css_class("media");
-            }
-            _ => {}
-        }
+    let is = |is: fn(&Media) -> bool| parts.iter().any(|m| matches!(&m.content, Content::Media(media) if is(media)));
+    if is(|media| media.kind == MediaKind::Sticker) {
+        // A sticker stands on its own, without the bubble's background.
+        bubble.add_css_class("sticker");
+    } else if is(is_picture) {
+        // A picture goes up to the edges.
+        bubble.add_css_class("media");
     }
     bubble.add_css_class(if m.outgoing { "mine" } else { "theirs" });
     bubble.set_halign(if m.outgoing { gtk::Align::End } else { gtk::Align::Start });
@@ -587,6 +667,7 @@ pub fn build(m: &Message, ctx: &Rc<Context>, quoted: Option<&Message>) -> gtk::W
     let stamp = stamp(m);
     let body: Body = match &m.content {
         Content::Text { body } => text_label(body).upcast::<gtk::Widget>().into(),
+        Content::Media(_) if parts.len() > 1 => album_widget(ctx, parts, m, &stamp),
         Content::Media(media) => media_widget(ctx, m, media, &stamp),
         Content::Deleted => {
             let label = dim_label(tr("Message deleted"));
@@ -600,7 +681,7 @@ pub fn build(m: &Message, ctx: &Rc<Context>, quoted: Option<&Message>) -> gtk::W
     bubble.append(&body.widget);
 
     // Many reactions go on in another line.
-    let footer = Wrap::new(4, true);
+    let footer = Wrap::new(4, Lies::AtEnd);
     footer.add_css_class("bubble-footer");
     footer.set_halign(gtk::Align::End);
     for r in &m.reactions {
@@ -618,10 +699,10 @@ pub fn build(m: &Message, ctx: &Rc<Context>, quoted: Option<&Message>) -> gtk::W
         bubble.append(&footer);
     }
     let beneath = match m.status {
-        Delivery::Failed if m.outgoing => Some(not_sent(ctx, m)),
+        Delivery::Failed if m.outgoing => Some(not_sent(ctx, parts)),
         _ => waiting(m),
     };
-    let whole: gtk::Widget = match beneath {
+    let all: gtk::Widget = match beneath {
         Some(beneath) => {
             let column = gtk::Box::new(gtk::Orientation::Vertical, 2);
             column.append(&bubble);
@@ -631,9 +712,9 @@ pub fn build(m: &Message, ctx: &Rc<Context>, quoted: Option<&Message>) -> gtk::W
         None => bubble.upcast(),
     };
     if !matches!(m.content, Content::Deleted) {
-        opens_menu(&whole, ctx, m);
+        opens_menu(&all, ctx, parts);
     }
-    whole
+    all
 }
 
 /// Who is writing or recording a voice message. Somebody who records is not

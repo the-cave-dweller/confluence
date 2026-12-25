@@ -963,6 +963,25 @@ impl Player {
         self.publish();
     }
 
+    /// A conversation has another id now, and with it what plays of it.
+    pub fn renamed(&self, account: &str, old: &str, new: &str) {
+        let moves = |key: &mut Key| {
+            if key.0 == account && key.1 == old {
+                key.1 = new.to_string();
+            }
+        };
+        if let Some((track, queue)) = self.wanted.borrow_mut().as_mut() {
+            moves(&mut track.key);
+            queue.0.iter_mut().for_each(|t| moves(&mut t.key));
+        }
+        self.queue.borrow_mut().0.iter_mut().for_each(|t| moves(&mut t.key));
+        self.past.borrow_mut().iter_mut().for_each(|t| moves(&mut t.key));
+        if let Some(track) = self.state.borrow_mut().track.as_mut() {
+            moves(&mut track.key);
+        }
+        self.publish();
+    }
+
     /// A message was deleted. The one that plays goes on to its end.
     pub fn forget(&self, account: &str, chat: &str, message: &str) {
         if self.state.borrow().track.as_ref().is_some_and(|t| t.key.0 == account && t.key.1 == chat) {

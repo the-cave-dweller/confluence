@@ -182,7 +182,7 @@ type Choose = Rc<dyn Fn(Choice)>;
 /// The row of reactions, with any other one behind the last button.
 fn reactions(m: &Message, choose: &Choose) -> gtk::Widget {
     // More than the narrowest window has room for go on in another line.
-    let row = crate::fit::Wrap::new(2, false);
+    let row = crate::fit::Wrap::new(2, crate::fit::Lies::AtStart);
     row.add_css_class("reaction-row");
     row.set_halign(gtk::Align::Center);
     for emoji in QUICK_REACTIONS {

@@ -235,6 +235,30 @@ impl Held {
     fn release(&self) -> Vec<Event> {
         self.0.borrow_mut().take().unwrap_or_default()
     }
+
+    /// The chats that got another id meanwhile: the old one, and what they are
+    /// now. The events stay.
+    fn renames(&self) -> Vec<(String, Chat)> {
+        let of = |event: &Event| match event {
+            Event::ChatRenamed { old, chat, .. } => Some((old.clone(), chat.clone())),
+            Event::Chat { chat } => chat.replaces.clone().map(|old| (old, chat.clone())),
+            _ => None,
+        };
+        self.0.borrow().iter().flatten().filter_map(of).collect()
+    }
+}
+
+/// A list of chats with the names they got while it was on its way: it may
+/// have been made before that.
+fn as_named_now(mut chats: Vec<Chat>, renames: &[(String, Chat)]) -> Vec<Chat> {
+    let is = |c: &Chat, account: &str, id: &str| c.account == account && c.id == id;
+    for (old, chat) in renames {
+        chats.retain(|c| !is(c, &chat.account, old));
+        if !chats.iter().any(|c| is(c, &chat.account, &chat.id)) {
+            chats.push(chat.clone());
+        }
+    }
+    chats
 }
 
 /// What to do with a program whose window is closed.
@@ -291,6 +315,29 @@ fn side(known: Known) -> Side {
         Known { accounts: true, .. } => Side::NoChats,
         _ => Side::NoAccounts,
     }
+}
+
+/// Moves what is kept of a chat to the id it has now. What is there under that
+/// one already stays: both were told of, and are one. Gives back what has no
+/// place then.
+fn move_key<T>(kept: &mut HashMap<Key, T>, old: &Key, new: &Key) -> Option<T> {
+    let moved = kept.remove(old)?;
+    if kept.contains_key(new) {
+        return Some(moved);
+    }
+    kept.insert(new.clone(), moved);
+    None
+}
+
+/// The same of a chat that is remembered.
+fn follow(remembered: &RefCell<Option<Key>>, old: &Key, new: &Key) {
+    if let Some(key) = remembered.borrow_mut().as_mut().filter(|key| *key == old) {
+        *key = new.clone();
+    }
+}
+
+fn name_row(row: &ChatRow, key: &Key) {
+    row.row.set_widget_name(&format!("{}{KEY_SEPARATOR}{}", key.0, key.1));
 }
 
 /// Where a key takes the tabs.
@@ -1372,7 +1419,13 @@ impl MainWindow {
                     *this.accounts.borrow_mut() = accounts;
                 }
                 if let Ok(Reply::Chats { chats, .. }) = chats {
-                    this.replace_chats(chats);
+                    // One that has another id by now is not gone, and its
+                    // conversation may be open.
+                    let renames = this.held.renames();
+                    for (old, chat) in &renames {
+                        this.rename_chat(old, chat);
+                    }
+                    this.replace_chats(as_named_now(chats, &renames));
                 }
                 this.loaded.set(this.loaded.get() || this.linked.get());
                 this.refresh_status();
@@ -1511,7 +1564,7 @@ impl MainWindow {
         let there = self.rows.borrow().get(&key).cloned();
         let row = there.unwrap_or_else(|| {
             let row = ChatRow::new(self.measure.get());
-            row.row.set_widget_name(&format!("{}{KEY_SEPARATOR}{}", key.0, key.1));
+            name_row(&row, &key);
             self.rows.borrow_mut().insert(key.clone(), row.clone());
             self.list.append(&row.row);
             if self.chat_view.key().as_ref() == Some(&key) {
@@ -1525,6 +1578,36 @@ impl MainWindow {
         row.row.changed();
         self.chat_view.update_header(&chat);
         self.refresh_status();
+    }
+
+    /// The chat `old` is this one from now on: its row, its conversation and
+    /// what is remembered of it go on under the new id. The service tells of
+    /// it in more than one way, and only the first one does something.
+    fn rename_chat(&self, old: &str, chat: &Chat) {
+        let (old, new) = ((chat.account.clone(), old.to_string()), (chat.account.clone(), chat.id.clone()));
+        let open = self.chat_view.key().as_ref() == Some(&old);
+        if old == new || !open && !self.chats.borrow().contains_key(&old) {
+            return;
+        }
+        move_key(&mut self.chats.borrow_mut(), &old, &new);
+        move_key(&mut self.hits.borrow_mut(), &old, &new);
+        let spare = move_key(&mut self.rows.borrow_mut(), &old, &new);
+        if let Some(row) = spare {
+            self.list.remove(&row.row);
+        } else if let Some(row) = self.rows.borrow().get(&new) {
+            name_row(row, &new);
+        }
+        follow(&self.stays, &old, &new);
+        follow(&self.pending_open, &old, &new);
+        self.found.look_again();
+        self.player.renamed(&new.0, &old.1, &new.1);
+        self.viewer.renamed(&new.0, &old.1, &new.1);
+        let account = self.accounts.borrow().iter().find(|a| a.id == new.0).cloned();
+        self.chat_view.renamed(&old.1, chat, account.as_ref());
+        self.keep_selection();
+        if open {
+            self.report_focus();
+        }
     }
 
     /// Takes a chat off the list. One that is not gone `for_good` may be there
@@ -1788,6 +1871,16 @@ impl MainWindow {
                 self.accounts_changed(open);
             }
             Event::Chat { chat } => {
+                if let Some(old) = &chat.replaces {
+                    self.rename_chat(old, &chat);
+                }
+                self.upsert_chat(chat);
+                if let Some(settings) = open {
+                    settings.chats_changed();
+                }
+            }
+            Event::ChatRenamed { old, chat, .. } => {
+                self.rename_chat(&old, &chat);
                 self.upsert_chat(chat);
                 if let Some(settings) = open {
                     settings.chats_changed();
@@ -1992,6 +2085,30 @@ mod tests {
     }
 
     #[test]
+    fn a_renamed_chat_is_there_once() {
+        let key = |id: &str| ("a".to_string(), id.to_string());
+        let (old, new) = (key("old"), key("new"));
+        let mut rows = HashMap::from([(old.clone(), 1), (key("other"), 2)]);
+        assert_eq!(move_key(&mut rows, &old, &new), None);
+        assert_eq!(rows, HashMap::from([(new.clone(), 1), (key("other"), 2)]));
+        // It is told of again.
+        assert_eq!(move_key(&mut rows, &old, &new), None);
+        assert_eq!(rows.len(), 2);
+        // Both were there: the one of the new id stays.
+        rows.insert(old.clone(), 3);
+        assert_eq!(move_key(&mut rows, &old, &new), Some(3));
+        assert_eq!(rows, HashMap::from([(new.clone(), 1), (key("other"), 2)]));
+
+        // What was to be opened, and what stays among the unread ones.
+        let kept = RefCell::new(Some(old.clone()));
+        follow(&kept, &old, &new);
+        assert_eq!(kept.take(), Some(new.clone()));
+        let kept = RefCell::new(Some(key("other")));
+        follow(&kept, &old, &new);
+        assert_eq!(kept.take(), Some(key("other")));
+    }
+
+    #[test]
     fn events_wait_for_the_lists_and_keep_their_order() {
         let held = Held::default();
         // Nothing is being fetched: an event is applied as it comes.
@@ -2015,5 +2132,29 @@ mod tests {
         // The lists are in: events are applied as they come again.
         assert!(held.keep(removed("four")).is_some());
         assert!(held.release().is_empty());
+    }
+
+    #[test]
+    fn a_chat_renamed_while_the_lists_come_is_not_gone() {
+        let chat = |id: &str, name: &str| Chat { account: "a".into(), id: id.into(), name: name.into(), ..Chat::default() };
+        let held = Held::default();
+        assert!(held.renames().is_empty());
+        held.start();
+        assert!(held.keep(Event::Chat { chat: chat("other", "Other") }).is_none());
+        assert!(held.keep(Event::ChatRenamed { account: "a".into(), old: "one".into(), chat: chat("two", "Two") }).is_none());
+        assert!(held.keep(Event::Chat { chat: Chat { replaces: Some("two".into()), ..chat("three", "Three") } }).is_none());
+        assert!(held.keep(removed("one")).is_none());
+        let renames = held.renames();
+        assert_eq!(renames.iter().map(|(old, chat)| (old.as_str(), chat.id.as_str())).collect::<Vec<_>>(), [("one", "two"), ("two", "three")]);
+        // They are applied in their turn as well.
+        assert_eq!(held.release().len(), 4);
+
+        let named = |list: Vec<Chat>| as_named_now(list, &renames).iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+        // The list was made before all that, in the middle of it, or after.
+        assert_eq!(named(vec![chat("one", "One"), chat("other", "Other")]), ["Other", "Three"]);
+        assert_eq!(named(vec![chat("two", "Two"), chat("other", "Other")]), ["Other", "Three"]);
+        assert_eq!(named(vec![chat("three", "By now"), chat("other", "Other")]), ["By now", "Other"]);
+        // A chat of another account may have the same id.
+        assert_eq!(named(vec![Chat { account: "b".into(), ..chat("one", "Not that one") }]), ["Not that one", "Three"]);
     }
 }

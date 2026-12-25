@@ -811,6 +811,7 @@ const ES: &[(&str, &str)] = &[
     ("Group name", "Nombre del grupo"),
     ("Create", "Crear"),
     ("Add at least one person", "Añade al menos a una persona"),
+    ("Album, {} items", "Álbum, {} elementos"),
 ];
 
 fn spanish() -> bool {

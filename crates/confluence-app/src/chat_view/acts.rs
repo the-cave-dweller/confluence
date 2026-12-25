@@ -15,7 +15,7 @@ use crate::i18n::{tr, tr_dyn};
 use crate::message_menu::{self, Choice, Entry, Gates};
 use crate::shared_media::SharedMedia;
 use crate::transfers::{self, Key};
-use crate::{bubbles, motion, network, one_file};
+use crate::{album, bubbles, motion, network, one_file};
 
 /// How often a message to go to is looked at again until it has its place,
 /// and how many times.
@@ -29,11 +29,13 @@ impl ChatView {
         *self.on_forward.borrow_mut() = Some(Rc::new(choose));
     }
 
-    /// The message with this id, or the one that took its place.
+    /// The message with this id, or the one that took its place, and the row
+    /// and the bubble that show it. In an album those are its first one's.
     fn now(&self, id: &str) -> Option<(Message, gtk::Box, gtk::Widget)> {
         let st = self.state.borrow();
-        let item = st.items.iter().find(|i| i.msg.id == id || i.msg.replaces.as_deref() == Some(id))?;
-        Some((item.msg.clone(), item.row.clone(), item.bubble.clone()))
+        let at = st.items.iter().position(|i| i.msg.id == id || i.msg.replaces.as_deref() == Some(id))?;
+        let shows = &st.items[album::first_of(&st.messages(), at)];
+        Some((st.items[at].msg.clone(), shows.row.clone(), shows.bubble.as_ref()?.widget.clone()))
     }
 
     fn gates(&self, m: &Message) -> Gates {
@@ -253,10 +255,12 @@ impl ChatView {
             };
             // It may have been deleted meanwhile.
             let there = this.now(&m.id).is_some_and(|(now, ..)| is_text(&now));
-            if free && this.is_current(&m.account, &m.chat) && there {
-                this.start_edit(m, &body);
+            let key = (m.account.clone(), m.chat.clone());
+            if free && this.is_still_current(&key) && there {
+                let chat = this.state.borrow().called_now(&key).1;
+                this.start_edit(Message { chat, ..m }, &body);
             } else {
-                this.put_back(&(m.account, m.chat), &body);
+                this.put_back(&key, &body);
             }
         });
     }
@@ -336,7 +340,8 @@ impl ChatView {
             }
             let Some(mut hunt) = st.target.take() else { return };
             let id = hunt.id.clone();
-            let row = st.items.iter().find(|i| i.msg.id == id).map(|i| i.row.clone());
+            let at = st.items.iter().position(|i| i.msg.id == id);
+            let row = at.map(|at| st.items[album::first_of(&st.messages(), at)].row.clone());
             let step = hunt.step(row.is_some(), rows::next_page(st.store_more, st.net_more));
             if matches!(step, Step::Ask(_)) {
                 st.target = Some(hunt);

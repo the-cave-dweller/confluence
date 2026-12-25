@@ -253,6 +253,18 @@ mod tests {
     }
 
     #[test]
+    fn a_better_copy_keeps_its_place() {
+        // The same message again, as it is by then, also with older ones of
+        // its time around it.
+        let items = vec![stored(1, 10), stored(2, 20), stored(3, 20), stored(4, 30)];
+        for (at, id, ts) in [(0, "1", 10), (1, "2", 20), (2, "3", 20), (3, "4", 30)] {
+            assert_eq!(put_among(&items, id, (ts, 0), None, Way::Reported), Put::Stays(at));
+            // Under the id of the second copy.
+            assert_eq!(put_among(&items, id, (ts, 0), Some("hd"), Way::Reported), Put::Stays(at));
+        }
+    }
+
+    #[test]
     fn a_sent_message_that_is_there_already_keeps_its_own_row() {
         let items = vec![("local-7".to_string(), 20), ("9".to_string(), 21)];
         assert_eq!(put_among(&items, "9", (21, 0), Some("local-7"), Way::Reported), Put::Stays(1));

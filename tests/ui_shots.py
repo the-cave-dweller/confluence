@@ -64,8 +64,10 @@ HELD = (58, 128)
 # The WhatsApp and Telegram rows of the protocol list, down from the top of
 # the dialog.
 ROWS = (200, 260)
-# The narrowest phone: no message may ask for more width than it has.
+# The narrowest phone, and what its window leaves for a conversation: no message
+# may ask for more width than that.
 NARROWEST = 360
+ROOM = 350
 # The samples of the chat `media` that come by themselves.
 SAMPLES = ("m-photo", "m-voice-1", "m-voice-2", "m-video", "m-song")
 # Where they are, at 400x760 and at 1100x720: turns of the wheel up from the
@@ -103,10 +105,17 @@ THEIRS = {"narrow": (60, 124), "wide": (400, 120)}
 # down from the top one, and where its buttons are. The toggles are where they
 # come to once the row is scrolled to its end. An account is in the row below.
 TABS = {
-    "narrow": {"row": -28, "whatsapp": 185, "unread": 276, "groups": 353, "accounts": -28, "second": 270, "show all": (200, 452)},
+    "narrow": {"row": -28, "whatsapp": 185, "unread": 276, "groups": 353, "accounts": -28, "second": 270, "show all": (190, 464)},
     "wide": {"row": 70, "whatsapp": 185, "unread": 171, "groups": 247, "accounts": 108, "second": 240, "show all": (145, 500)},
 }
-MINE = {"narrow": (360, 183), "wide": (990, 179)}
+MINE = {"narrow": (340, 183), "wide": (990, 179)}
+# The chat with the albums, some turns of the wheel up from its end: a photo of
+# its own, and the third picture of the album of four under it. Then the quote in
+# the answer to that one, at the end.
+PHOTOS = {
+    "narrow": {"turns": 6, "photo": (150, 220), "third": (80, 610), "quote": (330, 530)},
+    "wide": {"turns": 6, "photo": (524, 120), "third": (440, 510), "quote": (950, 490)},
+}
 # The chat list: the middle of its first row and how far apart they are, and
 # the only result of a search. Then the tick of a question about a direct chat,
 # and in the sheet for a conversation its field, the row for a group, and the
@@ -114,7 +123,7 @@ MINE = {"narrow": (360, 183), "wide": (990, 179)}
 LIST = {
     "narrow": {
         "first": 93, "pitch": 74, "result": (150, 174), "tick": (212, 399),
-        "field": (200, 215), "new group": (200, 273), "create": (350, 725),
+        "field": (200, 215), "new group": (200, 273), "create": (330, 725),
     },
     "wide": {
         "first": 133, "pitch": 66, "result": (150, 174), "tick": (540, 379),
@@ -1465,6 +1474,162 @@ def main():
             click(width // 2, (height - 560 if narrow else (height - 560) // 2) + 130)
             until("it was forwarded", lambda: any(m["content"].get("body") == "Claro que si" for m in held_by("sg-noor").values()))
 
+        def photos():
+            """A picture and its better copy, albums and one that grows, and
+            the viewer on a part of an album."""
+            place = PHOTOS["narrow" if narrow else "wide"]
+            open_chat("wa-photos")
+            until("the pictures came", lambda: all(m["content"]["path"] for k, m in held_by("wa-photos").items() if k.startswith(("demo-view", "demo-plain"))))
+            time.sleep(1)
+            shot("70-albums")
+            wheel("4", place["turns"])
+            shot("70b-plain-photo")
+
+            def at(name, message):
+                x, y = place[name]
+                held = held_by("wa-photos")
+                return (x, y if day_of(held[message]) == day_of(held["demo-files-2"]) else y - DAY_ROW)
+
+            def beside(name, message):
+                """A column of the screen through a picture, off its mark."""
+                x, _ = at(name, message)
+                _, rows = xwd2png.read(os.path.join(fbdir, "Xvfb_screen0"))
+                return [row[3 * x : 3 * x + 3] for row in rows[60 : height - 90]]
+
+            def nothing_moved(after):
+                # The better copy is not the same to the last bit.
+                others = lambda a, b: any(abs(one - other) > 24 for one, other in zip(a, b))
+                moved = sum(map(others, before, beside("photo", "demo-plain-1")))
+                assert moved < 20, f"{moved} rows of the screen are others after {after}"
+
+            # Its better copy takes its place, and nothing on screen moves.
+            before = beside("photo", "demo-plain-1")
+            plain = held_by("wa-photos")["demo-plain-1"]["content"]
+            assert plain["quality"] == "standard", plain
+            client.call("send_text", account=account, chat="wa-photos", body="/hd")
+
+            def better():
+                now = held_by("wa-photos")["demo-plain-1"]["content"]
+                return now["quality"] == "hd" and now["path"] and now["path"] != plain["path"]
+
+            until("the better copy came", better)
+            shot("70c-better-copy")
+            nothing_moved("the better copy")
+            click(*at("photo", "demo-plain-1"))
+            shot("71-better-copy-in-the-viewer")
+            escape()
+            time.sleep(0.5)
+            nothing_moved("the viewer")
+
+            # A part of an album, and the one after it.
+            click(*at("third", "demo-view-3"))
+            shot("71b-third-part")
+            xdo("key", "Right")
+            time.sleep(0.6)
+            shot("71c-fourth-part")
+            escape()
+            time.sleep(0.5)
+            nothing_moved("the parts in the viewer")
+            # A part of the next album comes late, further down than what is on
+            # screen. The program alone is told of it.
+            late = {**held_by("wa-photos")["demo-view-6"], "id": "told-late"}
+            late["order"] = late.get("order", 0) + 1
+            relay.tell("messages", account=account, chat="wa-photos", messages=[late])
+            time.sleep(1)
+            nothing_moved("a part that came further down")
+            relay.tell("message_removed", account=account, chat="wa-photos", message="told-late")
+            time.sleep(1)
+            nothing_moved("a part that went further down")
+            at_part = at("third", "demo-view-3")
+            click(*at_part, "3")
+            shot("71d-menu-of-a-part")
+            # What is chosen there is about that part, and a touch on what was
+            # quoted goes back to the album.
+            pick(at_part, 7)
+            xdo("type", "--delay", "15", "Esta")
+            shot("71e-answering-a-part")
+            before = held_by("wa-photos")
+            xdo("key", "Return")
+            until("the answer came", lambda: any(k not in before and not m["outgoing"] for k, m in held_by("wa-photos").items()))
+            assert relay.requests("send_text")[-1]["reply_to"] == "demo-view-3", relay.requests("send_text")[-1]
+            time.sleep(0.5)
+            shot("71f-answered")
+            went = arrivals()
+            click(*place["quote"])
+            until("it went to the album", lambda: arrivals() > went)
+            glance("71g-back-at-the-album")
+
+            # One whose parts come one after the other.
+            wheel("5", 40)
+            known = held_by("wa-photos")
+            client.call("send_text", account=account, chat="wa-photos", body="/album")
+            parts = lambda: [m for k, m in held_by("wa-photos").items() if k not in known and m["album"]]
+            until("its first part came", parts)
+            glance("72-album-begins")
+            until("the album is whole", lambda: len(parts()) == 3 and all(m["content"]["path"] for m in parts()))
+            shot("72b-album-whole")
+            assert len({m["album"] for m in parts()}) == 1, parts()
+            restyle(scheme="dark")
+            shot("72c-albums-dark")
+            wheel("4", place["turns"])
+            shot("72d-albums-dark")
+            restyle(scheme="system")
+
+            # More than have a place of their own, and what became of an album of
+            # ours. The program alone is told of them.
+            now = int(time.time() * 1000)
+            row = {"account": account, "chat": "luis", "sender": "demo@localhost", "sender_name": "Demo", "outgoing": True}
+            of = lambda n: held_by("wa-photos")[f"demo-view-{1 + n % 6}"]["content"]
+            album = lambda name, size, ts, status: [
+                {
+                    **row, "id": f"told-{name}-{i}", "ts": ts, "order": i + 1, "album": name,
+                    "status": status[i % len(status)], "content": {**of(i), "caption": None},
+                }
+                for i in range(size)
+            ]
+            open_chat("luis")
+            told = album("eight", 8, now, ["read"]) + album("five", 5, now + 1, ["read", "delivered", "sent"])
+            relay.tell("messages", account=account, chat="luis", messages=told)
+            time.sleep(1)
+            shot("73-eight-and-five")
+            for m in told:
+                relay.tell("message_removed", account=account, chat="luis", message=m["id"])
+            # In a small place the marks and the time leave the button free, also
+            # with large text: a better video and a photo that are not here.
+            three = album("three", 3, now, ["read"])
+            for m, more in zip(three[1:], ({"kind": "video", "mime": "video/mp4", "quality": "hd", "duration_ms": 65_000}, {})):
+                m["content"].update(more, path=None, state="remote", size=5_000_000)
+            relay.tell("messages", account=account, chat="luis", messages=three)
+            time.sleep(1)
+            shot("73b-not-here")
+            restyle(text_percent=200)
+            shot("73c-not-here-200")
+            restyle(text_percent=0)
+            for m in three:
+                relay.tell("message_removed", account=account, chat="luis", message=m["id"])
+
+        def renamed():
+            """A chat gets another id while somebody writes in it."""
+            old, new = "wa-15550126", "wa-otto"
+            if narrow:
+                click(24, 24)
+                shot("74-list-before-the-rename")
+            open_chat(old)
+            write("Hola, soy")
+            shot("74b-before-the-rename")
+            client.call("send_text", account=account, chat=old, body="/rename")
+            until("the chat has another id", lambda: chat_now(new) and not chat_now(old))
+            time.sleep(1)
+            shot("75-after-the-rename")
+            assert relay.requests("focus")[-1]["chat"] == [account, new], relay.requests("focus")[-1]
+            xdo("type", "--delay", "15", " yo")
+            xdo("key", "Return")
+            until("it left for the new one", lambda: any(m["content"].get("body") == "Hola, soy yo" for m in held_by(new).values()))
+            if narrow:
+                click(24, 24)
+                shot("75b-list-after")
+            assert relay.requests("send_text")[-1]["chat"] == new, relay.requests("send_text")[-1]
+
         def calls():
             return client.call("list_calls")["calls"]
 
@@ -2041,6 +2206,34 @@ def main():
                 click(24, 24)
                 shot("45c-list-behind-it")
 
+        def with_larger_text():
+            """The widest there is with the text of the messages at 150 and
+            200 %, and with files that were edited: their time takes the most
+            width. The program alone is told of those."""
+            samples = held_by("media")
+            named = {"type": "media", "kind": "file", "mime": "application/zip", "file_name": long_name, "size": 24_900_000, "state": "remote"}
+            bodies = (named, samples["m-voice-1"]["content"], samples["m-song"]["content"], {"type": "text", "body": "Eso"})
+            edited = [
+                {
+                    "account": account, "chat": "family", "id": f"told-edited-{i}", "sender": "demo@localhost", "sender_name": "Demo",
+                    "outgoing": True, "ts": int(time.time() * 1000) + i, "status": "read", "edited": True, "content": body,
+                }
+                for i, body in enumerate(bodies)
+            ]
+            for percent in (150, 200):
+                restyle(text_percent=percent)
+                shot(f"28c-wide-messages-{percent}")
+                open_chat("family")
+                relay.tell("messages", account=account, chat="family", messages=edited)
+                time.sleep(1)
+                shot(f"28d-edited-{percent}")
+                open_chat("media")
+                shot(f"28e-media-{percent}")
+                open_chat("wa-photos")
+                shot(f"28f-albums-{percent}")
+                open_chat("tg-stargazers")
+            restyle(text_percent=0)
+
         if args.older_service:
             settings_of_an_older_service()
             sticker_of_an_older_service()
@@ -2053,9 +2246,12 @@ def main():
         else:
             show_media()
             talk()
+            photos()
+            renamed()
 
         # Long words, on the narrowest phone. In a group, where the sender is
         # named.
+        long_name = "KernelDSP-1.19.0-Experimental-release-signed-arm64-v8a.apk"
         long = "Mira: https://github.com/organicmaps/organicmaps/blob/master/data/fonts_and_more/DATA_LICENSE.txt"
         client.call("send_text", account=account, chat="family", body=long)
 
@@ -2064,7 +2260,7 @@ def main():
 
         first = until("it was sent", arrived)[0]
         client.call("send_text", account=account, chat="family", body="Eso", reply_to=first["id"])
-        file = os.path.join(home, "KernelDSP-1.19.0-Experimental-release-signed-arm64-v8a.apk")
+        file = os.path.join(home, long_name)
         with open(file, "wb") as f:
             f.write(bytes(249_000))
         client.call("send_media", account=account, chat="family", media={"kind": "file", "path": file})
@@ -2076,12 +2272,13 @@ def main():
         if not args.older_service:
             open_chat("tg-stargazers")
             shot("28b-wide-messages")
+            with_larger_text()
         if narrow:
             xdo("windowsize", windows()[0], str(width), str(height))
             time.sleep(1)
         needs = [int(px) for px in logged(r"the messages need (\d+) px of width")]
         print(f"ui shots: the messages need {needs[-1]} px, and never more than {max(needs)}", flush=True)
-        assert max(needs) <= NARROWEST, f"a conversation asks for {max(needs)} px of width"
+        assert max(needs) <= ROOM, f"a conversation asks for {max(needs)} px of width"
 
         if not args.older_service:
             play_unseen()
