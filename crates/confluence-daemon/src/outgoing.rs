@@ -6,7 +6,6 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 use confluence_convert::voice::{self, VoiceError};
-use confluence_core::backend::{Refused, RetryAfter, SendFailed};
 use confluence_core::model::*;
 
 use crate::hub::lock;
@@ -150,44 +149,8 @@ pub fn file_of(message: &Message) -> Option<OutgoingMedia> {
     })
 }
 
-/// Why a message was not sent, in the words of the program (`model::fail`), and
-/// whether trying again can help.
-pub fn failure(error: &anyhow::Error) -> SendState {
-    let code = if let Some(failed) = error.downcast_ref::<SendFailed>() {
-        failed.code
-    } else if error.is::<RetryAfter>() {
-        fail::RATE
-    } else if error.is::<Refused>() {
-        fail::NOT_ALLOWED
-    } else {
-        fail::UNCONFIRMED
-    };
-    failed_with(code)
-}
-
-/// The same for a reason that is known.
-pub fn failed_with(code: &str) -> SendState {
-    let retry = !matches!(code, fail::CHAT_GONE | fail::ACCOUNT | fail::NEEDS_PLAN);
-    SendState { phase: SendPhase::Failed, code: code.into(), retry, ..Default::default() }
-}
-
-/// Why a message was not sent, in a sentence for the user.
-pub fn reason(error: &anyhow::Error) -> String {
-    if let Some(SendFailed { detail: Some(detail), .. }) = error.downcast_ref() {
-        return detail.clone();
-    }
-    if let Some(refused) = error.downcast_ref::<Refused>() {
-        return refused.to_string();
-    }
-    if let Some(wait) = error.downcast_ref::<RetryAfter>() {
-        return wait.to_string();
-    }
-    format!("{error:#}")
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
-    use anyhow::anyhow;
 
     use super::*;
     use crate::samples::{Sample, tone};
@@ -391,20 +354,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_failure_is_told_in_words_for_the_user() {
-        let failed = |detail: Option<&str>| SendFailed { code: "other", detail: detail.map(Into::into), retry_at: None };
-        assert_eq!(reason(&failed(Some("Slow mode is on")).into()), "Slow mode is on");
-        assert_eq!(reason(&anyhow!("rpc 420").context(failed(Some("Slow mode is on")))), "Slow mode is on");
-        assert_eq!(reason(&anyhow!("400").context(Refused("The file is too large".into()))), "The file is too large");
-        assert_eq!(reason(&RetryAfter(std::time::Duration::from_secs(30)).into()), "The network asks to wait 30 seconds");
-        assert_eq!(reason(&anyhow!("no route").context("connecting")), "connecting: no route");
-    }
-
-    #[test]
     fn why_a_message_was_not_sent_can_be_translated() {
         let texts = include_str!("../TEXTS.md");
         let failures = [VoiceError::NoConverter, VoiceError::TooLong, VoiceError::Failed("why".into())].map(|e| e.to_string());
-        let others = [crate::store::STOPPED, CANCELLED, TOO_LATE, BROKE_OFF].map(str::to_string);
+        let others = [CANCELLED, TOO_LATE, BROKE_OFF].map(str::to_string);
         for text in failures.into_iter().chain(others) {
             assert!(texts.contains(&format!("\n{text}\t")), "{text}");
         }

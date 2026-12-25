@@ -12,10 +12,8 @@ use rusqlite::{Connection, OptionalExtension, Rows, ToSql, params};
 use confluence_core::model::*;
 
 use crate::fold::fold;
+use crate::outbox::{Part, Row};
 use crate::schema;
-
-/// Why a message that the last run was still sending was not sent.
-pub const STOPPED: &str = "The service stopped before this was sent";
 
 /// What the id of a message that was made here begins with, until its network
 /// gives it one.
@@ -27,6 +25,9 @@ macro_rules! is_local {
         concat!("(", $column, " >= 'local-' AND ", $column, " < 'local.')")
     };
 }
+
+/// A chat that is counted by itself: a topic is counted with its forum.
+const NO_TOPIC: &str = "CASE WHEN json_valid(data) THEN COALESCE(json_extract(data, '$.shape'), '') != 'topic' END";
 
 /// Answers to a message keep pointing at it when it gets another id. It runs
 /// with every message that is sent: `messages_reply` finds them.
@@ -116,6 +117,39 @@ pub fn chat_for_store(c: &Chat) -> Cow<'_, Chat> {
         Some(_) => Cow::Owned(Chat { replaces: None, ..c.clone() }),
         None => Cow::Borrowed(c),
     }
+}
+
+/// A phase as its column says it, which is how it goes to the interfaces.
+fn name_of_phase(phase: SendPhase) -> Result<String> {
+    let name = serde_json::to_value(phase)?;
+    Ok(name.as_str().unwrap_or_default().to_string())
+}
+
+/// Reads a row of what is to be sent.
+fn row_of(r: &rusqlite::Row) -> Result<Row> {
+    let text = |at: usize| -> Result<String> { Ok(r.get(at)?) };
+    let origin: Option<String> = r.get(7)?;
+    Ok(Row {
+        account: r.get(0)?,
+        chat: r.get(1)?,
+        local_id: r.get(2)?,
+        seq: r.get(3)?,
+        item: serde_json::from_str(&text(4)?)?,
+        options: serde_json::from_str(&text(5)?)?,
+        parts: serde_json::from_str::<Vec<Part>>(&text(6)?)?,
+        origin: origin.map(|origin| serde_json::from_str(&origin)).transpose()?,
+        phase: serde_json::from_value(serde_json::Value::String(text(8)?))?,
+        code: r.get(9)?,
+        detail: r.get(10)?,
+        retry: r.get(11)?,
+        attempts: r.get(12)?,
+        created: r.get(13)?,
+        at: r.get(14)?,
+        remote: r.get(15)?,
+        done: r.get(16)?,
+        forward: r.get(17)?,
+        again: r.get(18)?,
+    })
 }
 
 /// Goes through rows of `data, ts, album` and takes `limit` of them, and then
@@ -325,7 +359,7 @@ impl Store {
 
     pub fn delete_account(&self, account: &str) -> Result<()> {
         self.together(|s| {
-            for table in ["messages", "chats", "secrets", "aliases", "hidden", "chat_local", "repaired"] {
+            for table in ["messages", "chats", "secrets", "aliases", "hidden", "chat_local", "repaired", "outbox"] {
                 s.db.execute(&format!("DELETE FROM {table} WHERE account = ?1"), params![account])?;
             }
             s.db.execute("DELETE FROM accounts WHERE id = ?1", params![account])?;
@@ -411,15 +445,43 @@ impl Store {
     }
 
     /// The chats with something unread, or marked so: the account, the chat,
-    /// whether it is archived and whether it is muted at `now`.
+    /// whether it is archived and whether it is muted at `now`. A number for
+    /// all of them counts those that are neither. A topic is not among them,
+    /// its forum is, and a locked chat is nowhere.
     #[allow(dead_code)]
     pub fn unread_chats(&self, account: Option<&str>, now: Timestamp) -> Result<Vec<(String, String, bool, bool)>> {
-        let mut st = self.db.prepare_cached(
+        let mut st = self.db.prepare_cached(&format!(
             "SELECT account, id, archived, muted_until IS NOT NULL AND (muted_until = 0 OR muted_until > ?2) FROM chats
-             WHERE (?1 IS NULL OR account = ?1) AND (unread > 0 OR marked_unread) ORDER BY last_ts DESC, rowid",
-        )?;
+             WHERE (?1 IS NULL OR account = ?1) AND (unread > 0 OR marked_unread) AND {NO_TOPIC}
+                 AND CASE WHEN json_valid(data) THEN COALESCE(json_extract(data, '$.locked'), 0) = 0 END
+             ORDER BY last_ts DESC, rowid"
+        ))?;
         let row = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
         Ok(st.query_map(params![account, now], row)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// How many chats of an account are pinned in its list. The archived ones
+    /// have a list of their own, and so do the topics of a forum.
+    pub fn pinned_chats(&self, account: &str) -> Result<u32> {
+        let sql = format!("SELECT COUNT(*) FROM chats WHERE account = ?1 AND pinned AND NOT archived AND {NO_TOPIC}");
+        Ok(self.db.query_row(&sql, params![account], |r| r.get(0))?)
+    }
+
+    /// The newest message of a chat that a notification may tell of.
+    pub fn last_told(&self, account: &str, chat: &str) -> Result<Option<Message>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT data FROM messages WHERE account = ?1 AND chat = ?2 ORDER BY ts DESC, ord DESC, rowid DESC",
+        )?;
+        let mut rows = st.query(params![account, chat])?;
+        while let Some(row) = rows.next()? {
+            if let Ok(m) = serde_json::from_str::<Message>(row.get_ref(0)?.as_str()?)
+                && !m.outgoing
+                && !matches!(m.content, Content::Deleted | Content::Service(_) | Content::Notice { .. })
+            {
+                return Ok(Some(m));
+            }
+        }
+        Ok(None)
     }
 
     /// The mutes with an end that are kept on this device alone: the account,
@@ -445,7 +507,7 @@ impl Store {
     /// stays so when the network brings the chat back.
     pub fn delete_chat(&self, account: &str, chat: &str) -> Result<()> {
         self.together(|s| {
-            for table in ["messages", "aliases", "repaired"] {
+            for table in ["messages", "aliases", "repaired", "outbox"] {
                 s.db.execute(&format!("DELETE FROM {table} WHERE account = ?1 AND chat = ?2"), params![account, chat])?;
             }
             s.db.execute("DELETE FROM chats WHERE account = ?1 AND id = ?2", params![account, chat])?;
@@ -471,6 +533,7 @@ impl Store {
                      SELECT 1 FROM messages AS m WHERE m.account = ?1 AND m.chat = ?2 AND m.id = kept)",
                 params![account, chat],
             )?;
+            s.outbox_drop_orphans(account, chat)?;
             Ok(gone)
         })
     }
@@ -511,6 +574,7 @@ impl Store {
             if let Some(prefix) = prefix {
                 s.set_apart(account, old, prefix)?;
             }
+            s.outbox_move(account, old, new, prefix.unwrap_or_default())?;
             // Replies from other chats still find what they answer.
             s.db.execute(
                 &format!(
@@ -656,6 +720,9 @@ impl Store {
             ])?;
         if m.content == Content::Deleted {
             self.forget_repaired(&m.account, &m.chat, &m.id)?;
+            if m.outgoing {
+                self.outbox_drop_orphans(&m.account, &m.chat)?;
+            }
         }
         Ok(())
     }
@@ -742,6 +809,7 @@ impl Store {
             .execute(names)?;
             s.db.prepare_cached("UPDATE repaired SET kept = ?4 WHERE account = ?1 AND chat = ?2 AND kept = ?3")?.execute(names)?;
             s.db.prepare_cached(FOLLOW)?.execute(names)?;
+            s.outbox_follow(account, chat, old, new)?;
             Ok(outcome)
         })
     }
@@ -990,6 +1058,7 @@ impl Store {
     pub fn delete_message(&self, account: &str, chat: &str, id: &str) -> Result<()> {
         self.together(|s| {
             s.db.execute("DELETE FROM messages WHERE account = ?1 AND chat = ?2 AND id = ?3", params![account, chat, id])?;
+            s.outbox_drop_orphans(account, chat)?;
             s.forget_repaired(account, chat, id)
         })
     }
@@ -1060,19 +1129,246 @@ impl Store {
         self.save_messages(&changed)
     }
 
-    /// Marks as failed the outgoing messages a previous run of the daemon
-    /// was still sending when it ended, and says why: nothing is sending them
-    /// any more. Returns them.
-    pub fn fail_pending(&self) -> Result<Vec<Message>> {
-        // Messages on their way carry an id made here until the network gives them one.
-        let mut unsent = self.all_unsent()?;
-        unsent.retain(|m| m.status == Delivery::Pending);
-        for m in &mut unsent {
-            let send = SendState { phase: SendPhase::Failed, code: fail::UNCONFIRMED.into(), retry: true, ..Default::default() };
-            (m.status, m.error, m.send) = (Delivery::Failed, Some(STOPPED.into()), Some(send));
+    /// Writes down what is to be sent, and the messages that stand for it: all
+    /// of it or nothing. The rows get their places, after everything else.
+    pub fn outbox_push(&self, rows: &mut [Row], messages: &[Message]) -> Result<()> {
+        self.together(|s| {
+            for row in rows {
+                row.seq = 1 + s.db.query_row("SELECT COALESCE(MAX(seq), 0) FROM outbox", [], |r| r.get::<_, i64>(0))?;
+                s.outbox_save(row)?;
+            }
+            s.save_messages(messages)
+        })
+    }
+
+    pub fn outbox_save(&self, row: &Row) -> Result<()> {
+        self.db
+            .prepare_cached(
+                "INSERT INTO outbox(account, chat, local_id, seq, item, options, parts, origin, phase, code, detail, retry, attempts,
+                     created, at, remote, done, forward, again)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                 ON CONFLICT(account, chat, local_id) DO UPDATE SET seq = ?4, item = ?5, options = ?6, parts = ?7, origin = ?8,
+                     phase = ?9, code = ?10, detail = ?11, retry = ?12, attempts = ?13, created = ?14, at = ?15, remote = ?16,
+                     done = ?17, forward = ?18, again = ?19",
+            )?
+            .execute(params![
+                row.account,
+                row.chat,
+                row.local_id,
+                row.seq,
+                serde_json::to_string(&row.item)?,
+                serde_json::to_string(&row.options)?,
+                serde_json::to_string(&row.parts)?,
+                row.origin.as_ref().map(serde_json::to_string).transpose()?,
+                name_of_phase(row.phase)?,
+                row.code,
+                row.detail,
+                row.retry,
+                row.attempts,
+                row.created,
+                row.at,
+                row.remote,
+                row.done,
+                row.forward,
+                row.again
+            ])?;
+        Ok(())
+    }
+
+    /// The rows that a condition finds, in their order. One that this version
+    /// does not understand is left out.
+    fn outbox_found(&self, condition: &str, params: &[&dyn ToSql]) -> Result<Vec<Row>> {
+        let mut st = self.db.prepare_cached(&format!(
+            "SELECT account, chat, local_id, seq, item, options, parts, origin, phase, code, detail, retry, attempts, created, at,
+                 remote, done, forward, again
+             FROM outbox WHERE {condition}"
+        ))?;
+        let mut rows = st.query(params)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            match row_of(row) {
+                Ok(row) => out.push(row),
+                Err(e) => log::warn!("[store] a row of what is to be sent, {}, is not understood: {e:#}", row.get::<_, String>(2)?),
+            }
         }
-        self.save_messages(&unsent)?;
-        Ok(unsent)
+        Ok(out)
+    }
+
+    /// The row of the message `id`, whichever of its names that is, also when
+    /// it is a part of an album.
+    pub fn outbox_row(&self, account: &str, chat: &str, id: &str) -> Result<Option<Row>> {
+        let found = self.outbox_found(
+            "account = ?1 AND chat = ?2 AND (local_id = ?3 OR remote = ?3 OR EXISTS(
+                 SELECT 1 FROM json_each(outbox.parts)
+                 WHERE json_extract(value, '$.local') = ?3 OR json_extract(value, '$.remote') = ?3))
+             ORDER BY local_id = ?3 DESC, seq DESC LIMIT 1",
+            &[&account, &chat, &id],
+        )?;
+        Ok(found.into_iter().next())
+    }
+
+    /// What is to leave next for a chat.
+    pub fn outbox_next(&self, account: &str, chat: &str) -> Result<Option<Row>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT local_id FROM outbox WHERE account = ?1 AND chat = ?2 AND done IS NULL AND phase NOT IN ('failed', 'scheduled')
+             ORDER BY seq",
+        )?;
+        let ids = st.query_map(params![account, chat], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in ids {
+            if let Some(row) = self.outbox_row(account, chat, &id)? {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The first `n` of what an account still has to send that carry files and
+    /// that nothing was done for yet.
+    pub fn outbox_media_ahead(&self, account: &str, n: u32) -> Result<Vec<Row>> {
+        self.outbox_found(
+            "account = ?1 AND done IS NULL AND phase = 'queued' AND json_extract(item, '$.type') IN ('media', 'album') ORDER BY seq LIMIT ?2",
+            &[&account, &n],
+        )
+    }
+
+    /// The chats that something waits to be sent to.
+    pub fn outbox_chats(&self) -> Result<Vec<(String, String)>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT account, chat FROM outbox WHERE done IS NULL AND phase NOT IN ('failed', 'scheduled')
+             GROUP BY account, chat ORDER BY MIN(seq)",
+        )?;
+        Ok(st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Whether there is a row for the message `id`, also one that this version
+    /// does not understand.
+    pub fn outbox_holds(&self, account: &str, chat: &str, id: &str) -> Result<bool> {
+        let mut st = self.db.prepare_cached("SELECT 1 FROM outbox WHERE account = ?1 AND chat = ?2 AND local_id = ?3")?;
+        Ok(st.exists(params![account, chat, id])?)
+    }
+
+    /// The row that was made with that id, whatever its chat has become.
+    pub fn outbox_made(&self, account: &str, local_id: &str) -> Result<Option<Row>> {
+        Ok(self.outbox_found("account = ?1 AND local_id = ?2 LIMIT 1", &[&account, &local_id])?.into_iter().next())
+    }
+
+    /// Whether something is on its way, or goes by itself before `until`.
+    pub fn outbox_is_busy(&self, until: Timestamp) -> Result<bool> {
+        let mut st = self.db.prepare_cached(
+            "SELECT 1 FROM outbox WHERE done IS NULL AND (phase IN ('uploading', 'sending') OR (phase = 'waiting' AND at <= ?1))",
+        )?;
+        Ok(st.exists(params![until])?)
+    }
+
+    /// How many messages show the file `path`.
+    pub fn files_named(&self, path: &str) -> Result<u32> {
+        let mut st = self.db.prepare_cached(
+            "SELECT COUNT(*) FROM messages WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.content.path') END = ?1",
+        )?;
+        Ok(st.query_row(params![path], |r| r.get(0))?)
+    }
+
+    /// Everything that is not settled, in its order.
+    pub fn outbox_open(&self) -> Result<Vec<Row>> {
+        self.outbox_found("done IS NULL ORDER BY seq", &[])
+    }
+
+    /// What of a chat is not settled.
+    pub fn outbox_open_in(&self, account: &str, chat: &str) -> Result<Vec<Row>> {
+        self.outbox_found("account = ?1 AND chat = ?2 AND done IS NULL ORDER BY seq", &[&account, &chat])
+    }
+
+    /// The place before everything that is not settled.
+    pub fn outbox_front(&self) -> Result<i64> {
+        Ok(self.db.query_row("SELECT COALESCE(MIN(seq), 1) - 1 FROM outbox WHERE done IS NULL", [], |r| r.get(0))?)
+    }
+
+    pub fn outbox_remove(&self, account: &str, chat: &str, local_id: &str) -> Result<()> {
+        self.db.execute("DELETE FROM outbox WHERE account = ?1 AND chat = ?2 AND local_id = ?3", params![account, chat, local_id])?;
+        Ok(())
+    }
+
+    /// Removes what was settled before `before`, and returns it.
+    pub fn outbox_forget(&self, before: Timestamp) -> Result<Vec<Row>> {
+        self.together(|s| {
+            let old = s.outbox_found("done < ?1 ORDER BY seq", &[&before])?;
+            s.db.execute("DELETE FROM outbox WHERE done < ?1", params![before])?;
+            Ok(old)
+        })
+    }
+
+    /// Notes the id that a message has now which had, or was made with, `old`.
+    fn outbox_follow(&self, account: &str, chat: &str, old: &str, new: &str) -> Result<()> {
+        let Some(mut row) = self.outbox_row(account, chat, old)? else { return Ok(()) };
+        if !row.is_named(old, new) {
+            return Ok(());
+        }
+        self.outbox_save(&row)
+    }
+
+    /// The network has the message `id`: its row is settled, unless it stands
+    /// for others too that it does not have yet.
+    pub fn outbox_settle(&self, account: &str, chat: &str, id: &str, now: Timestamp) -> Result<()> {
+        let Some(mut row) = self.outbox_row(account, chat, id)?.filter(|row| row.done.is_none()) else { return Ok(()) };
+        if !row.is_whole() {
+            return Ok(());
+        }
+        (row.phase, row.done) = (SendPhase::Sending, Some(now));
+        (row.code, row.detail, row.retry, row.at) = (String::new(), None, false, None);
+        self.outbox_save(&row)
+    }
+
+    /// What waits because of `code`, in one chat or in all, does so no longer
+    /// than until then.
+    pub fn outbox_lift(&self, account: &str, chat: Option<&str>, code: &str, until: Timestamp) -> Result<()> {
+        self.db.execute(
+            "UPDATE outbox SET at = NULL
+             WHERE account = ?1 AND (?2 IS NULL OR chat = ?2) AND done IS NULL AND phase = 'waiting' AND code = ?3 AND at > ?4",
+            params![account, chat, code, until],
+        )?;
+        Ok(())
+    }
+
+    /// The network holds the message `id` until `at`.
+    pub fn outbox_hold(&self, account: &str, chat: &str, id: &str, at: Option<Timestamp>) -> Result<()> {
+        let Some(mut row) = self.outbox_row(account, chat, id)?.filter(|row| row.done.is_none()) else { return Ok(()) };
+        (row.phase, row.at) = (SendPhase::Scheduled, at);
+        (row.code, row.detail, row.retry) = (String::new(), None, false);
+        self.outbox_save(&row)
+    }
+
+    /// Nothing that was deleted is sent any more, or again: the rows go of
+    /// which no message is left. What its network is being given now is marked
+    /// as settled, whatever becomes of it.
+    fn outbox_drop_orphans(&self, account: &str, chat: &str) -> Result<()> {
+        for sql in [
+            "UPDATE outbox SET done = created WHERE account = ?1 AND chat = ?2 AND done IS NULL AND phase = 'sending' AND NOT EXISTS(",
+            "DELETE FROM outbox WHERE account = ?1 AND chat = ?2 AND NOT (phase = 'sending' AND done = created) AND NOT EXISTS(",
+        ] {
+            let sql = format!(
+                "{sql} SELECT 1 FROM messages AS m WHERE m.account = ?1 AND m.chat = ?2
+                     AND (m.id = outbox.local_id OR m.id = outbox.remote OR m.id IN (
+                         SELECT json_extract(value, '$.local') FROM json_each(outbox.parts)
+                         UNION SELECT json_extract(value, '$.remote') FROM json_each(outbox.parts)))
+                     AND CASE WHEN json_valid(m.data) THEN json_extract(m.data, '$.content.type') END IS NOT 'deleted')"
+            );
+            self.db.prepare_cached(&sql)?.execute(params![account, chat])?;
+        }
+        Ok(())
+    }
+
+    /// What was to leave for `old` leaves for `new`, behind what waits there.
+    fn outbox_move(&self, account: &str, old: &str, new: &str, prefix: &str) -> Result<()> {
+        for mut row in self.outbox_found("account = ?1 AND chat = ?2 ORDER BY seq", &[&account, &old])? {
+            self.outbox_remove(account, old, &row.local_id)?;
+            row.chat = new.to_string();
+            for id in row.parts.iter_mut().filter_map(|part| part.remote.as_mut()).chain(row.remote.as_mut()) {
+                id.insert_str(0, prefix);
+            }
+            self.outbox_push(&mut [row], &[])?;
+        }
+        self.db.execute("DELETE FROM outbox WHERE account = ?1 AND chat = ?2", params![account, old])?;
+        Ok(())
     }
 
     /// The newest message of a chat, for its list preview.
@@ -1259,28 +1555,6 @@ mod tests {
         assert_eq!(ids(None, 1)[0], "m0");
         s.save_message(&Message { order: 16, ..msg("m0", 10) }).unwrap();
         assert_eq!(ids(None, 1).last().unwrap(), "m0");
-    }
-
-    #[test]
-    fn fail_pending_sets_the_reason() {
-        let s = Store::in_memory();
-        let pending = |id: &str| Message { outgoing: true, status: Delivery::Pending, ..msg(id, 10) };
-        s.save_message(&pending("local-1700000000000-4")).unwrap();
-        let refused = Message { status: Delivery::Failed, error: Some("no".into()), ..pending("local-1700000000000-5") };
-        s.save_message(&refused).unwrap();
-        s.save_message(&msg("m1", 20)).unwrap();
-
-        assert_eq!(s.fail_pending().unwrap().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["local-1700000000000-4"]);
-        let unsent = s.message("a", "c", "local-1700000000000-4").unwrap().unwrap();
-        assert_eq!(unsent.status, Delivery::Failed);
-        assert_eq!(unsent.error.as_deref(), Some("The service stopped before this was sent"));
-        let send = unsent.send.clone().unwrap();
-        assert_eq!((send.phase, send.code.as_str(), send.retry, send.at), (SendPhase::Failed, "unconfirmed", true, None));
-        assert_eq!(unsent.content, Content::Text { body: "body local-1700000000000-4".into() });
-        // One that had failed before keeps its own reason.
-        assert_eq!(s.message("a", "c", &refused.id).unwrap().unwrap(), refused);
-        assert_eq!(s.message("a", "c", "m1").unwrap().unwrap().status, Delivery::Sent);
-        assert!(s.fail_pending().unwrap().is_empty());
     }
 
     #[test]
@@ -1510,6 +1784,58 @@ mod tests {
         let row = |account: &str, id: &str, archived, muted| (account.to_string(), id.to_string(), archived, muted);
         assert_eq!(unread(None), [row("b", "always", false, true), row("a", "over", false, false), row("a", "ana", true, false)]);
         assert_eq!(unread(Some("b")).len(), 1);
+    }
+
+    /// The unread chats of an account, those that are archived and those that
+    /// are muted with a mark each.
+    fn unread(s: &Store) -> Vec<String> {
+        let marked = |(_, id, archived, muted)| format!("{id}{}{}", if archived { " archived" } else { "" }, if muted { " muted" } else { "" });
+        s.unread_chats(None, 60).unwrap().into_iter().map(marked).collect()
+    }
+
+    #[test]
+    fn unread_chats_reports_archived_apart() {
+        let s = Store::in_memory();
+        let of = |id, last_ts, unread, marked_unread, archived, muted| Chat { unread, marked_unread, archived, muted, last_ts, ..chat(id) };
+        for chat in [
+            of("read", 9, 0, false, false, false),
+            of("new", 8, 1, false, false, false),
+            of("marked", 7, 0, true, false, false),
+            of("away", 6, 2, false, true, false),
+            of("away and silent", 5, 0, true, true, true),
+            of("silent", 4, 1, false, false, true),
+        ] {
+            s.save_chat(&chat).unwrap();
+        }
+        assert_eq!(unread(&s), ["new", "marked", "away archived", "away and silent archived muted", "silent muted"]);
+    }
+
+    #[test]
+    fn a_topic_does_not_count_twice() {
+        let s = Store::in_memory();
+        s.save_chat(&Chat { unread: 2, shape: "forum".into(), pinned: true, ..chat("forum") }).unwrap();
+        s.save_chat(&Chat { unread: 2, shape: "topic".into(), pinned: true, ..chat("topic") }).unwrap();
+        assert_eq!((unread(&s), s.pinned_chats("a").unwrap()), (vec!["forum".to_string()], 1));
+    }
+
+    #[test]
+    fn a_locked_chat_is_in_no_count() {
+        let s = Store::in_memory();
+        s.save_chat(&Chat { unread: 2, locked: true, ..chat("locked") }).unwrap();
+        s.save_chat(&Chat { unread: 2, ..chat("open") }).unwrap();
+        assert_eq!(unread(&s), ["open"]);
+    }
+
+    #[test]
+    fn push_is_all_or_nothing() {
+        let s = Store::in_memory();
+        s.db.execute_batch("CREATE TRIGGER no BEFORE INSERT ON messages WHEN NEW.id = 'local-2' BEGIN SELECT RAISE(ABORT, 'no'); END").unwrap();
+        let of = |id: &str| Row::new("a", "c", id, Outgoing::Text { body: id.into(), entities: Vec::new() }, SendOptions::default(), 1);
+        let told = |id: &str| Message { outgoing: true, ..msg(id, 1) };
+        assert!(s.outbox_push(&mut [of("local-1"), of("local-2")], &[told("local-1"), told("local-2")]).is_err());
+        assert!(s.outbox_open().unwrap().is_empty() && s.message("a", "c", "local-1").unwrap().is_none());
+        s.outbox_push(&mut [of("local-1")], &[told("local-1")]).unwrap();
+        assert!(s.outbox_open().unwrap().len() == 1 && s.message("a", "c", "local-1").unwrap().is_some());
     }
 
     #[test]

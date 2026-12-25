@@ -7,7 +7,8 @@ that everything was stored, and removes the account. Then it links it again and
 goes through the settings, and once more for the downloads and the storage and
 for the conversation that has a file of each kind: what arrives, what is sent,
 what is changed, deleted, forwarded and found again, and with and without a
-program that converts audio. Then come the conversations of several networks,
+program that converts audio. Then comes what cannot leave at once, which waits
+and goes by itself, also after a restart, the conversations of several networks,
 a second account, what a network tells of twice or under another name, and the
 calls, and last what the switches of the user stop:
 muted conversations, paused accounts, and when the service runs at all. Among
@@ -189,6 +190,75 @@ def settles(client, sent):
     return message
 
 
+def messages_of(client, account, chat):
+    """The messages of a conversation by their ids, the oldest first."""
+    page = client.call("get_messages", account=account, chat=chat, before=None, limit=200)
+    return {m["id"]: m for m in page["messages"]}
+
+
+def comes_true(match, why, timeout=10):
+    """Looks until `match` gives something, and returns that."""
+    deadline = time.time() + timeout
+    while not (found := match()):
+        assert time.time() < deadline, why
+        time.sleep(0.05)
+    return found
+
+
+# What `stage_sends` leaves behind, and how each of them is on its way.
+STAGED = {"local-demo-failed": "failed", "local-demo-waiting": "waiting", "local-demo-uploading": "uploading"}
+
+
+def demo_account(client):
+    return next(a["id"] for a in client.call("list_accounts")["accounts"] if a["protocol"] == "demo")
+
+
+def stage_sends(client, seconds=45):
+    """Leaves three messages in the conversation `ana` of the demo account: a
+    photo that failed and can be tried again, a text that waits for so many
+    seconds, and a photo that is stuck on its way up. They go through the queue
+    like those of anybody. Returns them by their ids; `unstage_sends` takes them
+    back, and until then the photo that is stuck holds what is written there."""
+    account = demo_account(client)
+
+    def send(local, item):
+        client.call("send", account=account, chat="ana", item=item, options={"local_id": local})
+
+    def staged():
+        messages = messages_of(client, account, "ana")
+        there = {local: messages.get(local) for local in STAGED}
+        are_so = all(m and m["send"] and m["send"]["phase"] == STAGED[local] for local, m in there.items())
+        return there if are_so else None
+
+    with tempfile.TemporaryDirectory(prefix="confluence-staged-", dir="/var/tmp") as folder:
+        def photo(name, color, caption):
+            path = os.path.join(folder, name)
+            write_png(path, 640, 480, color)
+            return {"type": "media", "kind": "image", "path": path, "mime": "image/png", "caption": caption}
+
+        send("local-demo-failed", photo("harbour.png", (52, 101, 164, 255), "/fail upload"))
+        send("local-demo-waiting", {"type": "text", "body": f"/wait {seconds}"})
+        send("local-demo-uploading", photo("lighthouse.png", (206, 92, 0, 255), "/stuck"))
+        # The service has copies of its own by then.
+        return comes_true(staged, "the messages are not on their way as they should be")
+
+
+def unstage_sends(client):
+    """Takes back what `stage_sends` left, and waits until one can write there
+    at once, which takes as long as the text had to wait."""
+    account = demo_account(client)
+    for local in messages_of(client, account, "ana").keys() & STAGED.keys():
+        client.call("delete_message", account=account, chat="ana", message=local, for_everyone=True)
+    while True:
+        waits = [a.get("send_wait") for a in client.call("list_accounts")["accounts"] if a["id"] == account]
+        chats = client.call("list_chats", account=account)["chats"]
+        waits += [(chat.get("limits") or {}).get("next_send") for chat in chats if chat["id"] == "ana"]
+        left = max(until or 0 for until in waits) / 1000 - time.time()
+        if left <= 0:
+            return
+        time.sleep(min(left + 0.01, 1))
+
+
 def refused(client, why, method, **params):
     """Asks for something that must be refused, for this reason."""
     try:
@@ -331,6 +401,7 @@ def downloads_and_storage(c, env):
     return account, note["id"]
 
 
+UNCONFIRMED = "The network did not confirm it. It may have arrived"
 NO_CONVERTER = "This audio is not Ogg/Opus and no converter is installed (ffmpeg or gstreamer1.0-tools)"
 # What the settings of the start let come by itself of the conversation with
 # the samples, and what waits to be asked for.
@@ -361,6 +432,10 @@ class Samples:
                                        and e["transfer"]["state"] in ends)["transfer"]
         assert found["state"] == state, found
         return found
+
+    def copy(self, message, name):
+        """Where the service keeps its copy of a file that it was given."""
+        return os.path.join(self.folder, "outgoing", message["id"], name)
 
     def text(self, body):
         return self.client.call("send_text", account=self.account, chat="media", body=body, reply_to=None)["message"]
@@ -469,15 +544,17 @@ def samples_leave(s, own, converter):
     voice, wav, song = (os.path.join(own, name) for name in ("voice.ogg", "Tone.wav", "song.mp3"))
     before = {path: os.path.getsize(path) for path in (voice, wav, song)}
     c.events.clear()
-    got = s.sent(s.send(voice, "voice", "audio/x-opus+ogg"), "Voice message received: Ogg/Opus mono, 7 s")
-    assert (got["kind"], got["mime"], got["path"]) == ("voice", "audio/ogg; codecs=opus", voice), got
+    message = s.send(voice, "voice", "audio/x-opus+ogg")
+    got = s.sent(message, "Voice message received: Ogg/Opus mono, 7 s")
+    assert (got["kind"], got["mime"], got["path"]) == ("voice", "audio/ogg; codecs=opus", s.copy(message, "voice.ogg")), got
 
     # A voice message is one or does not leave, and never as something else.
     c.events.clear()
     message = s.send(wav, "voice", "audio/x-wav")
     if converter:
         got = s.sent(message, "Voice message received: Ogg/Opus mono, 3 s")
-        assert os.path.dirname(got["path"]) == os.path.join(s.folder, "outgoing"), got
+        folder, name = os.path.split(got["path"])
+        assert folder == s.copy(message, "")[:-1] and os.listdir(folder) == [name], got
         assert got["file_name"] == "Tone.ogg" and got["size"] == os.path.getsize(got["path"]) and got["waveform"], got
     else:
         left = s.not_sent(message, NO_CONVERTER)
@@ -490,22 +567,23 @@ def samples_leave(s, own, converter):
         assert again["id"] != message["id"] and again["content"]["kind"] == "audio" and again["status"] == "pending", again
         c.wait_event(lambda e: e["event"] == "message_removed" and e["message"] == message["id"])
         got = s.sent(again, "File received: Tone.wav")
-        assert (got["kind"], got["path"]) == ("file", wav) and message["id"] not in s.messages(), got
+        assert (got["kind"], got["path"]) == ("file", s.copy(again, "Tone.wav")) and message["id"] not in s.messages(), got
 
     # This conversation is one of WhatsApp, which does not play every format.
     c.events.clear()
-    got = s.sent(s.send(song, "audio", "audio/x-mp3"), "Audio received: audio/mpeg")
-    assert (got["kind"], got["mime"], got["path"]) == ("audio", "audio/mpeg", song), got
+    message = s.send(song, "audio", "audio/x-mp3")
+    got = s.sent(message, "Audio received: audio/mpeg")
+    assert (got["kind"], got["mime"], got["path"]) == ("audio", "audio/mpeg", s.copy(message, "song.mp3")), got
     c.events.clear()
     message = s.send(wav, "audio", "audio/x-wav")
     if converter:
         got = s.sent(message, "Audio received: audio/ogg; codecs=opus")
         assert got["kind"] == "audio" and got["file_name"] == "Tone.ogg", got
         # Some networks take the name from the file itself.
-        assert got["path"] == os.path.join(s.folder, "outgoing", message["id"], "Tone.ogg"), got
+        assert got["path"] == s.copy(message, "Tone.ogg"), got
     else:
         got = s.sent(message, "File received: Tone.wav")
-        assert (got["kind"], got["mime"], got["path"]) == ("file", "audio/x-wav", wav), got
+        assert (got["kind"], got["mime"], got["path"]) == ("file", "audio/x-wav", s.copy(message, "Tone.wav")), got
     assert {path: os.path.getsize(path) for path in before} == before
 
 
@@ -535,7 +613,7 @@ def samples_change(s, own):
     c.wait_event(lambda e: e["event"] == "message_removed" and e["message"] == sent["id"])
     assert sent["id"] not in s.messages()
     refused(c, "no such message", "delete_message", **s.of(sent["id"]), for_everyone=False)
-    # A recording goes with its message, and a file of the user does not.
+    # What was made, or copied, to send a message goes with it.
     made = os.path.join(s.folder, "outgoing")
     for message in s.messages().values():
         if message["outgoing"] and message["content"].get("kind") == "voice":
@@ -557,13 +635,16 @@ def samples_change(s, own):
     copy = c.call("forward", **s.of("m-photo"), to_account=s.account, to_chat="media")["message"]
     copy = settles(c, copy)
     photos = [m for m in s.messages().values() if m["content"].get("caption") == "Sunset from the roof"]
-    assert [m["id"] for m in photos] == ["m-photo", copy["id"]] and photos[0]["content"]["path"] == photos[1]["content"]["path"], photos
+    assert [m["id"] for m in photos] == ["m-photo", copy["id"]], photos
+    first, second = (m["content"]["path"] for m in photos)
+    with open(first, "rb") as one, open(second, "rb") as other:
+        assert second.startswith(made) and one.read() == other.read(), photos
     assert found(chat=None, query="sunset", limit=1) == ([copy["id"]], True)
     assert found(chat=None, query="sunset", limit=1, before=copy["ts"], before_id=copy["id"]) == (["m-photo"], False)
     refused(c, "Could not forward: the file is no longer available", "forward", **s.of("m-gone"),
             to_account=s.account, to_chat="media")
     c.call("delete_message", **s.of(copy["id"]), for_everyone=False)
-    assert os.path.isfile(copy["content"]["path"]), copy
+    assert os.path.isfile(first) and not os.path.exists(second), copy
 
     # Every voice message once, the newest first.
     notes, last = [], {}
@@ -577,15 +658,17 @@ def samples_change(s, own):
     assert [m["id"] for m in notes] == voices[::-1] and {"m-voice-1", "m-voice-2"} < set(voices), (notes, voices)
 
     # One that fails stays the same message however often it is tried, and says
-    # why it failed.
+    # why it failed. An interface from before the queue asks for that with
+    # `resend`, and reads the state and the reason of the message alone.
     c.events.clear()
     first = s.text("/fail")
-    for _ in range(2):
-        left = s.not_sent(first, "the demo was asked to fail")
+    for method in ("resend", "retry_send"):
+        left = s.not_sent(first, UNCONFIRMED)
         assert left["send"]["phase"] == "failed" and left["send"]["code"] == "unconfirmed" and left["send"]["retry"], left
-        again = c.call("resend", **s.of(first["id"]))["message"]
-        assert again["id"] == first["id"] and again["status"] == "pending" and again["send"] is None, again
-    s.not_sent(first, "the demo was asked to fail")
+        again = c.call(method, **s.of(first["id"]))["message"]
+        assert again["id"] == first["id"] and again["status"] == "pending" and again["error"] is None, again
+        assert again["send"]["phase"] == "queued", again
+    s.not_sent(first, UNCONFIRMED)
     c.call("delete_message", **s.of(first["id"]), for_everyone=True)
     assert first["id"] not in s.messages()
 
@@ -597,6 +680,128 @@ def samples_change(s, own):
         time.sleep(1)
         same = [m for m in s.messages().values() if m["outgoing"] and m["content"].get("body") == body]
         assert [m["id"] for m in same] == [final["id"]] and same[0]["replaces"] is None, same
+
+
+def what_waits_goes_by_itself(c, account, folder):
+    """What cannot leave at once, or not as one, and what is given twice.
+    `folder`: one of the user, for the pictures."""
+    luis = {"account": account, "chat": "luis"}
+
+    def send(chat, item, **options):
+        return c.call("send", account=account, chat=chat, item=item, options=options)["message"]
+
+    def text(body, chat="luis", **options):
+        return send(chat, {"type": "text", "body": body}, **options)
+
+    def mine(chat="luis"):
+        return [m for m in messages_of(c, account, chat).values() if m["outgoing"]]
+
+    def now(message, chat="luis"):
+        return messages_of(c, account, chat)[message["id"]]
+
+    def pace(chat="luis"):
+        return next(ch for ch in c.call("list_chats", account=account)["chats"] if ch["id"] == chat)["limits"]
+
+    assert "outbox" in c.call("hello")["features"]
+    # Given twice, as after a connection to the service that broke, it is one.
+    c.events.clear()
+    first = text("Only once", local_id="local-smoke-once")
+    assert first["id"] == "local-smoke-once" and first["status"] == "pending", first
+    assert text("Only once", local_id="local-smoke-once")["id"] == first["id"]
+    final = settles(c, first)
+    assert text("Only once", local_id="local-smoke-once")["id"] == final["id"]
+    assert [m["id"] for m in mine() if m["content"].get("body") == "Only once"] == [final["id"]]
+    refused(c, "Bad request", "send", **luis, item={"type": "text", "body": "x"}, options={"local_id": "mine"})
+
+    # Without a connection everything waits, and then goes in its order; what
+    # is taken back meanwhile does not.
+    c.events.clear()
+    lost = text("/offline 2")
+    state_of_account(c, account, "offline")
+    one, never, two = text("One"), text("Never"), text("Two")
+    waiting = comes_true(lambda: (now(lost)["send"] or {}).get("phase") == "waiting" and now(lost), "nothing waits")
+    assert waiting["send"]["code"] == "offline" and waiting["status"] == "pending" and waiting["error"] is None, waiting
+    for behind in (one, never, two):
+        behind = now(behind)
+        assert behind["status"] == "pending" and behind["send"]["phase"] in ("queued", "waiting"), behind
+    c.call("delete_message", **luis, message=never["id"], for_everyone=False)
+    c.wait_event(lambda e: e["event"] == "message_removed" and e["message"] == never["id"])
+    state_of_account(c, account, "online")
+    settled = [settles(c, message)["id"] for message in (lost, one, two)]
+    bodies = [m["content"].get("body") for m in mine()]
+    assert bodies[-3:] == ["/offline 2", "One", "Two"] and "Never" not in bodies, bodies
+    assert [m["id"] for m in mine()][-3:] == settled
+
+    # The network may ask to wait, and says for how long.
+    c.events.clear()
+    began = time.time()
+    slow = text("/wait 2")
+    waiting = comes_true(lambda: (now(slow)["send"] or {}).get("phase") == "waiting" and now(slow), "it does not wait")
+    assert waiting["send"]["code"] == "slow_mode" and waiting["send"]["at"] > began * 1000, waiting
+    assert pace()["next_send"] > began * 1000 + 1500, pace()
+    settles(c, slow)
+    assert time.time() - began >= 2
+    # Or there is a pace that a conversation has for everybody.
+    assert pace("tg-stargazers")["slow_mode"] == 10, pace("tg-stargazers")
+    settles(c, text("Clear skies", chat="tg-stargazers"))
+    assert comes_true(lambda: pace("tg-stargazers").get("next_send"), "one could write at once") > time.time() * 1000 + 5000
+
+    # Two pictures as one, and one text as two.
+    c.events.clear()
+    items = []
+    for name, color in (("one.png", (200, 30, 30, 255)), ("two.png", (30, 30, 200, 255))):
+        write_png(os.path.join(folder, name), 64, 48, color)
+        items.append({"kind": "image", "path": os.path.join(folder, name), "mime": "image/png"})
+    items[0]["caption"] = "Red and blue"
+    sent = send("luis", {"type": "album", "items": items})
+    pictures = [m for m in mine() if m["content"].get("mime") == "image/png"]
+    assert len(pictures) == 2 and pictures[0]["id"] == sent["id"] and {m["album"] for m in pictures} == {sent["id"]}, pictures
+    for picture in pictures:
+        settles(c, picture)
+    pictures = [m for m in mine() if m["content"].get("mime") == "image/png"]
+    assert [m["content"]["caption"] for m in pictures] == ["Red and blue", None], pictures
+    assert len({m["album"] for m in pictures}) == 1 and {m["status"] for m in pictures} == {"sent"}, pictures
+
+    limit = pace("tg-old-flat")["text"]
+    words = " ".join(f"word{n}" for n in range(limit // 6))
+    assert limit < len(words) < 2 * limit, len(words)
+    before = len(mine("tg-old-flat"))
+    sent = text(words, chat="tg-old-flat")
+    parts = mine("tg-old-flat")[before:]
+    assert len(parts) == 2 and parts[0]["id"] == sent["id"] and all(len(m["content"]["body"]) <= limit for m in parts), parts
+    for part in parts:
+        settles(c, part)
+    assert " ".join(m["content"]["body"] for m in mine("tg-old-flat")[before:]) == words
+
+    # One that arrived although nobody said so, and is tried again.
+    c.events.clear()
+    unsure = text("/fail-delivered")
+    left = arrives(c, "luis", lambda m: m["id"] == unsure["id"] and m["status"] == "failed")
+    assert left["error"] == UNCONFIRMED and left["send"]["retry"] is True, left
+    assert c.call("retry_send", **luis, message=unsure["id"])["message"]["id"] == unsure["id"]
+    final = settles(c, unsure)
+    time.sleep(1.5)
+    assert [m["id"] for m in mine() if m["content"].get("body") == "/fail-delivered"] == [final["id"]], mine()
+
+
+def stage_sends_gives_the_three_states(c, account):
+    before = messages_of(c, account, "ana")
+    staged = stage_sends(c, 4)
+    failed, waiting, uploading = (staged[local]["send"] for local in STAGED)
+    assert (failed["code"], failed["retry"], staged["local-demo-failed"]["status"]) == ("upload", True, "failed"), failed
+    assert waiting["code"] == "slow_mode" and waiting["at"] > time.time() * 1000, waiting
+    photo = staged["local-demo-uploading"]
+    assert photo["status"] == "pending" and os.path.isfile(photo["content"]["path"]), photo
+    size = photo["content"]["size"]
+    up = [t for t in c.call("list_transfers")["transfers"] if t["message"] == photo["id"]]
+    assert len(up) == 1 and up[0]["upload"] is True and (up[0]["done"], up[0]["total"]) == (size * 2 // 5, size), up
+    unstage_sends(c)
+    assert messages_of(c, account, "ana") == before and not os.path.exists(photo["content"]["path"])
+    assert c.call("list_transfers")["transfers"] == []
+    # They can be there once more, and one can write again.
+    assert stage_sends(c, 3).keys() == STAGED.keys()
+    unstage_sends(c)
+    settles(c, c.call("send_text", account=account, chat="ana", body="and on", reply_to=None)["message"])
 
 
 def photos_have_their_time(s, env):
@@ -951,9 +1156,7 @@ def people_and_their_chats(c, account):
 
     c.call("set_blocked", account=account, user="bruno", blocked=True)
     assert chats()["bruno"]["blocked"] is True
-    message = ask("send_text", "bruno", body="hello?", reply_to=None)["message"]
-    failed = arrives(c, "bruno", lambda m: m["id"] == message["id"] and m["status"] == "failed")
-    assert failed["error"] == "You blocked this contact", failed
+    refused(c, "You blocked this contact", "send_text", account=account, chat="bruno", body="hello?", reply_to=None)
     c.call("set_blocked", account=account, user="bruno", blocked=False)
     assert not chats()["bruno"].get("blocked")
 
@@ -1445,12 +1648,19 @@ def main():
         assert arrives(c, "media", lambda m: m["outgoing"] and m.get("played"))["id"] == voices[-1]["id"], voices
 
         samples_change(s, own)
+        what_waits_goes_by_itself(c, account, own)
+        stage_sends_gives_the_three_states(c, account)
         photos_have_their_time(s, env)
         networks_and_accounts(c, account)
         one_message_is_one_bubble(c, account, sock)
         calls_go_as_told(c, account)
 
-        # The service ends while it is sending.
+        # The service ends while it is sending, and while something waits.
+        def say(body):
+            return c.call("send_text", account=account, chat="luis", body=body, reply_to=None)["message"]
+
+        waiting, behind = say("/wait 4"), say("After the wait")
+        comes_true(lambda: (messages_of(c, account, "luis")[waiting["id"]]["send"] or {}).get("phase") == "waiting", "it does not wait")
         message = s.send(large, "file", None)
         c.wait_event(lambda e: e["event"] == "transfer" and e["transfer"]["message"] == message["id"] and e["transfer"]["done"] > 0)
         there = files_below(s.folder)
@@ -1458,9 +1668,11 @@ def main():
         proc = start(daemon, {**env, "CONFLUENCE_NO_CONVERTER": "1"})
         c = Client(sock)
         s = Samples(c, account, env)
+        # All of it goes in the next run, in its order and once.
+        assert settles(c, message)["content"]["file_name"] == "large.bin"
+        settled = [settles(c, one)["id"] for one in (waiting, behind)]
+        assert [m["id"] for m in messages_of(c, account, "luis").values() if m["outgoing"]][-2:] == settled
         messages = s.messages()
-        left = messages[message["id"]]
-        assert left["status"] == "failed" and left["error"] == "The service stopped before this was sent", left
         assert messages["m-voice-1"]["played"] is True and not messages["m-voice-2"].get("played"), messages
 
         # What is here is not brought again, and what is brought again takes
@@ -1517,10 +1729,14 @@ def main():
         finally:
             for pid in converting(env["XDG_RUNTIME_DIR"]):
                 os.kill(pid, signal.SIGKILL)
+        # It is made anew in the next run, if there is a program for that.
         proc = start(daemon, env)
         s = Samples(Client(sock), account, env)
-        left = s.messages()[message["id"]]
-        assert left["status"] == "failed" and left["error"] == "The service stopped before this was sent", left
+        if converter:
+            assert settles(s.client, message)["content"]["file_name"] == "Tone.ogg"
+        else:
+            left = comes_true(lambda: s.messages()[message["id"]]["status"] == "failed" and s.messages()[message["id"]], "it still waits")
+            assert left["error"] == NO_CONVERTER, left
 
         # From here on, the switches: what is muted, and what is paused.
         assert "switches" in s.client.call("hello")["features"]

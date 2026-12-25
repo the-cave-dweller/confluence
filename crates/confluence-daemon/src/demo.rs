@@ -4,19 +4,20 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use confluence_convert::voice::{self, Inspection};
-use confluence_core::backend::{Backend, BackendRef, HostRef, LoginContext, MediaGone};
+use confluence_core::backend::{Backend, BackendRef, HostRef, LoginContext, MediaGone, SendFailed};
 use confluence_core::model::*;
+use tokio::task::AbortHandle;
 
 use crate::demo_calls::{self, Calls, Plot};
 use crate::demo_people::{self as people, ME, People, STARGAZER};
-use crate::hub::now_ms;
+use crate::hub::{lock, now_ms};
 use crate::rules;
 use crate::samples::{self, Sample};
 use crate::stickers;
@@ -30,6 +31,8 @@ const RECORDED: &str = "demo-voice-";
 const LAST_NOTE: &str = "demo-last-voice-note";
 /// Kept while the account is one that has to be linked again.
 const SIGNED_OUT: &str = "demo-signed-out";
+/// The commands that were heard before they were sent, one in each line.
+const HEARD: &str = "demo-heard";
 /// Kept while the account has stickers of its own on its network.
 const HAS_STICKERS: &str = "demo-has-stickers";
 /// Where the run of the service is kept in which it was last disconnected.
@@ -73,6 +76,9 @@ struct Demo {
     people: People,
     /// Its stickers are brought into the library.
     imports: AtomicBool,
+    /// The state it says it is in, and who waits for a word to end that.
+    state: Arc<Mutex<AccountState>>,
+    listener: Mutex<Option<AbortHandle>>,
     /// The small pictures of an account that is being linked. They are made
     /// before it is, so that it has its conversations from the first moment.
     pictures: Option<(PathBuf, PathBuf)>,
@@ -327,7 +333,8 @@ impl Demo {
         let (next, failed) = (AtomicU64::new(1), AtomicBool::new(false));
         let imports = AtomicBool::new(host.settings().stickers.import);
         let people = People::new(host.clone(), account);
-        Demo { host, account: account.to_string(), next, failed, calls, people, imports, pictures: None }
+        let (state, listener) = (Arc::new(Mutex::new(AccountState::Offline)), Mutex::default());
+        Demo { host, account: account.to_string(), next, failed, calls, people, imports, state, listener, pictures: None }
     }
 
     /// The small pictures of the photo and of the film.
@@ -667,8 +674,98 @@ impl Demo {
 
     /// Puts the account in another state a moment later.
     fn turns(&self, state: AccountState) {
+        self.is_in(state.clone());
         let account = self.account.clone();
         self.later(300, move |host| host.account_state(&account, state));
+    }
+
+    /// Remembers in which state it is, and listens as long as nothing is sent.
+    fn is_in(&self, state: AccountState) {
+        let is_online = state == AccountState::Online;
+        *lock(&self.state) = state;
+        let listener = (!is_online).then(|| self.listen());
+        if let Some(old) = std::mem::replace(&mut *lock(&self.listener), listener) {
+            old.abort();
+        }
+    }
+
+    /// Nothing leaves while the account is in such a state, and so `/online`
+    /// would never arrive. Here the network sees that it was written, and so
+    /// for the other commands that change the state.
+    fn listen(&self) -> AbortHandle {
+        let (host, account, chats, state) = (self.host.clone(), self.account.clone(), self.chats(), self.state.clone());
+        let listener = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(ms(300)).await;
+                if *lock(&state) == AccountState::Online {
+                    return;
+                }
+                let heard = host.load_secret(&account, HEARD).unwrap_or_default();
+                let waits = chats.iter().filter_map(|chat| host.get_chat(&account, chat));
+                let waits = waits.filter(|c| c.last_outgoing && c.last_status == Delivery::Pending).map(|c| c.preview.trim().to_string());
+                let asked = waits.filter(|line| !heard.lines().any(|known| known == line));
+                let Some((line, wanted)) = asked.filter_map(|line| state_asked_for(&line).map(|state| (line, state))).next() else {
+                    continue;
+                };
+                host.save_secret(&account, HEARD, &format!("{heard}{line}\n"));
+                host.save_secret(&account, SIGNED_OUT, if wanted == AccountState::NeedsLogin { "1" } else { "" });
+                *lock(&state) = wanted.clone();
+                host.account_state(&account, wanted);
+            }
+        });
+        listener.abort_handle()
+    }
+
+    /// Whether a command was heard before it was sent, which is said once.
+    fn was_heard(&self, line: &str) -> bool {
+        let heard = self.host.load_secret(&self.account, HEARD).unwrap_or_default();
+        let mut lines: Vec<&str> = heard.lines().collect();
+        let Some(at) = lines.iter().position(|known| *known == line) else { return false };
+        lines.remove(at);
+        self.host.save_secret(&self.account, HEARD, &lines.iter().map(|line| format!("{line}\n")).collect::<String>());
+        true
+    }
+
+    /// The connection is lost for so many seconds.
+    fn is_cut_off(&self, seconds: u64) {
+        self.is_in(AccountState::Offline);
+        self.host.account_state(&self.account, AccountState::Offline);
+        let (account, state) = (self.account.clone(), self.state.clone());
+        self.later(seconds * 1000, move |host| {
+            // Not if it was disconnected, or put in another one, meanwhile.
+            let mut state = lock(&state);
+            if *state == AccountState::Offline {
+                *state = AccountState::Online;
+                drop(state);
+                host.account_state(&account, AccountState::Online);
+            }
+        });
+    }
+
+    /// Fails when the words of a message ask for that: `/fail CODE`, `/wait N`
+    /// and `/offline N`. The last two are for its first try alone.
+    fn may_fail(&self, chat: &str, words: &str, local: Option<&str>) -> Result<()> {
+        let failed = |code: &str, retry_at| {
+            let code = people::FAILURES.iter().find(|known| **known == code).copied().unwrap_or(fail::UNCONFIRMED);
+            Err(SendFailed { code, detail: Some(ASKED_TO_FAIL.into()), retry_at }.into())
+        };
+        let mut words = words.split_whitespace();
+        let Some(command) = words.find(|word| matches!(*word, "/fail" | "/wait" | "/offline")) else { return Ok(()) };
+        let given = words.next().unwrap_or_default();
+        if command == "/fail" {
+            return failed(given, None);
+        }
+        // Another message may be given the same id once that one is gone.
+        let ours = local.and_then(|local| self.host.get_message(&self.account, chat, local));
+        if !ours.is_some_and(|m| self.people.is_first_try(&format!("{} {}", m.id, m.ts))) {
+            return Ok(());
+        }
+        let seconds = given.parse().unwrap_or(10);
+        if command == "/offline" {
+            self.is_cut_off(seconds);
+            return failed(fail::OFFLINE, None);
+        }
+        failed(fail::SLOW_MODE, Some(now_ms() + ms(seconds * 1000).as_millis() as Timestamp))
     }
 
     /// Brings the stickers the account has on its network into the library,
@@ -725,15 +822,14 @@ impl Demo {
     /// Does what a text asks for that is a command, or answers as a contact
     /// would: typing first, then the same words.
     fn answer(&self, chat: &str, body: &str) {
+        if let Some(state) = state_asked_for(body.trim()) {
+            if !self.was_heard(body.trim()) && state != AccountState::Online {
+                self.host.save_secret(&self.account, SIGNED_OUT, if state == AccountState::NeedsLogin { "1" } else { "" });
+                self.turns(state);
+            }
+            return;
+        }
         match body.trim() {
-            "/logout" => {
-                self.host.save_secret(&self.account, SIGNED_OUT, "1");
-                return self.turns(AccountState::NeedsLogin);
-            }
-            "/online" => {
-                self.host.save_secret(&self.account, SIGNED_OUT, "");
-                return self.turns(AccountState::Online);
-            }
             "/stickers" => {
                 self.host.save_secret(&self.account, HAS_STICKERS, "1");
                 return self.bring_stickers();
@@ -747,11 +843,6 @@ impl Demo {
                     self.later(300, move |host| host.message_played(&account, MEDIA, &note));
                 }
                 return;
-            }
-            body if body.split_whitespace().next() == Some("/error") => {
-                let message = body["/error".len()..].trim();
-                let message = if message.is_empty() { ASKED_TO_FAIL } else { message };
-                return self.turns(AccountState::Error { message: message.into() });
             }
             body => match demo_calls::asked_for(body) {
                 Some((video, Plot::Rings)) => return self.calls.ring_back(self.call_with(chat, video)),
@@ -782,6 +873,12 @@ impl Demo {
     /// Takes a file step by step.
     async fn upload(&self, chat: &str, media: &OutgoingMedia) {
         let total = std::fs::metadata(&media.path).map(|about| about.len()).unwrap_or(0);
+        if is_stuck(media) {
+            if let Some(message) = &media.local_id {
+                self.host.transfer_progress(&self.account, chat, message, total * 2 / 5, Some(total));
+            }
+            return std::future::pending().await;
+        }
         let (steps, pause) = pace(total);
         for step in 0..=steps {
             if step > 0 {
@@ -796,6 +893,25 @@ impl Demo {
         tokio::time::sleep(ms(100)).await;
     }
 
+    /// Takes several files as one, and tells of one after the other.
+    async fn take_album(&self, chat: &str, items: &[OutgoingMedia], options: &SendOptions) -> Result<String> {
+        for media in items {
+            self.upload(chat, media).await;
+        }
+        let caption = items.iter().find_map(|media| media.caption.as_deref()).unwrap_or_default();
+        self.may_fail(chat, caption, options.local_id.as_deref())?;
+        let ids: Vec<String> = items.iter().map(|_| self.id()).collect();
+        let Some(first) = ids.first().cloned() else { bail!("an album of nothing") };
+        for (at, (media, id)) in items.iter().zip(ids).enumerate() {
+            let ours = media.local_id.as_ref().and_then(|local| self.host.get_message(&self.account, chat, local));
+            let Some(ours) = ours else { continue };
+            let (replaces, album) = (Some(ours.id.clone()), Some(first.clone()));
+            let told = Message { id, replaces, album, status: Delivery::Sent, reply_to: options.reply_to.clone(), ..ours };
+            self.later(200 * at as u64, move |host| host.upsert_message(told, false));
+        }
+        Ok(first)
+    }
+
     /// Looks at a file that was sent as `id`, and says what it is.
     async fn look_at(&self, media: &OutgoingMedia, id: &str) {
         if media.kind == MediaKind::Voice {
@@ -806,6 +922,11 @@ impl Demo {
             self.later(300, move |host| host.upsert_message(Message { ts: now_ms(), ..notice }, false));
         }
     }
+}
+
+/// Whether a file never gets further than a part of the way.
+fn is_stuck(media: &OutgoingMedia) -> bool {
+    media.caption.as_deref().is_some_and(|caption| caption.trim() == "/stuck")
 }
 
 const ASKED_TO_FAIL: &str = "the demo was asked to fail";
@@ -832,6 +953,18 @@ async fn seen(media: &OutgoingMedia) -> Option<String> {
         MediaKind::File => {
             Some(format!("File received: {}", path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default()))
         }
+        _ => None,
+    }
+}
+
+/// The state of the account that a text asks for.
+fn state_asked_for(line: &str) -> Option<AccountState> {
+    let (command, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    match (command, rest.trim()) {
+        ("/logout", "") => Some(AccountState::NeedsLogin),
+        ("/online", "") => Some(AccountState::Online),
+        ("/error", "") => Some(AccountState::Error { message: ASKED_TO_FAIL.into() }),
+        ("/error", message) => Some(AccountState::Error { message: message.into() }),
         _ => None,
     }
 }
@@ -877,9 +1010,11 @@ impl Backend for Demo {
             self.host.account_bridges(&self.account, bridges());
         }
         if self.host.load_secret(&self.account, SIGNED_OUT).is_some_and(|signed_out| !signed_out.is_empty()) {
+            self.is_in(AccountState::NeedsLogin);
             self.host.account_state(&self.account, AccountState::NeedsLogin);
             return Ok(());
         }
+        self.is_in(AccountState::Online);
         self.host.account_state(&self.account, AccountState::Online);
         self.bring_stickers();
         Ok(())
@@ -887,6 +1022,11 @@ impl Backend for Demo {
 
     async fn disconnect(&self) {
         self.calls.end_all("connection_lost");
+        if let Some(listener) = lock(&self.listener).take() {
+            listener.abort();
+        }
+        // Nothing that was to happen to this connection does.
+        *lock(&self.state) = AccountState::Connecting;
         self.host.save_secret(&self.account, PARTED, &std::process::id().to_string());
         self.host.account_state(&self.account, AccountState::Offline);
     }
@@ -919,11 +1059,20 @@ impl Backend for Demo {
                 self.upload(chat, media).await;
                 media.caption.as_deref().unwrap_or_default().trim()
             }
-            _ => bail!(rules::NOT_SERVED),
+            Outgoing::Album { items } => return self.take_album(chat, items, options).await,
+            Outgoing::Sticker { .. } | Outgoing::Pack { .. } | Outgoing::Gif { .. } => bail!(rules::NOT_SERVED),
+            _ => {
+                tokio::time::sleep(ms(250)).await;
+                ""
+            }
         };
+        self.may_fail(chat, words, options.local_id.as_deref())?;
         // The network tells of the message by itself, as it does to the other
         // devices of an account, and names the one that was sent.
-        let id = self.id();
+        let id = match options.local_id.as_ref().filter(|_| words == "/fail-delivered") {
+            Some(local) => format!("demo-{local}"),
+            None => self.id(),
+        };
         let local = options.local_id.as_ref().and_then(|local| self.host.get_message(&self.account, chat, local));
         let told = local.map(|ours| Message {
             id: id.clone(),
@@ -938,11 +1087,11 @@ impl Backend for Demo {
                 self.host.upsert_message(told, false);
                 tokio::time::sleep(ms(400)).await;
             }
-            ("/fail-delivered", Some(told)) => {
+            // Tried once more it is one that the network has, and says so.
+            ("/fail-delivered", Some(told)) if self.people.is_first_try(&id) => {
                 self.later(1000, move |host| host.upsert_message(told, false));
                 bail!("the demo lost the answer of its network");
             }
-            _ if words.contains("/fail") => bail!(ASKED_TO_FAIL),
             _ => {}
         }
         match item {
@@ -953,6 +1102,14 @@ impl Backend for Demo {
             _ => {}
         }
         Ok(id)
+    }
+
+    /// Only what never arrives begins before its turn, so that it can be seen.
+    async fn prepare(&self, chat: &str, media: &OutgoingMedia) -> Result<()> {
+        if is_stuck(media) {
+            self.upload(chat, media).await;
+        }
+        Ok(())
     }
 
     async fn edit_text(&self, chat: &str, message: &str, body: &str) -> Result<()> {
@@ -1652,7 +1809,8 @@ pub(crate) mod tests {
         // A file fails too when its caption says so.
         let media = OutgoingMedia { caption: Some("/fail".into()), ..Default::default() };
         let result = restore(hub.clone(), ACCOUNT).await.unwrap().send_media("luis", media).await;
-        assert_eq!(result.unwrap_err().to_string(), "the demo was asked to fail");
+        let failed = result.unwrap_err().downcast::<SendFailed>().unwrap();
+        assert_eq!((failed.code, failed.detail.as_deref()), (fail::UNCONFIRMED, Some(ASKED_TO_FAIL)));
     }
 
     /// The states an account went through, once it has come to that one.

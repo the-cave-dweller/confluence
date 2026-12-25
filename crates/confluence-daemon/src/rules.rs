@@ -11,6 +11,37 @@ pub const NOT_IN_CHAT: &str = "Not supported in this chat";
 pub const NOT_ON_ACCOUNT: &str = "Not supported by this account";
 pub const NOT_SERVED: &str = "Not supported by this service";
 
+/// What else is said of a message that cannot be sent, or was not. None has a
+/// number or a name in it: the interfaces translate each as a whole.
+pub mod say {
+    pub const EMPTY: &str = "empty message";
+    pub const NOT_ALLOWED: &str = "You cannot send messages here";
+    pub const NOT_MEMBER: &str = "You are no longer in this chat";
+    pub const BLOCKED: &str = "You blocked this contact";
+    pub const CHAT_GONE: &str = "This chat no longer exists";
+    pub const TOO_LARGE: &str = "The file is too large for this network";
+    pub const NEEDS_PLAN: &str = "This needs a paid plan of the network";
+    pub const PHONE_ONLY: &str = "To send and receive new messages in this chat, use your primary phone.";
+    pub const ADMINS_ONLY: &str = "Only administrators can write here";
+    pub const NO_WRITING: &str = "You cannot write here";
+    pub const TOPIC_CLOSED: &str = "This topic is closed";
+    pub const START_FIRST: &str = "Start the bot first";
+    pub const ACCEPT_FIRST: &str = "Accept the request first";
+    pub const NOT_THIS_KIND: &str = "This kind of message is not allowed in this chat";
+    pub const NO_REPLIES: &str = "Replies are not supported in this chat";
+    pub const NO_SCHEDULING: &str = "Scheduling is not supported in this chat";
+    pub const TIME_PASSED: &str = "That time has passed";
+    pub const TOO_SOON: &str = "That time is too soon";
+    pub const TOO_FAR: &str = "That time is too far away";
+    pub const NOT_LATER: &str = "This kind of message cannot be scheduled here";
+    pub const POLL_PART: &str = "This poll cannot have that here";
+    pub const LONG_CAPTION: &str = "The caption is too long";
+    pub const ALREADY_SENT: &str = "This message was already sent";
+    pub const PINS: &str = "The limit of pinned chats is reached";
+    pub const NEW_MESSAGE: &str = "New message";
+    pub const INVITATION: &str = "Invitation";
+}
+
 /// Whether a chat allows something, by its name in `model::cap`. One that lists
 /// what it allows is believed. For the others the flags of the account say it
 /// where there is one, and what every network could always do is allowed.
@@ -29,6 +60,322 @@ pub fn may(account: &Account, chat: &Chat, name: &str) -> bool {
         cap::SEND_STICKER | cap::SEND_REPLY | cap::MSG_REACT => true,
         _ => rights::allows(account, chat, name),
     }
+}
+
+/// Whether something that is written to a bot is what starts it.
+pub fn is_start(item: &Outgoing) -> bool {
+    matches!(item, Outgoing::Text { body, .. } if body.trim_start().starts_with("/start"))
+}
+
+/// Why nothing can be written in a chat, as far as that holds at that time.
+pub fn closed(chat: &Chat, now: Timestamp) -> Option<&str> {
+    let closed = chat.closed.as_ref().filter(|closed| closed.until.is_none_or(|until| until <= 0 || until > now))?;
+    Some(&closed.reason)
+}
+
+/// Whether something can be written in a chat, now or once what is in the way
+/// is over. An error is the sentence that says why not.
+pub fn may_write(chat: &Chat, item: &Outgoing, now: Timestamp) -> Result<(), &'static str> {
+    let why = match closed(chat, now) {
+        // It waits until the bridge is back.
+        Some("bridge") => return Ok(()),
+        Some("bot_not_started") if is_start(item) => return Ok(()),
+        Some("bot_not_started") => say::START_FIRST,
+        Some("admins_only" | "channel") => say::ADMINS_ONLY,
+        Some("not_member") => say::NOT_MEMBER,
+        Some("blocked") => say::BLOCKED,
+        Some("topic_closed") => say::TOPIC_CLOSED,
+        Some("deleted_account") => say::CHAT_GONE,
+        Some("needs_plan") => say::NEEDS_PLAN,
+        Some("request") => say::ACCEPT_FIRST,
+        Some("phone_only") => say::PHONE_ONLY,
+        Some(_) => say::NO_WRITING,
+        None => match chat.membership {
+            Membership::Member => return Ok(()),
+            Membership::Left | Membership::Removed | Membership::Banned => say::NOT_MEMBER,
+            Membership::Invited => say::ACCEPT_FIRST,
+            Membership::Requested | Membership::Visitor => say::NO_WRITING,
+        },
+    };
+    Err(why)
+}
+
+/// Whether a message can answer another one of the same chat. Not every
+/// network that does not list what it can do is able to with a file.
+pub fn may_reply(account: &Account, chat: &Chat, item: &Outgoing) -> bool {
+    let has_files = matches!(item, Outgoing::Media(_) | Outgoing::Album { .. });
+    may(account, chat, cap::SEND_REPLY) && (chat.caps.is_some() || !has_files || account.features.reply_media)
+}
+
+/// Whether a chat takes such a file. A sentence says why not.
+fn takes_file(account: &Account, chat: &Chat, file: &OutgoingMedia) -> Result<(), &'static str> {
+    let lists = chat.caps.is_some();
+    let name = match file.kind {
+        // Whoever does not say what a chat takes says nothing of these two.
+        MediaKind::Video if file.round && lists => cap::SEND_ROUND,
+        MediaKind::Video | MediaKind::Image if file.gif && lists => cap::SEND_GIF,
+        MediaKind::Image => cap::SEND_PHOTO,
+        MediaKind::Video => cap::SEND_VIDEO,
+        MediaKind::File => cap::SEND_FILE,
+        MediaKind::Audio => cap::SEND_AUDIO,
+        MediaKind::Voice => cap::SEND_VOICE,
+        MediaKind::Sticker => cap::SEND_STICKER,
+    };
+    // It must not arrive as something that stays.
+    if !may(account, chat, name) || (file.view_once && !may(account, chat, cap::SEND_VIEW_ONCE)) {
+        return Err(say::NOT_THIS_KIND);
+    }
+    let longest = chat.limits.as_ref().and_then(|limits| limits.caption);
+    if longest.is_some_and(|longest| file.caption.as_ref().is_some_and(|caption| caption.chars().count() > longest as usize)) {
+        return Err(say::LONG_CAPTION);
+    }
+    Ok(())
+}
+
+/// The names of what is to be sent, as `ChatLimits::schedule_kinds` has them.
+fn kinds_of(item: &Outgoing) -> Vec<&'static str> {
+    let of_file = |file: &OutgoingMedia| match file.kind {
+        _ if file.gif => "gif",
+        MediaKind::Image => "image",
+        MediaKind::Video => "video",
+        MediaKind::Audio => "audio",
+        MediaKind::Voice => "voice",
+        MediaKind::Sticker => "sticker",
+        MediaKind::File => "file",
+    };
+    match item {
+        Outgoing::Text { .. } => vec!["text"],
+        Outgoing::Media(file) => vec![of_file(file)],
+        Outgoing::Album { items } => items.iter().map(of_file).collect(),
+        Outgoing::Sticker { .. } => vec!["sticker"],
+        Outgoing::Poll(_) => vec!["poll"],
+        Outgoing::Location(_) => vec!["location"],
+        Outgoing::Contacts { .. } => vec!["contacts"],
+        Outgoing::Dice { .. } => vec!["dice"],
+        Outgoing::Event(_) => vec!["event"],
+        Outgoing::Checklist(_) => vec!["checklist"],
+        Outgoing::Pack { .. } => vec!["pack"],
+        Outgoing::Gif { .. } => vec!["gif"],
+    }
+}
+
+/// Whether a network can hold something until `at`.
+fn may_wait(account: &Account, chat: &Chat, item: &Outgoing, at: Timestamp, now: Timestamp) -> Result<(), &'static str> {
+    if !may(account, chat, cap::SEND_SCHEDULE) {
+        return Err(say::NO_SCHEDULING);
+    }
+    let limits = chat.limits.clone().unwrap_or_default();
+    let ahead = |seconds: u32| now + Timestamp::from(seconds) * 1000;
+    if at <= now {
+        return Err(say::TIME_PASSED);
+    }
+    if at < ahead(limits.schedule_min.unwrap_or(10)) {
+        return Err(say::TOO_SOON);
+    }
+    if limits.schedule_max.is_some_and(|most| at > ahead(most)) {
+        return Err(say::TOO_FAR);
+    }
+    let kinds = &limits.schedule_kinds;
+    if !kinds.is_empty() && !kinds_of(item).iter().all(|kind| kinds.iter().any(|known| known == kind)) {
+        return Err(say::NOT_LATER);
+    }
+    Ok(())
+}
+
+/// Whether a poll can be made in a chat as it is.
+fn may_poll(chat: &Chat, poll: &Poll) -> Result<(), &'static str> {
+    let limits = chat.limits.as_ref();
+    let most = limits.and_then(|limits| limits.poll_options).map_or(usize::MAX, |most| most as usize);
+    let is_right = |right: u32| poll.options.get(right as usize).is_some();
+    if poll.question.trim().is_empty()
+        || !(2..=most).contains(&poll.options.len())
+        || poll.options.iter().any(|option| option.text.trim().is_empty())
+        || (poll.quiz && !poll.correct.is_some_and(is_right))
+    {
+        return Err(crate::chats::BAD_REQUEST);
+    }
+    // It would be another poll without any of these.
+    let has = |part: &str| limits.is_some_and(|limits| limits.poll_parts.iter().any(|known| known == part));
+    let parts = [
+        (poll.anonymous, "anonymous"),
+        (poll.ends.is_some(), "ends"),
+        (poll.can_add, "open"),
+        (poll.explanation.is_some(), "explanation"),
+    ];
+    if parts.iter().any(|(wanted, part)| *wanted && !has(part)) { Err(say::POLL_PART) } else { Ok(()) }
+}
+
+/// What is to be sent, as a chat takes it. What only decorates a message goes
+/// where there is no way to say it. Without what makes it what it is, or says
+/// when it leaves, it is refused, and the sentence says why. `origin`: the chat
+/// that the message is in which it answers, when it is another one.
+pub fn sendable(
+    account: &Account,
+    chat: &Chat,
+    origin: Option<&Chat>,
+    mut item: Outgoing,
+    mut options: SendOptions,
+    now: Timestamp,
+) -> Result<(Outgoing, SendOptions), &'static str> {
+    let can = |name: &str| if may(account, chat, name) { Ok(()) } else { Err(say::NOT_THIS_KIND) };
+    let bad = |is_bad: bool| if is_bad { Err(crate::chats::BAD_REQUEST) } else { Ok(()) };
+    match &item {
+        Outgoing::Text { body, .. } if body.trim().is_empty() => return Err(say::EMPTY),
+        Outgoing::Text { .. } => can(cap::SEND_TEXT)?,
+        Outgoing::Media(file) => takes_file(account, chat, file)?,
+        Outgoing::Album { items } => {
+            bad(items.is_empty())?;
+            for file in items {
+                takes_file(account, chat, file)?;
+                let is_apart = file.round || matches!(file.kind, MediaKind::Voice | MediaKind::Sticker);
+                if is_apart && items.len() > 1 {
+                    return Err(say::NOT_THIS_KIND);
+                }
+            }
+        }
+        Outgoing::Poll(poll) => {
+            can(cap::SEND_POLL)?;
+            if poll.quiz {
+                can(cap::SEND_QUIZ)?;
+            }
+            may_poll(chat, poll)?;
+        }
+        Outgoing::Location(place) => {
+            can(cap::SEND_LOCATION)?;
+            let is_on_earth = place.latitude.unsigned_abs() <= 90_000_000 && place.longitude.unsigned_abs() <= 180_000_000;
+            bad(!is_on_earth || place.live_until.is_some())?;
+        }
+        Outgoing::Contacts { contacts } => {
+            can(cap::SEND_CONTACT)?;
+            bad(contacts.is_empty())?;
+        }
+        Outgoing::Dice { emoji } => {
+            can(cap::SEND_DICE)?;
+            bad(emoji.trim().is_empty())?;
+        }
+        Outgoing::Event(event) => {
+            can(cap::SEND_EVENT)?;
+            bad(event.name.trim().is_empty() || event.start <= 0)?;
+        }
+        Outgoing::Checklist(list) => {
+            can(cap::SEND_CHECKLIST)?;
+            bad(list.title.trim().is_empty() || list.items.is_empty())?;
+        }
+        // The hub makes a file of it before.
+        Outgoing::Sticker { .. } => return Err(say::NOT_THIS_KIND),
+        Outgoing::Pack { .. } | Outgoing::Gif { .. } => return Err(NOT_SERVED),
+    }
+
+    // A chat that does not list what it takes is not known to lack any of
+    // these: its backend leaves out what it cannot say.
+    let shows = |name: &str| chat.caps.is_none() || rights::allows(account, chat, name);
+    let formatted = |entities: &mut Vec<TextEntity>| {
+        entities.retain(|entity| match entity.kind.as_str() {
+            "mention" => shows(cap::SEND_MENTION),
+            "emoji" => shows(cap::SEND_CUSTOM_EMOJI),
+            _ => shows(cap::SEND_FORMAT),
+        });
+    };
+    let plain = |file: &mut OutgoingMedia| {
+        formatted(&mut file.entities);
+        file.spoiler &= shows(cap::SEND_SPOILER);
+        if !shows(cap::SEND_HD) {
+            file.quality = MediaQuality::Standard;
+        }
+    };
+    match &mut item {
+        Outgoing::Text { entities, .. } => formatted(entities),
+        Outgoing::Media(file) => plain(file),
+        Outgoing::Album { items } => items.iter_mut().for_each(plain),
+        _ => {}
+    }
+
+    options.reply_chat = options.reply_chat.filter(|from| *from != chat.id);
+    if options.reply_to.is_some() {
+        let answers = match &options.reply_chat {
+            Some(_) => origin.is_some_and(|origin| may(account, origin, cap::SEND_REPLY_CHAT)),
+            None => may_reply(account, chat, &item),
+        };
+        if !answers {
+            return Err(say::NO_REPLIES);
+        }
+    }
+    // An answer to a story.
+    if options.story.is_some() {
+        return Err(NOT_SERVED);
+    }
+    if let Some(at) = options.at {
+        bad(options.when_online)?;
+        may_wait(account, chat, &item, at, now)?;
+    }
+    if options.when_online && !may(account, chat, cap::SEND_WHEN_ONLINE) {
+        return Err(say::NO_SCHEDULING);
+    }
+    if options.reply_to.is_none() {
+        options.reply_chat = None;
+    }
+    options.quote = options.quote.filter(|quote| options.reply_to.is_some() && !quote.is_empty() && shows(cap::SEND_QUOTE));
+    options.preview = options.preview.filter(|_| shows(cap::SEND_PREVIEW) && matches!(item, Outgoing::Text { .. }));
+    options.silent &= shows(cap::SEND_SILENT);
+    options.effect = options.effect.filter(|_| shows(cap::SEND_EFFECT));
+    if !shows(cap::SEND_PREVIEW_LAYOUT) {
+        (options.preview_size, options.preview_above) = (None, false);
+    }
+    let names = chat.limits.as_ref().map(|limits| limits.send_as.as_slice()).unwrap_or_default();
+    options.send_as = options.send_as.filter(|name| names.iter().any(|known| known.id == *name));
+    Ok((item, options))
+}
+
+/// The messages, or albums, that something leaves as where one cannot hold all
+/// of it. Only the first answers another message.
+pub fn pieces(account: &Account, chat: &Chat, item: Outgoing, options: SendOptions) -> Vec<(Outgoing, SendOptions)> {
+    let limits = chat.limits.as_ref();
+    let items: Vec<Outgoing> = match item {
+        Outgoing::Text { body, entities } => match limits.and_then(|limits| limits.text) {
+            Some(limit) => {
+                let pieces = crate::outbox::split_text(&body, &entities, limit);
+                pieces.into_iter().map(|(body, entities)| Outgoing::Text { body, entities }).collect()
+            }
+            None => vec![Outgoing::Text { body, entities }],
+        },
+        Outgoing::Album { items } => {
+            let most = match limits.and_then(|limits| limits.album) {
+                _ if !may(account, chat, cap::SEND_ALBUM) => 1,
+                Some(most) => most.max(1) as usize,
+                None => usize::MAX,
+            };
+            // Pictures and videos go together, and nothing else does with them.
+            let class = |file: &OutgoingMedia| match file.kind {
+                MediaKind::Image | MediaKind::Video => 0,
+                MediaKind::Audio => 1,
+                _ => 2,
+            };
+            let mut albums: Vec<Vec<OutgoingMedia>> = Vec::new();
+            for file in items {
+                let same = albums.iter_mut().rev().find(|album| class(&album[0]) == class(&file));
+                match same.filter(|album| album.len() < most) {
+                    Some(album) => album.push(file),
+                    None => albums.push(vec![file]),
+                }
+            }
+            let whole = |mut items: Vec<OutgoingMedia>| match items.len() {
+                1 => Outgoing::Media(items.remove(0)),
+                _ => Outgoing::Album { items },
+            };
+            albums.into_iter().map(whole).collect()
+        }
+        item => vec![item],
+    };
+    let further = SendOptions {
+        reply_to: None,
+        quote: None,
+        reply_chat: None,
+        preview: None,
+        effect: None,
+        ..options.clone()
+    };
+    let with = std::iter::once(options).chain(std::iter::repeat(further));
+    items.into_iter().zip(with).collect()
 }
 
 /// How a notification is kept silent. `suppress-sound` is the hint there is for
@@ -86,21 +433,45 @@ pub struct Facts<'a> {
     pub answers_me: bool,
     /// Its conversation is here through another account too, which tells of it.
     pub mirrored: bool,
+    /// A notification of another part of its album is there.
+    pub album_shown: bool,
+    /// It is not the first thing that comes with an invitation.
+    pub invited_before: bool,
 }
+
+/// What is older than this when it comes does not ring any more: the device was
+/// off, or without a network.
+const LATE: Timestamp = 24 * 60 * 60 * 1000;
 
 /// How a message that notifies is shown.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Shown {
     pub source: Source,
-    /// With its text.
+    /// With its text, and the name of its chat.
     pub preview: bool,
     pub sound: bool,
+    /// It was sent without a sound: it does not wake the screen either.
+    pub quiet: bool,
+    /// It puts right what is shown already.
+    pub update: bool,
 }
 
 /// Whether a message notifies, and how.
 pub fn notify_decision(facts: &Facts) -> Option<Shown> {
-    let Facts { message, chat, settings, now, focused, answers_me, mirrored } = *facts;
-    if message.outgoing || focused || mirrored || is_muted(chat, now) {
+    let Facts { message, chat, settings, now, focused, answers_me, mirrored, album_shown, invited_before } = *facts;
+    let invited = chat.membership == Membership::Invited;
+    let says_nothing = match message.content {
+        // Its network tells of an invitation with one.
+        Content::Service(_) => !invited,
+        Content::Notice { .. } | Content::Deleted => true,
+        _ => false,
+    };
+    if message.outgoing || says_nothing || message.ts < now - LATE {
+        return None;
+    }
+    // Of a topic its forum tells. An archived chat is not among these: it
+    // notifies like any other. A mention in a muted one does not ring either.
+    if chat.shape == shape::TOPIC || focused || mirrored || is_muted(chat, now) || (invited && invited_before) {
         return None;
     }
     let source = Source::Message {
@@ -109,7 +480,13 @@ pub fn notify_decision(facts: &Facts) -> Option<Shown> {
         to_me: message.mention || answers_me,
     };
     let wanted = &settings.notifications;
-    source.allowed(settings).then_some(Shown { source, preview: wanted.preview, sound: wanted.sound })
+    source.allowed(settings).then_some(Shown {
+        source,
+        preview: wanted.preview && !chat.locked,
+        sound: wanted.sound && !message.silent && !album_shown,
+        quiet: message.silent,
+        update: album_shown,
+    })
 }
 
 /// Whether a chat is silent at that time. A mute whose time has passed silences
@@ -140,11 +517,26 @@ mod tests {
     }
 
     fn message() -> Message {
-        Message { account: "a".into(), chat: "c".into(), id: "m".into(), ..Default::default() }
+        Message { account: "a".into(), chat: "c".into(), id: "m".into(), ts: NOW, ..Default::default() }
+    }
+
+    /// A message that came just now, of which nothing special is known.
+    fn facts<'a>(message: &'a Message, chat: &'a Chat, settings: &'a Settings) -> Facts<'a> {
+        Facts {
+            message,
+            chat,
+            settings,
+            now: NOW,
+            focused: false,
+            answers_me: false,
+            mirrored: false,
+            album_shown: false,
+            invited_before: false,
+        }
     }
 
     fn decide(settings: &Settings, chat: &Chat, message: &Message, focused: bool, answers_me: bool) -> Option<Shown> {
-        notify_decision(&Facts { message, chat, settings, now: NOW, focused, answers_me, mirrored: false })
+        notify_decision(&Facts { focused, answers_me, ..facts(message, chat, settings) })
     }
 
     #[test]
@@ -198,6 +590,63 @@ mod tests {
     }
 
     #[test]
+    fn notify_decision_has_a_row_for_each_rule() {
+        let (all, bell) = (Settings::default(), |sound, quiet, update| Some((sound, quiet, update)));
+        let of = |content| Message { content, ..message() };
+        let service = || Content::Service(ServiceLine { text: "x".into(), ..Default::default() });
+        let (direct, group) = (chat(ChatKind::Direct), chat(ChatKind::Group));
+        let invited = Chat { membership: Membership::Invited, ..group.clone() };
+        let topic = Chat { shape: shape::TOPIC.into(), ..group.clone() };
+        type Change = fn(&mut Facts);
+        // What it is about, the message, its chat, what else is so, and
+        // whether it rings: with a sound, quietly, and over another one.
+        type Case<'a> = (&'static str, Message, &'a Chat, Change, Option<(bool, bool, bool)>);
+        let rows: Vec<Case> = vec![
+            ("a message", message(), &direct, |_| {}, bell(true, false, false)),
+            ("one of the user", Message { outgoing: true, ..message() }, &direct, |_| {}, None),
+            ("what happened in a group", of(service()), &group, |_| {}, None),
+            ("a word of the program", of(Content::Notice { body: "x".into() }), &direct, |_| {}, None),
+            ("one that was deleted", of(Content::Deleted), &direct, |_| {}, None),
+            ("a day old", message(), &direct, |facts| facts.now += LATE, bell(true, false, false)),
+            ("older than a day", message(), &direct, |facts| facts.now += LATE + 1, None),
+            ("on screen", message(), &direct, |facts| facts.focused = true, None),
+            ("here through another account", message(), &direct, |facts| facts.mirrored = true, None),
+            ("of a topic", message(), &topic, |_| {}, None),
+            ("sent without a sound", Message { silent: true, ..message() }, &direct, |_| {}, bell(false, true, false)),
+            ("a further part of an album", message(), &direct, |facts| facts.album_shown = true, bell(false, false, true)),
+            ("an invitation", of(service()), &invited, |_| {}, bell(true, false, false)),
+            ("more of the same", message(), &invited, |facts| facts.invited_before = true, None),
+            ("not an invitation", message(), &group, |facts| facts.invited_before = true, bell(true, false, false)),
+        ];
+        for (what, message, chat, change, expected) in rows {
+            let mut facts = facts(&message, chat, &all);
+            change(&mut facts);
+            let shown = notify_decision(&facts).map(|shown| (shown.sound, shown.quiet, shown.update));
+            assert_eq!(shown, expected, "{what}");
+        }
+    }
+
+    #[test]
+    fn an_archived_chat_that_is_not_muted_notifies() {
+        let archived = Chat { archived: true, ..chat(ChatKind::Direct) };
+        assert!(decide(&Settings::default(), &archived, &message(), false, false).is_some());
+    }
+
+    #[test]
+    fn an_archived_muted_chat_does_not() {
+        let archived = Chat { archived: true, muted: true, ..chat(ChatKind::Direct) };
+        assert!(decide(&Settings::default(), &archived, &message(), false, false).is_none());
+    }
+
+    #[test]
+    fn a_mute_that_ended_notifies_again() {
+        let (message, settings) = (message(), Settings::default());
+        let chat = Chat { muted: true, muted_until: Some(NOW), ..chat(ChatKind::Direct) };
+        let at = |now| notify_decision(&Facts { now, ..facts(&message, &chat, &settings) }).is_some();
+        assert_eq!((at(NOW - 1), at(NOW), at(NOW + 1)), (false, true, true));
+    }
+
+    #[test]
     fn the_text_and_the_sound_can_be_kept_back() {
         let shown = |changes| {
             let shown = decide(&settings(changes), &chat(ChatKind::Direct), &message(), false, false).unwrap();
@@ -206,6 +655,8 @@ mod tests {
         assert_eq!(shown(json!({})), (true, true));
         assert_eq!(shown(json!({"notifications": {"preview": false}})), (false, true));
         assert_eq!(shown(json!({"notifications": {"sound": false}})), (true, false));
+        let locked = Chat { locked: true, ..chat(ChatKind::Direct) };
+        assert!(!decide(&Settings::default(), &locked, &message(), false, false).unwrap().preview);
     }
 
     #[test]

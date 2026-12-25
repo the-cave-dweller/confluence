@@ -63,3 +63,41 @@ Contact: {}	Contacto: {}
 {} contacts	{} contactos
 Event: {}	Evento: {}
 List: {}	Lista: {}
+empty message	mensaje vacío
+No connection	Sin conexión
+The network did not confirm it. It may have arrived	La red no lo confirmó. Puede que haya llegado
+The network asks to wait before sending more	La red pide esperar antes de enviar más
+This group has slow mode	Este grupo tiene el modo lento
+The bridge is not connected	El puente no está conectado
+Could not encrypt it for every device	No se pudo cifrar para todos los dispositivos
+The file could not be uploaded	No se pudo subir el archivo
+This kind of message is not allowed here	Este tipo de mensaje no se permite aquí
+The other side does not accept this message	La otra persona no acepta este mensaje
+This chat no longer exists	Este chat ya no existe
+The text is too long	El texto es demasiado largo
+The file is too large for this network	El archivo es demasiado grande para esta red
+The network did not accept this file as media	La red no aceptó este archivo como multimedia
+The file is no longer on this device	El archivo ya no está en este dispositivo
+This needs a paid plan of the network	Esto requiere un plan de pago de la red
+The bridge refused the message	El puente rechazó el mensaje
+Not sent after a day of trying	No se envió tras un día de intentos
+Not sent	No enviado
+This kind of message is not allowed in this chat	Este tipo de mensaje no se permite en este chat
+Replies are not supported in this chat	En este chat no se puede responder a un mensaje
+Scheduling is not supported in this chat	En este chat no se pueden programar mensajes
+That time has passed	Esa hora ya pasó
+That time is too soon	Esa hora es demasiado pronto
+That time is too far away	Esa hora es demasiado lejana
+This kind of message cannot be scheduled here	Este tipo de mensaje no se puede programar aquí
+This poll cannot have that here	La encuesta no puede tener eso aquí
+The caption is too long	El texto que acompaña es demasiado largo
+This message was already sent	Este mensaje ya se envió
+Only administrators can write here	Solo los administradores pueden escribir aquí
+You cannot write here	No puedes escribir aquí
+This topic is closed	Este tema está cerrado
+Start the bot first	Inicia primero el bot
+Accept the request first	Acepta primero la solicitud
+To send and receive new messages in this chat, use your primary phone.	Para enviar y recibir mensajes nuevos en este chat, usa tu teléfono principal.
+The limit of pinned chats is reached	Se alcanzó el límite de chats fijados
+New message	Mensaje nuevo
+Invitation	Invitación

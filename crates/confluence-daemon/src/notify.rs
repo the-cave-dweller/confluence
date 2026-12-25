@@ -10,6 +10,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use async_trait::async_trait;
 use futures_util::StreamExt;
+use confluence_core::backend::Host;
 use confluence_core::ipc::{Event, Reply, Request};
 use confluence_core::model::{CallAction, CallInfo, Settings};
 use confluence_core::{APP_ID, APP_NAME};
@@ -18,11 +19,24 @@ use zbus::zvariant::Value;
 use zbus::{Connection, Proxy};
 
 use crate::hub::Hub;
-use crate::rules::{SILENT_WITHOUT_CATEGORY, Source};
+use crate::rules::{SILENT_WITHOUT_CATEGORY, Source, say};
 
 pub enum Note {
-    Message { source: Source, account: String, chat: String, title: String, body: String, icon: Option<String>, sound: bool },
-    /// The chat was read, or silenced: withdraw its notification.
+    Message {
+        source: Source,
+        account: String,
+        chat: String,
+        title: String,
+        body: String,
+        icon: Option<String>,
+        sound: bool,
+        /// It does not wake the screen.
+        quiet: bool,
+        /// Its chat is locked: nothing is done with it from here.
+        locked: bool,
+    },
+    /// The chat was read or silenced, or what it said is gone: withdraw its
+    /// notification.
     Clear { account: String, chat: String },
     /// The settings changed: withdraw what they do not let notify any more.
     Recheck { settings: Box<Settings> },
@@ -66,9 +80,10 @@ const DEST: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 
 const MARK_READ: &str = "mark-read";
-/// The one text the service shows by itself, and with it in Spanish.
 pub const MARK_AS_READ: &str = "Mark as read";
-pub const MARK_AS_READ_ES: &str = "Marcar como leído";
+/// The texts the service shows by itself, and each in Spanish.
+pub const OWN_WORDS: [(&str, &str); 3] =
+    [(MARK_AS_READ, "Marcar como leído"), (say::NEW_MESSAGE, "Mensaje nuevo"), (say::INVITATION, "Invitación")];
 
 pub async fn run(hub: Arc<Hub>, mut notes: mpsc::UnboundedReceiver<Note>) {
     let conn = match Connection::session().await {
@@ -106,7 +121,7 @@ pub async fn run(hub: Arc<Hub>, mut notes: mpsc::UnboundedReceiver<Note>) {
         }
     };
 
-    let mut board = Board::new(hub, Bus { conn: conn.clone(), proxy }, markup, mark_read_label(|name| std::env::var(name).ok()));
+    let mut board = Board::new(hub, Bus { conn: conn.clone(), proxy }, markup, own_words(MARK_AS_READ));
     loop {
         tokio::select! {
             note = notes.recv() => {
@@ -129,11 +144,17 @@ async fn next_signal(stream: &mut Option<zbus::proxy::SignalStream<'static>>) ->
     }
 }
 
-/// `Mark as read` in the language of the session, given its environment.
-fn mark_read_label(variable: impl Fn(&str) -> Option<String>) -> &'static str {
+/// One of `OWN_WORDS` in the language of the session.
+pub fn own_words(text: &'static str) -> &'static str {
+    in_language(text, |name| std::env::var(name).ok())
+}
+
+/// The same, given the environment of the session.
+fn in_language(text: &'static str, variable: impl Fn(&str) -> Option<String>) -> &'static str {
     let names = ["LC_ALL", "LC_MESSAGES", "LANG"];
     let language = names.into_iter().filter_map(variable).find(|value| !value.is_empty()).unwrap_or_default();
-    if language.split(['_', '.', '@']).next() == Some("es") { MARK_AS_READ_ES } else { MARK_AS_READ }
+    let spanish = OWN_WORDS.iter().find(|(english, _)| *english == text).map(|(_, spanish)| *spanish);
+    spanish.filter(|_| language.split(['_', '.', '@']).next() == Some("es")).unwrap_or(text)
 }
 
 /// Text as a server that reads markup shows it literally.
@@ -141,16 +162,18 @@ fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-/// The hints of a notification of a message. `bare`: a silent one does not say
-/// what it is of either; see `SILENT_WITHOUT_CATEGORY`.
-fn message_hints(sound: bool, bare: bool) -> HashMap<&'static str, Value<'static>> {
+/// The hints of a notification of a message. `quiet`: it does not wake the
+/// screen. `bare`: a silent one does not say what it is of either; see
+/// `SILENT_WITHOUT_CATEGORY`.
+fn message_hints(sound: bool, quiet: bool, bare: bool) -> HashMap<&'static str, Value<'static>> {
     let mut hints = HashMap::from([("desktop-entry", Value::from(APP_ID))]);
     if !sound {
         hints.insert("suppress-sound", Value::from(true));
     }
     if sound || !bare {
         hints.insert("category", Value::from("im.received"));
-    } else {
+    }
+    if quiet || (bare && !sound) {
         hints.insert("urgency", Value::from(0u8));
     }
     hints
@@ -192,13 +215,17 @@ impl<D: Desktop> Board<D> {
 
     async fn take(&mut self, note: Note) {
         match note {
-            Note::Message { source, account, chat, title, body, icon, sound } => {
+            Note::Message { source, account, chat, title, body, icon, sound, quiet, locked } => {
+                let mut actions = vec![("default", "")];
+                if !locked {
+                    actions.push((MARK_READ, self.mark_read));
+                }
                 let notice = Notice {
                     title,
                     body: if self.markup { escape(&body) } else { body },
                     icon: icon.unwrap_or_else(|| APP_ID.to_string()),
-                    actions: vec![("default", ""), (MARK_READ, self.mark_read)],
-                    hints: message_hints(sound, SILENT_WITHOUT_CATEGORY),
+                    actions,
+                    hints: message_hints(sound, quiet, SILENT_WITHOUT_CATEGORY),
                     timeout: -1,
                 };
                 self.show(Target::Chat(account, chat), source, notice).await;
@@ -251,7 +278,9 @@ impl<D: Desktop> Board<D> {
             }
             Target::Chat(account, chat) => {
                 self.shown.remove(&Target::Chat(account.clone(), chat.clone()));
-                self.open_app(Some((&account, &chat))).await;
+                // What is behind a lock is opened there, not from here.
+                let locked = self.hub.get_chat(&account, &chat).is_some_and(|chat| chat.locked);
+                self.open_app((!locked).then_some((account.as_str(), chat.as_str()))).await;
             }
             Target::Call { account, call } => {
                 let request = match action {
@@ -344,7 +373,7 @@ mod tests {
 
     use super::*;
     use crate::hub::lock;
-    use crate::hub::tests::{Fake, hub_and_notes, link, message, set, told, until};
+    use crate::hub::tests::{Fake, fresh, hub_and_notes, link, set, told, until};
     use crate::stickers::tests::{ENV, Folder};
 
     /// A desktop that writes down what it is asked for.
@@ -414,7 +443,7 @@ mod tests {
 
         fn arrives(&self, account: &str, id: &str) {
             let content = Content::Text { body: id.into() };
-            self.hub.upsert_message(Message { account: account.into(), ..message(id, 1, content) }, true);
+            self.hub.upsert_message(Message { account: account.into(), ..fresh(id, content) }, true);
         }
 
         fn rings(&self, id: &str, state: CallState) {
@@ -444,7 +473,8 @@ mod tests {
         // The next one of a chat takes the place of the last.
         set(&rig.hub, json!({"notifications": {"sound": false, "preview": false}})).await.unwrap();
         rig.arrives("demo-1", "m2");
-        assert_eq!(rig.seen().await, ["show 1 Ana of demo-1:  [default mark-read] silent"]);
+        let line = own_words(say::NEW_MESSAGE);
+        assert_eq!(rig.seen().await, [format!("show 1 Ana of demo-1: {line} [default mark-read] silent")]);
 
         set(&rig.hub, json!({"notifications": {"accounts": {"demo-2": false}}})).await.unwrap();
         rig.arrives("demo-2", "m2");
@@ -537,24 +567,25 @@ mod tests {
 
     #[test]
     fn the_action_speaks_the_language_of_the_session() {
+        let spanish_of = |text: &str| OWN_WORDS.iter().find(|(english, _)| *english == text).unwrap().1;
         let label = |variables: &[(&str, &str)]| {
-            mark_read_label(|name| variables.iter().find(|(known, _)| *known == name).map(|(_, value)| value.to_string()))
+            in_language(MARK_AS_READ, |name| variables.iter().find(|(known, _)| *known == name).map(|(_, value)| value.to_string()))
         };
         assert_eq!(label(&[]), MARK_AS_READ);
         for spanish in ["es_MX.UTF-8", "es", "es_ES@euro", "es.UTF-8"] {
-            assert_eq!(label(&[("LANG", spanish)]), MARK_AS_READ_ES, "{spanish}");
+            assert_eq!(label(&[("LANG", spanish)]), spanish_of(MARK_AS_READ), "{spanish}");
         }
         for other in ["C", "en_US.UTF-8", "est", ""] {
             assert_eq!(label(&[("LANG", other)]), MARK_AS_READ, "{other}");
         }
-        assert_eq!(label(&[("LANG", "en_US.UTF-8"), ("LC_MESSAGES", "es_MX.UTF-8")]), MARK_AS_READ_ES);
+        assert_eq!(label(&[("LANG", "en_US.UTF-8"), ("LC_MESSAGES", "es_MX.UTF-8")]), spanish_of(MARK_AS_READ));
         assert_eq!(label(&[("LANG", "es_MX.UTF-8"), ("LC_MESSAGES", "de_DE.UTF-8"), ("LC_ALL", "")]), MARK_AS_READ);
     }
 
     #[test]
     fn a_silent_notification_says_so() {
         let names = |sound, bare| {
-            let mut names: Vec<_> = message_hints(sound, bare).into_keys().collect();
+            let mut names: Vec<_> = message_hints(sound, false, bare).into_keys().collect();
             names.sort();
             names
         };
@@ -563,8 +594,11 @@ mod tests {
         }
         assert_eq!(names(false, false), ["category", "desktop-entry", "suppress-sound"]);
         assert_eq!(names(false, true), ["desktop-entry", "suppress-sound", "urgency"]);
-        assert_eq!(message_hints(false, true)["urgency"], Value::from(0u8));
-        assert_eq!(message_hints(false, false)["suppress-sound"], Value::from(true));
+        assert_eq!(message_hints(false, false, true)["urgency"], Value::from(0u8));
+        assert_eq!(message_hints(false, false, false)["suppress-sound"], Value::from(true));
+        // One that was sent so does not wake the screen.
+        let quiet = message_hints(false, true, false);
+        assert_eq!((&quiet["urgency"], quiet.contains_key("category")), (&Value::from(0u8), true));
     }
 
     #[test]

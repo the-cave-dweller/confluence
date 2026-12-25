@@ -32,6 +32,10 @@ pub const ONLY_ADMINS: &str = "Only an administrator can do that";
 pub const NOT_THERE: &str = "You are no longer in this chat";
 pub const BLOCKED: &str = "You blocked this contact";
 pub const NOT_HERE: &str = "You cannot send messages here";
+/// What the network can say when it does not take a message.
+pub const FAILURES: [&str; 22] = crate::outbox::CODES;
+/// So many of the messages that did not go the first time are remembered.
+const WAITED: usize = 20;
 /// What is asked about a report.
 pub const WHAT_IS_WRONG: &str = "What is wrong with it?";
 pub const IS_SPAM: &str = "It is spam";
@@ -164,6 +168,8 @@ struct Book {
     groups: BTreeMap<String, Group>,
     /// People who are blocked.
     blocked: BTreeSet<String>,
+    /// Messages that did not go the first time.
+    waited: Vec<String>,
 }
 
 pub struct People {
@@ -227,11 +233,31 @@ fn caps_of(chat: &Chat, network: &str, role: Option<MemberRole>) -> Vec<&'static
     if why_closed(chat).is_none() {
         caps.extend([cap::SEND_TEXT, cap::SEND_PHOTO, cap::SEND_VIDEO, cap::SEND_FILE, cap::SEND_AUDIO, cap::SEND_VOICE]);
         caps.extend([cap::SEND_STICKER, cap::SEND_REPLY, cap::MSG_EDIT, cap::MSG_DELETE_ALL]);
+        caps.extend([cap::SEND_FORMAT, cap::SEND_MENTION, cap::SEND_ALBUM, cap::SEND_LOCATION, cap::SEND_CONTACT]);
+        caps.extend([cap::SEND_GIF, cap::SEND_VIEW_ONCE, cap::SEND_SPOILER, cap::SEND_QUOTE, cap::SEND_POLL]);
+        if network != "signal" {
+            caps.extend([cap::SEND_HD, cap::SEND_EVENT]);
+        }
+        if everywhere {
+            caps.extend([cap::SEND_QUIZ, cap::SEND_DICE, cap::SEND_CHECKLIST, cap::SEND_ROUND, cap::SEND_SILENT]);
+        }
         if direct {
             caps.extend([cap::CALL_VOICE, cap::CALL_VIDEO]);
         }
     }
     caps
+}
+
+/// How long what is written in a chat may be, and how often one may write.
+fn limits_of(chat: &Chat, network: &str) -> Option<ChatLimits> {
+    let known = chat.limits.clone().unwrap_or_default();
+    let (text, caption) = match network {
+        "telegram" => (4096, 1024),
+        "whatsapp" => (65_536, 1024),
+        _ => return chat.limits.clone(),
+    };
+    let slow_mode = (chat.id == "tg-stargazers").then_some(10);
+    Some(ChatLimits { text: Some(text), caption: Some(caption), slow_mode, ..known })
 }
 
 /// Why nothing can be written in a chat now.
@@ -274,6 +300,21 @@ impl People {
         result
     }
 
+    /// Notes that a message was tried, by a name of its own. No, when it had
+    /// been already.
+    pub fn is_first_try(&self, message: &str) -> bool {
+        self.note(|book| {
+            if book.waited.iter().any(|known| known == message) {
+                return false;
+            }
+            if book.waited.len() == WAITED {
+                book.waited.remove(0);
+            }
+            book.waited.push(message.to_string());
+            true
+        })
+    }
+
     fn stored(&self, chat: &str) -> Result<Chat> {
         self.host.get_chat(&self.account, chat).ok_or_else(|| anyhow!(NO_CHAT))
     }
@@ -309,7 +350,9 @@ impl People {
         chat.blocked = chat.kind == ChatKind::Direct && lock(&self.book).blocked.contains(other_side(&chat.id));
         chat.closed = why_closed(&chat);
         let role = self.group(&chat.id).role(ME.0);
-        let caps = caps_of(&chat, self.network_of(&chat), role);
+        let network = self.network_of(&chat);
+        let (caps, limits) = (caps_of(&chat, network, role), limits_of(&chat, network));
+        chat.limits = limits;
         chat.caps = Some(caps.into_iter().map(str::to_string).collect());
         self.host.upsert_chat(chat);
     }
@@ -594,7 +637,7 @@ mod tests {
     use super::*;
     use crate::demo::tests::link;
     use crate::hub::Hub;
-    use crate::hub::tests::{hub, until};
+    use crate::hub::tests::hub;
     use crate::stickers::tests::ENV;
 
     const ADMIN: [&str; 5] = [cap::ADMIN_ADD, cap::ADMIN_DESCRIPTION, cap::ADMIN_NAME, cap::ADMIN_REMOVE, cap::ADMIN_ROLES];
@@ -777,10 +820,7 @@ mod tests {
         done("set_blocked", "", json!({"user": "luis", "blocked": true})).await;
         let luis = at(&hub, "luis");
         assert!(luis.blocked && luis.closed.unwrap().remedy.as_deref() == Some("unblock"));
-        let Reply::Sent { message } = done("send_text", "luis", json!({"body": "hello"})).await else { panic!() };
-        let failed = || hub.get_message("demo-1", "luis", &message.id).filter(|m| m.status == Delivery::Failed);
-        until("the message to fail", || failed().is_some()).await;
-        assert_eq!(failed().unwrap().error.as_deref(), Some(BLOCKED));
+        assert_eq!(ask(&hub, "send_text", "luis", json!({"body": "hello"})).await.unwrap_err(), BLOCKED);
 
         let step = async |chat: &str, rest| {
             let Reply::Report { step } = done("report", chat, rest).await else { panic!() };

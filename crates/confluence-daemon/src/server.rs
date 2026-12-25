@@ -97,7 +97,9 @@ pub async fn serve(hub: Arc<Hub>, listener: UnixListener) -> UnixListener {
 fn in_order(request: &Request) -> bool {
     matches!(
         request,
-        Request::SendText { .. }
+        Request::Hello { .. }
+            | Request::Send { .. }
+            | Request::SendText { .. }
             | Request::SendMedia { .. }
             | Request::SendSticker { .. }
             | Request::Resend { .. }
@@ -301,6 +303,54 @@ mod tests {
             assert!(!said.contains("hunter") && !said.contains("482913"), "{said}");
         }
         assert_eq!(about("hunter-two"), "id 0, method unknown: Syntax error at line 1 column 1");
+    }
+
+    #[tokio::test]
+    async fn in_order_requests_answer_without_a_network() {
+        let _guard = lock(&ENV);
+        let (hub, dir) = hub("in-order");
+        // Nothing that it is given to send ever leaves.
+        let fake = Arc::new(Fake::that_waits());
+        lock(&fake.caps).extend([cap::SEND_TEXT, cap::CHAT_DRAFT].map(str::to_string));
+        link(&hub, "demo-1", Protocol::Demo, Some(fake.clone()));
+        hub.upsert_chat(Chat { account: "demo-1".into(), id: "ana".into(), name: "Ana".into(), ..Default::default() });
+        let failed = Message { chat: "ana".into(), outgoing: true, status: Delivery::Failed, ..message("local-1-1", 1000, Content::Text { body: "one".into() }) };
+        lock(&hub.store).save_messages(&[failed.clone(), Message { id: "local-1-2".into(), ..failed }]).unwrap();
+        let photo = dir.join("photo.jpg");
+        std::fs::write(&photo, "x").unwrap();
+        let media = serde_json::json!({"kind": "image", "path": photo, "mime": "image/jpeg"});
+        let of_chat = |method: &str, rest: serde_json::Value| {
+            let mut request = serde_json::json!({"method": method, "account": "demo-1", "chat": "ana"});
+            request.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+            request
+        };
+        use serde_json::json;
+        let requests = [
+            json!({"method": "hello", "understands": ["kinds"]}),
+            of_chat("send", json!({"item": {"type": "text", "body": "hello"}, "options": {}})),
+            of_chat("send_text", json!({"body": "hello"})),
+            of_chat("send_media", json!({"media": media})),
+            of_chat("send_sticker", json!({"sticker": "none"})),
+            of_chat("retry_send", json!({"message": "local-1-1"})),
+            of_chat("resend", json!({"message": "local-1-2"})),
+            json!({"method": "focus", "chat": ["demo-1", "ana"]}),
+            json!({"method": "login_input", "flow": 7, "text": "x"}),
+            json!({"method": "set_settings", "changes": {"playback": {"speed": 150}}}),
+            json!({"method": "set_sticker_sync", "enabled": false}),
+            json!({"method": "undo_sticker_sync"}),
+            json!({"method": "network_hint", "metered": true}),
+            of_chat("set_chat_keep_media", json!({"keep": true})),
+            of_chat("set_draft", json!({"text": "half a"})),
+        ];
+        for request in requests {
+            let body: Request = serde_json::from_value(request.clone()).unwrap_or_else(|e| panic!("{request}: {e}"));
+            assert!(in_order(&body), "{request}");
+            let answered = tokio::time::timeout(Duration::from_secs(2), hub.handle(body)).await;
+            let reply = answered.unwrap_or_else(|_| panic!("{request} waits"));
+            let is_refused = matches!(reply, Reply::Error { .. });
+            assert_eq!(is_refused, ["send_sticker", "login_input"].contains(&request["method"].as_str().unwrap()), "{request}: {reply:?}");
+        }
+        assert!(!in_order(&Request::MarkRead { account: "demo-1".into(), chat: "ana".into() }));
     }
 
     #[tokio::test]

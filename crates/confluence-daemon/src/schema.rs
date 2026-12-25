@@ -35,7 +35,8 @@ type Step = fn(&Transaction) -> Result<()>;
 /// is here stays as it is: databases that went through it do not do so again.
 /// Each may meet a database that already has what it adds, and none deletes
 /// anything a user would miss.
-const STEPS: &[Step] = &[order_within_one_time, listened_to_before, own_last_messages, one_row_for_one_message];
+const STEPS: &[Step] =
+    &[order_within_one_time, listened_to_before, own_last_messages, one_row_for_one_message, what_is_to_be_sent];
 
 /// Facts kept in `meta`. When the copy of the database was made, in
 /// milliseconds.
@@ -163,6 +164,36 @@ fn one_row_for_one_message(tx: &Transaction) -> Result<()> {
     for (row, name) in names {
         folded.execute(params![row, fold(&name.unwrap_or_default())])?;
     }
+    Ok(())
+}
+
+/// What waits to be sent, in the order it was written, and for a day what was:
+/// a network may still refuse it.
+fn what_is_to_be_sent(tx: &Transaction) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS outbox(
+             account TEXT NOT NULL, chat TEXT NOT NULL, local_id TEXT NOT NULL,
+             -- The order; unique over the whole table.
+             seq INTEGER NOT NULL,
+             -- Outgoing and SendOptions as JSON. The first is null for what
+             -- another column says.
+             item TEXT NOT NULL, options TEXT NOT NULL,
+             -- Of an album, in order: the id each message was made with, and
+             -- the one its network gave it.
+             parts TEXT NOT NULL DEFAULT '[]',
+             -- Where each file was before it was copied; none before that.
+             origin TEXT,
+             phase TEXT NOT NULL, code TEXT NOT NULL DEFAULT '', detail TEXT, retry INTEGER NOT NULL DEFAULT 0,
+             attempts INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL, at INTEGER,
+             -- The id its network gave it, and when it was known to be there.
+             remote TEXT, done INTEGER,
+             forward TEXT,
+             -- The one more try after a bridge was down has been made.
+             again INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY(account, chat, local_id));
+         CREATE INDEX IF NOT EXISTS outbox_line ON outbox(account, chat, seq) WHERE done IS NULL;
+         CREATE INDEX IF NOT EXISTS outbox_remote ON outbox(account, chat, remote) WHERE remote IS NOT NULL;",
+    )?;
     Ok(())
 }
 

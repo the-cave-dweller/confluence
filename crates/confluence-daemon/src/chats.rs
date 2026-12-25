@@ -106,6 +106,13 @@ impl Hub {
     pub(crate) async fn pin(&self, account: &str, chat: &str, pinned: bool) -> Result<()> {
         let (backend, about, stored) = self.reach(account, chat)?;
         allowed(&about, &stored, cap::CHAT_PIN)?;
+        if pinned
+            && !stored.pinned
+            && let Some(limit) = about.limits.pinned_chats
+            && lock(&self.store).pinned_chats(account)? >= limit
+        {
+            bail!(rules::say::PINS);
+        }
         backend.set_pinned(chat, pinned).await?;
         if stored.pinned == pinned {
             // For the network it is no news: whoever asked hears of it.
@@ -276,6 +283,7 @@ impl Hub {
         let _pending = self.is_pending();
         let files = self.files_of(account, chat);
         backend.leave_chat(chat, delete).await?;
+        self.fail_unsent(account, chat, fail::NOT_MEMBER);
         if delete || !self.stays_left(account, chat).await {
             self.forget_chat(account, chat, files).await;
         }
@@ -652,6 +660,16 @@ mod tests {
         let _guard = lock(&ENV);
         let (hub, _fake, _dir) = with("chats-caps", CAPS);
         let file = |kind: &str| json!({"media": {"kind": kind, "path": "/nowhere"}});
+        let item = |kind: &str, rest: serde_json::Value| {
+            let mut item = json!({"type": kind});
+            item.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+            of("send", json!({"item": item}))
+        };
+        let photo = |with: &str| item("media", json!({"kind": "image", "path": "/nowhere", with: true}));
+        let video = |with: &str| item("media", json!({"kind": "video", "path": "/nowhere", with: true}));
+        let entity = |kind: &str| item("text", json!({"body": " ", "entities": [{"start": 0, "len": 1, "kind": kind}]}));
+        let chosen = |options: serde_json::Value| of("send", json!({"item": {"type": "text", "body": " "}, "options": options}));
+        let later = crate::hub::now_ms() + 3_600_000;
         let action = |kind: &str, rest: serde_json::Value| {
             let mut action = json!({"do": kind});
             action.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
@@ -666,6 +684,27 @@ mod tests {
             (of("send_media", file("audio")), vec![SEND_AUDIO]),
             (of("send_media", file("voice")), vec![SEND_VOICE]),
             (of("send_sticker", json!({"sticker": "none"})), vec![SEND_STICKER]),
+            (item("sticker", json!({"sticker": "none"})), vec![SEND_STICKER]),
+            (entity("bold"), vec![SEND_TEXT, SEND_FORMAT]),
+            (entity("mention"), vec![SEND_TEXT, SEND_MENTION]),
+            (entity("emoji"), vec![SEND_TEXT, SEND_CUSTOM_EMOJI]),
+            (photo("view_once"), vec![SEND_PHOTO, SEND_VIEW_ONCE]),
+            (photo("spoiler"), vec![SEND_PHOTO, SEND_SPOILER]),
+            (item("media", json!({"kind": "image", "path": "/nowhere", "quality": "hd"})), vec![SEND_PHOTO, SEND_HD]),
+            (video("round"), vec![SEND_ROUND]),
+            (video("gif"), vec![SEND_GIF]),
+            (item("album", json!({"items": []})), vec![SEND_ALBUM]),
+            (item("poll", json!({"question": " "})), vec![SEND_POLL]),
+            (item("poll", json!({"question": " ", "quiz": true})), vec![SEND_POLL, SEND_QUIZ]),
+            (item("location", json!({"latitude": 91_000_000})), vec![SEND_LOCATION]),
+            (item("contacts", json!({"contacts": []})), vec![SEND_CONTACT]),
+            (item("dice", json!({"emoji": " "})), vec![SEND_DICE]),
+            (item("event", json!({"name": " "})), vec![SEND_EVENT]),
+            (item("checklist", json!({"title": " "})), vec![SEND_CHECKLIST]),
+            (chosen(json!({"silent": true})), vec![SEND_TEXT, SEND_SILENT]),
+            (chosen(json!({"at": later})), vec![SEND_TEXT, SEND_SCHEDULE]),
+            (chosen(json!({"preview": {"url": "x"}})), vec![SEND_TEXT, SEND_PREVIEW]),
+            (chosen(json!({"reply_to": "m", "quote": "x"})), vec![SEND_TEXT, SEND_REPLY, SEND_QUOTE]),
             (of("react", json!({"message": "m", "emoji": "x"})), vec![MSG_REACT, MSG_REACT_ANY]),
             (of("edit_message", json!({"message": "m", "body": "x"})), vec![MSG_EDIT]),
             (of("delete_message", json!({"message": "m", "for_everyone": true})), vec![MSG_DELETE_ALL]),
@@ -699,7 +738,8 @@ mod tests {
         for (request, names) in served {
             hub.upsert_chat(Chat { caps: Some(list(CAPS)), ..chat() });
             if let Reply::Error { message } = hub.handle(request).await {
-                assert!(message != NOT_SERVED && message != NOT_IN_CHAT, "{names:?}: {message}");
+                let refusals = [NOT_SERVED, NOT_IN_CHAT, rules::say::NOT_THIS_KIND, rules::say::NO_REPLIES, rules::say::NO_SCHEDULING];
+                assert!(!refusals.contains(&message.as_str()), "{names:?}: {message}");
             }
             for name in &names {
                 assert!(CAPS.contains(name), "{name}");
@@ -834,12 +874,12 @@ mod tests {
     async fn a_backend_upsert_keeps_the_hubs_mark() {
         use serde_json::json;
         let _guard = lock(&ENV);
-        let (hub, fake, _dir) = with("chats-mark", &[]);
+        let (hub, fake, _dir) = with("chats-mark", &[cap::SEND_TEXT]);
         let marked = || now(&hub).marked_unread;
         let mark = async |unread: bool| ask(&hub, "set_chat_unread", json!({"unread": unread})).await.unwrap();
         mark(true).await;
         assert!(marked() && fake.asked().is_empty());
-        hub.upsert_chat(Chat { caps: Some(Vec::new()), unread: 2, ..chat() });
+        hub.upsert_chat(Chat { caps: Some(list(&[cap::SEND_TEXT])), unread: 2, ..chat() });
         assert!(marked());
         // Reading takes it away, and so does an answer, and the hand that set it.
         ask(&hub, "mark_read", json!({})).await.unwrap();
@@ -853,7 +893,7 @@ mod tests {
         assert!(!fake.asked().iter().any(|asked| asked.starts_with("unread")));
 
         // A network that has the mark is told, and what it says is what holds.
-        let theirs = |marked_unread| Chat { caps: Some(list(&[cap::CHAT_UNREAD])), marked_unread, ..chat() };
+        let theirs = |marked_unread| Chat { caps: Some(list(&[cap::CHAT_UNREAD, cap::SEND_TEXT])), marked_unread, ..chat() };
         hub.upsert_chat(theirs(false));
         mark(true).await;
         assert!(marked());
@@ -926,6 +966,80 @@ mod tests {
         *lock(&fake.fails) = Some("clear");
         assert_eq!(refused(&hub, "clear_chat", json!({})).await, "not now");
         assert_eq!(left(&hub), ["local-1", "m9"]);
+    }
+
+    #[tokio::test]
+    async fn the_pin_limit_is_enforced() {
+        use serde_json::json;
+        let _guard = lock(&ENV);
+        let (hub, fake, _dir) = with("chats-pins", &[cap::CHAT_PIN]);
+        hub.update_account("demo-1", |about| about.limits.pinned_chats = Some(2), false);
+        let pinned = |id: &str, archived| Chat { id: id.into(), pinned: true, archived, caps: Some(list(&[cap::CHAT_PIN])), ..chat() };
+        hub.upsert_chat(pinned("one", false));
+        // Those that are archived have a list of their own.
+        hub.upsert_chat(pinned("away", true));
+        ask(&hub, "set_chat_pinned", json!({"pinned": true})).await.unwrap();
+        hub.upsert_chat(pinned("two", false));
+        assert_eq!(refused(&hub, "set_chat_pinned", json!({"pinned": true})).await, rules::say::PINS);
+        // One of them is not one more, and can be taken from there.
+        ask(&hub, "set_chat_pinned", json!({"chat": "two", "pinned": true})).await.unwrap();
+        ask(&hub, "set_chat_pinned", json!({"chat": "two", "pinned": false})).await.unwrap();
+        hub.upsert_chat(Chat { pinned: false, ..pinned("two", false) });
+        ask(&hub, "set_chat_pinned", json!({"pinned": true})).await.unwrap();
+        assert_eq!(fake.asked(), ["pin c true", "pin two true", "pin two false", "pin c true"]);
+    }
+
+    #[tokio::test]
+    async fn clear_without_the_capability_stays_here_and_survives_a_resync() {
+        use serde_json::json;
+        let _guard = lock(&ENV);
+        let (hub, fake, _dir) = with("chats-clear-here", &[cap::SEND_TEXT]);
+        let history = || vec![message("m1", 1000, text("one")), message("m2", 2000, text("two"))];
+        hub.upsert_messages(history());
+        ask(&hub, "clear_chat", json!({})).await.unwrap();
+        assert!(left(&hub).is_empty() && fake.asked().is_empty());
+        // The network, which knows nothing of it, tells all of it again.
+        hub.upsert_messages(history());
+        hub.upsert_message(message("m0", 500, text("older still")), false);
+        assert!(left(&hub).is_empty() && now(&hub).preview.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_message_newer_than_the_last_one_survives_a_clear() {
+        use serde_json::json;
+        let _guard = lock(&ENV);
+        let (hub, _fake, _dir) = with("chats-clear-newer", &[cap::CHAT_CLEAR]);
+        hub.upsert_message(message("m1", 1000, text("one")), false);
+        ask(&hub, "clear_chat", json!({})).await.unwrap();
+        // It was on its way, and its clock is not the one of this device.
+        hub.upsert_message(message("m2", 1001, text("two")), true);
+        assert_eq!((left(&hub), now(&hub).preview.as_str()), (vec!["m2".to_string()], "two"));
+    }
+
+    #[tokio::test]
+    async fn reading_clears_unread_mentions_and_mark() {
+        use serde_json::json;
+        let _guard = lock(&ENV);
+        let (hub, _fake, _dir) = with("chats-read", &[cap::CHAT_UNREAD]);
+        let caps = || Some(list(&[cap::CHAT_UNREAD]));
+        hub.upsert_chat(Chat { unread: 3, mentions: 1, marked_unread: true, caps: caps(), ..chat() });
+        let state = || Some(now(&hub)).map(|chat| (chat.unread, chat.mentions, chat.marked_unread)).unwrap();
+        assert_eq!(state(), (3, 1, true));
+        ask(&hub, "mark_read", json!({})).await.unwrap();
+        assert_eq!(state(), (0, 0, false));
+    }
+
+    #[tokio::test]
+    async fn an_archived_chat_stays_archived_when_a_message_arrives() {
+        let _guard = lock(&ENV);
+        let (hub, _fake, _dir) = with("chats-archived", &[cap::CHAT_ARCHIVE]);
+        hub.upsert_chat(Chat { archived: true, unread: 1, caps: Some(list(&[cap::CHAT_ARCHIVE])), ..chat() });
+        hub.upsert_message(message("m1", 1000, text("one")), true);
+        hub.upsert_messages(vec![message("m2", 2000, text("two"))]);
+        assert!(now(&hub).archived && now(&hub).preview == "two");
+        // Its network may say otherwise.
+        hub.upsert_chat(Chat { unread: 2, caps: Some(list(&[cap::CHAT_ARCHIVE])), ..chat() });
+        assert!(!now(&hub).archived);
     }
 
     #[tokio::test]
@@ -1125,12 +1239,12 @@ mod tests {
     #[tokio::test]
     async fn a_draft_survives_a_backend_upsert() {
         let _guard = lock(&ENV);
-        let (hub, fake, _dir) = with("chats-draft", &[]);
+        let (hub, fake, _dir) = with("chats-draft", &[cap::SEND_TEXT]);
         let mut events = hub.subscribe();
         write(&hub, Some("half a sentence")).await;
         write(&hub, Some("half a sentence")).await;
         assert_eq!(told_chats(&mut events).len(), 1);
-        hub.upsert_chat(Chat { caps: Some(Vec::new()), unread: 1, ..chat() });
+        hub.upsert_chat(Chat { caps: Some(list(&[cap::SEND_TEXT])), unread: 1, ..chat() });
         assert_eq!(now(&hub).draft.as_deref(), Some("half a sentence"));
         // Nothing but blanks is nothing.
         write(&hub, Some(" \n")).await;
@@ -1217,7 +1331,7 @@ mod tests {
     #[tokio::test]
     async fn a_draft_is_told_at_once_when_sent() {
         let _guard = lock(&ENV);
-        let (hub, fake, _dir) = with("chats-draft-sent", &[cap::CHAT_DRAFT]);
+        let (hub, fake, _dir) = with("chats-draft-sent", &[cap::CHAT_DRAFT, cap::SEND_TEXT]);
         write(&hub, Some("hel")).await;
         ask(&hub, "send_text", serde_json::json!({"body": "hello"})).await.unwrap();
         tokio::time::sleep(DRAFT_PAUSE / 4).await;

@@ -13,6 +13,7 @@ mod hub;
 mod idle;
 mod network;
 mod notify;
+mod outbox;
 mod outgoing;
 mod rules;
 mod samples;

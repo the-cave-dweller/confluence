@@ -32,7 +32,7 @@ const REPAIRED: &str = crate::schema::REPAIRED;
 
 /// Who tells of a message.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Origin {
+pub(crate) enum Origin {
     Backend,
     Hub,
 }
@@ -43,7 +43,7 @@ pub(super) enum Admit {
     New(Message),
     Changed(Message),
     /// It has taken the place of `old`, which was made here.
-    Renamed { message: Message, old: String, how: Settled },
+    Renamed { message: Message, old: String },
     /// It says what is known.
     Same,
     Refused(&'static str),
@@ -100,7 +100,9 @@ fn is_scheduled(m: &Message) -> bool {
 
 /// A message of one's own that another one may take the place of.
 fn gives_way(m: &Message) -> bool {
-    is_unsent(m) || (m.outgoing && is_scheduled(m))
+    // One that was refused after it had got an id may get another one.
+    let is_again = m.send.is_some() && matches!(m.status, Delivery::Pending | Delivery::Failed);
+    is_unsent(m) || (m.outgoing && (is_scheduled(m) || is_again))
 }
 
 /// Whether a message that got as far as `from` cannot be back at `to`. One that
@@ -282,7 +284,7 @@ fn folded(kept: &Message, gone: &Message) -> Message {
 
 /// Whether a message that seemed not to have been sent is one that its network
 /// has. Nothing is guessed: both say the same and answer the same.
-fn is_twin(ours: &Message, theirs: &Message) -> bool {
+pub(crate) fn is_twin(ours: &Message, theirs: &Message) -> bool {
     let same = match (&ours.content, &theirs.content) {
         (Content::Text { body: a }, Content::Text { body: b }) => a.trim() == b.trim(),
         (Content::Media(a), Content::Media(b)) => {
@@ -301,6 +303,12 @@ impl Hub {
         let accounts = lock(&self.accounts);
         let can = |name: &str| accounts.iter().any(|e| e.account.id == account && e.can.iter().any(|can| can == name));
         Keeps { tokens: can(cap::SEND_TOKEN), stars: can(cap::MSG_STAR) }
+    }
+
+    /// Whether an account's network takes a message that it is given twice for
+    /// one.
+    pub(crate) fn keeps_tokens(&self, account: &str) -> bool {
+        self.keeps(account).tokens
     }
 
     /// The id a message is stored under that somebody calls `id`.
@@ -329,7 +337,7 @@ impl Hub {
             told.reply_to = Some(store.name_of(&account, &chat, to)?);
         }
         let stored = store.message(&account, &chat, &told.id)?;
-        let (ours, how) = match token {
+        let ours = match token {
             Some(token) => {
                 let token = store.name_of(&account, &chat, &token)?;
                 // A network that says it every time says nothing new.
@@ -345,18 +353,18 @@ impl Hub {
                         let level = if named.is_some() { log::Level::Info } else { log::Level::Debug };
                         log::log!(level, "[hub] {account}/{chat}: replaces names no pending row ({token}); ignored");
                     }
-                    (ours, Settled::ByToken)
+                    ours
                 } else {
-                    (None, Settled::ByToken)
+                    None
                 }
             }
             None if stored.is_none() && from == Origin::Backend && !keeps.tokens => {
-                (self.said_here(store, &told)?, Settled::ByContent(told.id.clone()))
+                self.said_here(store, &told)?
             }
-            None => (None, Settled::ByToken),
+            None => None,
         };
         if let Some(ours) = ours {
-            return self.take_place(store, ours, stored, told, keeps, how, unused);
+            return self.take_place(store, ours, stored, told, keeps, unused);
         }
         if store.is_hidden(&account, &chat, &told.id)? {
             return Ok(Admit::Refused("hidden"));
@@ -383,12 +391,23 @@ impl Hub {
             return Ok(Admit::Same);
         }
         store.save_message(&message)?;
+        if stored.send.is_some() && message.send.as_ref() != stored.send.as_ref() {
+            Self::settle_row(store, &message)?;
+        }
         Ok(Admit::Changed(message))
+    }
+
+    /// The network has a message that was made here: it is not sent again.
+    fn settle_row(store: &Store, m: &Message) -> Result<()> {
+        match &m.send {
+            None => store.outbox_settle(&m.account, &m.chat, &m.id, now_ms()),
+            Some(send) if send.phase == SendPhase::Scheduled => store.outbox_hold(&m.account, &m.chat, &m.id, send.at),
+            Some(_) => Ok(()),
+        }
     }
 
     /// Has what a network tells of take the place of `ours`, a message made
     /// here, where it is. `stored`: what is there already under the new id.
-    #[allow(clippy::too_many_arguments)]
     fn take_place(
         &self,
         store: &Store,
@@ -396,7 +415,6 @@ impl Hub {
         stored: Option<Message>,
         told: Message,
         keeps: Keeps,
-        how: Settled,
         unused: &mut Vec<String>,
     ) -> Result<Admit> {
         let (old, scheduled) = (ours.id.clone(), is_scheduled(&told).then(|| told.send.clone()).flatten());
@@ -420,7 +438,8 @@ impl Hub {
             told.motion_path = told.motion_path.take().or(ours.motion_path);
         }
         store.save_message(&message)?;
-        Ok(Admit::Renamed { message, old, how })
+        Self::settle_row(store, &message)?;
+        Ok(Admit::Renamed { message, old })
     }
 
     /// The message made here that `told`, which nobody named, is by what it
@@ -435,11 +454,9 @@ impl Hub {
         if unsent.is_empty() {
             return Ok(None);
         }
-        let sends = lock(&self.sends);
-        let on_its_way = |m: &&Message| m.status == Delivery::Pending && sends.leaving.get(&which(m)).is_some_and(|l| l.handed);
-        let failed = |m: &&Message| {
-            m.status == Delivery::Failed && sends.failed.get(&which(m)).is_some_and(|at| at.elapsed() < FAILED_ECHO)
-        };
+        let on_its_way = |m: &&Message| m.status == Delivery::Pending && self.outbox.was_given(&m.account, &m.id);
+        // One that waits to be tried again has failed too.
+        let failed = |m: &&Message| self.outbox.failed_lately(&m.account, &m.id);
         let ours = unsent.iter().filter(|m| is_unsent(m));
         let ours = ours.clone().filter(on_its_way).chain(ours.filter(failed));
         let ours = ours.filter(|m| told.ts >= m.ts - CLOCKS && m.reply_to == told.reply_to).find(|m| says_the_same(m, told));
@@ -455,13 +472,8 @@ impl Hub {
     pub(super) fn admitted(&self, admitted: Admit) -> Option<Message> {
         match admitted {
             Admit::New(message) | Admit::Changed(message) => Some(message),
-            Admit::Renamed { message, old, how } => {
-                let key = (message.account.clone(), old.clone());
-                let mut sends = lock(&self.sends);
-                sends.failed.remove(&key);
-                if let Some(leaving) = sends.leaving.get_mut(&key) {
-                    leaving.settled = Some(how);
-                }
+            Admit::Renamed { message, old } => {
+                self.outbox.arrived(&message.account, &old);
                 Some(Message { replaces: Some(old), ..message })
             }
             Admit::Same => None,
@@ -473,7 +485,7 @@ impl Hub {
     }
 
     /// Deletes files that a message had, unless another one still shows them.
-    pub(super) fn drop_unused(&self, files: Vec<String>) {
+    pub(crate) fn drop_unused(&self, files: Vec<String>) {
         if files.is_empty() {
             return;
         }
@@ -487,14 +499,21 @@ impl Hub {
 
     /// Takes a message off this device and tells everybody. `for_good`: it does
     /// not come back when its network tells of it again.
-    pub(super) fn take_away(&self, account: &str, chat: &str, id: &str, for_good: bool) {
+    pub(crate) fn take_away(&self, account: &str, chat: &str, id: &str, for_good: bool) {
         self.drop_transfer(account, chat, id);
-        let gone = lock(&self.store).together(|store| {
-            store.delete_message(account, chat, id)?;
-            if for_good { store.hide(account, chat, id, now_ms()) } else { Ok(()) }
-        });
-        if let Err(e) = gone {
-            log::error!("[hub] deleting message: {e:#}");
+        {
+            let store = lock(&self.store);
+            let before = Self::last_told(&store, account, chat);
+            let gone = store.together(|store| {
+                store.delete_message(account, chat, id)?;
+                if for_good { store.hide(account, chat, id, now_ms()) } else { Ok(()) }
+            });
+            if let Err(e) = gone {
+                log::error!("[hub] deleting message: {e:#}");
+            }
+            if let Some(before) = before {
+                self.withdraw_deleted(&store, &before);
+            }
         }
         self.emit(Event::MessageRemoved { account: account.into(), chat: chat.into(), message: id.into() });
         self.refresh_preview(account, chat);
@@ -502,15 +521,14 @@ impl Hub {
 
     /// A message that was taken off this device while it was on its way has its
     /// id now: under that one it does not come back either.
-    pub(super) fn stays_away(&self, message: &Message, id: &str) {
-        let (account, chat) = (&message.account, &message.chat);
+    pub(crate) fn stays_away(&self, account: &str, chat: &str, local: &str, id: &str) {
         let came = lock(&self.store).together(|store| {
-            if !store.is_hidden(account, chat, &message.id)? {
+            if !store.is_hidden(account, chat, local)? {
                 return Ok(None);
             }
             let id = store.name_of(account, chat, id)?;
             let came = store.message(account, chat, &id)?.is_some();
-            store.rename_message(account, chat, &message.id, &id, now_ms())?;
+            store.rename_message(account, chat, local, &id, now_ms())?;
             Ok(came.then_some(id))
         });
         match came {
@@ -531,6 +549,8 @@ impl Hub {
             store.keep_aside(gone, &kept.id, why, now_ms())?;
         }
         store.rename_message(&gone.account, &gone.chat, &gone.id, &kept.id, now_ms())?;
+        // It has arrived, whatever its row says.
+        store.outbox_settle(&gone.account, &gone.chat, &kept.id, now_ms())?;
         if whole == *kept {
             return Ok(None);
         }
@@ -635,7 +655,7 @@ impl Hub {
             });
             let Some(moved) = moved else { return };
             log::info!("[hub] {account}: the chat {old} goes on in {new}");
-            self.move_sends(account, old, new, prefix);
+            self.outbox.moved(account, old, new, prefix);
             self.move_uploads(account, old, new);
             let is_untold = lock(&self.drafts).remove(&(account.to_string(), old.to_string())).is_some();
             let draft = is_untold || (moved.draft.is_some() && moved.draft != drafted);
@@ -660,6 +680,8 @@ impl Hub {
             (chat, looks, draft)
         };
         self.withdraw(account, old);
+        self.kick(account, old);
+        self.kick(account, new);
         if draft && self.account(account).is_some_and(|about| rules::may(&about, &chat, cap::CHAT_DRAFT)) {
             self.draft_moved(account, new);
         }
@@ -667,68 +689,6 @@ impl Hub {
             let new = new.to_string();
             self.transfers.spawn(async move { backend.watch(Some(&new)).await });
         }
-    }
-
-    /// Has what waits to be sent to `old` leave for `new`, in its order and
-    /// behind what waits there.
-    fn move_sends(&self, account: &str, old: &str, new: &str, prefix: Option<&str>) {
-        let line = |chat: &str| (account.to_string(), chat.to_string());
-        let number = self.next_local.fetch_add(1, Ordering::Relaxed);
-        let (gate, behind) = watch::channel(false);
-        let mut lines = lock(&self.sending);
-        let (last, ahead) = (lines.remove(&line(old)), lines.remove(&line(new)));
-        for (_, leaving) in lock(&self.sends).leaving.iter_mut().filter(|((of, _), leaving)| of == account && leaving.chat == old) {
-            leaving.chat = new.to_string();
-            if !leaving.handed {
-                leaving.behind.extend(ahead.is_some().then(|| behind.clone()));
-            } else if let Some(prefix) = prefix {
-                leaving.prefix = Some(format!("{prefix}{}", leaving.prefix.take().unwrap_or_default()));
-            }
-        }
-        if last.is_none() && ahead.is_none() {
-            return;
-        }
-        // What is written there from now on comes after both.
-        let (done, finished) = oneshot::channel::<()>();
-        lines.insert(line(new), (number, finished));
-        let (hub, line) = (self.arc(), line(new));
-        self.transfers.spawn(async move {
-            if let Some((_, ahead)) = ahead {
-                let _ = ahead.await;
-            }
-            let _ = gate.send(true);
-            if let Some((_, last)) = last {
-                let _ = last.await;
-            }
-            drop(done);
-            let mut lines = lock(&hub.sending);
-            if lines.get(&line).is_some_and(|(last, _)| *last == number) {
-                lines.remove(&line);
-            }
-        });
-    }
-
-    /// Waits until those are through that were ahead of a message in the chat
-    /// it was moved to.
-    pub(super) async fn after_those_ahead(&self, message: &Which) {
-        loop {
-            let ahead = lock(&self.sends).leaving.get_mut(message).and_then(|leaving| leaving.behind.pop());
-            let Some(mut ahead) = ahead else { return };
-            let _ = ahead.wait_for(|through| *through).await;
-        }
-    }
-
-    /// Notes that a network is about to be given a message. Returns the chat it
-    /// goes to and what it answers. Nothing, when it was taken back.
-    pub(super) fn hand(&self, message: &Which) -> Option<(String, Option<String>)> {
-        let store = lock(&self.store);
-        let chat = lock(&self.sends).hand(message)?;
-        let of = |id: &str| store.message(&message.0, &chat, id).ok().flatten();
-        // The network cannot be told of an answer to what it does not have, or
-        // has in a chat that is over.
-        let answers = |to: &String| !to.starts_with(LOCAL) && !of(to).is_some_and(|m| m.frozen);
-        let reply_to = of(&message.1).and_then(|m| m.reply_to).filter(answers);
-        Some((chat, reply_to))
     }
 
     /// Whether the conversation of a chat, which comes over a bridge, is here
@@ -871,12 +831,13 @@ impl Hub {
         })
     }
 
-    /// Forgets what nobody asks for any more: once at the start, and then every
-    /// day. The clock of a timer stands still while the device sleeps.
+    /// Forgets what nobody asks for any more: what was sent after a while, and
+    /// the rest once at the start, and then every day. The clock of a timer stands still while the device sleeps.
     pub(super) async fn keep_house(self: Arc<Self>) {
         let mut last = 0;
         loop {
             let now = now_ms();
+            self.forget_sent(now);
             if (now - last).abs() >= DAY {
                 self.forget_old(now);
                 last = now;
@@ -903,7 +864,7 @@ impl Hub {
 #[allow(clippy::await_holding_lock)]
 mod tests {
     use super::super::tests::{
-        Fake, all_sent, echo, hub, hub_and_notes, kept, link, message, row, set_state, text, told, told_chats,
+        Fake, all_sent, echo, fresh, hub, hub_and_notes, kept, link, message, row, say, set_state, text, told, told_chats,
         told_messages, until, waiting_hub,
     };
     use super::*;
@@ -1040,7 +1001,7 @@ mod tests {
         let _guard = lock(&ENV);
         let (hub, mut notes, _dir) = hub_and_notes("equal");
         link(&hub, "demo-1", Protocol::Demo, None);
-        let first = Message { actions: list(&["reply"]), edit_until: Some(5), ..message("m1", 1000, text("hello")) };
+        let first = Message { actions: list(&["reply"]), edit_until: Some(5), ..fresh("m1", text("hello")) };
         hub.upsert_message(first.clone(), true);
         assert_eq!(raised(&mut notes), ["hello"]);
         let mut events = hub.subscribe();
@@ -1060,7 +1021,7 @@ mod tests {
         // The clock of the network is ahead of this one.
         let ahead = now_ms() + 90_000;
         hub.upsert_message(Message { chat: "ana".into(), ..message("m1", ahead, text("hello")) }, false);
-        let sent = hub.send("demo-1", "ana", text("hi"), None).unwrap();
+        let sent = say(&hub, "ana", "hi");
         assert_eq!((sent.ts, kept(&hub, "ana")), (ahead + 1, vec!["m1".to_string(), sent.id.clone()]));
         assert_eq!(row(&hub, "ana", &sent.id).unwrap(), sent);
         assert_eq!(hub.get_chat("demo-1", "ana").unwrap().preview, "hi");
@@ -1095,7 +1056,7 @@ mod tests {
         // One that was already on its way, whenever its network tells of it.
         for told_first in [true, false] {
             let id = format!("mine-{told_first}");
-            let sent = hub.send("demo-1", "ana", text("sorry"), None).unwrap();
+            let sent = say(&hub, "ana", "sorry");
             until("the text", || fake.sending() == [sent.id.clone()]).await;
             hub.delete_message("demo-1", "ana", &sent.id, false).await.unwrap();
             let told = || hub.upsert_message(echo("ana", &id, text("sorry"), told_first.then_some(&sent)), false);
@@ -1108,7 +1069,7 @@ mod tests {
             assert!(kept(&hub, "ana").is_empty(), "{told_first}");
         }
         // Nor one that nobody said which it was, before it had its id.
-        let sent = hub.send("demo-1", "ana", text("again"), None).unwrap();
+        let sent = say(&hub, "ana", "again");
         until("the text", || fake.sending() == [sent.id.clone()]).await;
         hub.delete_message("demo-1", "ana", &sent.id, false).await.unwrap();
         hub.upsert_message(echo("ana", "nameless", text("again"), None), false);
@@ -1118,7 +1079,7 @@ mod tests {
         assert!(kept(&hub, "ana").is_empty());
 
         // One that failed never was anywhere else.
-        let sent = hub.send("demo-1", "ana", text("no"), None).unwrap();
+        let sent = say(&hub, "ana", "no");
         until("the text", || fake.sending() == [sent.id.clone()]).await;
         fake.answer(&sent.id, Err(anyhow!("no")));
         all_sent(&hub).await;
@@ -1312,8 +1273,9 @@ mod tests {
         let _guard = lock(&ENV);
         let (hub, mut notes, _dir) = hub_and_notes("changed");
         link(&hub, "demo-1", Protocol::Demo, None);
-        hub.upsert_message(message("m1", 1000, text("helo")), true);
-        hub.upsert_message(Message { edited: true, ..message("m1", 1000, text("hello")) }, true);
+        let first = fresh("m1", text("helo"));
+        hub.upsert_message(first.clone(), true);
+        hub.upsert_message(Message { edited: true, content: text("hello"), ..first }, true);
         assert_eq!(raised(&mut notes), ["helo"]);
         assert_eq!(there(&hub, "m1").content, text("hello"));
     }
@@ -1336,7 +1298,7 @@ mod tests {
     async fn an_equal_text_from_the_phone_stays_a_message() {
         let _guard = lock(&ENV);
         let (hub, fake, _dir) = with("two-of-one-text", &[cap::SEND_TOKEN]);
-        let sent = hub.send("demo-1", "c", text("ok"), None).unwrap();
+        let sent = say(&hub, "c", "ok");
         until("the text", || fake.sending() == [sent.id.clone()]).await;
         hub.upsert_message(echo("c", "phone", text("ok"), None), false);
         assert!(row(&hub, "c", &sent.id).is_some());
@@ -1470,7 +1432,7 @@ mod tests {
         hub.upsert_message(message("hd", 2000, text("one")), false);
         assert!(kept(&hub, "c").is_empty());
         // And of one that was being sent it says that it arrived.
-        let sent = hub.send("demo-1", "ana", text("hello"), None).unwrap();
+        let sent = say(&hub, "ana", "hello");
         until("the text", || fake.sending() == [sent.id.clone()]).await;
         let mut events = hub.subscribe();
         hub.alias_message("demo-1", "ana", &sent.id, "m9");
@@ -1546,7 +1508,7 @@ mod tests {
     async fn rename_chat_moves_the_unsent_queue() {
         let _guard = lock(&ENV);
         let (hub, fake, _dir) = waiting_hub("rename-queue");
-        let send = |chat: &str, body: &str| hub.send("demo-1", chat, text(body), None).unwrap().id;
+        let send = |chat: &str, body: &str| say(&hub, chat, body).id;
         let (one, two, three) = (send("old", "one"), send("old", "two"), send("old", "three"));
         let ahead = send("new", "ahead");
         until("both chats", || fake.sending().len() == 2).await;
@@ -1626,14 +1588,14 @@ mod tests {
         }
         let mirror = Some(Mirror { network: "whatsapp".into(), remote: "34600@s".into() });
         hub.upsert_chat(Chat { mirror, ..chat("c") });
-        let tell = |n: i64| hub.upsert_message(message(&format!("m{n}"), n, text("hello")), true);
+        let tell = |n: i64| hub.upsert_message(fresh(&format!("m{n}"), text("hello")), true);
         // The other account does not have that conversation.
         tell(1);
         assert_eq!(raised(&mut notes), ["hello"]);
         hub.upsert_chat(Chat { account: "wa".into(), ..chat("34600@s") });
         tell(2);
         assert!(raised(&mut notes).is_empty());
-        let native = Message { account: "wa".into(), chat: "34600@s".into(), ..message("w1", 2, text("hi")) };
+        let native = Message { account: "wa".into(), chat: "34600@s".into(), ..fresh("w1", text("hi")) };
         hub.upsert_message(native, true);
         assert_eq!(raised(&mut notes), ["hi"]);
         // Without its connection the bridge is the only one that tells.
@@ -1664,7 +1626,7 @@ mod tests {
             let of = format!("room-{n}");
             let mirror = Some(Mirror { network: network.into(), remote: remote.into() });
             hub.upsert_chat(Chat { mirror, ..chat(&of) });
-            let tell = |id: &str| hub.upsert_message(Message { chat: of.clone(), ..message(id, 1, text("hello")) }, true);
+            let tell = |id: &str| hub.upsert_message(Message { chat: of.clone(), ..fresh(id, text("hello")) }, true);
             tell("m1");
             assert_eq!(raised(&mut notes), ["hello"], "{remote}");
             hub.upsert_chat(Chat { account: if network == "telegram" { "tg" } else { "wa" }.into(), ..chat(native) });
@@ -1690,6 +1652,8 @@ mod tests {
         let (hub, mut notes, _dir) = hub_and_notes("album-notes");
         link(&hub, "demo-1", Protocol::Demo, None);
         let whole = || !lock(&hub.albums).is_empty();
+        let now = now_ms();
+        let part = |id: &str, after: i64, caption| part(id, now + after, caption);
         let tag = Content::Media(photo(MediaQuality::Standard, 500, None)).preview();
         for (n, caption) in [None, Some("the sea"), None, None].into_iter().enumerate() {
             hub.upsert_message(part(&format!("m{n}"), n as i64 + 1, caption), true);
