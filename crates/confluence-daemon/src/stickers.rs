@@ -10,11 +10,12 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
-use confluence_core::model::{Protocol, Sticker, StickerInfo, Timestamp};
+use confluence_core::model::{Protocol, Sticker, StickerInfo, StickerPack, Timestamp};
 use confluence_core::paths;
 
 use crate::hub::lock;
-use crate::store::{Removal, Store};
+use crate::packs;
+use crate::store::{Removal, Store, StoredPack};
 
 /// Side of the square a converted sticker is drawn on; what WhatsApp uses.
 pub const SIDE: u32 = 512;
@@ -64,6 +65,11 @@ pub fn to_webp(bytes: &[u8]) -> Result<Vec<u8>> {
     let x = (SIDE - fitted.width()) / 2;
     let y = (SIDE - fitted.height()) / 2;
     image::imageops::overlay(&mut canvas, &fitted, x as i64, y as i64);
+    encoded(&canvas)
+}
+
+/// A square picture as a file.
+pub fn encoded(canvas: &image::RgbaImage) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     image::codecs::webp::WebPEncoder::new_lossless(&mut out)
         .encode(canvas.as_raw(), SIDE, SIDE, image::ExtendedColorType::Rgba8)
@@ -129,8 +135,13 @@ pub fn sync(store: &Mutex<Store>, file: &Path, info: &StickerInfo, from: &Report
     // Where the sticker sync put it among the favourites, the account
     // calling it a favourite only echoes that copy. And one that is still to
     // be told that it is none any more says what was.
+    let mut is_news = false;
     let echo = {
         let store = lock(store);
+        if let Some(pack) = &info.pack_id {
+            // Of one that was removed too: the pack has that many less.
+            is_news = store.put_in_pack(pack, &id, info.position)?;
+        }
         if !asked && store.sticker_removed(&id)? {
             return Ok(None);
         }
@@ -146,6 +157,9 @@ pub fn sync(store: &Mutex<Store>, file: &Path, info: &StickerInfo, from: &Report
     let mut sticker = store.sticker(&sticker.id)?.unwrap_or(sticker);
     let before = sticker.clone();
     merge_keywords(&mut sticker.keywords, &info.keywords);
+    if let Some(pack) = &info.pack_id {
+        name_pack(&store, &mut sticker, pack, info.position, info.pack.as_deref())?;
+    }
     if asked {
         take_in(&store, &mut sticker, network, linked)?;
         if favorite {
@@ -161,21 +175,61 @@ pub fn sync(store: &Mutex<Store>, file: &Path, info: &StickerInfo, from: &Report
         store.save_sticker(&sticker)?;
         changed = true;
     }
-    Ok(Some((sticker, changed)))
+    Ok(Some((sticker, changed || is_news)))
 }
 
-/// The copies the sticker sync still has to make: each sticker paired
-/// with each of the given accounts that does not hold it, in library order.
-pub fn missing(all: &[Sticker], accounts: &[Linked], linked: &[Linked]) -> Vec<(Sticker, Linked)> {
-    let mut out = Vec::new();
-    for sticker in all {
-        for account in accounts {
-            if lacks(sticker, account, linked) {
-                out.push((sticker.clone(), account.clone()));
-            }
-        }
+/// Writes down in a sticker the pack it is in. In several, it goes by the first
+/// one that is known.
+fn name_pack(store: &Store, sticker: &mut Sticker, pack: &str, position: u32, title: Option<&str>) -> Result<()> {
+    let known = |id: &str| store.pack(id).map(|pack| pack.filter(|pack| !pack.gone));
+    let is_other = sticker.pack_id.as_deref().filter(|id| *id != pack).map(known).transpose()?.flatten().is_some();
+    if !is_other {
+        let title = known(pack)?.map(|pack| pack.pack.title).or(title.map(str::to_string));
+        (sticker.pack_id, sticker.position, sticker.pack) = (Some(pack.to_string()), position, title.or(sticker.pack.take()));
     }
-    out
+    Ok(())
+}
+
+/// Adds a sticker of a pack that is not one of a network: to the imported one of
+/// that name, behind those it has. Tells whether the library changed.
+fn add_to_pack(store: &Mutex<Store>, bytes: &[u8], favorite: bool, title: &str) -> Result<(Sticker, bool)> {
+    let title = title.trim();
+    if title.is_empty() {
+        return add_bytes(store, bytes, favorite, 0, None);
+    }
+    let (sticker, changed) = add_bytes(store, bytes, favorite, 0, Some(title))?;
+    let store = lock(store);
+    store.together(|store| {
+        let mut imported = store.packs()?;
+        imported.retain(|p| p.pack.origin.is_none());
+        let pack = match imported.iter().find(|p| p.pack.title == title) {
+            Some(known) => known.pack.id.clone(),
+            None => {
+                let id = packs::local_id(title, |id| imported.iter().any(|p| p.pack.id == id));
+                let position = imported.iter().map(|p| p.pack.position + 1).max().unwrap_or(0);
+                let (title, kind) = (title.to_string(), packs::STICKERS.to_string());
+                let pack = StickerPack { id: id.clone(), title, position, kind, ..StickerPack::default() };
+                store.save_pack(&StoredPack { pack, ..StoredPack::default() })?;
+                id
+            }
+        };
+        let members = store.members(Some(&pack))?;
+        let known = members.iter().find(|m| m.sticker == sticker.id).map(|m| m.position);
+        let position = known.unwrap_or_else(|| members.last().map_or(0, |m| m.position + 1));
+        let is_news = store.put_in_pack(&pack, &sticker.id, position)?;
+        let before = store.sticker(&sticker.id)?.unwrap_or(sticker);
+        let mut sticker = before.clone();
+        name_pack(store, &mut sticker, &pack, position, Some(title))?;
+        if sticker != before {
+            store.save_sticker(&sticker)?;
+        }
+        Ok((sticker, changed || is_news))
+    })
+}
+
+/// The same with a file.
+pub fn add_pack_file(store: &Mutex<Store>, file: &Path, title: &str) -> Result<(Sticker, bool)> {
+    add_to_pack(store, &read(file)?, false, title)
 }
 
 /// Whether the sticker sync should copy a sticker to an account.
@@ -309,9 +363,21 @@ pub fn add_bytes(store: &Mutex<Store>, bytes: &[u8], favorite: bool, used_ts: Ti
         &converted
     };
     let id: String = Sha256::digest(webp).iter().map(|b| format!("{b:02x}")).collect();
+    let dir = dir();
+    let path = dir.join(format!("{id}.webp"));
+    let write = || {
+        crate::private_dir(&dir);
+        std::fs::write(&path, webp).map_err(said(NOT_WRITTEN))
+    };
     let store = lock(store);
     if let Some(mut existing) = store.sticker(&id)? {
         let before = existing.clone();
+        // Its file went, and here it is again.
+        let is_back = !Path::new(&existing.path).is_file();
+        if is_back {
+            write()?;
+            existing.path = path.to_string_lossy().into_owned();
+        }
         // Flags only ever grow here; removing a favourite is its own request.
         existing.favorite |= favorite;
         existing.last_used = existing.last_used.max(used_ts);
@@ -322,12 +388,9 @@ pub fn add_bytes(store: &Mutex<Store>, bytes: &[u8], favorite: bool, used_ts: Ti
         if changed {
             store.save_sticker(&existing)?;
         }
-        return Ok((existing, changed));
+        return Ok((existing, changed || is_back));
     }
-    let dir = dir();
-    crate::private_dir(&dir);
-    let path = dir.join(format!("{id}.webp"));
-    std::fs::write(&path, webp).map_err(said(NOT_WRITTEN))?;
+    write()?;
     let mut sticker = Sticker {
         id,
         path: path.to_string_lossy().into_owned(),
@@ -344,6 +407,10 @@ pub fn add_bytes(store: &Mutex<Store>, bytes: &[u8], favorite: bool, used_ts: Ti
         pack_id: None,
         position: 0,
     };
+    // Where it was before the user removed it.
+    if let Some(member) = store.packs_of(&sticker.id)?.into_iter().next() {
+        name_pack(&store, &mut sticker, &member.pack, member.position, None)?;
+    }
     // Back before every network was told that it went: what is still there
     // stays, and is known.
     for removal in store.removals(Some(&sticker.id))? {
@@ -357,11 +424,15 @@ pub fn add_bytes(store: &Mutex<Store>, bytes: &[u8], favorite: bool, used_ts: Ti
 }
 
 pub fn add_file(store: &Mutex<Store>, file: &Path, favorite: bool, used_ts: Timestamp, pack: Option<&str>) -> Result<(Sticker, bool)> {
+    add_bytes(store, &read(file)?, favorite, used_ts, pack)
+}
+
+fn read(file: &Path) -> Result<Vec<u8>> {
     let size = std::fs::metadata(file).map_err(said(NOT_READ))?.len();
     if size > MAX_BYTES {
         bail!(TOO_LARGE);
     }
-    add_bytes(store, &std::fs::read(file).map_err(said(NOT_READ))?, favorite, used_ts, pack)
+    std::fs::read(file).map_err(said(NOT_READ))
 }
 
 fn import_archive(store: &Mutex<Store>, file: &Path) -> Result<u32> {
@@ -435,7 +506,7 @@ fn import_archive(store: &Mutex<Store>, file: &Path) -> Result<u32> {
         // The list names files without their folder.
         let details = described.get(name.rsplit('/').next().unwrap_or(&name));
         let own_pack = details.and_then(|d| d.pack.as_deref()).unwrap_or(&pack);
-        match add_bytes(store, &bytes, details.is_some_and(|d| d.favorite), 0, Some(own_pack)) {
+        match add_to_pack(store, &bytes, details.is_some_and(|d| d.favorite), own_pack) {
             Ok((added, _)) => {
                 count += 1;
                 if let Some(details) = details {
@@ -502,7 +573,7 @@ pub fn export(stickers: &[Sticker], file: &Path) -> Result<u32> {
 /// Returns how many stickers were added or refreshed.
 pub fn import(store: &Mutex<Store>, path: &Path) -> Result<u32> {
     if path.is_dir() {
-        let pack = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        let pack = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut files: Vec<PathBuf> = std::fs::read_dir(path)
             .map_err(said(NOT_READ))?
             .filter_map(|e| e.ok().map(|e| e.path()))
@@ -511,7 +582,7 @@ pub fn import(store: &Mutex<Store>, path: &Path) -> Result<u32> {
         files.sort();
         let mut count = 0;
         for file in files.into_iter().take(MAX_PER_IMPORT) {
-            match add_file(store, &file, false, 0, pack.as_deref()) {
+            match add_pack_file(store, &file, &pack) {
                 Ok(_) => count += 1,
                 Err(e) => log::warn!("[stickers] skipping {}: {e:#}", file.display()),
             }
@@ -591,11 +662,7 @@ pub fn face(colour: [u8; 3]) -> Result<Vec<u8>> {
             image::Rgba([red, green, blue, 255])
         };
     }
-    let mut out = Vec::new();
-    image::codecs::webp::WebPEncoder::new_lossless(&mut out)
-        .encode(canvas.as_raw(), SIDE, SIDE, image::ExtendedColorType::Rgba8)
-        .context("encoding the sticker")?;
-    Ok(out)
+    encoded(&canvas)
 }
 
 #[cfg(test)]
@@ -627,7 +694,8 @@ pub(crate) mod tests {
     /// What the one account of each of these networks lacks.
     fn missing(all: &[Sticker], networks: &[Protocol]) -> Vec<(Sticker, Protocol)> {
         let accounts: Vec<Linked> = one_each().into_iter().filter(|(_, n)| networks.contains(n)).collect();
-        super::missing(all, &accounts, &one_each()).into_iter().map(|(sticker, (_, network))| (sticker, network)).collect()
+        let of = |s: &Sticker| accounts.iter().filter(|a| lacks(s, a, &one_each())).map(|(_, n)| (s.clone(), *n)).collect::<Vec<_>>();
+        all.iter().flat_map(of).collect()
     }
 
     /// Removes a sticker that no account has to be told of.
@@ -895,6 +963,47 @@ pub(crate) mod tests {
         std::fs::write(folder.join("notes.txt"), "x").unwrap();
         assert_eq!(import(&store, &folder).unwrap(), 1);
         assert_eq!(all(&store).len(), 3);
+    }
+
+    #[test]
+    fn what_is_imported_is_in_a_pack() {
+        let _guard = lock(&ENV);
+        let dir = scratch("import-packs");
+        let store = Mutex::new(Store::in_memory());
+        let of = |file: &str| {
+            let id = id_of(&std::fs::read(dir.join("Trip").join(file)).unwrap()).unwrap();
+            lock(&store).sticker(&id).unwrap().map(|s| (s.pack, s.pack_id, s.position))
+        };
+        let place = |position| Some((Some("Trip".to_string()), Some("local:trip".to_string()), position));
+        std::fs::create_dir(dir.join("Trip")).unwrap();
+        for (shade, file) in [(1, "a.png"), (2, "b.png")] {
+            std::fs::write(dir.join("Trip").join(file), png([shade, 0, 0, 255], 8, 8)).unwrap();
+        }
+        // One of them is here already, in no pack.
+        add_file(&store, &dir.join("Trip/b.png"), true, 5, None).unwrap();
+        assert_eq!(of("b.png"), Some((None, None, 0)));
+        assert_eq!(import(&store, &dir.join("Trip")).unwrap(), 2);
+        assert_eq!((of("a.png"), of("b.png")), (place(0), place(1)));
+        // Again, with one more: the others stay where they are.
+        std::fs::write(dir.join("Trip/0.png"), png([3, 0, 0, 255], 8, 8)).unwrap();
+        assert_eq!(import(&store, &dir.join("Trip")).unwrap(), 3);
+        assert_eq!((of("a.png"), of("b.png"), of("0.png")), (place(0), place(1), place(2)));
+        assert!(!add_pack_file(&store, &dir.join("Trip/0.png"), " Trip ").unwrap().1);
+        // In a second pack it still goes by the first one.
+        assert!(add_pack_file(&store, &dir.join("Trip/a.png"), "Best").unwrap().1);
+        assert_eq!(of("a.png"), place(0));
+        let count = |pack: &str| lock(&store).members(Some(pack)).unwrap().len();
+        assert_eq!((count("local:trip"), count("local:best"), lock(&store).packs().unwrap().len()), (3, 1, 2));
+        // Back after it was removed, it is in its place.
+        let id = id_of(&std::fs::read(dir.join("Trip/b.png")).unwrap()).unwrap();
+        remove(&store, &id).unwrap();
+        assert_eq!(lock(&store).removed_members().unwrap()["local:trip"], 1);
+        add_file(&store, &dir.join("Trip/b.png"), false, 0, None).unwrap();
+        assert_eq!(of("b.png"), place(1));
+        // A single picture is in none, and neither is one of a pack with no name.
+        std::fs::write(dir.join("one.png"), png([4, 0, 0, 255], 8, 8)).unwrap();
+        assert_eq!(import(&store, &dir.join("one.png")).unwrap(), 1);
+        assert_eq!(add_pack_file(&store, &dir.join("one.png"), " ").unwrap().0.pack_id, None);
     }
 
     /// Where the header of an archive's entry starts in its central directory.

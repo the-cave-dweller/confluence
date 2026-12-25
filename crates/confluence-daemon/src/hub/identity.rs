@@ -853,6 +853,7 @@ impl Hub {
         loop {
             let now = now_ms();
             self.forget_sent(now);
+            self.renew_packs(now);
             if (now - last).abs() >= DAY {
                 self.forget_old(now);
                 last = now;
@@ -884,7 +885,7 @@ mod tests {
     };
     use super::*;
     use crate::stickers::tests::{ENV, Folder};
-    use crate::store::Removal;
+    use crate::store::{PackOn, Removal};
 
     fn chat(id: &str) -> Chat {
         Chat { account: "demo-1".into(), id: id.into(), name: "Ana".into(), ..Default::default() }
@@ -1895,13 +1896,18 @@ mod tests {
                 undo: false,
             };
             lock(&hub.store).save_removal(&removal).unwrap();
+            // One it has, and one that was copied to it.
+            hub.sync_pack(account, StickerPack { id: format!("telegram:{account}"), origin: Some(Protocol::Telegram), ..Default::default() });
+            let account_of = Some(account.to_string());
+            let copied = PackOn { state: PackState::Copied, remote: vec!["set".into()], account: account_of, ..PackOn::new(account, Protocol::Demo) };
+            lock(&hub.store).save_pack_on(&copied).unwrap();
             let known = lock(&hub.accounts).iter().find(|e| e.account.id == account).unwrap().account.clone();
             lock(&hub.store).save_account(&known).unwrap();
         }
         let filled = |account: &str| lock(&hub.store).tables_with(account).unwrap();
         let before = filled("demo-1");
         let expected =
-            ["accounts", "aliases", "chat_local", "chats", "hidden", "messages", "repaired", "secrets", "sticker_removals"];
+            ["accounts", "aliases", "chat_local", "chats", "hidden", "messages", "pack_accounts", "pack_on", "repaired", "secrets", "sticker_removals"];
         assert_eq!(before, expected);
         hub.remove_account("demo-1").await.unwrap();
         assert_eq!((filled("demo-1").len(), filled("demo-2")), (0, before));

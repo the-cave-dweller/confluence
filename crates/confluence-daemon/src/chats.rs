@@ -733,6 +733,8 @@ mod tests {
             (of("leave_chat", json!({"delete": false})), vec![CHAT_LEAVE]),
             (of("delete_chat", json!({})), vec![CHAT_DELETE]),
             (of("delete_chat", json!({"for_everyone": true})), vec![CHAT_DELETE_ALL]),
+            (of("fetch_pack", json!({"pack": "none"})), vec![PACKS]),
+            (of("set_pack_network", json!({"pack": "none", "network": "demo", "present": true})), vec![PACKS_OWN]),
         ];
         let mut named = Vec::new();
         for (request, names) in served {

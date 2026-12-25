@@ -115,6 +115,12 @@ the sticker could not be saved	No se pudo guardar el sticker
 the sticker is too large	El sticker es demasiado grande
 not a picture	No es una imagen
 not a sticker pack	No es un paquete de stickers
+no such pack	Ese paquete no existe
+no such folder	Esa carpeta no existe
+A folder needs a name	La carpeta necesita un nombre
+Bringing in stickers is turned off	Traer stickers está desactivado
+Its stickers are not here, and no account that has them is connected	Sus stickers no están aquí y ninguna cuenta que los tenga está conectada
+Packs of emoji and masks can only be used on their own network	Los paquetes de emojis y de máscaras solo se pueden usar en su propia red
 No account of that network is connected	No hay ninguna cuenta de esa red conectada
 The file cannot be read	No se puede leer el archivo
 The file cannot be written	No se puede escribir el archivo

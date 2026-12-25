@@ -11,6 +11,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 
 use crate::fold::fold;
+use crate::packs;
 
 /// What 0.1.0 made, which had no versions.
 const FIRST: &str = "
@@ -43,6 +44,7 @@ const STEPS: &[Step] = &[
     one_row_for_one_message,
     what_is_to_be_sent,
     stickers_of_each_account,
+    packs_of_stickers,
 ];
 
 /// Facts kept in `meta`. When the copy of the database was made, in
@@ -263,6 +265,82 @@ fn stickers_of_each_account(tx: &Transaction) -> Result<()> {
         }
     }
     tx.execute("DELETE FROM secrets WHERE key = ?1", [OWED])?;
+    Ok(())
+}
+
+/// Packs of stickers as things of their own: what is in each, who has it, and
+/// what the user wants of it on each network and in the panel. Of a pack that
+/// was imported there has only been its name, with each of its stickers. Those
+/// of a network are told by their accounts again.
+fn packs_of_stickers(tx: &Transaction) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS packs(
+             id TEXT PRIMARY KEY, data TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0,
+             -- Where the user put it: nothing is its fixed folder.
+             folder TEXT,
+             -- No account has it any more.
+             gone INTEGER NOT NULL DEFAULT 0);
+         -- The stickers of each, also those that are not in the library.
+         CREATE TABLE IF NOT EXISTS pack_stickers(
+             pack TEXT NOT NULL, sticker TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY(pack, sticker)) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS pack_stickers_by_sticker ON pack_stickers(sticker);
+         -- The accounts that told of it, and whether it is theirs or was only
+         -- looked at.
+         CREATE TABLE IF NOT EXISTS pack_accounts(
+             pack TEXT NOT NULL, account TEXT NOT NULL, has INTEGER NOT NULL,
+             PRIMARY KEY(pack, account)) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS pack_on(
+             pack TEXT NOT NULL, network TEXT NOT NULL,
+             -- 'working': something is still to be done there.
+             state TEXT NOT NULL,
+             -- The last word of the user: nothing was said, 1 on, 0 off.
+             wanted INTEGER,
+             count INTEGER NOT NULL DEFAULT 0, reason TEXT,
+             -- The copies that were made of it as a pack, and who has them.
+             remote TEXT NOT NULL DEFAULT '[]', account TEXT,
+             -- When it was copied, and whether it is another one since then.
+             made INTEGER NOT NULL DEFAULT 0, stale INTEGER NOT NULL DEFAULT 0,
+             -- The order in which things were asked for.
+             turn INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY(pack, network));
+         -- The stickers that the user put on a network one by one.
+         CREATE TABLE IF NOT EXISTS filed_stickers(
+             sticker TEXT NOT NULL, network TEXT NOT NULL, PRIMARY KEY(sticker, network)) WITHOUT ROWID;
+         -- The folders of the user.
+         CREATE TABLE IF NOT EXISTS sticker_folders(
+             n INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0)",
+    )?;
+    let mut rows = tx.prepare("SELECT rowid, data FROM stickers WHERE json_valid(data) ORDER BY rowid")?;
+    let rows = rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+    let mut changed = tx.prepare("UPDATE stickers SET data = ?2 WHERE rowid = ?1")?;
+    let mut made: Vec<(String, String, u32)> = Vec::new();
+    for (row, data) in rows {
+        let mut sticker: Value = serde_json::from_str(&data)?;
+        let copied = |network: &Value| sticker["mirrored"].as_array().is_some_and(|all| all.contains(network));
+        // One that a network has, and not as a copy, is of a pack of that, unless
+        // it is WhatsApp: that has none, and the user saved it there.
+        let is_theirs = sticker["networks"].as_array().is_some_and(|all| !all.iter().all(|n| n == "whatsapp" || copied(n)));
+        let title = sticker["pack"].as_str().map(str::trim).filter(|title| !title.is_empty()).map(str::to_string);
+        let (Some(title), Some(id)) = (title, sticker["id"].as_str().map(str::to_string)) else { continue };
+        if is_theirs || sticker["pack_id"].is_string() {
+            continue;
+        }
+        let at = made.iter().position(|(_, known, _)| *known == title).unwrap_or_else(|| {
+            let pack = packs::local_id(&title, |id| made.iter().any(|(known, ..)| known == id));
+            made.push((pack, title.clone(), 0));
+            made.len() - 1
+        });
+        let (pack, _, count) = &mut made[at];
+        tx.execute("INSERT OR IGNORE INTO pack_stickers(pack, sticker, position) VALUES(?1, ?2, ?3)", params![*pack, id, *count])?;
+        (sticker["pack_id"], sticker["position"]) = (Value::from(pack.as_str()), Value::from(*count));
+        changed.execute(params![row, sticker.to_string()])?;
+        *count += 1;
+    }
+    for (at, (pack, title, _)) in made.iter().enumerate() {
+        let data = serde_json::json!({ "id": pack, "title": title, "position": at, "kind": "stickers" });
+        tx.execute("INSERT OR IGNORE INTO packs(id, data, position) VALUES(?1, ?2, ?3)", params![pack, data.to_string(), at as i64])?;
+    }
     Ok(())
 }
 
@@ -778,5 +856,52 @@ pub(crate) mod tests {
         let store = Store::open(&path).unwrap();
         store.delete_account("whatsapp-1").unwrap();
         assert!(!store.is_starred_copy("copy", "whatsapp-1").unwrap());
+    }
+
+    #[test]
+    fn imported_stickers_are_in_packs() {
+        let dir = folder("imported-packs");
+        let path = old_database(&dir);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO stickers VALUES('a', 0, '{"id":"a","path":"/a.webp","pack":"Día de campo"}');
+            INSERT INTO stickers VALUES('b', 9,
+                '{"id":"b","path":"/b.webp","pack":"Día de campo","favorite":true,"networks":["demo"],"mirrored":["demo"]}');
+            INSERT INTO stickers VALUES('c', 0, '{"id":"c","path":"/c.webp","pack":" día  de campo!"}');
+            INSERT INTO stickers VALUES('saved', 0, '{"id":"saved","path":"/s.webp","pack":"Día de campo","networks":["whatsapp"]}');
+            INSERT INTO stickers VALUES('theirs', 0, '{"id":"theirs","path":"/t.webp","pack":"Cats","networks":["telegram","whatsapp"]}');
+            INSERT INTO stickers VALUES('empty', 0, '{"id":"empty","path":"/e.webp","pack":" "}');
+            INSERT INTO stickers VALUES('broken', 0, 'not a sticker'), ('number', 0, '3');"#,
+        )
+        .unwrap();
+        drop(db);
+        let check = || {
+            let store = Store::open(&path).unwrap();
+            let packs = store.packs().unwrap();
+            let shown: Vec<_> = packs.iter().map(|p| (p.pack.id.as_str(), p.pack.title.as_str(), p.pack.position, p.folder.is_none())).collect();
+            assert_eq!(shown, [("local:día-de-campo", "Día de campo", 0, true), ("local:día-de-campo-2", "día  de campo!", 1, true)]);
+            assert!(packs.iter().all(|p| p.pack.kind == "stickers" && p.pack.origin.is_none() && !p.gone));
+            let of = |id: &str| store.sticker(id).unwrap().map(|s| (s.pack_id, s.position));
+            assert_eq!(of("a"), Some((Some("local:día-de-campo".into()), 0)));
+            assert_eq!(of("b"), Some((Some("local:día-de-campo".into()), 1)));
+            assert_eq!(of("c"), Some((Some("local:día-de-campo-2".into()), 0)));
+            // Saved on WhatsApp by hand, it is of its pack all the same.
+            assert_eq!(of("saved"), Some((Some("local:día-de-campo".into()), 2)));
+            // Its account tells of that one again.
+            assert_eq!((of("theirs"), of("empty"), of("s1")), (Some((None, 0)), Some((None, 0)), Some((None, 0))));
+            assert_eq!(store.members(None).unwrap().len(), 4);
+            // The rest of a sticker is as it was.
+            let b = store.sticker("b").unwrap().unwrap();
+            assert!(b.favorite && b.path == "/b.webp" && b.mirrored == [confluence_core::model::Protocol::Demo]);
+            assert!(store.packs_on(None).unwrap().is_empty() && store.sticker_folders().unwrap().is_empty());
+        };
+        check();
+        // Another run of the step finds everything there and leaves it so.
+        let mut db = Connection::open(&path).unwrap();
+        let tx = db.transaction().unwrap();
+        packs_of_stickers(&tx).unwrap();
+        tx.commit().unwrap();
+        drop(db);
+        check();
     }
 }

@@ -832,7 +832,7 @@ mod tests {
         assert!(step("tg-stargazers", json!({"messages": [], "option": "other", "text": "it is"})).await.done);
 
         // All of this is as it was when the account connects again.
-        crate::demo::restore(hub.clone(), "demo-1").await.unwrap().connect().await.unwrap();
+        crate::demo::restore(hub.clone(), Arc::downgrade(&hub), "demo-1").await.unwrap().connect().await.unwrap();
         for gone in ["wa-neighbours", "tg-old-flat"] {
             assert!(hub.get_chat("demo-1", gone).is_none(), "{gone}");
         }

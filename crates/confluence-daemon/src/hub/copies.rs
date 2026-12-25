@@ -10,6 +10,7 @@ use confluence_core::backend::{Refused, RetryAfter};
 use super::*;
 use crate::stickers::{Linked, Report};
 use crate::store::Removal;
+use crate::transfers::BROKE_OFF;
 
 /// Pause after an account was asked for something about a sticker, to stay
 /// well clear of the networks' rate limits.
@@ -46,9 +47,9 @@ enum Answer {
 }
 
 /// An account that can be asked for something now.
-struct Target {
-    account: String,
-    network: Protocol,
+pub(super) struct Target {
+    pub(super) account: String,
+    pub(super) network: Protocol,
     backend: BackendRef,
 }
 
@@ -69,6 +70,8 @@ pub(super) struct Copies {
     /// The same for what is to be taken off, until the account is connected the
     /// next time: that waits in the store, and nobody would ask for it again.
     stuck: Mutex<HashMap<(String, String), u32>>,
+    /// Why the last try of each of those failed, for the packs they are in.
+    said: Mutex<HashMap<(String, String), String>>,
     /// Accounts that are left alone for now: until when, and how many times
     /// in a row they failed. None: the network named the time.
     pub(super) paused: Mutex<HashMap<String, (Instant, u32)>>,
@@ -81,7 +84,7 @@ impl Hub {
     }
 
     /// The accounts that are connected.
-    fn takers(&self) -> Vec<Target> {
+    pub(super) fn takers(&self) -> Vec<Target> {
         lock(&self.accounts)
             .iter()
             .filter(|e| !e.provisional && e.account.state == AccountState::Online)
@@ -114,16 +117,15 @@ impl Hub {
     }
 
     /// Whether an account is not to be asked for anything for now.
-    fn is_left_alone(&self, account: &str) -> bool {
+    pub(super) fn is_left_alone(&self, account: &str) -> bool {
         lock(&self.copies.paused).get(account).is_some_and(|(until, _)| *until > Instant::now())
     }
 
     pub(super) fn sync_status(&self) -> StickerSyncStatus {
-        let (all, removals) = {
+        let (all, removals, shelf) = {
             let store = lock(&self.store);
-            (store.stickers().unwrap_or_default(), store.removals(None).unwrap_or_default())
+            (store.stickers().unwrap_or_default(), store.removals(None).unwrap_or_default(), self.shelf(&store).unwrap_or_default())
         };
-        let linked = self.linked();
         let online: Vec<Linked> = self.takers().into_iter().map(|t| (t.account, t.network)).collect();
         let failed = lock(&self.copies.failed).clone();
         let stuck = lock(&self.copies.stuck).clone();
@@ -139,7 +141,7 @@ impl Hub {
             // Counted once, however many of its accounts lack it.
             let is_missing = |s: &&Sticker| {
                 let mut accounts = online.iter().filter(|(_, n)| n == network);
-                accounts.any(|account| stickers::lacks(s, account, &linked) && !is_over(&failed, &s.id, &account.0))
+                accounts.any(|account| shelf.lacks(s, account, true) && !is_over(&failed, &s.id, &account.0))
             };
             pending.push(StickerSyncCount { network: *network, count: all.iter().filter(is_missing).count() as u32 });
         }
@@ -150,7 +152,7 @@ impl Hub {
             enabled: self.sticker_sync.load(Ordering::Relaxed),
             running: self.sync_running.load(Ordering::Relaxed) || undoing,
             pending,
-            copied: all.iter().map(|s| s.mirrored.len() as u32).sum(),
+            copied: all.iter().map(|s| s.mirrored.iter().filter(|n| shelf.says(&s.id, **n) != Some(true)).count() as u32).sum(),
             failed: failed.values().filter(|n| **n >= TRIES).count() as u32,
             removing: undoing || self.sync_undoing.load(Ordering::SeqCst) || removals.iter().any(is_removal),
             asked: lock(&self.copies.asked).len() as u32,
@@ -164,12 +166,15 @@ impl Hub {
     /// Whether a copy the user asked for is about to be made.
     pub(super) fn has_copies_to_make(&self) -> bool {
         let asked: HashSet<String> = lock(&self.copies.asked).iter().map(|(_, account)| account.clone()).collect();
-        if asked.is_empty() {
-            return false;
-        }
+        self.can_go_on_soon(asked.iter())
+    }
+
+    /// Whether one of these accounts is connected and need not be left alone
+    /// for long.
+    pub(super) fn can_go_on_soon<'a>(&self, mut accounts: impl Iterator<Item = &'a String>) -> bool {
         let paused = lock(&self.copies.paused).clone();
         let soon = Instant::now() + PATIENCE;
-        asked.iter().any(|account| self.is_online(account) && paused.get(account).is_none_or(|(until, _)| *until <= soon))
+        accounts.any(|account| self.is_online(account) && paused.get(account).is_none_or(|(until, _)| *until <= soon))
     }
 
     /// Changes a stored sticker and tells clients.
@@ -187,20 +192,25 @@ impl Hub {
             })?
         };
         if changed {
-            self.emit(Event::Stickers);
+            self.tell_stickers();
         }
         Ok(done)
     }
 
     /// Waits for an account's answer about a sticker, for as long as a copy
     /// may take.
-    async fn answered(sticker: &str, account: &str, work: impl Future<Output = Result<()>>) -> Answer {
+    async fn answered(&self, sticker: &str, account: &str, work: impl Future<Output = Result<()>>) -> Answer {
+        let key = (sticker.to_string(), account.to_string());
         let error = match tokio::time::timeout(TIMEOUT, work).await {
-            Ok(Ok(())) => return Answer::Done,
+            Ok(Ok(())) => {
+                lock(&self.copies.said).remove(&key);
+                return Answer::Done;
+            }
             Ok(Err(e)) => e,
-            Err(_) => anyhow!("no answer"),
+            Err(_) => anyhow!(BROKE_OFF),
         };
         log::warn!("[stickers] {account} for sticker {sticker}: {error:#}");
+        lock(&self.copies.said).insert(key, in_words(&error));
         match error.downcast_ref::<RetryAfter>() {
             // One that names no time says nothing more than any other.
             Some(RetryAfter(wait)) if !wait.is_zero() => Answer::Wait(*wait),
@@ -211,7 +221,7 @@ impl Hub {
 
     /// Leaves an account alone for a while, `streak` failures in a row being
     /// the reason.
-    fn leave_alone(&self, account: &str, wait: Duration, streak: u32) {
+    pub(super) fn leave_alone(&self, account: &str, wait: Duration, streak: u32) {
         let wait = wait.min(FOREVER);
         lock(&self.copies.paused).insert(account.to_string(), (Instant::now() + wait, streak));
         // Nothing else goes on when the wait is over.
@@ -219,6 +229,7 @@ impl Hub {
         tokio::spawn(async move {
             tokio::time::sleep(wait).await;
             hub.sync_kick.notify_one();
+            hub.work_on_packs();
             hub.work_off().await;
         });
     }
@@ -227,7 +238,7 @@ impl Hub {
     /// moment (the connection is poor) as well as the sticker, so nothing is
     /// asked of the account for a while, longer after each failure in a row,
     /// and a sticker is only given up when it failed `TRIES` times.
-    fn back_off(&self, account: &str) {
+    pub(super) fn back_off(&self, account: &str) {
         let streak = lock(&self.copies.paused).get(account).map_or(0, |(_, streak)| *streak);
         let wait = BACKOFF.saturating_mul(1 << streak.min(16)).min(BACKOFF_MAX);
         self.leave_alone(account, wait, streak + 1);
@@ -235,10 +246,10 @@ impl Hub {
 
     /// The sticker sync: while it is on, copies every sticker of the
     /// library to each connected account that lacks it, one at a time. Those
-    /// the user asked for one by one come first, also while it is off. It
-    /// also takes the copies back when asked, so that the two never run side
+    /// the user asked for, one by one or with their pack, come first, also while
+    /// it is off. It also takes the copies back when asked, so that the two never run side
     /// by side.
-    pub(super) async fn sync_worker(self: Arc<Hub>) {
+    pub(crate) async fn sync_worker(self: Arc<Hub>) {
         loop {
             self.sync_kick.notified().await;
             loop {
@@ -269,7 +280,10 @@ impl Hub {
         let mut targets = self.takers();
         targets.retain(|t| !self.is_left_alone(&t.account));
         let linked = self.linked();
-        let all = lock(&self.store).stickers().unwrap_or_default();
+        let (all, shelf) = {
+            let store = lock(&self.store);
+            (store.stickers().unwrap_or_default(), self.shelf(&store).unwrap_or_default())
+        };
         let failed = lock(&self.copies.failed).clone();
         let (mut next, mut over) = (None, Vec::new());
         for (sticker, account) in lock(&self.copies.asked).iter() {
@@ -287,15 +301,19 @@ impl Hub {
             }
         }
         lock(&self.copies.asked).retain(|asked| !over.contains(asked));
-        if next.is_none() && self.sticker_sync.load(Ordering::Relaxed) {
+        if next.is_none() {
             let accounts: Vec<Linked> = targets.iter().map(|t| (t.account.clone(), t.network)).collect();
             let is_left = |sticker: &Sticker, account: &str| {
                 failed.get(&(sticker.id.clone(), account.to_string())).is_none_or(|n| *n < TRIES)
             };
-            let missing = stickers::missing(&all, &accounts, &linked);
-            next = missing.into_iter().find(|(s, (account, _))| is_left(s, account)).and_then(|(s, (account, _))| {
-                Some((s, targets.iter().position(|t| t.account == account)?))
-            });
+            let is_on = self.sticker_sync.load(Ordering::Relaxed);
+            // Those of the packs that the user put on a network come first.
+            let mut found = shelf.next_copy(&all, &accounts, is_left);
+            if found.is_none() && is_on {
+                let lacking = |s: &Sticker| accounts.iter().find(|a| shelf.lacks(s, a, true) && is_left(s, &a.0)).cloned();
+                found = all.iter().find_map(|s| Some((s.clone(), lacking(s)?)));
+            }
+            next = found.and_then(|(s, (account, _))| Some((s, targets.iter().position(|t| t.account == account)?)));
         }
         let (sticker, at) = next?;
         Some((sticker, targets.swap_remove(at)))
@@ -309,7 +327,7 @@ impl Hub {
         let key = (sticker.id.clone(), to.account.clone());
         *lock(&self.copies.now) = Some(key.clone());
         let file = PathBuf::from(&sticker.path);
-        let answer = Self::answered(&key.0, &key.1, to.backend.mirror_sticker(&file, &sticker.keywords)).await;
+        let answer = self.answered(&key.0, &key.1, to.backend.mirror_sticker(&file, &sticker.keywords)).await;
         let is_made = answer == Answer::Done;
         match answer {
             Answer::Done => {
@@ -333,6 +351,7 @@ impl Hub {
             lock(&self.copies.asked).retain(|asked| *asked != key);
         }
         *lock(&self.copies.now) = None;
+        self.settle_packs();
         self.emit_sync_status();
         Self::rest(to.network).await;
         true
@@ -355,11 +374,16 @@ impl Hub {
                 };
                 stickers::hold(&mut s, to.network, std::slice::from_ref(&to.account), true, &linked);
                 store.save_sticker(&s)?;
-                Ok(true)
+                // Its pack was taken off that network while it was copied.
+                let is_wanted = self.shelf(store)?.wants(&s, to.network, true);
+                if !is_wanted {
+                    stickers::owe(store, self.removal(&s, (&to.account, to.network), true, false))?;
+                }
+                Ok(is_wanted)
             })
         };
         match noted {
-            Ok(true) => self.emit(Event::Stickers),
+            Ok(true) => self.tell_stickers(),
             Ok(false) => self.clear_off(),
             Err(e) => {
                 log::error!("[hub] saving sticker: {e:#}");
@@ -375,7 +399,7 @@ impl Hub {
         }
     }
 
-    fn removal(&self, sticker: &Sticker, (account, network): (&str, Protocol), copy: bool, favorite: bool) -> Removal {
+    pub(super) fn removal(&self, sticker: &Sticker, (account, network): (&str, Protocol), copy: bool, favorite: bool) -> Removal {
         let (path, account) = (sticker.path.clone(), account.to_string());
         Removal { sticker: sticker.id.clone(), account, network, path, copy, favorite, undo: false }
     }
@@ -402,6 +426,7 @@ impl Hub {
             let Some((removal, from)) = self.next_removal() else { return };
             pending.get_or_insert_with(|| self.is_pending());
             self.take_from(&removal, &from).await;
+            self.settle_packs();
             self.emit_sync_status();
             Self::rest(from.network).await;
         }
@@ -414,12 +439,29 @@ impl Hub {
         }
         let mut targets = self.takers();
         targets.retain(|t| !self.is_left_alone(&t.account));
-        let stuck = lock(&self.copies.stuck);
         waiting.into_iter().find_map(|r| {
             let at = targets.iter().position(|t| t.account == r.account)?;
-            let is_stuck = stuck.get(&(r.sticker.clone(), r.account.clone())).is_some_and(|n| *n >= TRIES);
-            (!is_stuck).then(|| (r, targets.swap_remove(at)))
+            (!self.is_stuck(&r.sticker, &r.account)).then(|| (r, targets.swap_remove(at)))
         })
+    }
+
+    /// Whether an account is not asked any more to drop a sticker, until it is
+    /// connected the next time.
+    pub(super) fn is_stuck(&self, sticker: &str, account: &str) -> bool {
+        lock(&self.copies.stuck).get(&(sticker.to_string(), account.to_string())).is_some_and(|n| *n >= TRIES)
+    }
+
+    /// What an account said when it did not do what it was asked about a
+    /// sticker.
+    pub(super) fn why_not(&self, sticker: &str, account: &str) -> Option<String> {
+        lock(&self.copies.said).get(&(sticker.to_string(), account.to_string())).cloned()
+    }
+
+    /// How that went does not count any more.
+    pub(super) fn forget_tries(&self, is_one: impl Fn(&str, &str) -> bool) {
+        lock(&self.copies.failed).retain(|(sticker, account), _| !is_one(sticker, account));
+        lock(&self.copies.stuck).retain(|(sticker, account), _| !is_one(sticker, account));
+        lock(&self.copies.said).retain(|(sticker, account), _| !is_one(sticker, account));
     }
 
     /// Asks an account to drop a sticker: the copy that was made there, the
@@ -451,15 +493,15 @@ impl Hub {
         // other does not.
         let mut copy = None;
         if removal.copy {
-            copy = Some(Self::answered(id, account, from.backend.unmirror_sticker(&file)).await);
+            copy = Some(self.answered(id, account, from.backend.unmirror_sticker(&file)).await);
         }
         let waits = |answer: &Option<Answer>| matches!(answer, Some(Answer::Wait(_)));
         let mut favorite = None;
         if removal.favorite && !waits(&copy) {
-            favorite = Some(Self::answered(id, account, from.backend.sticker_favorite(&file, false)).await);
+            favorite = Some(self.answered(id, account, from.backend.sticker_favorite(&file, false)).await);
         } else if copy == Some(Answer::Done) && from.network == Protocol::Matrix && !is_favorite {
             // Earlier versions kept the copies there among the favourites.
-            copy = Some(Self::answered(id, account, from.backend.sticker_favorite(&file, false)).await);
+            copy = Some(self.answered(id, account, from.backend.sticker_favorite(&file, false)).await);
         }
         // Nothing says that there is a copy: this was in case there is one.
         let is_copy = known.is_none_or(|s| stickers::copied_to(&s, from.network, &self.linked()).contains(&removal.account));
@@ -520,7 +562,7 @@ impl Hub {
             return false;
         }
         if copy == Some(Answer::Done) {
-            self.emit(Event::Stickers);
+            self.tell_stickers();
         }
         stickers::remove_file(&self.store, &removal.sticker, &removal.path);
         true
@@ -546,9 +588,12 @@ impl Hub {
                 if self.sticker_sync.load(Ordering::Relaxed) {
                     return Ok(false);
                 }
+                let shelf = self.shelf(store)?;
                 for mut s in store.stickers()?.into_iter().filter(|s| !s.mirrored.is_empty()) {
                     let before = s.clone();
-                    for network in before.mirrored.iter().copied() {
+                    // What the user put there with its pack goes with its pack.
+                    for network in before.mirrored.iter().copied().filter(|n| shelf.says(&before.id, *n) != Some(true)) {
+                        store.set_filed(&s.id, network, false)?;
                         let accounts = stickers::copied_to(&s, network, &linked);
                         for account in &accounts {
                             // Where the copy is an entry among the favourites and
@@ -581,7 +626,7 @@ impl Hub {
             Err(e) => return log::error!("[hub] taking the copies back: {e:#}"),
         }
         if changed {
-            self.emit(Event::Stickers);
+            self.tell_stickers();
         }
         self.emit_sync_status();
         self.work_off().await;
@@ -623,7 +668,8 @@ impl Hub {
             .blocking(move |hub| hub.take_sticker(&file, &info, (&holders, network), true))
             .await?
             .ok_or_else(|| anyhow!("the sticker could not be saved"))?;
-        self.emit(Event::Stickers);
+        lock(&self.store).set_filed(&sticker.id, network, true)?;
+        self.tell_stickers();
         self.star(&sticker, told);
         // The other networks may lack it now.
         self.sync_kick.notify_one();
@@ -643,7 +689,7 @@ impl Hub {
             for account in accounts {
                 let wanted = lock(&hub.store).sticker(&id).ok().flatten().is_some_and(|s| s.favorite);
                 let Some(backend) = hub.backend(&account).ok().filter(|_| wanted) else { continue };
-                if let Answer::Wait(wait) = Self::answered(&id, &account, backend.sticker_favorite(&file, true)).await {
+                if let Answer::Wait(wait) = hub.answered(&id, &account, backend.sticker_favorite(&file, true)).await {
                     hub.leave_alone(&account, wait, 0);
                 }
             }
@@ -701,6 +747,7 @@ impl Hub {
                 stickers::take_in(store, s, network, &linked)?;
                 stickers::hold(s, network, &told, false, &linked);
                 store.forget_starred_copy(id, None)?;
+                store.set_filed(id, network, true)?;
                 s.favorite = true;
                 Ok(s.clone())
             })?;
@@ -710,21 +757,29 @@ impl Hub {
         let online: Vec<Linked> =
             self.takers().into_iter().filter(|t| t.network == network).map(|t| (t.account, t.network)).collect();
         let wanted: Vec<(String, String)> = self.change_sticker(id, |store, s| {
-            if s.networks.contains(&network) {
+            if s.networks.contains(&network) || self.shelf(store)?.is_there(s, network) {
                 // Already there. It must not become a copy, which goes when the
                 // copies do.
+                store.set_filed(id, network, true)?;
                 return Ok(Vec::new());
             }
             if online.is_empty() {
                 bail!(NOBODY_THERE);
             }
             stickers::take_in(store, s, network, &linked)?;
+            store.set_filed(id, network, true)?;
+            // Where its pack is, it goes back into that.
+            store.save_sticker(s)?;
+            if self.redo_packs(store, id, network)? {
+                return Ok(Vec::new());
+            }
             let now = lock(&self.copies.now).clone();
             let is_going = |account: &str| now.as_ref().is_some_and(|(sticker, of)| sticker == id && of == account);
             let lacking = online.iter().filter(|a| stickers::lacks(s, a, &linked) || is_going(&a.0));
             Ok(lacking.map(|(account, _)| (id.to_string(), account.clone())).collect())
         })?;
         if wanted.is_empty() {
+            self.work_on_packs();
             return Ok(());
         }
         lock(&self.copies.failed).retain(|copy, _| !wanted.contains(copy));
@@ -757,11 +812,15 @@ impl Hub {
             if !linked.iter().any(|(account, n)| *n == network && s.mirrored_accounts.contains(account)) {
                 s.mirrored.retain(|n| *n != network);
             }
+            // It leaves the copies of its packs as well.
+            self.redo_packs(store, id, network)?;
+            store.set_filed(id, network, false)?;
             if !s.excluded.contains(&network) {
                 s.excluded.push(network);
             }
             Ok(())
         })?;
+        self.work_on_packs();
         self.forget_asked(|sticker, account| sticker == id && linked.iter().any(|(of, n)| of == account && *n == network));
         self.clear_off();
         Ok(())
@@ -788,9 +847,23 @@ impl Hub {
             owed
         })?;
         removed.ok_or_else(|| anyhow!(NO_STICKER))?;
+        let networks: HashSet<Protocol> = linked.iter().map(|(_, network)| *network).collect();
+        let left = {
+            let store = lock(&self.store);
+            store.together(|store| {
+                for network in networks {
+                    self.redo_packs(store, id, network)?;
+                }
+                store.tidy_packs()
+            })
+        };
+        if let Err(e) = left {
+            log::error!("[hub] taking a sticker out of its packs: {e:#}");
+        }
         self.forget_asked(|sticker, _| sticker == id);
-        self.emit(Event::Stickers);
+        self.tell_stickers();
         self.clear_off();
+        self.work_on_packs();
         Ok(())
     }
 
@@ -798,8 +871,7 @@ impl Hub {
     /// any more, and how they went does not count.
     fn forget_asked(&self, is_one: impl Fn(&str, &str) -> bool) {
         lock(&self.copies.asked).retain(|(sticker, account)| !is_one(sticker, account));
-        lock(&self.copies.failed).retain(|(sticker, account), _| !is_one(sticker, account));
-        lock(&self.copies.stuck).retain(|(sticker, account), _| !is_one(sticker, account));
+        self.forget_tries(is_one);
     }
 
     /// An account is about to join a network: what is recorded for the network
@@ -853,7 +925,7 @@ impl Hub {
             }
         }
         if changed {
-            self.emit(Event::Stickers);
+            self.tell_stickers();
             self.emit_sync_status();
         }
     }

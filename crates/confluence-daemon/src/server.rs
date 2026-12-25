@@ -92,7 +92,7 @@ pub async fn serve(hub: Arc<Hub>, listener: UnixListener) -> UnixListener {
 
 /// Requests that take effect in the order the client made them: what it
 /// sends to a chat, which chat it shows, what the user typed for a login,
-/// which switch was turned.
+/// which switch was turned, where a pack of stickers is to be.
 /// The daemon answers all of them without waiting for a network.
 fn in_order(request: &Request) -> bool {
     matches!(
@@ -112,6 +112,9 @@ fn in_order(request: &Request) -> bool {
             | Request::NetworkHint { .. }
             | Request::SetChatKeepMedia { .. }
             | Request::SetDraft { .. }
+            | Request::SetPackNetwork { .. }
+            | Request::SetPackFolder { .. }
+            | Request::EditStickerFolder { .. }
     )
 }
 
@@ -318,6 +321,7 @@ mod tests {
         lock(&hub.store).save_messages(&[failed.clone(), Message { id: "local-1-2".into(), ..failed }]).unwrap();
         let photo = dir.join("photo.jpg");
         std::fs::write(&photo, "x").unwrap();
+        hub.sync_pack("demo-1", StickerPack { id: "demo:1".into(), origin: Some(Protocol::Demo), folder: "installed".into(), ..Default::default() });
         let media = serde_json::json!({"kind": "image", "path": photo, "mime": "image/jpeg"});
         let of_chat = |method: &str, rest: serde_json::Value| {
             let mut request = serde_json::json!({"method": method, "account": "demo-1", "chat": "ana"});
@@ -341,6 +345,9 @@ mod tests {
             json!({"method": "network_hint", "metered": true}),
             of_chat("set_chat_keep_media", json!({"keep": true})),
             of_chat("set_draft", json!({"text": "half a"})),
+            json!({"method": "set_pack_network", "pack": "demo:1", "network": "demo", "present": false}),
+            json!({"method": "set_pack_folder", "pack": "demo:1", "folder": ""}),
+            json!({"method": "edit_sticker_folder", "id": "", "name": "Work"}),
         ];
         for request in requests {
             let body: Request = serde_json::from_value(request.clone()).unwrap_or_else(|e| panic!("{request}: {e}"));

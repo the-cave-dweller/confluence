@@ -1339,6 +1339,151 @@ def own_stickers_are_wanted(c, account):
     assert len(known()) == len(saved) + 2
 
 
+def pack_of(c, title):
+    return next((p for p in c.call("list_sticker_packs")["packs"] if p["title"] == title), None)
+
+
+def pack_state(c, title, network):
+    pack = pack_of(c, title)
+    return next((on["state"] for on in pack["on"] if on["network"] == network), None) if pack else None
+
+
+def pack_becomes(c, title, network, state, timeout=10):
+    comes_true(lambda: pack_state(c, title, network) == state, f"{title} is not {state} on {network}", timeout)
+    return pack_of(c, title)
+
+
+def stickers_of_pack(c, title):
+    pack = pack_of(c, title)["id"]
+    return [s for s in c.call("list_stickers")["stickers"] if s.get("pack_id") == pack]
+
+
+def packs_are_known(c, account, home):
+    """Sticker packs: the list, what one brings, on and off a network by
+    themselves and by the folder, and a sync that leaves out what it must."""
+    assert "packs" in c.call("hello")["features"]
+    caps = next(a["caps"] for a in c.call("list_accounts")["accounts"] if a["id"] == account)
+    assert {"packs", "packs.own"} <= set(caps), caps
+    # What the user imported is in packs already.
+    before = c.call("list_sticker_packs")
+    assert [p["title"] for p in before["packs"]] == ["My pack"] and all(f["fixed"] for f in before["folders"]), before
+
+    c.events.clear()
+    c.call("send_text", account=account, chat="ana", body="/packs", reply_to=None)
+    c.wait_event(lambda e: e["event"] == "sticker_packs")
+    pack_becomes(c, "Shapes", "demo", "excluded")
+    known = c.call("list_sticker_packs")
+    packs = {p["title"]: p for p in known["packs"]}
+    assert set(packs) == {"My pack", "Weather", "Fruit", "Shapes"}, known
+    assert [(packs[title]["have"], packs[title]["count"]) for title in ("Weather", "Fruit", "Shapes")] == [(6, 6), (0, 6), (6, 6)], packs
+    assert packs["Fruit"]["origin"] == "telegram" and packs["Shapes"].get("origin") is None, packs
+    assert all(os.path.isfile(p["icon"]) for p in packs.values()), packs
+    mine = [f for f in known["folders"] if not f["fixed"]]
+    assert [f["name"] for f in mine] == ["For work"], known["folders"]
+    folder = mine[0]["id"]
+    assert {title: p["folder"] for title, p in packs.items()} == {
+        "My pack": "imported", "Weather": folder, "Fruit": "installed", "Shapes": "imported"}, packs
+    assert all(len(s["keywords"]) == 1 for s in stickers_of_pack(c, "Weather"))
+
+    # One comes a sticker at a time, which another window sees as it does.
+    fruit = packs["Fruit"]["id"]
+    seen = []
+    other = Client(c.sock.getpeername())
+    try:
+        body = {"method": "fetch_pack", "pack": fruit}
+        other.file.write(json.dumps({"t": "req", "id": 0, "body": body}).encode() + b"\n")
+        other.file.flush()
+        comes_true(lambda: seen.append(pack_of(c, "Fruit")["have"]) or seen[-1] == 6, "the pack did not come")
+        while (frame := other.read())["t"] != "res":
+            pass
+        assert frame["body"]["reply"] != "error", frame
+    finally:
+        other.close()
+    assert seen == sorted(seen) and set(seen) - {0, 6}, seen
+    assert len(stickers_of_pack(c, "Fruit")) == 6
+    refused(c, "no such pack", "fetch_pack", pack="telegram:nothing")
+
+    def put(present, network="demo", **what):
+        return c.call("set_pack_network", network=network, present=present, **what)
+
+    # Off its own network and back, where its stickers stay in the library.
+    assert pack_state(c, "Fruit", "demo") == "native"
+    put(False, pack=fruit)
+    assert pack_becomes(c, "Fruit", "demo", "excluded")["have"] == 6
+    put(True, pack=fruit)
+    pack_becomes(c, "Fruit", "demo", "native")
+    # Another one is copied there as one.
+    shapes = packs["Shapes"]["id"]
+    put(True, pack=shapes)
+    assert pack_state(c, "Shapes", "demo") == "working", pack_of(c, "Shapes")
+    pack_becomes(c, "Shapes", "demo", "copied")
+    assert all(s["networks"] == ["demo"] for s in stickers_of_pack(c, "Shapes"))
+    refused(c, "No account of that network is connected", "set_pack_network", pack=shapes, network="matrix", present=True)
+
+    # A folder: everything in it at once.
+    c.call("set_pack_folder", pack=shapes, folder=folder)
+    put(False, folder=folder)
+    for title in ("Weather", "Shapes"):
+        pack_becomes(c, title, "demo", "excluded")
+    comes_true(lambda: not any(s["networks"] for s in stickers_of_pack(c, "Shapes")), "the copies are still there")
+    # One of a pack that is out may be kept there all the same.
+    kept = stickers_of_pack(c, "Shapes")[0]["id"]
+    c.call("file_sticker", sticker=kept, network="demo", favorite=False)
+
+    def on_the_demo(title):
+        return [s["id"] for s in stickers_of_pack(c, title) if "demo" in s["networks"]]
+
+    comes_true(lambda: on_the_demo("Shapes") == [kept], "the sticker was not kept")
+    # The sync copies what is not in a pack that is out, and nothing else.
+    late = os.path.join(home, "Late pack")
+    os.makedirs(late)
+    write_png(os.path.join(late, "grey.png"), 48, 48, (120, 120, 120, 255))
+    assert c.call("import_stickers", path=late)["count"] == 1 and on_the_demo("Late pack") == []
+    c.call("set_sticker_sync", enabled=True)
+    comes_true(lambda: len(on_the_demo("Late pack")) == 1, "the sync copied nothing")
+    comes_true(lambda: not c.call("sticker_sync_status")["status"]["running"], "the sync did not end")
+    status = c.call("sticker_sync_status")["status"]
+    assert status["pending"] == [{"network": "demo", "count": 0}] and status["failed"] == 0, status
+    assert on_the_demo("Shapes") == [kept] and pack_state(c, "Shapes", "demo") == "excluded", pack_of(c, "Shapes")
+    c.call("undo_sticker_sync")
+    comes_true(lambda: not c.call("sticker_sync_status")["status"]["running"], "the undoing did not end")
+    put(True, folder=folder)
+    pack_becomes(c, "Weather", "demo", "native")
+    pack_becomes(c, "Shapes", "demo", "copied")
+
+    # Folders come, take packs, change their name and go.
+    refused(c, "A folder needs a name", "edit_sticker_folder", id="", name=" ")
+    made = c.call("edit_sticker_folder", id="", name="Food")["folders"][-1]
+    assert (made["name"], made["fixed"]) == ("Food", False), made
+    c.call("set_pack_folder", pack=fruit, folder=made["id"])
+    c.call("edit_sticker_folder", id=made["id"], name="To eat")
+    assert pack_of(c, "Fruit")["folder"] == made["id"]
+    assert c.call("list_sticker_packs")["folders"][-1]["name"] == "To eat"
+    c.call("edit_sticker_folder", id=made["id"], name=None)
+    assert pack_of(c, "Fruit")["folder"] == "installed", pack_of(c, "Fruit")
+
+    settings = c.call("set_settings", changes={"stickers": {"grouping": "folder"}})["settings"]
+    assert settings["stickers"]["grouping"] == "folder" and c.call("get_settings")["settings"] == settings
+    c.call("set_settings", changes={"stickers": {"grouping": "pack"}})
+    put(False, pack=shapes)
+    pack_becomes(c, "Shapes", "demo", "excluded")
+
+
+def packs_go_to_other_networks(c, account):
+    """What the demo does with its packs where WhatsApp is linked, which takes
+    the stickers one by one, with a pause after each."""
+    c.call("send_text", account=account, chat="ana", body="/packs", reply_to=None)
+    pack_becomes(c, "Weather", "whatsapp", "working")
+    weather = pack_becomes(c, "Weather", "whatsapp", "copied", 60)
+    assert [on["count"] for on in weather["on"] if on["network"] == "whatsapp"] == [6], weather
+    pack_becomes(c, "Shapes", "whatsapp", "excluded")
+    assert not any("whatsapp" in s["networks"] for s in stickers_of_pack(c, "Shapes"))
+    c.call("set_pack_network", pack=weather["id"], network="whatsapp", present=False)
+    pack_becomes(c, "Weather", "whatsapp", "excluded", 60)
+    assert not any("whatsapp" in s["networks"] for s in stickers_of_pack(c, "Weather"))
+    assert pack_state(c, "Weather", "demo") == "native"
+
+
 def session_is_refused(daemon, env):
     """The service the session starts ends at once, with nothing to complain of."""
     began = time.time()
@@ -1798,6 +1943,7 @@ def main():
         chats_are_muted(s.client, account)
         account_changes_its_state(s.client, account)
         own_stickers_are_wanted(s.client, account)
+        packs_are_known(s.client, account, home)
         people_and_their_chats(s.client, account)
         account_is_paused(s.client, account)
         stop(proc)
@@ -1814,6 +1960,7 @@ def main():
         # The networks, where this daemon plays them.
         if linking:
             linked = accounts_are_linked(c)
+            packs_go_to_other_networks(c, account)
             stop(proc)
             proc = start(daemon, env)
             c = Client(sock)

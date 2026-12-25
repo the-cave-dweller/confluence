@@ -2,11 +2,14 @@
 //! at the other end: for the pages of an interface that lead through it. Only
 //! where this program was built without the network, and when it is asked for.
 
+use std::sync::Weak;
+
 use anyhow::{Result, bail};
 use confluence_core::backend::{BackendRef, HostRef, LoginContext};
 use confluence_core::model::*;
 
 use crate::demo::{self, ms};
+use crate::hub::Hub;
 use crate::rules;
 
 /// Has this take the place of the networks that are not in this program.
@@ -50,7 +53,7 @@ async fn given(ctx: &LoginContext, filled_in: String, prompt: &str) -> Result<St
     if filled_in.trim().is_empty() { ctx.ask(prompt).await } else { Ok(filled_in) }
 }
 
-pub async fn login(ctx: LoginContext, start: LoginStart) -> Result<BackendRef> {
+pub async fn login(ctx: LoginContext, hub: Weak<Hub>, start: LoginStart) -> Result<BackendRef> {
     let label = match start {
         LoginStart::WhatsappQr => {
             ctx.step(LoginStep::ShowQr { data: WHATSAPP_QR.into() });
@@ -92,7 +95,7 @@ pub async fn login(ctx: LoginContext, start: LoginStart) -> Result<BackendRef> {
         LoginStart::Demo | LoginStart::Network { .. } => bail!(rules::NOT_SERVED),
     };
     ctx.host.save_secret(&ctx.account, LINKED, "1");
-    demo::link(ctx, label.trim(), "Demo").await
+    demo::link(ctx, hub, label.trim(), "Demo").await
 }
 
 #[cfg(all(test, not(any(feature = "matrix", feature = "whatsapp", feature = "telegram"))))]
@@ -170,7 +173,7 @@ mod tests {
         // Each is opened by this again, and no other is.
         let host: HostRef = hub.clone();
         assert!(is_linked(&host, "whatsapp-1") && !is_linked(&host, "whatsapp-9"));
-        assert!(demo::restore(host, "whatsapp-1").await.is_ok());
+        assert!(demo::restore(host, Weak::new(), "whatsapp-1").await.is_ok());
         unsafe { std::env::remove_var(WANTED) };
     }
 

@@ -40,9 +40,11 @@ use crate::transfers::{NO_MESSAGE, Transfers, UploadEnd};
 
 pub(crate) mod copies;
 pub(crate) mod identity;
+pub(crate) mod packs;
 
 use copies::Copies;
 use identity::{Admit, Gathering, Keeps, Origin};
+use packs::Packs;
 
 /// Messages of one chat sent to clients in a single event. Clients page the
 /// rest from the store.
@@ -91,6 +93,7 @@ pub const FEATURES: &[&str] = &[
     feature::CONTACTS,
     feature::DETAILS,
     feature::LINK_PREVIEWS,
+    feature::PACKS,
     feature::CAPS,
     feature::CHAT_ACTIONS,
     feature::IDENTITY,
@@ -157,6 +160,8 @@ pub const CAPS: &[&str] = &[
     cap::ADMIN_ADD,
     cap::ADMIN_REMOVE,
     cap::ADMIN_ROLES,
+    cap::PACKS,
+    cap::PACKS_OWN,
 ];
 
 const NOT_SAVED: &str = "Could not save the settings";
@@ -351,6 +356,7 @@ pub struct Hub {
     sync_kick: Notify,
     sync_running: AtomicBool,
     copies: Copies,
+    packs: Packs,
     pub(crate) links: Links,
     /// A mute that ends was put on a chat here.
     mutes: Notify,
@@ -473,6 +479,7 @@ impl Hub {
             sync_kick: Notify::new(),
             sync_running: AtomicBool::new(false),
             copies: Copies::default(),
+            packs: Packs::default(),
             links: Links::default(),
             mutes: Notify::new(),
             drafts: Drafts::default(),
@@ -823,7 +830,7 @@ impl Hub {
             .map(|e| e.account.protocol);
         // Gone, connected by now, or paused.
         let Some(protocol) = known.filter(|_| !self.is_paused(&account)) else { return };
-        match restore(self.host(), protocol, &account).await {
+        match restore(self.host(), self.me.clone(), protocol, &account).await {
             Ok(backend) => {
                 if !self.restored(&account, backend).await {
                     link.ended.store(true, Ordering::Relaxed);
@@ -972,7 +979,7 @@ impl Hub {
         if link.ended.load(Ordering::Relaxed) {
             return;
         }
-        match tokio::time::timeout(LOGOUT, restore(self.host(), protocol, account)).await {
+        match tokio::time::timeout(LOGOUT, restore(self.host(), self.me.clone(), protocol, account)).await {
             Ok(Ok(backend)) => self.sign_out_unconnected(account, &backend).await,
             Ok(Err(e)) => log::warn!("[hub] opening {account} to log out: {e:#}"),
             Err(_) => log::warn!("[hub] opening {account} to log out timed out"),
@@ -1051,7 +1058,7 @@ impl Hub {
         let task = tokio::spawn(async move {
             // Whoever had this id before, its switches are not for this account.
             hub.forget_switches(&account).await;
-            let result = login(ctx, start).await;
+            let result = login(ctx, hub.me.clone(), start).await;
             lock(&hub.flows).remove(&flow);
             hub.presence.look_again();
             match result {
@@ -1080,6 +1087,8 @@ impl Hub {
                     hub.keep_able(&linked, &can);
                     log::info!("[hub] linked {account}");
                     hub.emit(Event::Account { account: linked });
+                    // Each of them is on one network more, or not.
+                    hub.tell_packs();
                     hub.login_step(flow, LoginStep::Done { account: account.clone() });
                     hub.connect(&account, &backend).await;
                     if hub.is_paused(&account) {
@@ -1133,6 +1142,7 @@ impl Hub {
         // Before its id is free again, which it is without its data.
         self.forget_switches(account).await;
         self.forget_stickers_of(account, removed.account.protocol);
+        self.forget_packs_of(account, removed.account.protocol);
         self.drop_account_data(account);
         if let Err(e) = lock(&self.store).drop_copy() {
             log::error!("[hub] deleting the copy of the database: {e:#}");
@@ -1243,8 +1253,8 @@ impl Hub {
     }
 
     /// Whether something is under way that the service does not end before:
-    /// what is being sent, a login, a call, a sticker the user wants on another
-    /// network, or the removal of an account or of the copies of the sticker
+    /// what is being sent, a login, a call, a sticker or a pack the user wants on
+    /// another network, or the removal of an account or of the copies of the sticker
     /// sync. `alone`: for how long no interface has
     /// been connected.
     pub fn is_busy(&self, alone: Duration) -> bool {
@@ -1255,6 +1265,7 @@ impl Hub {
             || self.sync_undo.load(Ordering::SeqCst)
             || self.sync_undoing.load(Ordering::SeqCst)
             || self.has_copies_to_make()
+            || self.has_packs_to_move()
     }
 
     /// Tells the interfaces of messages of one chat, and that those are gone
@@ -1791,7 +1802,20 @@ impl Hub {
                 None => Reply::Ok,
             },
             Request::ListCalls => Reply::Calls { calls: lock(&self.calls).values().cloned().collect() },
-            Request::ListStickers => Reply::Stickers { stickers: lock(&self.store).stickers()? },
+            Request::ListStickers => Reply::Stickers { stickers: self.sticker_list()? },
+            Request::ListStickerPacks => {
+                self.look_for_packs();
+                self.sticker_packs()?
+            }
+            Request::FetchPack { pack } => {
+                self.fetch_pack(&pack).await?;
+                Reply::Ok
+            }
+            Request::SetPackNetwork { pack, folder, network, present } => {
+                self.set_pack_network(pack.as_deref(), folder.as_deref(), network, present)?
+            }
+            Request::SetPackFolder { pack, folder } => self.set_pack_folder(&pack, &folder)?,
+            Request::EditStickerFolder { id, name } => self.edit_sticker_folder(&id, name.as_deref())?,
             Request::SaveSticker { account, chat, message, network } => {
                 let file = self.sticker_source(&account, &chat, &message).await?;
                 let network = network.or_else(|| self.protocol_of(&account)).ok_or_else(|| anyhow!(NO_ACCOUNT))?;
@@ -1801,7 +1825,7 @@ impl Hub {
             Request::ImportStickers { path } => {
                 let count = self.blocking(move |hub| stickers::import(&hub.store, &PathBuf::from(path))).await?;
                 if count > 0 {
-                    self.emit(Event::Stickers);
+                    self.tell_stickers();
                     self.sync_kick.notify_one();
                 }
                 Reply::Imported { count }
@@ -1860,7 +1884,7 @@ impl Hub {
             Request::SendSticker { account, chat, sticker, reply_to } => {
                 let item = self.of_library(Outgoing::Sticker { sticker })?;
                 let message = self.send_plainly(&account, &chat, item, reply_to)?;
-                self.emit(Event::Stickers);
+                self.tell_stickers();
                 Reply::Sent { message }
             }
             Request::Quit => {
@@ -2101,6 +2125,7 @@ impl Hub {
                 self.retry_removals(account);
             }
             self.clear_off();
+            self.work_on_packs();
             self.tell_failed_drafts(account);
         }
         // What waits to be sent goes, or says what it waits for.
@@ -2121,7 +2146,8 @@ fn page_from(before: Option<Timestamp>, id: Option<String>) -> Before {
     before.map_or_else(Before::default, |ts| Before { ts, id })
 }
 
-async fn login(ctx: LoginContext, start: LoginStart) -> Result<BackendRef> {
+/// `hub` is for the demo, which does what a user does as well.
+async fn login(ctx: LoginContext, hub: Weak<Hub>, start: LoginStart) -> Result<BackendRef> {
     match start.protocol() {
         #[cfg(feature = "matrix")]
         Protocol::Matrix => confluence_matrix::login(ctx, start).await,
@@ -2129,15 +2155,15 @@ async fn login(ctx: LoginContext, start: LoginStart) -> Result<BackendRef> {
         Protocol::Whatsapp => confluence_whatsapp::login(ctx, start).await,
         #[cfg(feature = "telegram")]
         Protocol::Telegram => confluence_telegram::login(ctx, start).await,
-        Protocol::Demo => demo::login(ctx).await,
+        Protocol::Demo => demo::login(ctx, hub).await,
         #[cfg(not(all(feature = "matrix", feature = "whatsapp", feature = "telegram")))]
-        _ if demo_linking::is_wanted() => demo_linking::login(ctx, start).await,
+        _ if demo_linking::is_wanted() => demo_linking::login(ctx, hub, start).await,
         #[allow(unreachable_patterns)]
         other => bail!("this build has no {} support", other.as_str()),
     }
 }
 
-async fn restore(host: HostRef, protocol: Protocol, account: &str) -> Result<BackendRef> {
+async fn restore(host: HostRef, hub: Weak<Hub>, protocol: Protocol, account: &str) -> Result<BackendRef> {
     match protocol {
         #[cfg(feature = "matrix")]
         Protocol::Matrix => confluence_matrix::restore(host, account).await,
@@ -2145,9 +2171,9 @@ async fn restore(host: HostRef, protocol: Protocol, account: &str) -> Result<Bac
         Protocol::Whatsapp => confluence_whatsapp::restore(host, account).await,
         #[cfg(feature = "telegram")]
         Protocol::Telegram => confluence_telegram::restore(host, account).await,
-        Protocol::Demo => demo::restore(host, account).await,
+        Protocol::Demo => demo::restore(host, hub, account).await,
         #[cfg(not(all(feature = "matrix", feature = "whatsapp", feature = "telegram")))]
-        _ if demo_linking::is_wanted() && demo_linking::is_linked(&host, account) => demo::restore(host, account).await,
+        _ if demo_linking::is_wanted() && demo_linking::is_linked(&host, account) => demo::restore(host, hub, account).await,
         #[allow(unreachable_patterns)]
         other => bail!("this build has no {} support", other.as_str()),
     }
@@ -2448,7 +2474,7 @@ impl Host for Hub {
         match self.take_sticker(file, &info, (&[account.to_string()], network), false) {
             // A sync that changes nothing must not make clients reload.
             Ok(Some((_, true))) => {
-                self.emit(Event::Stickers);
+                self.tell_stickers();
                 self.sync_kick.notify_one();
             }
             Ok(_) => {}
@@ -2459,23 +2485,36 @@ impl Host for Hub {
     fn add_sticker(&self, file: &std::path::Path, favorite: bool, used_ts: Timestamp) {
         match stickers::add_file(&self.store, file, favorite, used_ts, None) {
             // A sync that changes nothing must not make clients reload.
-            Ok((_, true)) => self.emit(Event::Stickers),
+            Ok((_, true)) => self.tell_stickers(),
             Ok(_) => {}
             Err(e) => log::warn!("[hub] adding sticker {}: {e:#}", file.display()),
         }
     }
 
     fn add_pack_sticker(&self, file: &std::path::Path, pack: &str) {
-        match stickers::add_file(&self.store, file, false, 0, Some(pack)) {
-            Ok((_, true)) => self.emit(Event::Stickers),
+        match stickers::add_pack_file(&self.store, file, pack) {
+            Ok((_, true)) => self.tell_stickers(),
             Ok(_) => {}
             Err(e) => log::warn!("[hub] adding sticker {}: {e:#}", file.display()),
         }
     }
 
+    fn sync_pack(&self, account: &str, pack: StickerPack) {
+        let id = pack.id.clone();
+        if let Err(e) = self.take_pack(account, pack) {
+            log::error!("[hub] saving the pack {id}: {e:#}");
+        }
+    }
+
+    fn drop_pack(&self, account: &str, pack: &str) {
+        if let Err(e) = self.lose_pack(account, pack) {
+            log::error!("[hub] saving that the pack {pack} is gone: {e:#}");
+        }
+    }
+
     fn tag_sticker(&self, file: &std::path::Path, keywords: &[String]) {
         match stickers::tag(&self.store, file, keywords) {
-            Ok(true) => self.emit(Event::Stickers),
+            Ok(true) => self.tell_stickers(),
             Ok(false) => {}
             Err(e) => log::warn!("[hub] describing sticker {}: {e:#}", file.display()),
         }
@@ -2493,7 +2532,7 @@ impl Host for Hub {
             }
         };
         if changed {
-            self.emit(Event::Stickers);
+            self.tell_stickers();
         }
     }
 
@@ -2591,6 +2630,11 @@ pub(crate) mod tests {
         needs_connection: bool,
         /// How long it takes to disconnect.
         parting: Duration,
+        /// What it does when it is asked for the stickers of a pack.
+        #[allow(clippy::type_complexity)]
+        pub(crate) brings: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+        /// How many packs it copied.
+        sets: AtomicUsize,
     }
 
     impl Fake {
@@ -2888,6 +2932,33 @@ pub(crate) mod tests {
                 return self.sticker_favorite(file, false).await;
             }
             self.note("unmirror");
+            self.said()
+        }
+
+        async fn fetch_pack(&self, pack: &str) -> Result<()> {
+            self.note(&format!("fetch {pack}"));
+            tokio::time::sleep(self.slow).await;
+            self.said()?;
+            let brings = lock(&self.brings).clone();
+            brings.iter().for_each(|bring| bring(pack));
+            Ok(())
+        }
+
+        async fn install_pack(&self, pack: &str, installed: bool) -> Result<()> {
+            self.note(&format!("{} {pack}", if installed { "install" } else { "uninstall" }));
+            tokio::time::sleep(self.slow).await;
+            self.said()
+        }
+
+        async fn mirror_pack(&self, pack: &StickerPack, stickers: &[Sticker]) -> Result<String> {
+            self.note(&format!("copy {} with {}", pack.id, stickers.len()));
+            tokio::time::sleep(self.slow).await;
+            self.said()?;
+            Ok(format!("set-{}", self.sets.fetch_add(1, Ordering::SeqCst) + 1))
+        }
+
+        async fn unmirror_pack(&self, remote: &str) -> Result<()> {
+            self.note(&format!("take off {remote}"));
             self.said()
         }
     }
@@ -5459,10 +5530,9 @@ pub(crate) mod tests {
                 }
             }
         }
-        const INTERNAL: [&str; 9] = [
+        const INTERNAL: [&str; 8] = [
             // Said to the log.
             "nobody to block",
-            "no answer",
             "a file without a name",
             "the site answers {}",
             "client fell {} events behind",

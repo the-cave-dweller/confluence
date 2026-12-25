@@ -4,7 +4,7 @@
 //! so the model can grow without migrations.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
@@ -54,6 +54,67 @@ pub struct StoredAccount {
     /// `Features::copies_apart` as its backend said last; nothing when none
     /// ever did.
     pub copies_apart: Option<bool>,
+}
+
+/// A pack of stickers as it is kept.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct StoredPack {
+    /// As it was told, so that `folder` and `have` are what its account says
+    /// of them, and `on` is empty.
+    pub pack: StickerPack,
+    /// The folder the user put it in.
+    pub folder: Option<String>,
+    /// No account has it any more.
+    pub gone: bool,
+}
+
+/// How a pack is on a network, and how the user wants it there.
+#[derive(Clone, PartialEq, Debug)]
+pub struct PackOn {
+    pub pack: String,
+    pub network: Protocol,
+    /// `Working`: something is still to be done there, and nothing else.
+    pub state: PackState,
+    /// The last word of the user, when there was one.
+    pub wanted: Option<bool>,
+    pub count: u32,
+    pub reason: Option<String>,
+    /// The copies that were made of it as a pack, by their ids there.
+    pub remote: Vec<String>,
+    /// The account that has them.
+    pub account: Option<String>,
+    /// When it was copied, and whether it is another one since then.
+    pub made: Timestamp,
+    pub stale: bool,
+    /// Whose turn it is: what was asked for first has the lowest.
+    pub turn: i64,
+}
+
+impl PackOn {
+    /// Nothing is there and nobody said anything about it.
+    pub fn new(pack: &str, network: Protocol) -> Self {
+        PackOn {
+            pack: pack.to_string(),
+            network,
+            state: PackState::Absent,
+            wanted: None,
+            count: 0,
+            reason: None,
+            remote: Vec::new(),
+            account: None,
+            made: 0,
+            stale: false,
+            turn: 0,
+        }
+    }
+}
+
+/// A sticker in a pack.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Member {
+    pub pack: String,
+    pub sticker: String,
+    pub position: u32,
 }
 
 /// A sticker that is still to be taken off an account.
@@ -395,7 +456,7 @@ impl Store {
 
     pub fn delete_account(&self, account: &str) -> Result<()> {
         self.together(|s| {
-            const TABLES: [&str; 10] = [
+            const TABLES: [&str; 12] = [
                 "messages",
                 "chats",
                 "secrets",
@@ -406,6 +467,8 @@ impl Store {
                 "outbox",
                 "sticker_removals",
                 "starred_copies",
+                "pack_accounts",
+                "pack_on",
             ];
             for table in TABLES {
                 s.db.execute(&format!("DELETE FROM {table} WHERE account = ?1"), params![account])?;
@@ -1487,6 +1550,7 @@ impl Store {
 
     pub fn delete_sticker(&self, id: &str) -> Result<()> {
         self.db.execute("DELETE FROM stickers WHERE id = ?1", params![id])?;
+        self.db.execute("DELETE FROM filed_stickers WHERE sticker = ?1", params![id])?;
         Ok(())
     }
 
@@ -1564,6 +1628,259 @@ impl Store {
     pub fn keep_copies(&self) -> Result<()> {
         self.db.execute("DELETE FROM sticker_removals WHERE undo = 1", [])?;
         Ok(())
+    }
+
+    /// Remembers that the user put a sticker on a network, or that it is not
+    /// there by that any more.
+    pub fn set_filed(&self, sticker: &str, network: Protocol, filed: bool) -> Result<()> {
+        let change = if filed {
+            "INSERT OR IGNORE INTO filed_stickers(sticker, network) VALUES(?1, ?2)"
+        } else {
+            "DELETE FROM filed_stickers WHERE sticker = ?1 AND network = ?2"
+        };
+        self.db.execute(change, params![sticker, network.as_str()])?;
+        Ok(())
+    }
+
+    pub fn filed(&self) -> Result<HashSet<(String, Protocol)>> {
+        let mut st = self.db.prepare_cached("SELECT sticker, network FROM filed_stickers")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().filter_map(|(sticker, network)| Some((sticker, Protocol::parse(&network)?))).collect())
+    }
+
+    /// The packs, those in front first.
+    pub fn packs(&self) -> Result<Vec<StoredPack>> {
+        let mut st = self.db.prepare_cached("SELECT data, folder, gone FROM packs ORDER BY position, rowid")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (data, folder, gone) = row?;
+            if let Ok(pack) = serde_json::from_str(&data) {
+                out.push(StoredPack { pack, folder, gone });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn pack(&self, id: &str) -> Result<Option<StoredPack>> {
+        let mut st = self.db.prepare_cached("SELECT data, folder, gone FROM packs WHERE id = ?1")?;
+        let row = st.query_row([id], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))).optional()?;
+        Ok(row.and_then(|(data, folder, gone)| Some(StoredPack { pack: serde_json::from_str(&data).ok()?, folder, gone })))
+    }
+
+    pub fn save_pack(&self, StoredPack { pack, folder, gone }: &StoredPack) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO packs(id, data, position, folder, gone) VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET data = ?2, position = ?3, folder = ?4, gone = ?5",
+            params![pack.id, serde_json::to_string(pack)?, pack.position, folder, gone],
+        )?;
+        Ok(())
+    }
+
+    /// Forgets the packs that are nowhere: those no account has, and those that
+    /// were imported, once none of their stickers is in the library and no
+    /// network has a copy. Returns whether anything changed.
+    pub fn tidy_packs(&self) -> Result<bool> {
+        self.together(|s| {
+            let mut changed = s.db.execute(
+                "UPDATE packs SET gone = 1 WHERE gone = 0 AND json_extract(data, '$.origin') IS NOT NULL
+                     AND NOT EXISTS(SELECT 1 FROM pack_accounts WHERE pack = packs.id)",
+                [],
+            )?;
+            let mut st = s.db.prepare_cached(
+                "SELECT id FROM packs WHERE (gone = 1 OR json_extract(data, '$.origin') IS NULL)
+                     AND NOT EXISTS(SELECT 1 FROM pack_stickers JOIN stickers ON stickers.id = sticker WHERE pack = packs.id)
+                     AND NOT EXISTS(SELECT 1 FROM pack_on WHERE pack = packs.id AND (state = 'working' OR remote != '[]'))",
+            )?;
+            let nowhere = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+            for pack in &nowhere {
+                for table in ["pack_stickers", "pack_accounts", "pack_on"] {
+                    s.db.execute(&format!("DELETE FROM {table} WHERE pack = ?1"), [pack])?;
+                }
+                s.db.execute("DELETE FROM packs WHERE id = ?1", [pack])?;
+            }
+            changed += nowhere.len();
+            Ok(changed > 0)
+        })
+    }
+
+    /// Who is in each pack, or in one, in their order.
+    pub fn members(&self, pack: Option<&str>) -> Result<Vec<Member>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT pack, sticker, position FROM pack_stickers WHERE ?1 IS NULL OR pack = ?1 ORDER BY pack, position, sticker",
+        )?;
+        let rows = st.query_map([pack], |r| Ok(Member { pack: r.get(0)?, sticker: r.get(1)?, position: r.get(2)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The packs a sticker is in.
+    pub fn packs_of(&self, sticker: &str) -> Result<Vec<Member>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT pack, sticker, position FROM pack_stickers
+             WHERE sticker = ?1 AND pack IN (SELECT id FROM packs) ORDER BY pack",
+        )?;
+        let rows = st.query_map([sticker], |r| Ok(Member { pack: r.get(0)?, sticker: r.get(1)?, position: r.get(2)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Puts a sticker in its place in a pack. Returns whether that is news, and
+    /// then the copies of the pack are not as it is any more.
+    pub fn put_in_pack(&self, pack: &str, sticker: &str, position: u32) -> Result<bool> {
+        let changed = self.db.execute(
+            "INSERT INTO pack_stickers(pack, sticker, position) VALUES(?1, ?2, ?3)
+             ON CONFLICT(pack, sticker) DO UPDATE SET position = ?3 WHERE position != ?3",
+            params![pack, sticker, position],
+        )?;
+        if changed > 0 {
+            self.pack_is_another(pack)?;
+        }
+        Ok(changed > 0)
+    }
+
+    /// Notes that the copies of a pack are not as it is any more.
+    pub fn pack_is_another(&self, pack: &str) -> Result<()> {
+        self.db.execute("UPDATE pack_on SET stale = 1 WHERE pack = ?1 AND state IN ('copied', 'working')", [pack])?;
+        Ok(())
+    }
+
+    /// How many stickers of each pack the user took out of the library.
+    pub fn removed_members(&self) -> Result<HashMap<String, u32>> {
+        let mut st = self.db.prepare_cached("SELECT pack, count(*) FROM pack_stickers JOIN removed_stickers ON id = sticker GROUP BY pack")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The accounts that told of each pack, or of one, and whether it is
+    /// theirs.
+    pub fn pack_accounts(&self, pack: Option<&str>) -> Result<Vec<(String, String, bool)>> {
+        let mut st =
+            self.db.prepare_cached("SELECT pack, account, has FROM pack_accounts WHERE ?1 IS NULL OR pack = ?1 ORDER BY pack, account")?;
+        let rows = st.query_map([pack], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Notes that an account told of a pack, or with nothing that it does not
+    /// know it any more. Returns whether that is news.
+    pub fn save_pack_account(&self, pack: &str, account: &str, has: Option<bool>) -> Result<bool> {
+        let changed = match has {
+            Some(has) => self.db.execute(
+                "INSERT INTO pack_accounts(pack, account, has) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(pack, account) DO UPDATE SET has = ?3 WHERE has != ?3",
+                params![pack, account, has],
+            )?,
+            None => self.db.execute("DELETE FROM pack_accounts WHERE pack = ?1 AND account = ?2", params![pack, account])?,
+        };
+        Ok(changed > 0)
+    }
+
+    /// How the packs, or one of them, are on the networks, in the order in
+    /// which something was asked for there.
+    pub fn packs_on(&self, pack: Option<&str>) -> Result<Vec<PackOn>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT pack, network, state, wanted, count, reason, remote, account, made, stale, turn FROM pack_on
+             WHERE ?1 IS NULL OR pack = ?1 ORDER BY turn, rowid",
+        )?;
+        let mut rows = st.query([pack])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let Some(network) = Protocol::parse(r.get_ref(1)?.as_str()?) else { continue };
+            out.push(PackOn {
+                pack: r.get(0)?,
+                network,
+                state: serde_json::from_value(serde_json::Value::String(r.get(2)?))?,
+                wanted: r.get(3)?,
+                count: r.get(4)?,
+                reason: r.get(5)?,
+                remote: serde_json::from_str(r.get_ref(6)?.as_str()?)?,
+                account: r.get(7)?,
+                made: r.get(8)?,
+                stale: r.get(9)?,
+                turn: r.get(10)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The same of one pack on one network.
+    pub fn pack_on(&self, pack: &str, network: Protocol) -> Result<PackOn> {
+        let known = self.packs_on(Some(pack))?.into_iter().find(|on| on.network == network);
+        Ok(known.unwrap_or_else(|| PackOn::new(pack, network)))
+    }
+
+    /// Keeps that, for as long as there is something to be kept.
+    pub fn save_pack_on(&self, on: &PackOn) -> Result<()> {
+        if *on == (PackOn { made: on.made, stale: on.stale, turn: on.turn, count: on.count, ..PackOn::new(&on.pack, on.network) }) {
+            self.db.execute("DELETE FROM pack_on WHERE pack = ?1 AND network = ?2", params![on.pack, on.network.as_str()])?;
+            return Ok(());
+        }
+        let state = serde_json::to_value(on.state)?;
+        self.db.execute(
+            "INSERT INTO pack_on(pack, network, state, wanted, count, reason, remote, account, made, stale, turn)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(pack, network) DO UPDATE SET
+                 state = ?3, wanted = ?4, count = ?5, reason = ?6, remote = ?7, account = ?8, made = ?9, stale = ?10, turn = ?11",
+            params![
+                on.pack,
+                on.network.as_str(),
+                state.as_str(),
+                on.wanted,
+                on.count,
+                on.reason,
+                serde_json::to_string(&on.remote)?,
+                on.account,
+                on.made,
+                on.stale,
+                on.turn
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The turn of what is asked for now.
+    pub fn next_turn(&self) -> Result<i64> {
+        Ok(self.db.query_row("SELECT COALESCE(max(turn), 0) + 1 FROM pack_on", [], |r| r.get(0))?)
+    }
+
+    /// The last account of a network is gone: what was wanted there begins anew
+    /// with the next one, but for what was to stay out.
+    pub fn forget_network(&self, network: Protocol) -> Result<()> {
+        let network = network.as_str();
+        self.db.execute("DELETE FROM pack_on WHERE network = ?1 AND wanted IS NOT 0", [network])?;
+        self.db.execute(
+            "UPDATE pack_on SET state = 'excluded', reason = NULL, remote = '[]', account = NULL WHERE network = ?1",
+            [network],
+        )?;
+        self.db.execute("DELETE FROM filed_stickers WHERE network = ?1", [network])?;
+        Ok(())
+    }
+
+    /// The folders of the user: the id and the name of each, in their order.
+    pub fn sticker_folders(&self) -> Result<Vec<(String, String)>> {
+        let mut st = self.db.prepare_cached("SELECT n, name FROM sticker_folders ORDER BY position, n")?;
+        let rows = st.query_map([], |r| Ok((format!("user:{}", r.get::<_, i64>(0)?), r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_sticker_folder(&self, name: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO sticker_folders(name, position) VALUES(?1, (SELECT COALESCE(max(position), -1) + 1 FROM sticker_folders))",
+            [name],
+        )?;
+        Ok(())
+    }
+
+    /// Gives a folder of the user another name, or removes it: its packs are in
+    /// their own ones again. Returns whether there is one.
+    pub fn change_sticker_folder(&self, id: &str, name: Option<&str>) -> Result<bool> {
+        let Some(n) = id.strip_prefix("user:").and_then(|n| n.parse::<i64>().ok()) else { return Ok(false) };
+        self.together(|s| {
+            let Some(name) = name else {
+                s.db.execute("UPDATE packs SET folder = NULL WHERE folder = ?1", [id])?;
+                return Ok(s.db.execute("DELETE FROM sticker_folders WHERE n = ?1", [n])? > 0);
+            };
+            Ok(s.db.execute("UPDATE sticker_folders SET name = ?2 WHERE n = ?1", params![n, name])? > 0)
+        })
     }
 
     /// The whole library, most recently used first, then in the order added.

@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -16,8 +16,9 @@ use confluence_core::model::*;
 use tokio::task::AbortHandle;
 
 use crate::demo_calls::{self, Calls, Plot};
+use crate::demo_packs::{self, Packs};
 use crate::demo_people::{self as people, ME, People, STARGAZER};
-use crate::hub::{lock, now_ms};
+use crate::hub::{Hub, lock, now_ms};
 use crate::{links, rules};
 use crate::samples::{self, Sample};
 use crate::stickers;
@@ -76,6 +77,7 @@ struct Demo {
     failed: AtomicBool,
     calls: Arc<Calls>,
     people: People,
+    packs: Packs,
     /// Its stickers are brought into the library.
     imports: AtomicBool,
     /// The state it says it is in, and who waits for a word to end that.
@@ -130,23 +132,23 @@ fn seconds(duration_ms: u64) -> u64 {
     (duration_ms + 500) / 1000
 }
 
-pub async fn login(ctx: LoginContext) -> Result<BackendRef> {
+pub async fn login(ctx: LoginContext, hub: Weak<Hub>) -> Result<BackendRef> {
     let (label, name) = if is_first(&ctx.account) { ("demo@localhost", "Demo") } else { ("second@localhost", "Second demo") };
-    link(ctx, label, name).await
+    link(ctx, hub, label, name).await
 }
 
 /// Makes an account of this kind, once whoever links it did what it takes.
-pub async fn link(ctx: LoginContext, label: &str, name: &str) -> Result<BackendRef> {
+pub async fn link(ctx: LoginContext, hub: Weak<Hub>, label: &str, name: &str) -> Result<BackendRef> {
     ctx.working("Preparing the demo account");
     tokio::time::sleep(ms(300)).await;
     ctx.host.account_profile(&ctx.account, label, Some(name));
-    let mut demo = Demo::new(ctx.host.clone(), &ctx.account);
+    let mut demo = Demo::new(ctx.host.clone(), hub, &ctx.account);
     demo.pictures = Some(demo.small_pictures().await?);
     Ok(Arc::new(demo))
 }
 
-pub async fn restore(host: HostRef, account: &str) -> Result<BackendRef> {
-    Ok(Arc::new(Demo::new(host, account)))
+pub async fn restore(host: HostRef, hub: Weak<Hub>, account: &str) -> Result<BackendRef> {
+    Ok(Arc::new(Demo::new(host, hub, account)))
 }
 
 /// Any other demo account has conversations of its own.
@@ -330,13 +332,14 @@ fn bridges() -> Vec<BridgeState> {
 }
 
 impl Demo {
-    fn new(host: HostRef, account: &str) -> Self {
+    fn new(host: HostRef, hub: Weak<Hub>, account: &str) -> Self {
         let calls = Calls::new(host.clone());
         let (next, failed) = (AtomicU64::new(1), AtomicBool::new(false));
         let imports = AtomicBool::new(host.settings().stickers.import);
         let people = People::new(host.clone(), account);
+        let packs = Packs::new(host.clone(), hub, account);
         let (state, listener) = (Arc::new(Mutex::new(AccountState::Offline)), Mutex::default());
-        Demo { host, account: account.to_string(), next, failed, calls, people, imports, state, listener, pictures: None }
+        Demo { host, account: account.to_string(), next, failed, calls, people, packs, imports, state, listener, pictures: None }
     }
 
     /// The small pictures of the photo and of the film.
@@ -849,6 +852,7 @@ impl Demo {
                 self.host.save_secret(&self.account, HAS_STICKERS, "1");
                 return self.bring_stickers();
             }
+            "/packs" => return self.packs.show(),
             "/poll" => return self.send_poll(chat),
             "/rename" if chat == NUMBER => return self.find_out_who(),
             "/voice" if chat == MEDIA => return self.answer_with_voice(),
@@ -1033,7 +1037,24 @@ impl Backend for Demo {
         self.is_in(AccountState::Online);
         self.host.account_state(&self.account, AccountState::Online);
         self.bring_stickers();
+        self.packs.tell_again();
         Ok(())
+    }
+
+    async fn fetch_pack(&self, pack: &str) -> Result<()> {
+        self.packs.fetch(pack).await
+    }
+
+    async fn install_pack(&self, pack: &str, installed: bool) -> Result<()> {
+        self.packs.install(pack, installed).await
+    }
+
+    async fn mirror_pack(&self, pack: &StickerPack, stickers: &[Sticker]) -> Result<String> {
+        self.packs.mirror(pack, stickers).await
+    }
+
+    async fn unmirror_pack(&self, _remote: &str) -> Result<()> {
+        self.packs.unmirror().await
     }
 
     async fn disconnect(&self) {
@@ -1169,13 +1190,16 @@ impl Backend for Demo {
     }
 
     fn caps(&self) -> Vec<String> {
-        people::account_caps()
+        let mut caps = people::account_caps();
+        caps.extend(demo_packs::caps(&self.account));
+        caps
     }
 
     fn settings_changed(&self, settings: &Settings) {
         let imports = settings.stickers.import;
         if imports && !self.imports.swap(imports, Ordering::Relaxed) {
             self.bring_stickers();
+            self.packs.tell_again();
         }
         self.imports.store(imports, Ordering::Relaxed);
     }
@@ -1380,7 +1404,7 @@ pub(crate) mod tests {
     /// The demo account, connected to a hub that has nothing else.
     async fn demo(name: &str) -> (Arc<Hub>, BackendRef, Folder) {
         let (hub, dir) = hub(name);
-        let backend = restore(hub.clone(), ACCOUNT).await.unwrap();
+        let backend = restore(hub.clone(), Arc::downgrade(&hub), ACCOUNT).await.unwrap();
         backend.connect().await.unwrap();
         (hub, backend, dir)
     }
@@ -1744,7 +1768,7 @@ pub(crate) mod tests {
         // They end, also for a program that starts again.
         assert!(backend.load_older("ana", 50).await.unwrap());
         assert!(!backend.load_older("ana", 50).await.unwrap());
-        let again = restore(hub.clone(), ACCOUNT).await.unwrap();
+        let again = restore(hub.clone(), Arc::downgrade(&hub), ACCOUNT).await.unwrap();
         assert!(!again.load_older("ana", 50).await.unwrap());
         assert!(again.load_older("luis", 50).await.unwrap() && !again.load_older("luis", 50).await.unwrap());
         assert!(hub.get_message(ACCOUNT, "ana", LOST).is_none());
@@ -1835,7 +1859,7 @@ pub(crate) mod tests {
         }
         // A file fails too when its caption says so.
         let media = OutgoingMedia { caption: Some("/fail".into()), ..Default::default() };
-        let result = restore(hub.clone(), ACCOUNT).await.unwrap().send_media("luis", media).await;
+        let result = restore(hub.clone(), Arc::downgrade(&hub), ACCOUNT).await.unwrap().send_media("luis", media).await;
         let failed = result.unwrap_err().downcast::<SendFailed>().unwrap();
         assert_eq!((failed.code, failed.detail.as_deref()), (fail::UNCONFIRMED, Some(ASKED_TO_FAIL)));
     }
