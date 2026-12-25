@@ -2,16 +2,20 @@
 //! `confluenced` service does, so closing the window loses nothing.
 
 mod appearance;
+mod ask;
 mod audio;
 mod bubbles;
 mod call;
 mod call_view;
 mod cameras;
 mod canvas;
+mod chat_menu;
+mod chat_row;
 mod chat_search;
 mod chat_view;
 mod client;
 mod clip;
+mod contacts;
 mod fit;
 mod forward;
 mod i18n;
@@ -23,11 +27,13 @@ mod message_menu;
 mod motion;
 mod mpris;
 mod network;
+mod new_chat;
 mod one_file;
 mod paging;
 mod pictures;
 mod player_bar;
 mod ring;
+mod search;
 mod seek_line;
 mod send_preview;
 mod settings;
@@ -188,14 +194,22 @@ fn main() -> glib::ExitCode {
             };
             main.show_chat(&key);
         });
+        let new_chat = gio::SimpleAction::new("new-chat", None);
+        let weak = Rc::downgrade(&main);
+        new_chat.connect_activate(move |_, _| {
+            if let Some(main) = weak.upgrade() {
+                main.show_new_chat();
+            }
+        });
         let quit = gio::SimpleAction::new("quit", None);
         let target = app.clone();
         quit.connect_activate(move |_, _| target.quit());
-        for action in [&add_account, &accounts, &stickers, &all_settings, &look, &settings_page, &about, &open_chat, &quit] {
+        for action in [&add_account, &accounts, &stickers, &all_settings, &look, &settings_page, &about, &open_chat, &new_chat, &quit] {
             app.add_action(action);
         }
         app.set_accels_for_action("app.quit", &["<Control>q"]);
         app.set_accels_for_action("app.settings", &["<Control>comma"]);
+        app.set_accels_for_action("app.new-chat", &["<Control>n"]);
 
         *holder.borrow_mut() = Some(main);
     });

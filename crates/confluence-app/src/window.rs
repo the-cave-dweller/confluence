@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
-use gtk::{gdk, gio, glib, pango};
+use gtk::{gdk, gio, glib, graphene, pango};
 use confluence_core::ipc::{Event, Reply, Request, feature};
 use confluence_core::model::*;
 use confluence_core::network::{GENERIC_ICON, display_name};
@@ -14,17 +14,20 @@ use confluence_core::network::{GENERIC_ICON, display_name};
 use crate::appearance::Theme;
 use crate::audio::{PlayState, Player};
 use crate::call::{About, CallScreen};
+use crate::chat_row::{self, ArchiveRow, ChatRow, Measure};
 use crate::chat_view::ChatView;
 use crate::client::{Client, Standing};
-use crate::i18n::{tr, trf};
+use crate::i18n::{tr, tr_dyn, trf};
 use crate::login::{self, LoginListener};
+use crate::new_chat::{self, NewChat};
+use crate::search::{self, Found, Hit, Links, Place};
 use crate::settings::Page;
 use crate::tab_bar::{Pick, TabBar};
 use crate::tabs::{self, Choice, Overview, Trouble};
 use crate::toasts::{self, Toast};
 use crate::transfers::Transfers;
 use crate::viewer::Viewer;
-use crate::{fit, forward, mpris, network, player_bar, settings, stage};
+use crate::{ask, chat_menu, fit, forward, motion, mpris, network, player_bar, settings, stage};
 
 type Key = (String, String);
 
@@ -42,49 +45,18 @@ const REACH_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long the first lists wait for the settings, which say what is shown of
 /// them. The daemon looks for programs before it tells those.
 const SETTINGS_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
-
-struct ChatRow {
-    row: gtk::ListBoxRow,
-    avatar: adw::Avatar,
-    name: gtk::Label,
-    preview: gtk::Label,
-    time: gtk::Label,
-    badge: gtk::Label,
-    /// Through which account it comes, where that is not plain to see.
-    via: gtk::Label,
-    /// The network it belongs to, on its picture and at the edge of the row:
-    /// the look the user chose shows one of the two.
-    mark: gtk::Image,
-    edge: gtk::Box,
-    marked: RefCell<Option<String>>,
-    avatar_path: RefCell<Option<String>>,
-}
-
-impl ChatRow {
-    /// Shows the network of its chat, or none.
-    fn mark(&self, network: Option<&str>) {
-        self.mark.set_visible(network.is_some());
-        self.edge.set_visible(network.is_some());
-        let Some(id) = network else { return };
-        let before = self.marked.replace(Some(id.to_string()));
-        if before.as_deref() == Some(id) {
-            return;
-        }
-        self.mark.set_icon_name(Some(network::icon_of(id)));
-        for widget in [self.mark.upcast_ref::<gtk::Widget>(), self.edge.upcast_ref()] {
-            if let Some(before) = &before {
-                widget.remove_css_class(&network::class_of(before));
-            }
-            widget.add_css_class(&network::class_of(id));
-        }
-    }
-}
+/// How long a chat that was removed may take to be there again: one that is
+/// emptied goes and comes back.
+const BACK_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
+/// Room under the last row, so that the round button does not lie on it.
+const UNDER_ROUND: i32 = 88;
 
 /// The name of the program in the header, and under it how the connections
 /// are. Of that, the names are cut when there is no room, and never the word
 /// that says what is wrong with them.
 struct Heading {
     root: gtk::Box,
+    title: gtk::Label,
     line: gtk::Box,
     names: gtk::Label,
     state: gtk::Label,
@@ -112,10 +84,22 @@ impl Heading {
         root.set_valign(gtk::Align::Center);
         root.append(&title);
         root.append(&line);
-        Heading { root, line, names, state }
+        Heading { root, title, line, names, state }
+    }
+
+    /// What the list is at when it is not the whole of it, and under it which
+    /// part of that.
+    fn show_page(&self, page: &str, part: &str) {
+        self.title.set_text(page);
+        self.names.set_text(part);
+        self.names.set_visible(true);
+        self.state.set_text("");
+        self.line.set_visible(!part.is_empty());
+        self.line.set_tooltip_text(None);
     }
 
     fn show(&self, trouble: &Trouble) {
+        self.title.set_text("Confluence");
         let all = trouble.names.is_empty();
         self.names.set_text(&format!("{}:", trouble.names));
         self.names.set_visible(!all);
@@ -139,6 +123,27 @@ pub struct MainWindow {
     nothing: adw::StatusPage,
     list: gtk::ListBox,
     list_scroll: gtk::ScrolledWindow,
+    /// What scrolls: the chats, and what else a search finds.
+    lists: gtk::Box,
+    /// Stands over the chats that a search found.
+    chats_heading: gtk::Label,
+    found: Rc<Found>,
+    /// What is searched for, as it is compared, and where that is found.
+    wanted: RefCell<String>,
+    hits: Rc<RefCell<HashMap<Key, Hit>>>,
+    /// Leads to the archived chats.
+    archive_row: ArchiveRow,
+    has_archived: Cell<bool>,
+    /// Whether the list shows those.
+    in_archive: Cell<bool>,
+    /// Goes back from there.
+    back: gtk::Button,
+    /// How large the rows are now.
+    measure: Cell<Measure>,
+    /// Begin a conversation: in the header, and on a phone over the list.
+    new_button: gtk::Button,
+    round_button: gtk::Button,
+    new_chat: RefCell<Option<Rc<NewChat>>>,
     tab_bar: Rc<TabBar>,
     /// The networks that have chats.
     overview: RefCell<Overview>,
@@ -171,7 +176,7 @@ pub struct MainWindow {
     /// The sticker manager, while its dialog is open.
     sticker_manager: RefCell<Option<Rc<crate::sticker_manager::StickerManager>>>,
     chats: Rc<RefCell<HashMap<Key, Chat>>>,
-    rows: RefCell<HashMap<Key, ChatRow>>,
+    rows: RefCell<HashMap<Key, Rc<ChatRow>>>,
     linked: Cell<bool>,
     /// Whether the accounts and the chats were told once.
     loaded: Cell<bool>,
@@ -259,6 +264,8 @@ enum Side {
     NoChats,
     /// There are chats, and a toggle hides all of them.
     Nothing,
+    /// A search found nothing at all.
+    NotFound,
     List,
 }
 
@@ -270,10 +277,12 @@ struct Known {
     loaded: bool,
     out_of_reach: bool,
     hidden: bool,
+    not_found: bool,
 }
 
 fn side(known: Known) -> Side {
     match known {
+        Known { chats: true, not_found: true, .. } => Side::NotFound,
         Known { chats: true, hidden: true, .. } => Side::Nothing,
         // What was told once stays, also while the daemon is away.
         Known { chats: true, .. } => Side::List,
@@ -345,24 +354,6 @@ fn row_key(row: &gtk::ListBoxRow) -> Option<Key> {
     Some((account.to_string(), chat.to_string()))
 }
 
-/// Time of the last message as the chat list shows it.
-fn list_time(ts: Timestamp) -> String {
-    if ts <= 0 {
-        return String::new();
-    }
-    let Ok(when) = glib::DateTime::from_unix_local(ts / 1000) else { return String::new() };
-    let Ok(now) = glib::DateTime::now_local() else { return String::new() };
-    let days = now.difference(&when).as_days();
-    let format = if when.year() == now.year() && when.day_of_year() == now.day_of_year() {
-        "%H:%M"
-    } else if days < 6 {
-        "%a"
-    } else {
-        "%-d/%-m/%y"
-    };
-    when.format(format).map(|s| s.to_string()).unwrap_or_default()
-}
-
 impl MainWindow {
     pub fn new(app: &adw::Application, client: Client, theme: Rc<Theme>) -> Rc<MainWindow> {
         let everywhere = adw::ToastOverlay::new();
@@ -400,11 +391,23 @@ impl MainWindow {
         let search_button = gtk::ToggleButton::new();
         search_button.set_icon_name("system-search-symbolic");
         search_button.set_tooltip_text(Some(tr("Search")));
+        let back = gtk::Button::from_icon_name("go-previous-symbolic");
+        back.set_tooltip_text(Some(tr("Back")));
+        back.set_visible(false);
+        let new_button = gtk::Button::from_icon_name("document-edit-symbolic");
+        let round_button = gtk::Button::from_icon_name("document-edit-symbolic");
+        for button in [&new_button, &round_button] {
+            button.set_tooltip_text(Some(tr("New conversation")));
+            button.set_action_name(Some("app.new-chat"));
+            button.set_visible(false);
+        }
         let heading = Heading::new();
         let header = adw::HeaderBar::new();
         header.set_title_widget(Some(&heading.root));
+        header.pack_start(&back);
         header.pack_start(&search_button);
         header.pack_end(&menu_button);
+        header.pack_end(&new_button);
 
         let search = gtk::SearchEntry::new();
         search.set_hexpand(true);
@@ -423,7 +426,12 @@ impl MainWindow {
         let scroll = gtk::ScrolledWindow::new();
         scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
         scroll.set_vexpand(true);
-        scroll.set_child(Some(&list));
+        list.set_adjustment(Some(&scroll.vadjustment()));
+        let chats_heading = search::heading(tr("Chats"));
+        let lists = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        lists.append(&chats_heading);
+        lists.append(&list);
+        scroll.set_child(Some(&lists));
 
         let empty = adw::StatusPage::new();
         empty.set_icon_name(Some("chat-message-new-symbolic"));
@@ -441,6 +449,11 @@ impl MainWindow {
         show_all.set_halign(gtk::Align::Center);
         nothing.set_child(Some(&show_all));
 
+        let not_found = adw::StatusPage::new();
+        not_found.add_css_class("compact");
+        not_found.set_icon_name(Some("system-search-symbolic"));
+        not_found.set_title(tr("No results"));
+
         let away = adw::StatusPage::new();
         away.add_css_class("compact");
         away.set_icon_name(Some("network-offline-symbolic"));
@@ -456,11 +469,21 @@ impl MainWindow {
         sidebar.add_named(&away, Some("away"));
         sidebar.add_named(&empty, Some("empty"));
         sidebar.add_named(&nothing, Some("nothing"));
+        sidebar.add_named(&not_found, Some("not-found"));
         sidebar.add_named(&scroll, Some("list"));
+        // On a phone, above the tabs and in reach of the thumb.
+        round_button.add_css_class("suggested-action");
+        round_button.add_css_class("circular");
+        round_button.add_css_class("round-new");
+        round_button.set_halign(gtk::Align::End);
+        round_button.set_valign(gtk::Align::End);
+        let under_round = gtk::Overlay::new();
+        under_round.set_child(Some(&sidebar));
+        under_round.add_overlay(&round_button);
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         body.append(&banner);
         body.append(&search_bar);
-        body.append(&sidebar);
+        body.append(&under_round);
         let sidebar_view = adw::ToolbarView::new();
         sidebar_view.add_top_bar(&header);
         sidebar_view.set_content(Some(&body));
@@ -492,7 +515,9 @@ impl MainWindow {
         ));
         narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
 
+        let measure = chat_row::measure(fit::is_wide(), theme.is_compact());
         let this = Rc::new_cyclic(|me: &Weak<MainWindow>| MainWindow {
+            found: Found::new(client.clone(), toast.clone(), &scroll, Self::search_links(me)),
             window,
             toast,
             split,
@@ -503,6 +528,18 @@ impl MainWindow {
             nothing,
             list,
             list_scroll: scroll,
+            lists,
+            chats_heading,
+            wanted: RefCell::default(),
+            hits: Rc::default(),
+            archive_row: ArchiveRow::new(measure),
+            has_archived: Cell::new(false),
+            in_archive: Cell::new(false),
+            back,
+            measure: Cell::new(measure),
+            new_button,
+            round_button,
+            new_chat: RefCell::new(None),
             tab_bar: {
                 let weak = me.clone();
                 TabBar::new(move |pick| {
@@ -565,7 +602,24 @@ impl MainWindow {
         });
         this.window.add_breakpoint(narrow);
         this.place_tabs(true);
+        this.lists.append(&this.found.root);
+        this.list.append(&this.archive_row.row);
+        this.search_bar.set_key_capture_widget(Some(&this.split));
         this.listen_to_keys();
+        this.listen_to_menus();
+        this.listen_to_pulling();
+        let weak = this.me.clone();
+        this.back.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.show_archive(false);
+            }
+        });
+        let weak = this.me.clone();
+        this.theme.on_changed(move || {
+            if let Some(this) = weak.upgrade() {
+                this.fit_rows();
+            }
+        });
         let weak = this.me.clone();
         show_all.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
@@ -592,12 +646,17 @@ impl MainWindow {
             forward::show(&this.window, this.client.clone(), &accounts, chats, message, this.toast.clone());
         });
 
-        // Pinned chats first, then the most recent.
-        let chats = this.chats.clone();
+        // The archive, then the pinned chats, then the most recent. Of what a
+        // search finds, those with that name come first.
+        let (chats, hits) = (this.chats.clone(), this.hits.clone());
         this.list.set_sort_func(move |a, b| {
-            let chats = chats.borrow();
-            let rank = |row: &gtk::ListBoxRow| {
-                row_key(row).and_then(|k| chats.get(&k).map(|c| (c.pinned, c.last_ts))).unwrap_or((false, 0))
+            let (chats, hits) = (chats.borrow(), hits.borrow());
+            let rank = |row: &gtk::ListBoxRow| match row_key(row) {
+                Some(key) => {
+                    let (pinned, ts) = chats.get(&key).map_or((false, 0), |c| (c.pinned, c.last_ts));
+                    (false, hits.get(&key).copied(), pinned, ts)
+                }
+                None => (true, None, false, 0),
             };
             rank(b).cmp(&rank(a)).into()
         });
@@ -606,14 +665,22 @@ impl MainWindow {
         let weak = this.me.clone();
         this.search.connect_search_changed(move |_| {
             if let Some(this) = weak.upgrade() {
-                this.refresh_list();
+                this.look_for();
             }
         });
 
         let weak = this.me.clone();
         this.list.connect_row_activated(move |_, row| {
-            if let (Some(this), Some(key)) = (weak.upgrade(), row_key(row)) {
-                this.open_chat(&key);
+            let Some(this) = weak.upgrade() else { return };
+            match row_key(row) {
+                Some(key) => this.open_chat(&key),
+                None => this.show_archive(true),
+            }
+        });
+        let weak = this.me.clone();
+        this.list.connect_row_selected(move |_, _| {
+            if let Some(this) = weak.upgrade() {
+                this.keep_selection();
             }
         });
         // Notifications stay quiet only for the chat that is really on screen.
@@ -636,6 +703,7 @@ impl MainWindow {
         this.split.connect_collapsed_notify(move |_| {
             if let Some(this) = weak.upgrade() {
                 this.conversation_shown();
+                this.fit_selection();
             }
         });
         let weak = this.me.clone();
@@ -671,6 +739,10 @@ impl MainWindow {
         }
         fit::set_wide(wide);
         self.place_tabs(wide);
+        self.fit_rows();
+        // Where there is a keyboard, typing is searching.
+        self.search_bar.set_key_capture_widget(wide.then_some(&self.split));
+        self.refresh_status();
         self.chat_view.refit();
         self.viewer.refit();
         self.call_screen.refit();
@@ -724,25 +796,331 @@ impl MainWindow {
             if let Some(tab) = to {
                 // A search looks in every tab.
                 this.search_bar.set_search_mode(false);
+                this.show_archive(false);
                 this.choose(|choice| if choice.tab != tab { (choice.tab, choice.account) = (tab, None) });
             }
             glib::Propagation::Stop
         });
         self.window.add_controller(keys);
+        // What is left of Escape goes back to the whole list.
+        let keys = gtk::EventControllerKey::new();
+        let weak = self.me.clone();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            let Some(this) = weak.upgrade().filter(|_| key == gdk::Key::Escape) else { return glib::Propagation::Proceed };
+            if this.search_bar.is_search_mode() {
+                this.search_bar.set_search_mode(false);
+            } else if this.in_archive.get() {
+                this.show_archive(false);
+            } else {
+                return glib::Propagation::Proceed;
+            }
+            glib::Propagation::Stop
+        });
+        self.sidebar_view.add_controller(keys);
+    }
+
+    /// Has a long press, the other button of a mouse and the menu key open the
+    /// menu of a chat.
+    fn listen_to_menus(&self) {
+        let long_press = gtk::GestureLongPress::new();
+        let weak = self.me.clone();
+        long_press.connect_pressed(move |gesture, x, y| {
+            if weak.upgrade().is_some_and(|this| this.menu_at(x, y)) {
+                // Letting go afterwards must not open the chat.
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+            }
+        });
+        self.list.add_controller(long_press);
+        let right_click = gtk::GestureClick::new();
+        right_click.set_button(gdk::BUTTON_SECONDARY);
+        let weak = self.me.clone();
+        right_click.connect_pressed(move |gesture, _, x, y| {
+            if weak.upgrade().is_some_and(|this| this.menu_at(x, y)) {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+            }
+        });
+        self.list.add_controller(right_click);
+        let keys = gtk::EventControllerKey::new();
+        let weak = self.me.clone();
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            let menu = key == gdk::Key::Menu || (key == gdk::Key::F10 && modifiers.contains(gdk::ModifierType::SHIFT_MASK));
+            let Some(this) = weak.upgrade().filter(|_| menu) else { return glib::Propagation::Proceed };
+            let row = gtk::prelude::RootExt::focus(&this.window).and_downcast::<gtk::ListBoxRow>();
+            let place = row.and_then(|row| row.compute_bounds(&this.list));
+            let Some(place) = place else { return glib::Propagation::Proceed };
+            let middle = (f64::from(place.x() + place.width() / 2.0), f64::from(place.y() + place.height() / 2.0));
+            if this.menu_at(middle.0, middle.1) { glib::Propagation::Stop } else { glib::Propagation::Proceed }
+        });
+        self.list.add_controller(keys);
+    }
+
+    /// Opens the menu of the chat at a point of the list. False when there is
+    /// nothing to show.
+    fn menu_at(&self, x: f64, y: f64) -> bool {
+        let Some(row) = self.list.row_at_y(y as i32) else { return false };
+        let Some((key, chat)) = row_key(&row).and_then(|key| self.chats.borrow().get(&key).cloned().map(|chat| (key, chat))) else {
+            return false;
+        };
+        let entries = match self.accounts.borrow().iter().find(|a| a.id == key.0) {
+            Some(account) => chat_menu::entries(account, &chat, |name| self.client.has(name)),
+            None => Vec::new(),
+        };
+        if entries.is_empty() {
+            return false;
+        }
+        // It hangs on what stays when the row goes.
+        let at = self.list.compute_point(&self.lists, &graphene::Point::new(x as f32, y as f32));
+        let at = at.map_or((x, y), |at| (f64::from(at.x()), f64::from(at.y())));
+        row.add_css_class("chosen");
+        let (weak, marked) = (self.me.clone(), row.downgrade());
+        chat_menu::show(
+            &self.lists,
+            at,
+            &entries,
+            move |choice| {
+                if let Some(this) = weak.upgrade() {
+                    this.do_with(&key, choice);
+                }
+            },
+            move || {
+                if let Some(row) = marked.upgrade() {
+                    row.remove_css_class("chosen");
+                }
+            },
+        );
+        true
+    }
+
+    /// Does what was chosen for a chat, and asks first when something would be
+    /// lost. The row shows it once the service tells of it.
+    fn do_with(&self, key: &Key, choice: chat_menu::Choice) {
+        // As it is by now.
+        let Some(chat) = self.chats.borrow().get(key).cloned() else { return };
+        let entry = match choice {
+            chat_menu::Choice::Do(entry) => entry,
+            chat_menu::Choice::Mute(span) => return self.request(chat_menu::mute(span, &chat, glib::real_time() / 1000)),
+        };
+        let question = {
+            let accounts = self.accounts.borrow();
+            let network = tabs::network_of(&chat, &accounts).map(|id| display_name(&id)).unwrap_or_default();
+            accounts.iter().find(|a| a.id == key.0).and_then(|account| ask::about(entry, account, &chat, &network))
+        };
+        let Some(question) = question else {
+            if let Some(request) = chat_menu::request(entry, &chat, false) {
+                self.request(request);
+            }
+            return;
+        };
+        let weak = self.me.clone();
+        ask::ask(&self.window, question, move |everyone| {
+            if let (Some(this), Some(request)) = (weak.upgrade(), chat_menu::request(entry, &chat, everyone)) {
+                this.request(request);
+            }
+        });
+    }
+
+    /// Asks the service for something that shows by itself once it is done.
+    fn request(&self, request: Request) {
+        let (client, toast) = (self.client.clone(), self.toast.clone());
+        glib::spawn_future_local(async move {
+            if let Err(e) = client.request(request).await {
+                toast(tr_dyn(&format!("{e:#}")));
+            }
+        });
+    }
+
+    /// On a phone, pulling the list down brings up the search.
+    fn listen_to_pulling(&self) {
+        let weak = self.me.clone();
+        self.list_scroll.connect_edge_overshot(move |_, edge| {
+            if let Some(this) = weak.upgrade()
+                && edge == gtk::PositionType::Top
+                && !fit::is_wide()
+                && !this.search_bar.is_search_mode()
+            {
+                this.search_bar.set_search_mode(true);
+                this.search.grab_focus();
+            }
+        });
+        // A list with room to spare does not scroll, and could not be pulled.
+        let weak = self.me.clone();
+        self.list_scroll.vadjustment().connect_changed(move |adjustment| {
+            let Some(this) = weak.upgrade() else { return };
+            let short = !fit::is_wide() && adjustment.upper() <= adjustment.page_size();
+            let policy = if short { gtk::PolicyType::External } else { gtk::PolicyType::Automatic };
+            if this.list_scroll.vscrollbar_policy() != policy {
+                // Not while it is being laid out.
+                glib::idle_add_local_once(move || this.list_scroll.set_vscrollbar_policy(policy));
+            }
+        });
+    }
+
+    /// What the search for messages needs from here.
+    fn search_links(me: &Weak<MainWindow>) -> Links {
+        let (place, measure, open, changed) = (me.clone(), me.clone(), me.clone(), me.clone());
+        Links {
+            place: Box::new(move |account, chat| {
+                let this = place.upgrade()?;
+                let chat = this.chat(account, chat)?;
+                let marks = this.overview.borrow().marks(&this.choice.borrow(), true);
+                let network = tabs::network_of(&chat, &this.accounts.borrow()).filter(|_| marks);
+                Some(Place { chat, network })
+            }),
+            measure: Box::new(move || measure.upgrade().map_or(chat_row::measure(true, false), |this| this.measure.get())),
+            open: Box::new(move |(account, chat, message)| {
+                let Some(this) = open.upgrade() else { return };
+                let key = (account, chat);
+                this.open_chat(&key);
+                if this.chat_view.key() == Some(key) {
+                    this.chat_view.scroll_to(&message);
+                }
+            }),
+            changed: Box::new(move || {
+                if let Some(this) = changed.upgrade() {
+                    this.refresh_list();
+                }
+            }),
+        }
+    }
+
+    /// Something else is searched for, or nothing any more.
+    fn look_for(&self) {
+        let query = self.search.text();
+        *self.wanted.borrow_mut() = search::wanted(&query);
+        let wanted = self.wanted.borrow().clone();
+        *self.hits.borrow_mut() =
+            self.chats.borrow().iter().filter_map(|(key, chat)| Some((key.clone(), search::hit(chat, &wanted)?))).collect();
+        self.list.invalidate_sort();
+        let query = if wanted.is_empty() { "" } else { query.as_str() };
+        let accounts: Vec<String> = match self.client.has(feature::SEARCH) {
+            true => self.accounts.borrow().iter().map(|a| a.id.clone()).collect(),
+            false => Vec::new(),
+        };
+        self.found.look_for(query, accounts);
+        self.refresh_list();
+        self.list_scroll.vadjustment().set_value(0.0);
+    }
+
+    fn is_searching(&self) -> bool {
+        !self.wanted.borrow().is_empty()
+    }
+
+    /// Goes to the archived chats, or back to the others.
+    fn show_archive(&self, archive: bool) {
+        if self.in_archive.replace(archive) == archive {
+            return;
+        }
+        // The row with the focus goes from the list, and the focus is not to
+        // look for a place of its own.
+        self.back.set_visible(archive);
+        if archive {
+            self.back.grab_focus();
+        } else {
+            self.lists.child_focus(gtk::DirectionType::TabForward);
+        }
+        self.refresh_list();
+        self.list_scroll.vadjustment().set_value(0.0);
+        motion::fade(&self.lists);
     }
 
     /// Whether the list shows a row now.
     fn is_listed(&self, row: &gtk::ListBoxRow) -> bool {
-        let chats = self.chats.borrow();
-        let Some(key) = row_key(row) else { return false };
-        let Some(chat) = chats.get(&key) else { return false };
-        let query = self.search.text().to_lowercase();
-        if !query.is_empty() {
+        let Some(key) = row_key(row) else {
+            return self.has_archived.get() && !self.in_archive.get() && !self.is_searching();
+        };
+        if self.is_searching() {
             // It looks in every network, and among the archived ones.
-            return chat.name.to_lowercase().contains(&query);
+            return self.hits.borrow().contains_key(&key);
         }
+        let chats = self.chats.borrow();
+        let Some(chat) = chats.get(&key) else { return false };
         let network = tabs::network_of(chat, &self.accounts.borrow());
-        self.choice.borrow().shows(chat, network.as_deref(), self.stays(&key))
+        self.has_place(&key, chat, network.as_deref())
+    }
+
+    /// Whether a chat is in the list, or in the archive while that is shown.
+    fn has_place(&self, key: &Key, chat: &Chat, network: Option<&str>) -> bool {
+        let choice = self.choice.borrow();
+        if self.in_archive.get() { choice.archives(chat, network) } else { choice.shows(chat, network, self.stays(key)) }
+    }
+
+    /// The row of the chat that is open.
+    fn open_row(&self) -> Option<gtk::ListBoxRow> {
+        let key = self.chat_view.key()?;
+        self.rows.borrow().get(&key).map(|row| row.row.clone())
+    }
+
+    /// Only the chat that is open looks selected. A row that gets the focus is
+    /// selected with it, which says nothing.
+    fn keep_selection(&self) {
+        let open = self.open_row();
+        if self.list.selection_mode() == gtk::SelectionMode::Single && self.list.selected_row() != open {
+            self.list.select_row(open.as_ref());
+        }
+    }
+
+    /// On a phone nothing is open while the list is on screen.
+    fn fit_selection(&self) {
+        let alone = self.split.is_collapsed();
+        self.list.set_selection_mode(if alone { gtk::SelectionMode::None } else { gtk::SelectionMode::Single });
+        self.keep_selection();
+    }
+
+    /// Gives the rows the size for this window and for what the user chose.
+    fn fit_rows(&self) {
+        let measure = chat_row::measure(fit::is_wide(), self.theme.is_compact());
+        if self.measure.replace(measure) == measure {
+            return;
+        }
+        for row in self.rows.borrow().values() {
+            row.fit(measure);
+        }
+        self.archive_row.fit(measure);
+        self.found.fit(measure);
+    }
+
+    /// The accounts a conversation can begin from.
+    fn able<'a>(&self, accounts: &'a [Account]) -> Vec<&'a Account> {
+        let told = self.told.borrow();
+        new_chat::able(accounts, told.as_ref().map(|(settings, _)| settings), |name| self.client.has(name))
+    }
+
+    /// Opens the sheet to begin a conversation, when there is an account for
+    /// that.
+    pub fn show_new_chat(&self) {
+        if self.new_chat.borrow().is_some() || self.window.visible_dialog().is_some() || !self.linked.get() {
+            return;
+        }
+        let accounts: Vec<Account> = self.able(&self.accounts.borrow()).into_iter().cloned().collect();
+        // Begin with an account of the tab.
+        let start = {
+            let (overview, choice) = (self.overview.borrow(), self.choice.borrow());
+            let tab = overview.tabs.iter().find(|tab| Some(&tab.network) == choice.tab.as_ref());
+            let there = |id: &&String| accounts.iter().any(|a| a.id == **id);
+            choice.account.iter().chain(tab.iter().flat_map(|tab| &tab.accounts)).find(there).cloned()
+        };
+        let weak = self.me.clone();
+        let sheet = NewChat::open(&self.window, self.client.clone(), accounts, start.as_deref(), move |chat| {
+            let Some(this) = weak.upgrade() else { return };
+            let key = (chat.account.clone(), chat.id.clone());
+            // Its event may still be on its way, and is the newer one if not.
+            if !this.chats.borrow().contains_key(&key) {
+                this.upsert_chat(chat);
+            }
+            this.search_bar.set_search_mode(false);
+            this.show_archive(false);
+            this.reveal(&key);
+            this.open_chat(&key);
+        });
+        if let Some(sheet) = &sheet {
+            let weak = self.me.clone();
+            sheet.on_closed(move || {
+                if let Some(this) = weak.upgrade() {
+                    this.new_chat.take();
+                }
+            });
+        }
+        *self.new_chat.borrow_mut() = sheet;
     }
 
     fn stays(&self, key: &Key) -> bool {
@@ -787,6 +1165,10 @@ impl MainWindow {
 
     /// Has the list show a chat that is opened from outside of it.
     fn reveal(&self, key: &Key) {
+        let archived = self.chats.borrow().get(key).is_some_and(|chat| chat.archived);
+        if !archived {
+            self.show_archive(false);
+        }
         let next = {
             let chats = self.chats.borrow();
             let Some(chat) = chats.get(key) else { return };
@@ -941,6 +1323,10 @@ impl MainWindow {
             self.await_service();
             self.refresh_status();
             self.refresh_settings();
+            // Nobody would say that they stopped.
+            for row in self.rows.borrow().values() {
+                row.typing(false);
+            }
             // Nothing controls a call from here until the daemon is back,
             // and its screen cannot be closed by hand.
             self.call_screen.close();
@@ -1075,10 +1461,16 @@ impl MainWindow {
     }
 
     fn settings_are(&self, settings: Settings, status: ServiceStatus) {
+        let paused = |settings: &Settings| settings.accounts.connect.clone();
+        let changed = self.told.borrow().as_ref().map(|(before, _)| paused(before)) != Some(paused(&settings));
         self.player.settings(&settings.playback);
         self.call_screen.settings(&settings.calls);
         *self.kept.borrow_mut() = Some(Choice::remembered(&settings.interface));
         *self.told.borrow_mut() = Some((settings, status));
+        if changed {
+            // No conversation begins from an account that is paused.
+            self.refresh_status();
+        }
     }
 
     /// Shows what the daemon told and has it end, so that the one installed
@@ -1102,7 +1494,7 @@ impl MainWindow {
         let keep: std::collections::HashSet<Key> = chats.iter().map(|c| (c.account.clone(), c.id.clone())).collect();
         let gone: Vec<Key> = self.rows.borrow().keys().filter(|k| !keep.contains(*k)).cloned().collect();
         for key in gone {
-            self.remove_chat(&key);
+            self.remove_chat(&key, true);
         }
         for chat in chats {
             self.upsert_chat(chat);
@@ -1112,104 +1504,61 @@ impl MainWindow {
     fn upsert_chat(&self, chat: Chat) {
         let key = (chat.account.clone(), chat.id.clone());
         self.chats.borrow_mut().insert(key.clone(), chat.clone());
-        let mut rows = self.rows.borrow_mut();
-        let row = rows.entry(key.clone()).or_insert_with(|| {
-            let avatar = adw::Avatar::new(44, None, true);
-            let mark = gtk::Image::new();
-            mark.set_pixel_size(11);
-            mark.set_halign(gtk::Align::End);
-            mark.set_valign(gtk::Align::End);
-            mark.add_css_class("network-badge");
-            let face = gtk::Overlay::new();
-            face.set_valign(gtk::Align::Center);
-            face.set_child(Some(&avatar));
-            face.add_overlay(&mark);
-            let name = gtk::Label::new(None);
-            name.set_xalign(0.0);
-            name.set_hexpand(true);
-            name.set_ellipsize(pango::EllipsizeMode::End);
-            name.add_css_class("heading");
-            let time = gtk::Label::new(None);
-            time.add_css_class("caption");
-            time.add_css_class("dim-label");
-            let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            let via = gtk::Label::new(None);
-            via.set_ellipsize(pango::EllipsizeMode::End);
-            via.set_max_width_chars(16);
-            via.add_css_class("caption");
-            via.add_css_class("dim-label");
-            top.append(&name);
-            top.append(&time);
-            top.append(&via);
-            let preview = gtk::Label::new(None);
-            preview.set_xalign(0.0);
-            preview.set_hexpand(true);
-            preview.set_ellipsize(pango::EllipsizeMode::End);
-            preview.set_single_line_mode(true);
-            preview.add_css_class("dim-label");
-            let badge = gtk::Label::new(None);
-            badge.add_css_class("unread-badge");
-            badge.set_valign(gtk::Align::Center);
-            let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            bottom.append(&preview);
-            bottom.append(&badge);
-            let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
-            text.set_valign(gtk::Align::Center);
-            text.append(&top);
-            text.append(&bottom);
-            let content = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-            content.set_margin_top(8);
-            content.set_margin_bottom(8);
-            content.append(&face);
-            content.append(&text);
-            let edge = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            edge.set_halign(gtk::Align::Start);
-            edge.add_css_class("network-edge");
-            let whole = gtk::Overlay::new();
-            whole.set_child(Some(&content));
-            whole.add_overlay(&edge);
-            let row = gtk::ListBoxRow::new();
-            row.set_widget_name(&format!("{}{KEY_SEPARATOR}{}", key.0, key.1));
-            row.set_child(Some(&whole));
-            self.list.append(&row);
-            let (marked, avatar_path) = (RefCell::new(None), RefCell::new(None));
-            ChatRow { row, avatar, name, preview, time, badge, via, mark, edge, marked, avatar_path }
+        match search::hit(&chat, &self.wanted.borrow()) {
+            Some(hit) => self.hits.borrow_mut().insert(key.clone(), hit),
+            None => self.hits.borrow_mut().remove(&key),
+        };
+        let there = self.rows.borrow().get(&key).cloned();
+        let row = there.unwrap_or_else(|| {
+            let row = ChatRow::new(self.measure.get());
+            row.row.set_widget_name(&format!("{}{KEY_SEPARATOR}{}", key.0, key.1));
+            self.rows.borrow_mut().insert(key.clone(), row.clone());
+            self.list.append(&row.row);
+            if self.chat_view.key().as_ref() == Some(&key) {
+                // It went and is there again: it was emptied.
+                self.chat_view.reload();
+                self.keep_selection();
+            }
+            row
         });
-        row.name.set_text(&chat.name);
-        row.avatar.set_text(Some(&chat.name));
-        row.preview.set_text(&chat.preview);
-        row.time.set_text(&list_time(chat.last_ts));
-        row.badge.set_text(&if chat.unread > 99 { "99+".to_string() } else { chat.unread.to_string() });
-        row.badge.set_visible(chat.unread > 0);
-        if chat.muted {
-            row.badge.add_css_class("muted");
-        } else {
-            row.badge.remove_css_class("muted");
-        }
-        if *row.avatar_path.borrow() != chat.avatar {
-            let texture = chat.avatar.as_deref().and_then(|p| gdk::Texture::from_filename(p).ok());
-            row.avatar.set_custom_image(texture.as_ref());
-            *row.avatar_path.borrow_mut() = chat.avatar.clone();
-        }
+        row.show(&chat);
         row.row.changed();
-        drop(rows);
         self.chat_view.update_header(&chat);
         self.refresh_status();
     }
 
-    fn remove_chat(&self, key: &Key) {
+    /// Takes a chat off the list. One that is not gone `for_good` may be there
+    /// again in a moment.
+    fn remove_chat(&self, key: &Key, for_good: bool) {
         self.chats.borrow_mut().remove(key);
-        if let Some(row) = self.rows.borrow_mut().remove(key) {
+        self.hits.borrow_mut().remove(key);
+        let row = self.rows.borrow_mut().remove(key);
+        if let Some(row) = row {
             self.list.remove(&row.row);
         }
+        self.found.forget_chat(&key.0, &key.1);
         if self.stays(key) {
             self.stays.take();
         }
-        if self.chat_view.key().as_ref() == Some(key) {
+        if for_good {
+            self.close_gone(key);
+        } else {
+            let (weak, key) = (self.me.clone(), key.clone());
+            glib::timeout_add_local_once(BACK_LIMIT, move || {
+                if let Some(this) = weak.upgrade() {
+                    this.close_gone(&key);
+                }
+            });
+        }
+        self.refresh_status();
+    }
+
+    /// Closes the conversation of a chat that is no longer there.
+    fn close_gone(&self, key: &Key) {
+        if self.chat_view.key().as_ref() == Some(key) && !self.chats.borrow().contains_key(key) {
             self.chat_view.close();
             self.split.set_show_content(false);
         }
-        self.refresh_status();
     }
 
     /// Brings the window to the front on a chat, as a notification asks.
@@ -1244,11 +1593,15 @@ impl MainWindow {
         } else {
             self.chat_view.show_messages();
         }
-        if let Some(row) = self.rows.borrow().get(key) {
-            self.list.select_row(Some(&row.row));
-        }
+        self.keep_selection();
         self.split.set_show_content(true);
         self.report_focus();
+        // The mark made by hand is for the next time it is opened, which is
+        // now. Coming back to the window does not take it away.
+        let marked = self.chats.borrow().get(key).is_some_and(|chat| chat.marked_unread && chat.unread == 0);
+        if marked {
+            self.client.send(Request::MarkRead { account: key.0.clone(), chat: key.1.clone() });
+        }
     }
 
     /// Shows the current state everywhere. The sidebar follows in a moment,
@@ -1284,25 +1637,35 @@ impl MainWindow {
             choice = overview.settle(choice);
         }
         *self.choice.borrow_mut() = choice.clone();
-        let searching = !self.search.text().is_empty();
+        let searching = self.is_searching();
+        let archived = choice.archived(chats.values(), &accounts);
+        self.has_archived.set(archived.chats > 0);
+        self.archive_row.show(archived.unread);
+        if archived.chats == 0 && self.loaded.get() {
+            // The last one has left it.
+            self.in_archive.set(false);
+        }
+        let in_archive = self.in_archive.get() && !searching;
+        self.back.set_visible(in_archive);
 
-        self.tab_bar.root.set_visible(overview.has_toggles() && !searching);
+        self.tab_bar.root.set_visible(overview.has_toggles() && !searching && !in_archive);
         self.tab_bar.show(&overview, &choice, &accounts);
-        let marks = overview.marks(&choice, searching);
+        // The archive may have networks that have no tab.
+        let marks = overview.marks(&choice, searching || (in_archive && choice.tab.is_none()));
         let shared = !searching && !overview.sharing(choice.tab.as_deref()).is_empty();
-        let mut hidden = !searching && (choice.unread || choice.groups);
+        let mut hidden = !searching && !in_archive && (choice.unread || choice.groups);
         for (key, row) in self.rows.borrow().iter() {
             let Some(chat) = chats.get(key) else { continue };
             let network = tabs::network_of(chat, &accounts);
             hidden &= !choice.shows(chat, network.as_deref(), self.stays(key));
             row.mark(network.as_deref().filter(|_| marks));
             let through = accounts.iter().find(|a| shared && a.id == key.0 && tabs::is_bridged(chat, &accounts));
-            if let Some(account) = through {
-                row.via.set_text(&trf("via {}", &network::short_label(account, &accounts)));
-            }
-            row.via.set_visible(through.is_some());
+            row.via(through.map(|account| trf("via {}", &network::short_label(account, &accounts))).as_deref());
+            row.tag(searching && chat.archived);
         }
         self.list.invalidate_filter();
+        let none = self.hits.borrow().is_empty();
+        self.chats_heading.set_visible(searching && !none);
 
         self.nothing.set_icon_name(Some(choice.tab.as_deref().map_or(GENERIC_ICON, network::icon_of)));
         self.nothing.set_title(&glib::markup_escape_text(&choice.nothing()));
@@ -1312,9 +1675,21 @@ impl MainWindow {
             loaded: self.loaded.get(),
             out_of_reach: self.out_of_reach.get(),
             hidden,
+            not_found: searching && none && self.found.is_empty() && !self.found.is_looking(),
         });
         *self.overview.borrow_mut() = overview;
         self.show_side(side, &accounts);
+        self.show_new_buttons(side, &accounts, searching || in_archive);
+    }
+
+    /// Shows how to begin a conversation, where an account can. `elsewhere` is
+    /// whether the list is at something else.
+    fn show_new_buttons(&self, side: Side, accounts: &[Account], elsewhere: bool) {
+        let able = self.linked.get() && !self.able(accounts).is_empty();
+        let round = able && !fit::is_wide() && !elsewhere && matches!(side, Side::List | Side::Nothing | Side::NoChats);
+        self.new_button.set_visible(able && fit::is_wide());
+        self.round_button.set_visible(round);
+        self.lists.set_margin_bottom(if round { UNDER_ROUND } else { 0 });
     }
 
     /// Shows a page of the sidebar, and what the header and the banner say.
@@ -1336,10 +1711,16 @@ impl MainWindow {
             Side::OutOfReach => "away",
             Side::NoAccounts | Side::NoChats => "empty",
             Side::Nothing => "nothing",
+            Side::NotFound => "not-found",
             Side::List => "list",
         });
-        // What is known of the accounts is of when the daemon was there.
-        self.heading.show(&if self.linked.get() { tabs::trouble(accounts) } else { Trouble::default() });
+        if self.in_archive.get() && !self.is_searching() {
+            let tab = self.choice.borrow().tab.as_deref().map(display_name);
+            self.heading.show_page(tr("Archived"), &tab.unwrap_or_default());
+        } else {
+            // What is known of the accounts is of when the daemon was there.
+            self.heading.show(&if self.linked.get() { tabs::trouble(accounts) } else { Trouble::default() });
+        }
 
         let (title, button) = if !self.linked.get() {
             // The page says it, or it is still early to say so.
@@ -1373,10 +1754,6 @@ impl MainWindow {
         self.sidebar.set_visible_child_name(page);
         if let Some(page) = self.sidebar.visible_child().filter(|_| had_focus) {
             page.child_focus(gtk::DirectionType::TabForward);
-            // A row that gets it is selected with it, and only the chat that is
-            // open is to be.
-            let open = self.chat_view.key().and_then(|key| self.rows.borrow().get(&key).map(|row| row.row.clone()));
-            self.list.select_row(open.as_ref());
         }
     }
 
@@ -1406,7 +1783,7 @@ impl MainWindow {
                 self.accounts.borrow_mut().retain(|a| a.id != account);
                 let gone: Vec<Key> = self.rows.borrow().keys().filter(|k| k.0 == account).cloned().collect();
                 for key in gone {
-                    self.remove_chat(&key);
+                    self.remove_chat(&key, true);
                 }
                 self.accounts_changed(open);
             }
@@ -1416,11 +1793,12 @@ impl MainWindow {
                     settings.chats_changed();
                 }
             }
-            Event::ChatRemoved { account, chat } => self.remove_chat(&(account, chat)),
+            Event::ChatRemoved { account, chat } => self.remove_chat(&(account, chat), false),
             Event::Messages { account, chat, messages } => {
                 let incoming = messages.iter().any(|m| !m.outgoing);
                 self.player.messages(&account, &chat, &messages);
                 self.viewer.messages(&account, &chat, &messages);
+                self.found.messages(&account, &chat, &messages);
                 self.chat_view.messages(&account, &chat, messages);
                 if incoming && self.chat_view.key() == Some((account, chat)) {
                     // Read as it arrives when the chat is on screen.
@@ -1430,12 +1808,19 @@ impl MainWindow {
             Event::MessageRemoved { account, chat, message } => {
                 self.player.forget(&account, &chat, &message);
                 self.viewer.forget(&account, &chat, &message);
+                self.found.forget(&account, &chat, &message);
                 self.chat_view.remove(&account, &chat, &message);
             }
             Event::Transfer { transfer } => self.transfers.update(transfer),
             Event::MediaRemoved { .. } => self.chat_view.media_removed(),
             Event::Settings { settings, status } => self.settings_are(settings, status),
-            Event::Typing { account, chat, users } => self.chat_view.typing(&account, &chat, users),
+            Event::Typing { account, chat, users } => {
+                let row = self.rows.borrow().get(&(account.clone(), chat.clone())).cloned();
+                if let Some(row) = row {
+                    row.typing(!users.is_empty());
+                }
+                self.chat_view.typing(&account, &chat, users);
+            }
             Event::Recording { account, chat, users } => self.chat_view.recording(&account, &chat, users),
             Event::Login { flow, step } => {
                 let listener = self.login_listener.borrow().clone();
@@ -1588,6 +1973,8 @@ mod tests {
         assert_eq!(side(known), Side::List);
         assert_eq!(side(Known { out_of_reach: true, ..known }), Side::List);
         assert_eq!(side(Known { hidden: true, ..known }), Side::Nothing);
+        // A search says so, and not a toggle that it does not look at.
+        assert_eq!(side(Known { hidden: true, not_found: true, ..known }), Side::NotFound);
     }
 
     #[test]

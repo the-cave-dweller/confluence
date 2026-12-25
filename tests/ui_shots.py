@@ -107,6 +107,20 @@ TABS = {
     "wide": {"row": 70, "whatsapp": 185, "unread": 171, "groups": 247, "accounts": 108, "second": 240, "show all": (145, 500)},
 }
 MINE = {"narrow": (360, 183), "wide": (990, 179)}
+# The chat list: the middle of its first row and how far apart they are, and
+# the only result of a search. Then the tick of a question about a direct chat,
+# and in the sheet for a conversation its field, the row for a group, and the
+# button that makes one, while nothing is written under it.
+LIST = {
+    "narrow": {
+        "first": 93, "pitch": 74, "result": (150, 174), "tick": (212, 399),
+        "field": (200, 215), "new group": (200, 273), "create": (350, 725),
+    },
+    "wide": {
+        "first": 133, "pitch": 66, "result": (150, 174), "tick": (540, 379),
+        "field": (550, 120), "new group": (550, 178), "create": (715, 635),
+    },
+}
 # The buttons of a call, from the middle of its screen: in a call without
 # pictures, in one with them and one camera, and with several.
 CALL_BUTTONS = {
@@ -226,11 +240,14 @@ def real_devices(pid):
 
 class Relay:
     """Stands between the program and the service. What the program asks for is
-    kept, and it can be told something the service did not say."""
+    kept, and it can be told something the service did not say, or be refused
+    something by name, with the words for it in `refused`. What `answers` gives
+    for a request, if anything, is said in place of the service."""
 
     def __init__(self, service, own):
         self.service, self.near = service, None
-        self.asked = []
+        self.asked, self.refused = [], {}
+        self.answers = lambda body: None
         self.telling = threading.Lock()
         os.makedirs(os.path.dirname(own), mode=0o700)
         self.server = socket.socket(socket.AF_UNIX)
@@ -249,8 +266,16 @@ class Relay:
     def up(self, near, far):
         try:
             for line in near.makefile("rb"):
-                self.asked.append(json.loads(line)["body"])
-                far.sendall(line)
+                frame = json.loads(line)
+                self.asked.append(frame["body"])
+                words = self.refused.get(frame["body"]["method"])
+                body = {"reply": "error", "message": words} if words else self.answers(frame["body"])
+                if body is None:
+                    far.sendall(line)
+                    continue
+                answer = {"t": "res", "id": frame["id"], "body": body}
+                with self.telling:
+                    near.sendall(json.dumps(answer).encode() + b"\n")
             far.shutdown(socket.SHUT_WR)
         except OSError:
             pass  # one of the two has ended
@@ -712,8 +737,285 @@ def main():
                 relay.tell("chat", chat=c)
             time.sleep(0.5)
 
+        def row_of(chat):
+            """Where the row of a chat is, in the tab with all of them."""
+            chats = [c for c in client.call("list_chats")["chats"] if not c.get("archived")]
+            chats.sort(key=lambda c: (not c.get("pinned"), -c["last_ts"]))
+            at = 1 + next(i for i, c in enumerate(chats) if c["id"] == chat)  # after the archive
+            place = LIST["narrow" if narrow else "wide"]
+            return 150, place["first"] + place["pitch"] * at
+
+        def menu_on(chat):
+            """Opens the menu of a chat. Gives where that was."""
+            at = row_of(chat)
+            click(*at, "3")
+            return at
+
+        def choose(at, entry, entries):
+            """Touches an entry of that menu, counted from the first one."""
+            from_end = entries - 1 - entry
+            if narrow:
+                click(120, height - 44 - 54 * from_end)
+            elif at[1] + 30 + 36 * entries < height:
+                click(at[0], at[1] + 40 + 36 * entry)
+            else:  # it opened upwards
+                click(at[0], at[1] - 40 - 36 * from_end)
+            time.sleep(0.4)
+
+        def escape():
+            xdo("key", "Escape")
+            time.sleep(0.6)
+
+        def look_for(text):
+            """Writes in the search field that has the focus, over what is there."""
+            xdo("key", "ctrl+a")
+            xdo("type", "--delay", "30", text)
+            time.sleep(1.5)
+
+        def chat_now(id):
+            return next((c for c in client.call("list_chats")["chats"] if c["id"] == id), None)
+
+        def the_rows():
+            """What the rows say of their chats, the menu of a chat, and what is
+            asked before something is lost."""
+            place = LIST["narrow" if narrow else "wide"]
+            xdo("key", "ctrl+1")
+            time.sleep(0.5)
+            chats = {c["id"]: c for c in client.call("list_chats")["chats"]}
+            marks = {
+                "ana": {"last_outgoing": True, "last_status": "delivered", "marked_unread": True},
+                "luis": {"last_outgoing": True, "last_status": "failed", "preview": "🚫"},
+                "media": {"last_outgoing": True, "last_status": "pending", "preview": "📷 Sunset from the roof", "unread": 120},
+                "wa-marta": {"muted": True, "marked_unread": True},
+                "tg-old-flat": {"muted": True, "unread": 2},
+            }
+            for id, change in marks.items():
+                relay.tell("chat", chat={**chats[id], **change})
+            relay.tell("typing", account=account, chat="family", users=["Carlos"])
+            shot("60-rows")
+            restyle(compact=True)
+            shot("60b-compact")
+            restyle(compact=False)
+            relay.tell("typing", account=account, chat="family", users=[])
+            for id in marks:
+                relay.tell("chat", chat=chats[id])
+            time.sleep(0.5)
+
+            for chat, name in (
+                ("family", "61-menu-of-a-group"),
+                ("ana", "61b-menu-of-a-direct-chat"),
+                ("wa-neighbours", "61c-menu-of-a-member"),
+            ):
+                menu_on(chat)
+                shot(name)
+                escape()
+
+            # For how long is another page of the menu.
+            at = menu_on("luis")
+            choose(at, 2, 7)
+            shot("61d-menu-mute")
+            choose(at, 3, 4)
+            until("it is muted", lambda: chat_now("luis")["muted"])
+            assert relay.requests("set_chat_muted")[-1]["until"] == 0, relay.requests("set_chat_muted")
+
+            # To leave a question does nothing.
+            for chat, entry, method, name in (
+                ("ana", 4, "clear_chat", "62-ask-to-clear"),
+                ("ana", 5, "set_blocked", "62b-ask-to-block"),
+                ("ana", 6, "delete_chat", "62c-ask-to-delete"),
+                ("wa-neighbours", 6, "leave_chat", "62d-ask-to-delete-and-leave"),
+            ):
+                choose(menu_on(chat), entry, 7)
+                shot(name)
+                if method == "delete_chat":
+                    click(*place["tick"])
+                    shot(f"{name}-for-both")
+                escape()
+                assert not relay.requests(method), f"{method} without a yes"
+
+            # A group that was left stays in the list, with nothing to leave.
+            choose(menu_on("wa-neighbours"), 5, 7)
+            xdo("key", "--delay", "200", "Tab", "Return")  # from the answer that does nothing
+            until("the group was left", lambda: chat_now("wa-neighbours").get("membership") == "left")
+            time.sleep(0.5)
+            menu_on("wa-neighbours")
+            shot("61e-menu-of-a-group-left")
+            escape()
+
+            # What was not done is said, and the row stays as it was.
+            relay.refused["set_chat_pinned"] = "Connection lost"
+            choose(menu_on("ana"), 1, 7)
+            shot("62e-refused")
+            relay.refused.clear()
+            assert not chat_now("ana")["pinned"], "it was pinned all the same"
+
+        def the_search():
+            """The search in everything, whatever the tab, and the archive."""
+            place = LIST["narrow" if narrow else "wide"]
+            if narrow:
+                click(24, 24)
+            # With a keyboard it is enough to type.
+            xdo("type", "--delay", "30", "flat")
+            time.sleep(1.5)
+            shot("63-search-archived")
+            look_for("the")
+            shot("63b-search-both")
+            look_for("zzz")
+            shot("63c-nothing-found")
+            look_for("noor")
+            xdo("mousemove", *map(str, place["result"]), "mousedown", "1")  # held, as with a finger
+            time.sleep(1)
+            xdo("mouseup", "1")
+            shot("63d-held")
+            escape()
+            click(150, 74)  # the field
+            # What was found follows its message: an edit, then a deletion for
+            # everyone. Only the program is told of them, and once the service
+            # has nothing more to say of that message: its file is here.
+            look_for("sunset")
+            until("the photo is here", lambda: held_by("media")["m-photo"]["content"]["path"])
+            photo = held_by("media")["m-photo"]
+            time.sleep(0.5)
+            for body, name in (
+                ({**photo["content"], "caption": "A quiet sunset over the hills"}, "63f-found-and-edited"),
+                ({"type": "deleted"}, "63g-found-and-deleted"),
+            ):
+                relay.tell("messages", account=account, chat="media", messages=[{**photo, "content": body}])
+                shot(name)
+            look_for("roof")
+            went = arrivals()
+            click(*place["result"])
+            until("it went to the message", lambda: arrivals() > went)
+            shot("63e-at-the-message")
+            if narrow:
+                click(24, 24)
+            escape()
+
+            click(150, place["first"])
+            shot("64-archive")
+            click(150, 93, "3")
+            shot("64b-menu-in-the-archive")
+            escape()
+            escape()
+            shot("64c-back")
+
+        def new_conversations():
+            """The sheet to begin a conversation, and the page of a group."""
+            place = LIST["narrow" if narrow else "wide"]
+            if narrow:
+                click(width - 48, height - 92)
+                time.sleep(1)
+                shot("65-new-conversation")
+                click(*place["field"])
+            else:
+                xdo("key", "ctrl+n")
+                time.sleep(1.5)
+                shot("65-new-conversation")
+            look_for("elena")
+            shot("65b-without-accents")
+            look_for("+1 555 0199")
+            shot("65c-an-address")
+            look_for("zzz")
+            shot("65e-nobody")
+            # Why nobody is there is said once, however much is typed.
+            relay.refused["list_contacts"] = "Connection lost"
+            look_for("nobody here")
+            shot("65f-nobody-can-say")
+            relay.refused.clear()
+            # The service may find somebody by another name than the list has.
+            elena = next(c for c in client.call("list_contacts", account=account)["contacts"] if c["name"].endswith("Brandt"))
+            asks = lambda body: body["method"] == "list_contacts" and body.get("query") == "@ellie"
+            relay.answers = lambda body: {"reply": "contacts", "contacts": [elena]} if asks(body) else None
+            look_for("@ellie")
+            shot("65g-by-another-name")
+            relay.answers = lambda body: None
+
+            # Enter right behind the last letter is for what was written, and
+            # waits for somebody whom only the service can find.
+            for pause in ("8", "100"):
+                asked = len(relay.requests("start_chat"))
+                xdo("key", "ctrl+a")
+                xdo("type", "--delay", pause, "luis")
+                xdo("key", "Return")
+                until("the conversation opened", lambda: len(relay.requests("start_chat")) > asked)
+                assert relay.requests("start_chat")[-1]["contact"] == "luis", relay.requests("start_chat")
+                time.sleep(1)
+                if narrow:
+                    click(24, 24)
+                action("new-chat")
+                click(*place["field"])
+            known = {c["id"] for c in client.call("list_chats")["chats"]}
+            time.sleep(1)  # the whole list is there
+            relay.answers = lambda body: time.sleep(3) if body["method"] == "list_contacts" else None
+            xdo("type", "--delay", "8", "+1 555 0199")
+            xdo("key", "Return")
+            shot("65h-waited-for")
+            relay.answers = lambda body: None
+            begun = until("the conversation began", lambda: {c["id"] for c in client.call("list_chats")["chats"]} - known).pop()
+            assert begun == "+1 555 0199", begun
+            time.sleep(1)
+            shot("65d-begun")
+            if narrow:
+                click(24, 24)
+            # For the other side too, which is a part of the question.
+            choose(menu_on(begun), 6, 7)
+            click(*place["tick"])
+            xdo("key", "--delay", "200", "Tab", "Tab", "Return")
+            until("the chat is gone", lambda: not chat_now(begun))
+            assert relay.requests("delete_chat")[-1]["for_everyone"], relay.requests("delete_chat")
+
+            action("new-chat")
+            click(*place["new group"])
+            time.sleep(0.5)
+            shot("66-new-group")
+            click(*place["field"])
+            for name in ("bruno", "elena"):
+                look_for(name)
+                xdo("key", "Return")
+                time.sleep(0.3)
+            shot("66b-two-people")
+            x, y = place["create"]
+            click(x - 200, y)  # the field for the name
+            xdo("type", "--delay", "30", "Senderismo")
+            shot("66c-ready")
+            # Why it was refused is said there, and what was filled in stays.
+            relay.refused["create_group"] = "Connection lost"
+            click(x, y)
+            shot("66d-refused")
+            relay.refused.clear()
+            click(x, y - 20)  # over the words
+            made = lambda: next((c for c in client.call("list_chats")["chats"] if c["name"] == "Senderismo"), None)
+            group = until("the group was made", made)["id"]
+            assert len(relay.requests("create_group")[-1]["members"]) == 2, relay.requests("create_group")
+            time.sleep(1)
+            shot("66e-group-opened")
+            if narrow:
+                click(24, 24)
+
+            # One's own group can be deleted for all.
+            menu_on(group)
+            shot("67-menu-of-an-own-group")
+            escape()
+            choose(menu_on(group), 7, 8)
+            shot("67b-ask-to-delete-for-everyone")
+            xdo("key", "--delay", "200", "shift+Tab", "Return")  # over the answer that does nothing
+            until("the group is gone", lambda: not chat_now(group))
+            time.sleep(1)
+            shot("67c-gone")
+
+            # An account is chosen where there are several.
+            second = link_account()
+            action("new-chat")
+            shot("68-accounts-to-choose-from")
+            escape()
+            client.call("remove_account", account=second)
+            time.sleep(0.5)
+
         if not args.older_service:
             tabs()
+            the_rows()
+            the_search()
+            new_conversations()
         open_chat("ana")
         shot("03-chat")
         if not args.older_service:

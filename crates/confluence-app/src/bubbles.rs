@@ -336,17 +336,23 @@ fn waiting(m: &Message) -> Option<gtk::Widget> {
     Some(label.upcast())
 }
 
-fn status_mark(m: &Message) -> Option<gtk::Label> {
-    if !m.outgoing {
-        return None;
-    }
-    let (text, class) = match m.status {
+/// The sign for how far a message of the user's own got, and the class with
+/// its colour.
+pub fn delivery_mark(status: Delivery) -> (&'static str, Option<&'static str>) {
+    match status {
         Delivery::Pending => ("◷", None),
         Delivery::Sent => ("✓", None),
         Delivery::Delivered => ("✓✓", None),
         Delivery::Read => ("✓✓", Some("accent")),
         Delivery::Failed => ("⚠", Some("error")),
-    };
+    }
+}
+
+fn status_mark(m: &Message) -> Option<gtk::Label> {
+    if !m.outgoing {
+        return None;
+    }
+    let (text, class) = delivery_mark(m.status);
     let label = gtk::Label::new(Some(text));
     label.add_css_class("caption");
     if let Some(class) = class {

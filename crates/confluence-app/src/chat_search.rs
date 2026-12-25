@@ -24,8 +24,8 @@ const NEAR_END: f64 = 300.0;
 
 /// The part of a text around the first place where `query` is in it, in one
 /// line, and where the match is in that. Letters count the same in upper and
-/// in lower case.
-fn excerpt(text: &str, query: &str) -> (String, Option<Range<usize>>) {
+/// in lower case. No more than `before` letters go before the match.
+pub fn excerpt(text: &str, query: &str, before: usize) -> (String, Option<Range<usize>>) {
     let line: Vec<char> = one_line(text).chars().collect();
     let lower = |c: char| c.to_lowercase().collect::<String>();
     let wanted: Vec<String> = one_line(query).chars().map(lower).collect();
@@ -33,7 +33,7 @@ fn excerpt(text: &str, query: &str) -> (String, Option<Range<usize>>) {
     let found = folded.windows(wanted.len().max(1)).position(|part| !wanted.is_empty() && part == wanted);
     let Some(at) = found else { return (line.into_iter().collect(), None) };
     // From the start of a word where one is near.
-    let mut from = at.saturating_sub(BEFORE);
+    let mut from = at.saturating_sub(before);
     if from > 0
         && let Some(space) = line[from..at].iter().position(|c| *c == ' ')
     {
@@ -49,7 +49,7 @@ fn excerpt(text: &str, query: &str) -> (String, Option<Range<usize>>) {
 }
 
 /// The line as markup, with the match in bold.
-fn marked(line: &str, found: Option<Range<usize>>) -> String {
+pub fn marked(line: &str, found: Option<Range<usize>>) -> String {
     let safe = |text: &str| glib::markup_escape_text(text).to_string();
     match found {
         Some(at) => format!("{}<b>{}</b>{}", safe(&line[..at.start]), safe(&line[at.clone()]), safe(&line[at.end..])),
@@ -69,7 +69,7 @@ fn row(m: &Message, query: &str) -> gtk::ListBoxRow {
     let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     top.append(&who);
     top.append(&when);
-    let (line, found) = excerpt(text_of(m).unwrap_or_default(), query);
+    let (line, found) = excerpt(text_of(m).unwrap_or_default(), query, BEFORE);
     let text = gtk::Label::new(None);
     text.set_markup(&marked(&line, found));
     text.set_xalign(0.0);
@@ -261,7 +261,7 @@ mod tests {
     use super::*;
 
     fn found(text: &str, query: &str) -> (String, String) {
-        let (line, at) = excerpt(text, query);
+        let (line, at) = excerpt(text, query, BEFORE);
         let hit = at.map(|at| line[at].to_string()).unwrap_or_default();
         (line, hit)
     }
@@ -292,7 +292,7 @@ mod tests {
 
     #[test]
     fn what_is_written_is_no_markup() {
-        let (line, at) = excerpt("<b>a & b</b>", "a &");
+        let (line, at) = excerpt("<b>a & b</b>", "a &", BEFORE);
         assert_eq!(marked(&line, at), "&lt;b&gt;<b>a &amp;</b> b&lt;/b&gt;");
         assert_eq!(marked("<i>", None), "&lt;i&gt;");
     }

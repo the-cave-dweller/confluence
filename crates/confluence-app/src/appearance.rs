@@ -49,6 +49,11 @@ impl<'de> Deserialize<'de> for NetworkMark {
     }
 }
 
+/// A switch, off for anything that is no answer to it.
+fn read_switch<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?.as_bool().unwrap_or_default())
+}
+
 /// Colours are `#rrggbb`; `None` keeps the default.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 #[serde(default)]
@@ -70,6 +75,9 @@ pub struct Appearance {
     #[serde(deserialize_with = "motion::read_media")]
     pub media_motion: Option<MediaMotion>,
     pub network_mark: NetworkMark,
+    /// Whether the rows of the chat list are lower.
+    #[serde(deserialize_with = "read_switch")]
+    pub compact: bool,
     /// What only the other interface, or a newer version, knows of: the file
     /// is one for all of them, so it is written back as it was.
     #[serde(flatten)]
@@ -281,6 +289,8 @@ pub struct Theme {
     filling: Cell<bool>,
     /// Shows the choices again in the dialog, while it is open.
     refresh: RefCell<Option<Rc<dyn Fn()>>>,
+    /// Told after every change, for what is no matter of the style sheet.
+    changed: RefCell<Option<Rc<dyn Fn()>>>,
     /// Tells when the file changes. It works for as long as it is held.
     monitor: RefCell<Option<gio::FileMonitor>>,
 }
@@ -293,6 +303,7 @@ impl Theme {
             provider: gtk::CssProvider::new(),
             filling: Cell::new(false),
             refresh: RefCell::new(None),
+            changed: RefCell::new(None),
             monitor: RefCell::new(None),
         });
         if let Some(display) = gdk::Display::default() {
@@ -381,6 +392,20 @@ impl Theme {
             Scheme::Dark => adw::ColorScheme::ForceDark,
         });
         self.provider.load_from_string(&css(&look, manager.is_dark(), system_accent(&manager)));
+        let changed = self.changed.borrow().clone();
+        if let Some(changed) = changed {
+            changed();
+        }
+    }
+
+    /// Whether the rows of the chat list are lower.
+    pub fn is_compact(&self) -> bool {
+        self.look.borrow().compact
+    }
+
+    /// Runs `f` after every change of the choices.
+    pub fn on_changed(&self, f: impl Fn() + 'static) {
+        *self.changed.borrow_mut() = Some(Rc::new(f));
     }
 
     fn change(&self, change: impl FnOnce(&mut Appearance)) {
@@ -543,17 +568,20 @@ impl Theme {
         let mark = adw::ComboRow::new();
         mark.set_title(tr("Network mark"));
         mark.set_model(Some(&gtk::StringList::new(&[tr("Badge"), tr("Coloured edge")])));
+        let compact = adw::SwitchRow::new();
+        compact.set_title(tr("Compact list"));
 
         let show: Rc<dyn Fn()> = {
-            let (theme, mark) = (Rc::downgrade(self), mark.downgrade());
+            let (theme, mark, compact) = (Rc::downgrade(self), mark.downgrade(), compact.downgrade());
             Rc::new(move || {
-                let (Some(theme), Some(mark)) = (theme.upgrade(), mark.upgrade()) else { return };
-                let choice = theme.look.borrow().network_mark;
+                let (Some(theme), Some(mark), Some(compact)) = (theme.upgrade(), mark.upgrade(), compact.upgrade()) else { return };
+                let (choice, low) = (theme.look.borrow().network_mark, theme.is_compact());
                 theme.filling.set(true);
                 mark.set_selected(match choice {
                     NetworkMark::Badge => 0,
                     NetworkMark::Edge => 1,
                 });
+                compact.set_active(low);
                 theme.filling.set(false);
             })
         };
@@ -564,7 +592,13 @@ impl Theme {
             let chosen = if row.selected() == 1 { NetworkMark::Edge } else { NetworkMark::Badge };
             theme.change(|look| look.network_mark = chosen);
         });
+        let theme = self.clone();
+        compact.connect_active_notify(move |row| {
+            let chosen = row.is_active();
+            theme.change(|look| look.compact = chosen);
+        });
         group.add(&mark);
+        group.add(&compact);
         (group, show)
     }
 
@@ -871,6 +905,19 @@ mod tests {
         assert_eq!(read(r#"{"network_mark":"edge"}"#), NetworkMark::Edge);
         for text in ["{}", r#"{"network_mark":"badge"}"#, r#"{"network_mark":"sparkle"}"#, r#"{"network_mark":7}"#] {
             assert_eq!(read(text), NetworkMark::Badge, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_list_is_compact_when_the_file_says_so() {
+        let look = Appearance { compact: true, ..Appearance::default() };
+        assert!(serde_json::to_string(&look).unwrap().contains(r#""compact":true"#));
+        // It is no matter of the style sheet.
+        assert_eq!(css(&look, true), "");
+        let read = |text: &str| serde_json::from_str::<Appearance>(text).unwrap();
+        assert!(read(r#"{"compact":true}"#).compact);
+        for text in ["{}", r#"{"compact":false}"#, r#"{"compact":"yes"}"#, r#"{"compact":null}"#] {
+            assert_eq!(read(text), Appearance::default(), "{text}");
         }
     }
 

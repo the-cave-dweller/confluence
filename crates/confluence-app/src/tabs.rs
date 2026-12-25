@@ -83,8 +83,30 @@ impl Choice {
         self.tab.is_none() || self.tab.as_deref() == network
     }
 
-    fn passes(&self, chat: &Chat, stays: bool) -> bool {
+    /// Whether the archive has a chat of this network. The toggles are for the
+    /// list, and leave it as it is.
+    pub fn archives(&self, chat: &Chat, network: Option<&str>) -> bool {
+        chat.archived && self.in_tab(network) && self.is_through(chat)
+    }
+
+    /// What the archive has.
+    pub fn archived<'a>(&self, chats: impl IntoIterator<Item = &'a Chat>, accounts: &[Account]) -> Archived {
+        let mut out = Archived::default();
+        for chat in chats.into_iter().filter(|chat| chat.archived) {
+            if self.archives(chat, network_of(chat, accounts).as_deref()) {
+                out.chats += 1;
+                out.unread += usize::from(is_unread(chat));
+            }
+        }
+        out
+    }
+
+    fn is_through(&self, chat: &Chat) -> bool {
         self.account.as_ref().is_none_or(|account| *account == chat.account)
+    }
+
+    fn passes(&self, chat: &Chat, stays: bool) -> bool {
+        self.is_through(chat)
             && (!self.unread || stays || is_unread(chat))
             && (!self.groups || chat.kind == ChatKind::Group)
     }
@@ -119,6 +141,14 @@ impl Choice {
             (_, false, None) => tr("No unread chats").to_string(),
         }
     }
+}
+
+/// How many chats the archive has, and how many of those are unread, muted
+/// ones too.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Archived {
+    pub chats: usize,
+    pub unread: usize,
 }
 
 /// A network with chats in the list.
@@ -339,6 +369,29 @@ mod tests {
 
     fn at(tab: &str) -> Choice {
         Choice { tab: Some(tab.into()), ..Choice::default() }
+    }
+
+    #[test]
+    fn the_archive_follows_the_tab_and_not_the_toggles() {
+        let accounts = linked();
+        let mut chats = chats();
+        chats.push(Chat { archived: true, muted: true, ..unread(chat("wa", "put away", "")) });
+        chats.push(Chat { archived: true, marked_unread: true, ..chat("mx", "marked", "whatsapp") });
+        chats.push(Chat { archived: true, ..chat("mx", "read", "whatsapp") });
+        let of = |choice: &Choice| {
+            let there = |c: &&Chat| choice.archives(c, network_of(c, &accounts).as_deref());
+            let ids: Vec<String> = chats.iter().filter(there).map(|c| c.id.clone()).collect();
+            let archived = choice.archived(&chats, &accounts);
+            assert_eq!(archived.chats, ids.len());
+            (ids, archived.unread)
+        };
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        // Muted and marked ones count too, each once.
+        assert_eq!(of(&Choice::default()), (ids(&["old", "put away", "marked", "read"]), 3));
+        assert_eq!(of(&at("whatsapp")), (ids(&["put away", "marked", "read"]), 2));
+        assert_eq!(of(&at("signal")), (Vec::new(), 0));
+        let through = Choice { account: Some("mx".into()), unread: true, groups: true, ..at("whatsapp") };
+        assert_eq!(of(&through), (ids(&["marked", "read"]), 1));
     }
 
     #[test]

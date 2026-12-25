@@ -66,6 +66,15 @@ pub fn open(anchor: &impl IsA<gtk::Widget>, at: Option<(f64, f64)>, content: &gt
     popover.popup();
 }
 
+/// Has a sheet take the height of `content`, once that shows something else: it
+/// keeps the one it opened with.
+pub fn refit(content: &impl IsA<gtk::Widget>) {
+    if let Some(dialog) = content.ancestor(adw::Dialog::static_type()).and_downcast::<adw::Dialog>() {
+        let (_, height, ..) = content.measure(gtk::Orientation::Vertical, content.width());
+        dialog.set_content_height(height);
+    }
+}
+
 /// Closes what `from` is in.
 pub fn dismiss(from: &impl IsA<gtk::Widget>) {
     if let Some(popover) = from.ancestor(gtk::Popover::static_type()).and_downcast::<gtk::Popover>() {
