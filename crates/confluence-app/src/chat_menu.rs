@@ -44,9 +44,9 @@ pub enum Span {
 }
 
 impl Span {
-    const ALL: [Span; 3] = [Span::Hours8, Span::Week, Span::Always];
+    pub const ALL: [Span; 3] = [Span::Hours8, Span::Week, Span::Always];
 
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Span::Hours8 => tr("8 hours"),
             Span::Week => tr("1 week"),

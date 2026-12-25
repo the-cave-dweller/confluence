@@ -99,7 +99,7 @@ pub fn list_time(ts: Timestamp) -> String {
 }
 
 /// A number of unread messages in the little room there is for it.
-fn count_text(count: u32) -> String {
+pub fn count_text(count: u32) -> String {
     if count > 99 { "99+".to_string() } else { count.to_string() }
 }
 
@@ -275,6 +275,8 @@ pub struct ChatRow {
     unread: Unread,
     mark: Mark,
     preview: RefCell<Preview>,
+    /// What waits to be sent in it.
+    draft: RefCell<Option<String>>,
     typing: Cell<bool>,
     /// Counts the times that was told.
     told: Cell<u64>,
@@ -356,6 +358,7 @@ impl ChatRow {
             unread,
             mark,
             preview: RefCell::default(),
+            draft: RefCell::default(),
             typing: Cell::new(false),
             told: Cell::new(0),
         })
@@ -398,18 +401,31 @@ impl ChatRow {
         self.show_line();
     }
 
-    /// The second line: that somebody writes, or else what was said last.
+    /// The second line: that somebody writes, or what the user has not sent
+    /// yet, or else what was said last.
     fn show_line(&self) {
         let (preview, typing) = (self.preview.borrow(), self.typing.get());
-        let sender = preview.sender.as_ref().filter(|_| !typing);
-        self.sender.set_visible(sender.is_some());
-        self.sender.set_text(&sender.map(|sender| format!("{sender}:")).unwrap_or_default());
+        let draft = self.draft.borrow();
+        let draft = draft.as_deref().filter(|_| !typing);
+        let last = !typing && draft.is_none();
+        let sender = preview.sender.as_ref().filter(|_| last).map(|sender| format!("{sender}:"));
+        let first = draft.map(|_| tr("Draft:").to_string()).or(sender);
+        self.sender.set_visible(first.is_some());
+        self.sender.set_text(&first.unwrap_or_default());
+        set_class(&self.sender, "error", draft.is_some());
         self.icon.set_icon_name(preview.icon);
-        self.icon.set_visible(preview.icon.is_some() && !typing);
-        self.text.set_text(if typing { tr("typing…") } else { &preview.text });
+        self.icon.set_visible(preview.icon.is_some() && last);
+        self.text.set_text(if typing { tr("typing…") } else { draft.unwrap_or(&preview.text) });
         set_class(&self.text, "accent", typing);
         set_class(&self.text, "dim-label", !typing);
-        set_class(&self.text, "deleted", preview.deleted && !typing);
+        set_class(&self.text, "deleted", preview.deleted && last);
+    }
+
+    /// Shows what waits to be sent in the chat, or none.
+    pub fn draft(&self, line: Option<String>) {
+        if self.draft.replace(line.clone()) != line {
+            self.show_line();
+        }
     }
 
     /// Whether somebody is writing in the chat now.

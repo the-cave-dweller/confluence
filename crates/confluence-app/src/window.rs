@@ -349,9 +349,15 @@ enum Turn {
     Beside { forward: bool },
 }
 
+/// The keys that are held down with another one. The locks are not among them.
+fn held(modifiers: gdk::ModifierType) -> gdk::ModifierType {
+    use gdk::ModifierType as M;
+    modifiers & (M::CONTROL_MASK | M::SHIFT_MASK | M::ALT_MASK | M::SUPER_MASK | M::HYPER_MASK | M::META_MASK)
+}
+
 fn turn(key: gdk::Key, modifiers: gdk::ModifierType) -> Option<Turn> {
     use gdk::ModifierType as M;
-    let held = modifiers & (M::CONTROL_MASK | M::SHIFT_MASK | M::ALT_MASK | M::SUPER_MASK | M::HYPER_MASK | M::META_MASK);
+    let held = held(modifiers);
     let shift = held.contains(M::SHIFT_MASK);
     if held - M::SHIFT_MASK != M::CONTROL_MASK {
         return None;
@@ -363,6 +369,11 @@ fn turn(key: gdk::Key, modifiers: gdk::ModifierType) -> Option<Turn> {
             Some(Turn::To(digit as usize - 1))
         }
     }
+}
+
+/// Whether a key asks for the search.
+fn is_to_search(key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
+    matches!(key, gdk::Key::k | gdk::Key::K) && held(modifiers) == gdk::ModifierType::CONTROL_MASK
 }
 
 /// Rows without anything in them yet, for as long as there is nothing to say.
@@ -693,6 +704,20 @@ impl MainWindow {
             forward::show(&this.window, this.client.clone(), &accounts, chats, message, this.toast.clone());
         });
 
+        let weak = this.me.clone();
+        this.chat_view.on_draft(move |key| {
+            if let Some(this) = weak.upgrade() {
+                this.show_draft(key);
+            }
+        });
+        let weak = this.me.clone();
+        app.connect_shutdown(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.chat_view.finish_recording();
+                this.chat_view.write_drafts();
+            }
+        });
+
         // The archive, then the pinned chats, then the most recent. Of what a
         // search finds, those with that name come first.
         let (chats, hits) = (this.chats.clone(), this.hits.clone());
@@ -828,6 +853,10 @@ impl MainWindow {
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = self.me.clone();
         keys.connect_key_pressed(move |_, key, _, modifiers| {
+            if is_to_search(key, modifiers) {
+                let shown = weak.upgrade().is_some_and(|this| this.show_search());
+                return if shown { glib::Propagation::Stop } else { glib::Propagation::Proceed };
+            }
             let (Some(this), Some(turn)) = (weak.upgrade(), turn(key, modifiers)) else { return glib::Propagation::Proceed };
             let on_screen = !this.split.is_collapsed() || !this.split.shows_content();
             if !on_screen || this.viewer.is_open() || this.window.visible_dialog().is_some() || !this.overview.borrow().has_tabs() {
@@ -864,6 +893,21 @@ impl MainWindow {
             glib::Propagation::Stop
         });
         self.sidebar_view.add_controller(keys);
+    }
+
+    /// Brings up the search of the list, unless something lies over it.
+    fn show_search(&self) -> bool {
+        if self.viewer.is_open() || self.window.visible_dialog().is_some() {
+            return false;
+        }
+        // Side by side with the list, the conversation stays the page to be
+        // seen when the window becomes narrow.
+        if self.split.is_collapsed() {
+            self.split.set_show_content(false);
+        }
+        self.search_bar.set_search_mode(true);
+        self.search.grab_focus();
+        true
     }
 
     /// Has a long press, the other button of a mouse and the menu key open the
@@ -1258,11 +1302,12 @@ impl MainWindow {
                 return glib::Propagation::Stop;
             }
             this.viewer.close();
+            // No microphone stays open in a window nobody sees, and what was
+            // recorded waits with the rest.
+            this.chat_view.finish_recording();
             if unseen(&this.player.state()) != Unseen::Stays {
                 return glib::Propagation::Proceed;
             }
-            // No microphone stays open in a window nobody sees.
-            this.chat_view.finish_recording();
             *this.background.borrow_mut() = Some(app.hold());
             window.set_visible(false);
             this.report_focus();
@@ -1322,8 +1367,28 @@ impl MainWindow {
     /// recording under way ends when it leaves: the recorder row is the
     /// only sign that the microphone is open.
     fn conversation_shown(&self) {
-        if self.split.is_collapsed() && !self.split.shows_content() {
+        if self.shows_list_alone() {
             self.chat_view.finish_recording();
+            self.chat_view.leave();
+        }
+        if let Some(key) = self.chat_view.key() {
+            self.show_draft(&key);
+        }
+    }
+
+    /// Whether the conversation is out of sight: on a phone, while the list is
+    /// on screen.
+    fn shows_list_alone(&self) -> bool {
+        self.split.is_collapsed() && !self.split.shows_content()
+    }
+
+    /// Has the row of a chat say what waits to be sent there. While the
+    /// conversation is on screen its entry does.
+    fn show_draft(&self, key: &Key) {
+        let row = self.rows.borrow().get(key).cloned();
+        if let Some(row) = row {
+            let seen = self.chat_view.key().as_ref() == Some(key) && !self.shows_list_alone();
+            row.draft(if seen { None } else { self.chat_view.draft_line(key) });
         }
     }
 
@@ -1552,6 +1617,10 @@ impl MainWindow {
         for chat in chats {
             self.upsert_chat(chat);
         }
+        // An account without any chat may still be fetching them.
+        let (accounts, chats) = (self.accounts.borrow(), self.chats.borrow());
+        let fetched = |account: &str| chats.keys().any(|key| key.0 == account);
+        self.chat_view.keep_drafts(|key| accounts.iter().any(|a| a.id == key.0) && (chats.contains_key(key) || !fetched(&key.0)));
     }
 
     fn upsert_chat(&self, chat: Chat) {
@@ -1575,6 +1644,7 @@ impl MainWindow {
             row
         });
         row.show(&chat);
+        self.show_draft(&key);
         row.row.changed();
         self.chat_view.update_header(&chat);
         self.refresh_status();
@@ -1626,6 +1696,7 @@ impl MainWindow {
         if for_good {
             self.close_gone(key);
         } else {
+            self.chat_view.emptied(key);
             let (weak, key) = (self.me.clone(), key.clone());
             glib::timeout_add_local_once(BACK_LIMIT, move || {
                 if let Some(this) = weak.upgrade() {
@@ -1636,12 +1707,17 @@ impl MainWindow {
         self.refresh_status();
     }
 
-    /// Closes the conversation of a chat that is no longer there.
+    /// Closes the conversation of a chat that is no longer there. What was
+    /// being written in it goes with it.
     fn close_gone(&self, key: &Key) {
-        if self.chat_view.key().as_ref() == Some(key) && !self.chats.borrow().contains_key(key) {
+        if self.chats.borrow().contains_key(key) {
+            return;
+        }
+        if self.chat_view.key().as_ref() == Some(key) {
             self.chat_view.close();
             self.split.set_show_content(false);
         }
+        self.chat_view.forget_draft(key);
     }
 
     /// Brings the window to the front on a chat, as a notification asks.
@@ -1670,11 +1746,18 @@ impl MainWindow {
             self.refresh_status();
         }
         self.viewer.close();
-        if self.chat_view.key().as_ref() != Some(key) {
+        let before = self.chat_view.key();
+        if before.as_ref() != Some(key) {
             let accounts = self.accounts.borrow();
             self.chat_view.open(chat, accounts.iter().find(|a| a.id == key.0));
         } else {
             self.chat_view.show_messages();
+            if self.shows_list_alone() {
+                self.chat_view.come_back(chat.unread);
+            }
+        }
+        for key in before.iter().chain([key]) {
+            self.show_draft(key);
         }
         self.keep_selection();
         self.split.set_show_content(true);
@@ -2082,6 +2165,14 @@ mod tests {
         for (key, held) in [(K::_0, control), (K::_1, M::empty()), (K::_1, both), (K::_1, control | M::ALT_MASK), (K::Tab, M::empty()), (K::q, control)] {
             assert_eq!(turn(key, held), None, "{key:?} {held:?}");
         }
+    }
+
+    #[test]
+    fn one_key_brings_up_the_search() {
+        use gdk::{Key as K, ModifierType as M};
+        assert!(is_to_search(K::k, M::CONTROL_MASK) && is_to_search(K::K, M::CONTROL_MASK | M::LOCK_MASK));
+        assert!(!is_to_search(K::k, M::empty()) && !is_to_search(K::K, M::CONTROL_MASK | M::SHIFT_MASK));
+        assert!(!is_to_search(K::j, M::CONTROL_MASK));
     }
 
     #[test]

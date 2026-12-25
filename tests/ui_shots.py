@@ -109,6 +109,14 @@ TABS = {
     "wide": {"row": 70, "whatsapp": 185, "unread": 171, "groups": 247, "accounts": 108, "second": 240, "show all": (145, 500)},
 }
 MINE = {"narrow": (340, 183), "wide": (990, 179)}
+# The entries of the menu of the open conversation, and one of the page with for
+# how long.
+CHAT_MENU = {
+    "narrow": {"search": (250, 88), "media": (250, 132), "mute": (250, 176), "appearance": (250, 264), "a week": (250, 132)},
+    "wide": {"search": (950, 82), "media": (950, 114), "mute": (950, 146), "appearance": (950, 210), "a week": (950, 114)},
+}
+# The button beside the entry, which is also the one that sends a recording.
+RECORD = {"narrow": (372, 728), "wide": (1004, 688)}
 # The chat with the albums, some turns of the wheel up from its end: a photo of
 # its own, and the third picture of the album of four under it. Then the quote in
 # the answer to that one, at the end.
@@ -1085,7 +1093,7 @@ def main():
         # Video call button in the conversation header. With one camera there
         # is nothing to change it for.
         assert camera_log() == ([], 0), "a camera was opened without a call"
-        click(width - (68 if args.older_service else 108), 24)  # there is no menu after it with an older one
+        click(width - 108, 24)
         time.sleep(0.5)
         shot("07-calling")
         if not args.older_service:
@@ -1283,7 +1291,7 @@ def main():
             assert not client.call("list_transfers")["transfers"]
             click(width - 28, 28)
             shot("27-keep-media")
-            click(width - 150, 80)  # the first entry
+            click(*CHAT_MENU["narrow" if narrow else "wide"]["media"])
             time.sleep(1)
             shot("36-shared-media")
             assert relay.requests("list_media"), "nobody asked for the media of the conversation"
@@ -1455,7 +1463,7 @@ def main():
             # The search, and from what it finds to where it is.
             open_chat("ana")
             click(width - 28, 28)
-            click(width - 150, 112)
+            click(*CHAT_MENU["narrow" if narrow else "wide"]["search"])
             xdo("type", "--delay", "20", "window")
             time.sleep(1)
             shot("38-search")
@@ -1629,6 +1637,266 @@ def main():
                 click(24, 24)
                 shot("75b-list-after")
             assert relay.requests("send_text")[-1]["chat"] == new, relay.requests("send_text")[-1]
+
+        def the_conversation():
+            """What its header and its menu say, what waits to be sent in it,
+            where the new messages begin, the way to the end, and that it is
+            loading, failed or has nothing."""
+            nonlocal window
+            place, record = (of["narrow" if narrow else "wide"] for of in (CHAT_MENU, RECORD))
+            drafts = os.path.join(env["HOME"], ".local/state/confluence/drafts-gtk.json")
+            me = next(a for a in client.call("list_accounts")["accounts"] if a["id"] == account)
+
+            # Who is there, and through what. Nothing moves when that changes.
+            for chat, name in (("ana", "76-online"), ("luis", "76b-last-seen"), ("tg-stargazers", "76c-members")):
+                open_chat(chat)
+                shot(name)
+            relay.tell("typing", account=account, chat="tg-stargazers", users=["Vera"])
+            shot("76d-typing")
+            relay.tell("typing", account=account, chat="tg-stargazers", users=[])
+            relay.tell("account", account={**me, "state": {"state": "offline"}})
+            shot("76e-offline")
+            relay.tell("account", account={**me, "protocol": "matrix", "label": "@demo:beeper.com"})
+            shot("76f-through-beeper")
+            relay.tell("account", account=me)
+            second = link_account()
+            open_chat("ana")
+            shot("76g-two-accounts")
+            client.call("remove_account", account=second)
+            time.sleep(0.5)
+
+            # The menu.
+            client.call("set_chat_muted", account=account, chat="luis", until=None)
+            open_chat("luis")
+            asked = len(relay.requests("set_chat_muted"))
+            click(width - 28, 28)
+            shot("77-menu")
+            click(*place["mute"])
+            shot("77b-menu-mute")
+            click(*place["a week"])
+            until("it is muted", lambda: chat_now("luis")["muted"])
+            click(width - 28, 28)
+            shot("77c-menu-of-a-muted-chat")
+            click(*place["mute"])
+            until("it is not muted", lambda: not chat_now("luis")["muted"])
+            assert len(relay.requests("set_chat_muted")) == asked + 2, relay.requests("set_chat_muted")
+            click(width - 28, 28)
+            click(*place["appearance"])
+            time.sleep(1)
+            shot("77d-appearance")
+            leave_settings()
+
+            # A message is answered by pulling it, and what is written then
+            # waits for the user, also when the program starts again.
+            write("x")
+            xdo("key", "ctrl+a", "BackSpace")  # with what was left there before
+            theirs = lambda: [m for m in held_by("luis").values() if not m["outgoing"]]
+            before = len(theirs())
+            client.call("send_text", account=account, chat="luis", body="Nos vemos el lunes")
+            until("the answer came", lambda: len(theirs()) > before)
+            time.sleep(1)
+            answered = theirs()[-1]["id"]
+            x, up = THEIRS["narrow" if narrow else "wide"]
+            xdo("mousemove", str(x), str(height - up), "mousedown", "1")
+            for _ in range(10):
+                xdo("mousemove_relative", "--", "8", "0")
+                time.sleep(0.03)
+            glance("78-pulled")
+            xdo("mouseup", "1")
+            time.sleep(0.5)
+            write("Llevo el")
+            shot("78b-draft")
+            if narrow:
+                click(24, 24)
+            else:
+                open_chat("ana")
+            shot("78c-draft-in-the-list")
+            # Neither is a recording lost that is under way when another chat
+            # comes: it waits with the rest.
+            open_chat("wa-marta")
+            click(*record)
+            time.sleep(2)
+            open_chat("luis")
+            shot("78d-draft-taken-up")
+            write(" postre")
+            time.sleep(1.5)
+            # It ends without a word, as when the phone runs out of battery.
+            procs.remove(window)
+            window.kill()
+            window.wait()
+            window = start_program()
+            time.sleep(1)
+            shot("78e-list-after-a-restart")
+            open_chat("luis")
+            shot("78f-draft-after-a-restart")
+            click(width - 200, height - 32)
+            xdo("key", "Return")
+            until("it was sent", lambda: relay.requests("send_text"))
+            sent = relay.requests("send_text")[-1]
+            assert (sent["body"], sent["reply_to"]) == ("Llevo el postre", answered), sent
+            open_chat("wa-marta")
+            shot("78k-recorded-before-the-restart")
+            click(*record)
+            until("the recording was sent", lambda: relay.requests("send_media"))
+            media = relay.requests("send_media")[-1]["media"]
+            assert media["kind"] == "voice" and media["duration_ms"] > 2000, media
+            until("nothing waits any more", lambda: not os.path.exists(drafts))
+            until("it left", lambda: not any(m["status"] == "pending" for m in held_by("wa-marta").values()))
+            time.sleep(1.5)
+            open_chat("luis")
+
+            # One that is deleted for everyone is not answered any more, and is
+            # not found either. What was written stays.
+            now = int(time.time() * 1000) + 60_000
+            told = {
+                "account": account, "chat": "luis", "id": "told-2", "sender": "luis", "sender_name": "Luis", "outgoing": False,
+                "ts": now, "status": "sent", "content": {"type": "text", "body": "Trae pan"},
+            }
+            relay.tell("messages", account=account, chat="luis", messages=[told])
+            time.sleep(1)
+            xdo("mousemove", str(x), str(height - up), "click", "--repeat", "2", "--delay", "80", "1")
+            time.sleep(0.5)
+            write("Vale")
+            shot("78g-answering")
+            relay.tell("messages", account=account, chat="luis", messages=[{**told, "content": {"type": "deleted"}}])
+            shot("78h-answered-one-deleted")
+            relay.tell("message_removed", account=account, chat="luis", message="told-2")
+            xdo("key", "Return")
+            until("it left", lambda: relay.requests("send_text")[-1]["body"] == "Vale")
+            assert not relay.requests("send_text")[-1].get("reply_to"), relay.requests("send_text")[-1]
+            click(width - 28, 28)
+            click(*place["search"])
+            xdo("type", "--delay", "20", "lunes")
+            until("it was looked for", lambda: relay.requests("search_messages"))
+            shot("78i-found")
+            gone = next(m["id"] for m in held_by("luis").values() if m["content"].get("body") == "Nos vemos el lunes")
+            client.call("delete_message", account=account, chat="luis", message=gone, for_everyone=True)
+            shot("78j-found-one-deleted")
+            escape()
+
+            # A change left half way is taken up again. On a phone the keyboard
+            # stays away until the entry is touched.
+            open_chat("ana")
+            say("Sin acabar")
+            pick(menu_of(MINE), 2)
+            xdo("type", "--delay", "15", " del todo")
+            if narrow:
+                click(24, 24)
+            open_chat("luis")
+            open_chat("ana")
+            if narrow:
+                xdo("type", "--delay", "15", "zz")
+            shot("78l-change-taken-up")
+            time.sleep(1)
+            with open(drafts, encoding="utf-8") as f:
+                kept = [entry["edit"]["text"] for entry in json.load(f)]
+            assert kept == ["Sin acabar del todo"], kept
+            click(width - 200, height - 32)
+            escape()
+            until("nothing waits any more", lambda: not os.path.exists(drafts))
+
+            # Where the new ones begin.
+            before = len(held_by("wa-marta"))
+            for word in ("Una", "Dos", "Tres"):
+                client.call("send_text", account=account, chat="wa-marta", body=word)
+            until("the answers came", lambda: len(held_by("wa-marta")) >= before + 6)
+            # The demo does not count them: the program is told.
+            relay.tell("chat", chat={**chat_now("wa-marta"), "unread": 3})
+            open_chat("wa-marta")
+            shot("79-unread")
+            relay.tell("chat", chat=chat_now("wa-marta"))
+            open_chat("ana")
+            open_chat("wa-marta")
+            shot("79b-read")
+
+            # Away from the end, and back.
+            wheel("4", 12)
+            shot("80-away-from-the-end")
+            before = len(held_by("wa-marta"))
+            client.call("send_text", account=account, chat="wa-marta", body="Y otra")
+            until("the answer came", lambda: len(held_by("wa-marta")) >= before + 2)
+            shot("80b-one-came")
+            click(width - 34, height - 98)
+            shot("80c-at-the-end")
+
+            # Slow, failed and empty.
+            relay.answers = lambda body: time.sleep(5) if body["method"] == "get_messages" else None
+            open_chat("family")
+            shot("81-loading")
+            relay.answers = lambda body: None
+            time.sleep(4)
+            open_chat("broken")
+            until("it failed", lambda: relay.requests("load_older"))
+            time.sleep(1)
+            shot("81b-failed")
+            tries = len(relay.requests("load_older"))
+            click(middle, 84)
+            until("it was tried again", lambda: len(relay.requests("load_older")) > tries)
+            shot("81c-failed-again")
+            if not any(sticker["favorite"] for sticker in client.call("list_stickers")["stickers"]):
+                client.call("save_sticker", account=account, chat="family", message="demo-sticker")
+            open_chat("tg-old-flat")
+            write("Hola")
+            client.call("clear_chat", account=account, chat="tg-old-flat")
+            time.sleep(1)
+            shot("81d-nothing")
+            xdo("key", "ctrl+a", "BackSpace")
+
+            # A short chat that opened at what is new follows what comes after,
+            # though nothing was scrolled: there was nothing in the one before.
+            relay.tell("chat", chat={**chat_now("broken"), "unread": 2})
+            open_chat("broken")
+            shot("81e-new-in-a-short-chat")
+            now = int(time.time() * 1000) + 60_000
+            for n in range(14):
+                line = {
+                    "account": account, "chat": "broken", "id": f"told-{n}", "sender": "rosa", "sender_name": "Rosa", "outgoing": False,
+                    "ts": now + n, "status": "sent", "content": {"type": "text", "body": f"Paso {n + 1}"},
+                }
+                relay.tell("messages", account=account, chat="broken", messages=[line])
+                time.sleep(0.1)
+            shot("81f-followed")
+
+            def bubbles_now():
+                left = 60 if narrow else 400
+                _, rows = xwd2png.read(os.path.join(fbdir, "Xvfb_screen0"))
+                return [row[3 * left : 3 * (left + 40)] for row in rows[60 : height - 90]]
+
+            seen = bubbles_now()
+            wheel("5", 40)
+            assert bubbles_now() == seen, "a short chat does not follow what comes"
+
+            # A network that cannot clear a chat still has its history, and none
+            # of it is shown again: it is not asked for without end.
+            asked = lambda: len(relay.requests("load_older"))
+            open_chat("sg-noor")
+            time.sleep(1.5)
+            before = asked()
+            client.call("clear_chat", account=account, chat="sg-noor")
+            until("it was cleared", lambda: not held_by("sg-noor"))
+            time.sleep(3)
+            shot("81g-cleared-on-this-device")
+            assert asked() == before, f"{asked() - before} pages were asked for after the chat was cleared"
+            open_chat("ana")
+            time.sleep(1.5)
+            before = asked()
+            open_chat("sg-noor")
+            time.sleep(4)
+            shot("81h-cleared-and-opened-again")
+            assert asked() - before <= 2, f"{asked() - before} pages were asked for in a chat that was cleared"
+            if not narrow:
+                xdo("key", "ctrl+k")
+                shot("82-search-of-the-list")
+                escape()
+                # The conversation is still the page that is open.
+                open_chat("ana")
+                xdo("key", "ctrl+k")
+                escape()
+                xdo("windowsize", windows()[0], "400", str(height))
+                time.sleep(1)
+                shot("82b-narrow-after-the-search")
+                xdo("windowsize", windows()[0], str(width), str(height))
+                time.sleep(1)
 
         def calls():
             return client.call("list_calls")["calls"]
@@ -2248,6 +2516,7 @@ def main():
             talk()
             photos()
             renamed()
+            the_conversation()
 
         # Long words, on the narrowest phone. In a group, where the sender is
         # named.

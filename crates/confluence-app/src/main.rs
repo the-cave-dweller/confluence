@@ -17,6 +17,7 @@ mod chat_view;
 mod client;
 mod clip;
 mod contacts;
+mod empty_state;
 mod fit;
 mod forward;
 mod i18n;

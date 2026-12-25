@@ -35,6 +35,7 @@ const UNDERSTANDS: &[&str] = &[
     feature::CHATS,
     feature::CONTACTS,
     feature::IDENTITY,
+    feature::DETAILS,
 ];
 
 /// Where the package puts the programs. Only from there is the systemd unit

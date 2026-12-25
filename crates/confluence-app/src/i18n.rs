@@ -812,6 +812,18 @@ const ES: &[(&str, &str)] = &[
     ("Create", "Crear"),
     ("Add at least one person", "Añade al menos a una persona"),
     ("Album, {} items", "Álbum, {} elementos"),
+    ("{} members", "{} miembros"),
+    ("1 member", "1 miembro"),
+    ("online", "en línea"),
+    ("last seen {}", "últ. vez {}"),
+    ("Draft:", "Borrador:"),
+    ("Unread messages", "Mensajes sin leer"),
+    ("Go to the newest messages", "Ir a los mensajes más recientes"),
+    ("Could not load. Try again", "No se pudo cargar. Reintentar"),
+    ("This is where the chat begins", "Aquí empieza el chat"),
+    ("Choose a chat to start", "Elige un chat para empezar"),
+    ("Ctrl+K to search", "Ctrl+K para buscar"),
+    ("No messages yet. Say hello!", "Aún no hay mensajes. ¡Saluda!"),
 ];
 
 fn spanish() -> bool {
@@ -1123,6 +1135,8 @@ mod tests {
             "{} accounts",
             "1 needs attention",
             "{} need attention",
+            "1 member",
+            "{} members",
         ];
         for key in counted {
             assert!(seen.contains_key(key), "{key:?}");

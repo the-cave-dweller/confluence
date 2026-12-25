@@ -2,7 +2,13 @@
 
 mod acts;
 mod adding;
+mod drafts;
+mod head;
+mod keeping;
+mod menu;
+mod places;
 mod rows;
+mod swipe;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -11,14 +17,18 @@ use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
+use confluence_core::APP_ID;
 use confluence_core::ipc::{Reply, Request, feature};
 use confluence_core::model::*;
+use confluence_core::paths::state_dir;
 
 use crate::album;
 use crate::audio::{self, Player, Queue, Recorder, Recording, Track};
 use crate::bubbles::{self, Action};
+use crate::chat_menu::{self, Span};
 use crate::chat_search::ChatSearch;
 use crate::client::Client;
+use crate::empty_state::empty_state;
 use crate::i18n::{tr, tr_dyn, trf};
 use crate::shared_media::SharedMedia;
 use crate::sticker_panel::StickerPanel;
@@ -27,6 +37,9 @@ use crate::transfers::{self, Key, Transfers, View};
 use crate::viewer::{self, Viewer};
 use crate::{fit, motion, pictures, stage};
 
+use drafts::Drafts;
+use head::Head;
+use places::{NEAR_START, Places};
 use rows::{Hunt, PAGE, Put, Way};
 
 /// Distance from the bottom, in pixels, within which new messages keep the
@@ -45,17 +58,11 @@ const RETRY_LIMIT: Duration = Duration::from_secs(60);
 const RETRY_TRIES: u32 = 5;
 /// Longest voice message: at this length a recording stops by itself.
 const RECORDING_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// Holds what waits to be sent, in the folder with the state of the programs.
+const DRAFTS: &str = "drafts-gtk.json";
 /// How often the others are told that a voice message is being recorded: what
 /// they show of it goes by itself after a few seconds.
 const RECORDING_NOTICE: Duration = Duration::from_secs(4);
-
-/// What waits in the entry of a chat that was left.
-#[derive(Default)]
-struct Draft {
-    text: String,
-    /// A message that was being changed, and the text it had by then.
-    edit: Option<(Message, String)>,
-}
 
 /// A message whose text is being changed in the entry.
 struct Editing {
@@ -66,12 +73,14 @@ struct Editing {
 
 /// Asks where to forward a message.
 type ToForward = Rc<dyn Fn(Key)>;
+/// Told of a chat, by account and id.
+type OfChat = Rc<dyn Fn(&(String, String))>;
 
 struct Item {
     msg: Message,
     /// Holds the optional day header and the bubble. That of a message shown
     /// in the bubble of another one is hidden.
-    row: gtk::Box,
+    row: swipe::Row,
     header: Option<gtk::Label>,
     bubble: Option<Bubble>,
     /// Whether the media's file was there when the bubble was built.
@@ -101,23 +110,39 @@ struct State {
     store_more: bool,
     /// The network may have older messages than the store.
     net_more: bool,
+    /// Nothing older is asked for: a page is on its way, or it is too early
+    /// for the next one.
     loading: bool,
+    /// Something is on its way now, and since when that is waited for.
+    fetching: bool,
+    waits_since: Option<Instant>,
+    /// The last try to load messages failed.
+    failed: bool,
+    /// Counts the pages asked for: one that the user asks for does not wait
+    /// for the rest after the one before.
+    asked: u64,
     /// The first page is on its way; what the daemon reports waits in `early`.
     opening: bool,
     early: Vec<Early>,
-    /// The last failure to load history that was shown, so the same one is
-    /// not repeated every time the list is scrolled.
-    history_error: Option<String>,
     /// Failed tries in a row of the history asked for on opening the chat.
     history_tries: u32,
+    /// Pages of the network in a row that brought nothing to an empty list.
+    fruitless: u32,
     reply_to: Option<Message>,
     editing: Option<Editing>,
     recorder: Option<Recorder>,
     /// A finished recording that waits in the recorder row to be sent or
-    /// discarded: one the daemon did not take, or one that reached the limit.
+    /// discarded: one the daemon did not take, one that reached the limit, or
+    /// one that was under way when the conversation was left.
     unsent: Option<OutgoingMedia>,
     /// A message to go to that is not loaded yet.
     target: Option<Hunt>,
+    /// Received messages still to be counted, from the end, until the first
+    /// one that is new, and the one that was found to be that so far.
+    unread: u32,
+    marked: Option<String>,
+    /// Who is there, as far as the network tells.
+    details: Option<ChatDetails>,
     /// The picture of the chat, and the file it came from.
     face: Option<(String, gdk::Texture)>,
     typing_sent: bool,
@@ -129,7 +154,7 @@ struct State {
     /// What was being written in the chats that were left, by account and
     /// chat. A chat can be left without the user asking for it, when a
     /// notification or a call brings another one up.
-    drafts: HashMap<(String, String), Draft>,
+    drafts: Drafts,
     /// The chats that got another id, and which: something may still be on
     /// its way to one of them. A chat that is opened under an old id is
     /// another one.
@@ -159,21 +184,12 @@ impl State {
     /// The chat `old` is this one from now on, with what was being written in
     /// it, answered and changed. When its messages are on screen, returns what
     /// waited in either of the two and goes in the entry now.
-    fn renamed(&mut self, old: &str, chat: &Chat) -> Option<Draft> {
+    fn renamed(&mut self, old: &str, chat: &Chat) -> Option<drafts::Draft> {
         let key = |id: &str| (chat.account.clone(), id.to_string());
         let (before, now) = (key(old), key(&chat.id));
         self.moved.remove(&now);
         self.moved.insert(before.clone(), now.clone());
-        if let Some(left) = self.drafts.remove(&before) {
-            let there = self.drafts.entry(now.clone()).or_default();
-            there.text = unsent_first(&left.text, &there.text);
-            if there.edit.is_none() {
-                there.edit = left.edit;
-            }
-        }
-        for (_, edit) in self.drafts.iter_mut().filter(|(key, _)| **key == now) {
-            edit.edit.iter_mut().for_each(|(m, _)| m.chat = now.1.clone());
-        }
+        self.drafts.renamed(&before, &now);
         let shown = self.chat.as_ref().map(|c| (c.account.clone(), c.id.clone()));
         if shown.as_ref() == Some(&before) {
             self.chat = Some(chat.clone());
@@ -187,11 +203,11 @@ impl State {
         }
         // The two may have been told of as two, and what was left in the one
         // that is not open would never be seen again.
-        let mut left = self.drafts.remove(&now).unwrap_or_default();
+        let mut left = self.drafts.take(&now).unwrap_or_default();
         if let Some(editing) = self.editing.as_mut() {
             // While a message is being changed the entry has its text.
             editing.before = unsent_first(&left.text, &editing.before);
-            left = Draft::default();
+            left = drafts::Draft { recording: left.recording.take(), ..Default::default() };
         }
         Some(left)
     }
@@ -204,6 +220,11 @@ impl State {
             && items.iter().all(|i| !i.stale)
             && items[1..].iter().all(|i| i.bubble.is_none())
     }
+}
+
+/// Whether the end of what is scrolled is in view, or close to it.
+fn is_at_end(adjustment: &gtk::Adjustment) -> bool {
+    adjustment.value() + adjustment.page_size() >= adjustment.upper() - STICK_MARGIN
 }
 
 /// How long to rest after the history asked for on opening a chat failed
@@ -239,14 +260,17 @@ pub struct ChatView {
     stack: gtk::Stack,
     view: adw::ToolbarView,
     header: adw::HeaderBar,
-    title: adw::WindowTitle,
-    /// Its field takes the place of the title.
+    head: Head,
+    /// Its field takes the place of the head.
     search: Rc<ChatSearch>,
     leave_search: gtk::Button,
     /// The messages, or what was found in them.
     body: gtk::Stack,
-    /// Says that a message is being looked for.
-    hunting: gtk::Box,
+    /// The messages, with what lies over them.
+    over: gtk::Overlay,
+    places: Places,
+    /// The circle beside a message that is pulled to be answered.
+    reply_mark: gtk::Image,
     drop_frame: gtk::Box,
     drop_label: gtk::Label,
     call_voice: gtk::Button,
@@ -254,12 +278,14 @@ pub struct ChatView {
     /// Whether this chat can be called.
     calls: Cell<bool>,
     more: gtk::MenuButton,
-    /// The entries of the menu. One the service cannot do is not in there.
-    show_media: gio::SimpleAction,
-    show_search: gio::SimpleAction,
+    /// What the menu has now.
+    offers: Cell<Option<menu::Offers>>,
     keep_media: gio::SimpleAction,
     scroller: gtk::ScrolledWindow,
+    /// All that is scrolled, and the messages in it.
+    canvas: adw::Clamp,
     list: gtk::Box,
+    glide: Rc<motion::Glide>,
     entry: gtk::TextView,
     action: gtk::Button,
     composer: gtk::Stack,
@@ -279,6 +305,10 @@ pub struct ChatView {
     shared: RefCell<Option<Rc<SharedMedia>>>,
     /// Lets the user choose where to forward a message.
     on_forward: RefCell<Option<ToForward>>,
+    /// Told when what waits to be sent in a chat is another.
+    on_draft: RefCell<Option<OfChat>>,
+    /// When something in the entry changed last that is in no file yet.
+    changed: Cell<Option<Instant>>,
     toast: Toast,
     state: RefCell<State>,
     /// Counts the files opened, so that one that comes late does not open
@@ -342,52 +372,44 @@ impl ChatView {
         toasts: &adw::ToastOverlay,
         toast: Toast,
     ) -> Rc<ChatView> {
-        let title = adw::WindowTitle::new("", "");
+        let head = Head::new();
         let header = adw::HeaderBar::new();
-        header.set_title_widget(Some(&title));
+        // It begins where the buttons end. A title would be in the middle.
+        header.pack_start(&head.root);
+        header.set_show_title(false);
         let call_voice = icon_button("call-start-symbolic", tr("Voice call"));
         let call_video = icon_button("camera-video-symbolic", tr("Video call"));
-        let menu = gio::Menu::new();
-        for (label, action) in [
-            (tr("Media"), "chat.media"),
-            (tr("Search in this chat"), "chat.search"),
-            (tr("Keep the media of this conversation"), "chat.keep-media"),
-        ] {
-            let item = gio::MenuItem::new(Some(label), Some(action));
-            item.set_attribute_value("hidden-when", Some(&"action-disabled".to_variant()));
-            menu.append_item(&item);
-        }
         let more = gtk::MenuButton::new();
         more.set_icon_name("view-more-symbolic");
         more.set_tooltip_text(Some(tr("Menu")));
-        more.set_menu_model(Some(&menu));
-        more.set_visible(false);
         header.pack_end(&more);
         header.pack_end(&call_voice);
         header.pack_end(&call_video);
 
         let list = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        list.set_margin_top(8);
-        list.set_margin_bottom(8);
-        list.set_margin_start(8);
-        list.set_margin_end(8);
-        list.set_valign(gtk::Align::End);
-        let clamp = adw::Clamp::new();
-        clamp.set_maximum_size(760);
-        clamp.set_child(Some(&list));
+        let places = Places::new();
+        let whole = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        whole.set_margin_top(8);
+        whole.set_margin_bottom(8);
+        whole.set_margin_start(8);
+        whole.set_margin_end(8);
+        whole.set_valign(gtk::Align::End);
+        whole.append(&places.begins);
+        whole.append(&list);
+        let canvas = adw::Clamp::new();
+        canvas.set_maximum_size(760);
+        canvas.set_child(Some(&whole));
         let scroller = gtk::ScrolledWindow::new();
         scroller.set_hscrollbar_policy(gtk::PolicyType::Never);
         scroller.set_vexpand(true);
-        scroller.set_child(Some(&clamp));
+        scroller.set_child(Some(&canvas));
         scroller.add_css_class("chat-background");
         follow_focus(&scroller);
-        let hunting = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        hunting.append(&motion::busy(20));
-        hunting.add_css_class("hunting");
-        hunting.set_halign(gtk::Align::Center);
-        hunting.set_valign(gtk::Align::Start);
-        hunting.set_can_target(false);
-        hunting.set_visible(false);
+        let over = gtk::Overlay::new();
+        over.set_child(Some(&scroller));
+        let reply_mark = swipe::mark();
+        over.add_overlay(&reply_mark);
+        places.lie_over(&over);
         let drop_label = gtk::Label::new(None);
         drop_label.set_wrap(true);
         drop_label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
@@ -400,11 +422,10 @@ impl ChatView {
         drop_frame.set_can_target(false);
         drop_frame.set_visible(false);
         let body = gtk::Stack::new();
-        let over = gtk::Overlay::new();
-        over.set_child(Some(&body));
-        over.add_overlay(&hunting);
-        over.add_overlay(&drop_frame);
-        toasts.set_child(Some(&over));
+        let framed = gtk::Overlay::new();
+        framed.set_child(Some(&body));
+        framed.add_overlay(&drop_frame);
+        toasts.set_child(Some(&framed));
 
         // Composer: reply bar on top, then either the text row or the recorder.
         let reply_label = gtk::Label::new(None);
@@ -499,10 +520,8 @@ impl ChatView {
         let placeholder_header = adw::HeaderBar::new();
         placeholder_header.set_show_title(false);
         placeholder.add_top_bar(&placeholder_header);
-        let status = adw::StatusPage::new();
-        status.set_icon_name(Some("chat-message-new-symbolic"));
-        status.set_title(tr("Select a chat"));
-        placeholder.set_content(Some(&status));
+        let icon = format!("{APP_ID}-symbolic");
+        placeholder.set_content(Some(&empty_state(&icon, tr("Choose a chat to start"), Some(tr("Ctrl+K to search")))));
         let stack = gtk::Stack::new();
         stack.add_named(&placeholder, Some("empty"));
         stack.add_named(&view, Some("chat"));
@@ -511,8 +530,10 @@ impl ChatView {
         let show_media = gio::SimpleAction::new("media", None);
         let show_search = gio::SimpleAction::new("search", None);
         let keep_media = gio::SimpleAction::new_stateful("keep-media", None, &false.to_variant());
+        let mute = gio::SimpleAction::new("mute", Some(&i32::static_variant_type()));
+        let unmute = gio::SimpleAction::new("unmute", None);
         let actions = gio::SimpleActionGroup::new();
-        for action in [&show_media, &show_search, &keep_media] {
+        for action in [&show_media, &show_search, &keep_media, &mute, &unmute] {
             actions.add_action(action);
         }
         page.insert_action_group("chat", Some(&actions));
@@ -540,34 +561,39 @@ impl ChatView {
                 view.scroll_to(id);
             }
         });
-        body.add_named(&scroller, Some("messages"));
+        body.add_named(&over, Some("messages"));
         body.add_named(&search.root, Some("search"));
         let leave_search = gtk::Button::from_icon_name("window-close-symbolic");
         leave_search.set_tooltip_text(Some(tr("Close")));
         leave_search.set_visible(false);
         header.pack_end(&leave_search);
+        header.set_centering_policy(adw::CenteringPolicy::Loose);
+        header.set_title_widget(Some(&search.entry));
 
         let this = Rc::new_cyclic(|me| ChatView {
             page,
             stack,
             view,
             header,
-            title,
+            head,
             search,
             leave_search,
             body,
-            hunting,
+            over,
+            places,
+            reply_mark,
             drop_frame,
             drop_label,
             call_voice,
             call_video,
             calls: Cell::new(false),
             more,
-            show_media,
-            show_search,
+            offers: Cell::new(None),
             keep_media,
             scroller,
+            canvas,
             list,
+            glide: motion::Glide::new(),
             entry,
             action,
             composer,
@@ -585,8 +611,10 @@ impl ChatView {
             viewer,
             shared: RefCell::new(None),
             on_forward: RefCell::new(None),
+            on_draft: RefCell::new(None),
+            changed: Cell::new(None),
             toast,
-            state: RefCell::new(State::default()),
+            state: RefCell::new(State { drafts: Drafts::read(state_dir().join(DRAFTS)), ..Default::default() }),
             opened: Cell::new(0),
             least: Cell::new(0),
             stick: Cell::new(true),
@@ -672,17 +700,43 @@ impl ChatView {
             }
         });
         let weak = this.me.clone();
-        this.show_search.connect_activate(move |_, _| {
+        show_search.connect_activate(move |_, _| {
             if let Some(this) = weak.upgrade() {
                 this.start_search();
             }
         });
         let weak = this.me.clone();
-        this.show_media.connect_activate(move |_, _| {
+        show_media.connect_activate(move |_, _| {
             if let Some(this) = weak.upgrade() {
                 this.open_shared();
             }
         });
+        let weak = this.me.clone();
+        mute.connect_activate(move |_, span| {
+            let span = span.and_then(|span| span.get::<i32>()).and_then(|at| Span::ALL.get(at as usize).copied());
+            if let (Some(this), Some(span)) = (weak.upgrade(), span) {
+                this.mute(Some(span));
+            }
+        });
+        let weak = this.me.clone();
+        unmute.connect_activate(move |_, _| {
+            if let Some(this) = weak.upgrade() {
+                this.mute(None);
+            }
+        });
+        let weak = this.me.clone();
+        this.places.failed.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.try_again();
+            }
+        });
+        let weak = this.me.clone();
+        this.places.button.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.go_to_end();
+            }
+        });
+        this.listen_to_swipes();
         let weak = this.me.clone();
         discard.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
@@ -729,10 +783,17 @@ impl ChatView {
         adjustment.connect_value_changed(move |adj| {
             stage::moved();
             let Some(this) = weak.upgrade() else { return };
-            this.stick.set(adj.value() + adj.page_size() >= adj.upper() - STICK_MARGIN);
+            // On its way to the end, the end is where it is.
+            if !this.glide.is_own() {
+                this.stick.set(is_at_end(adj));
+            }
+            this.look_at_end();
             // Only a list taller than the view can be scrolled towards its start.
-            if adj.value() < 200.0 && adj.upper() > adj.page_size() {
+            if adj.value() < NEAR_START && adj.upper() > adj.page_size() {
                 this.load_older(true);
+            }
+            if this.state.borrow().failed {
+                this.say();
             }
         });
         let weak = this.me.clone();
@@ -740,6 +801,7 @@ impl ChatView {
             stage::moved();
             let Some(this) = weak.upgrade() else { return };
             this.look_at_width();
+            this.look_at_end();
             let before = this.prepend_from.take();
             // This runs while the list is being laid out, when a new position
             // is not applied to what is on screen; move right after instead.
@@ -910,7 +972,7 @@ impl ChatView {
             album::runs(&st.messages()).into_iter().filter(|run| !st.is_drawn(run)).collect()
         };
         if runs.is_empty() {
-            return;
+            return self.fix_strip();
         }
         let ctx = self.context();
         let bubbles: Vec<gtk::Widget> = {
@@ -940,13 +1002,14 @@ impl ChatView {
             st.items[first].row.append(&bubble);
             st.items[first].bubble = Some(Bubble { widget: bubble, parts });
         }
+        self.fix_strip();
     }
 
     /// Keeps what is on screen where it is when a row above it is about to
     /// change its height.
-    fn hold_above(&self, row: &gtk::Box) {
-        let top = row.compute_bounds(&self.list).filter(|place| place.height() > 0.0).map(|place| place.y());
-        if row.is_mapped() && top.is_some_and(|top| ((top as f64) + (self.list.margin_top() as f64)) < self.scroller.vadjustment().value()) {
+    fn hold_above(&self, row: &swipe::Row) {
+        let top = self.place_in(row).map(|place| place.y() as f64);
+        if row.is_mapped() && top.is_some_and(|top| top < self.scroller.vadjustment().value()) {
             self.hold_place();
         }
     }
@@ -955,9 +1018,9 @@ impl ChatView {
     /// the last of them that has a place ends there, or none has one. What goes
     /// further down moves only what is under it.
     fn is_out_above(&self, items: &[Item]) -> bool {
-        let place = |item: &Item| item.row.compute_bounds(&self.list).filter(|place| item.row.get_visible() && place.height() > 0.0);
+        let place = |item: &Item| self.place_in(&item.row).filter(|_| item.row.get_visible());
         let end = items.iter().rev().find_map(place).map(|place| (place.y() + place.height()) as f64);
-        end.is_none_or(|end| end + (self.list.margin_top() as f64) <= self.scroller.vadjustment().value())
+        end.is_none_or(|end| end <= self.scroller.vadjustment().value())
     }
 
     /// Keeps what is on screen where it is while the list changes above it. A
@@ -1012,52 +1075,64 @@ impl ChatView {
     /// Shows a chat, loading its newest messages from the daemon.
     pub fn open(&self, chat: Chat, account: Option<&Account>) {
         self.show_messages();
-        self.stop_recording(false);
+        self.finish_recording();
         self.stop_typing();
+        self.drop_mark();
         self.clear();
-        let written = self.text();
+        self.keep_draft();
         let draft = {
             let mut st = self.state.borrow_mut();
-            // What was being written stays with its chat and comes back
-            // with it.
-            let left = match st.editing.take() {
-                Some(editing) => Draft { text: editing.before, edit: Some((editing.message, written)) },
-                None => Draft { text: written, edit: None },
-            };
-            if let Some(key) = st.chat.as_ref().map(|c| (c.account.clone(), c.id.clone())) {
-                if left.text.trim().is_empty() && left.edit.is_none() {
-                    st.drafts.remove(&key);
-                } else {
-                    st.drafts.insert(key, left);
-                }
-            }
             st.chat = Some(chat.clone());
             st.store_more = false;
             st.net_more = true;
-            st.history_error = None;
+            st.failed = false;
+            st.fetching = false;
+            st.waits_since = None;
             st.history_tries = 0;
-            st.reply_to = None;
+            st.fruitless = 0;
             st.target = None;
+            st.details = None;
+            // Opening it is what makes them read.
+            st.unread = chat.unread;
             st.typing_users.clear();
             st.recording_users.clear();
             let key = (chat.account.clone(), chat.id.clone());
             st.moved.remove(&key);
-            st.drafts.remove(&key).unwrap_or_default()
+            st.drafts.take(&key).unwrap_or_default()
         };
         self.stack.set_visible_child_name("chat");
         self.sticker_toggle.set_active(false);
-        self.reply_bar.set_visible(false);
-        self.hunting.set_visible(false);
         self.fill_entry(&draft.text);
-        if let Some((message, text)) = draft.edit {
-            self.start_edit(message, &text);
-        }
+        self.go_on_with(draft);
         self.dress_action();
+        self.write_drafts();
         self.stick.set(true);
         self.prepend_from.set(None);
+        self.look_at_end();
         self.calls.set(can_call(account, &chat));
         self.update_header(&chat);
         self.load_newest();
+        if account.is_some_and(|account| account.features.details) {
+            self.ask_details();
+        }
+    }
+
+    /// Asks who is there. Once for every time that the chat is opened.
+    fn ask_details(&self) {
+        let Some(key) = self.key().filter(|_| self.client.has(feature::DETAILS)) else { return };
+        let (client, weak) = (self.client.clone(), self.me.clone());
+        glib::spawn_future_local(async move {
+            let request = Request::ChatDetails { account: key.0.clone(), chat: key.1.clone() };
+            match client.request(request).await {
+                Ok(Reply::ChatDetails { details }) => {
+                    let Some(this) = weak.upgrade().filter(|this| this.is_still_current(&key)) else { return };
+                    this.state.borrow_mut().details = Some(details);
+                    this.show_status();
+                }
+                Ok(_) => {}
+                Err(e) => log::info!("[ui] asking who is in the chat: {e:#}"),
+            }
+        });
     }
 
     /// Loads the chat on screen again from the store. After the daemon was
@@ -1074,6 +1149,7 @@ impl ChatView {
     /// go by other ids as well, come again in their place.
     pub fn renamed(&self, old: &str, chat: &Chat, account: Option<&Account>) {
         let left = self.state.borrow_mut().renamed(old, chat);
+        self.note_draft();
         let Some(left) = left else { return };
         log::info!("[ui] the conversation goes on under another id");
         self.calls.set(can_call(account, chat));
@@ -1082,9 +1158,7 @@ impl ChatView {
             let written = self.text();
             self.fill_entry(&unsent_first(&left.text, &written));
         }
-        if let Some((message, text)) = left.edit {
-            self.start_edit(message, &text);
-        }
+        self.go_on_with(left);
         self.search.renamed((chat.account.clone(), chat.id.clone()));
         let (loaded, opening) = {
             let st = self.state.borrow();
@@ -1103,7 +1177,7 @@ impl ChatView {
         let moved: Vec<Message> = {
             let mut st = self.state.borrow_mut();
             let now: Vec<Message> = st.items.iter().map(|i| i.msg.clone()).collect();
-            let State { reply_to, editing, target, .. } = &mut *st;
+            let State { reply_to, editing, target, marked, .. } = &mut *st;
             for m in reply_to.iter_mut().chain(editing.iter_mut().map(|editing| &mut editing.message)) {
                 if let Some(same) = now.iter().find(|now| is_same(m, now)) {
                     *m = same.clone();
@@ -1113,6 +1187,9 @@ impl ChatView {
                 let now = now.iter().find(|now| now.id != old.id && is_same(old, now))?;
                 if let Some(hunt) = target.as_mut().filter(|hunt| hunt.id == old.id) {
                     hunt.id = now.id.clone();
+                }
+                if let Some(marked) = marked.as_mut().filter(|marked| **marked == old.id) {
+                    *marked = now.id.clone();
                 }
                 Some(Message { replaces: Some(old.id.clone()), ..now.clone() })
             };
@@ -1135,7 +1212,7 @@ impl ChatView {
     }
 
     /// Takes a row off the list, and what it has open with it.
-    fn take_off(&self, row: &gtk::Box) {
+    fn take_off(&self, row: &swipe::Row) {
         let mut next = row.first_child();
         while let Some(child) = next {
             next = child.next_sibling();
@@ -1147,9 +1224,11 @@ impl ChatView {
         self.list.remove(row);
     }
 
-    /// Asks the store for the newest messages of the chat.
+    /// Asks the store for the newest messages of the chat, down to those that
+    /// are new.
     fn load_newest(&self) {
-        self.load(PAGE, false);
+        let unread = self.state.borrow().unread;
+        self.load(places::first_page(unread), false);
     }
 
     /// Asks the store for the newest messages of the chat. They replace
@@ -1162,11 +1241,13 @@ impl ChatView {
             let Some(chat) = st.chat.as_ref() else { return };
             let request = Request::GetMessages { account: chat.account.clone(), chat: chat.id.clone(), before: None, limit };
             st.loading = true;
+            st.fetching = true;
             st.opening = true;
             st.early.clear();
             st.generation += 1;
             (request, st.generation)
         };
+        self.say();
         let (client, weak) = (self.client.clone(), self.me.clone());
         glib::spawn_future_local(async move {
             let reply = client.request(request).await;
@@ -1177,13 +1258,14 @@ impl ChatView {
             let short = match reply {
                 Ok(Reply::Messages { messages, more }) => {
                     let short = messages.len() < PAGE as usize && !more;
+                    let first = !again && this.state.borrow().marked.is_none();
                     let before = this.clear();
                     {
                         let mut st = this.state.borrow_mut();
                         st.store_more = more;
                         // What the network said of its own is still so.
                         st.net_more |= !again;
-                        st.history_error = None;
+                        st.failed = false;
                         st.history_tries = 0;
                     }
                     if again {
@@ -1197,17 +1279,31 @@ impl ChatView {
                         let before: Vec<Message> = before.iter().map(|i| i.msg.clone()).collect();
                         this.follow_ids(&before);
                     }
+                    if this.mark_new() && first && this.state.borrow().target.is_none() {
+                        this.go_to_new();
+                    }
+                    this.check_about();
                     short
                 }
                 Ok(_) => false,
                 Err(e) => {
-                    (this.toast)(tr_dyn(&format!("{e:#}")));
+                    log::warn!("[ui] loading messages: {e:#}");
+                    let empty = {
+                        let mut st = this.state.borrow_mut();
+                        st.failed = true;
+                        st.items.is_empty()
+                    };
+                    if !empty {
+                        // What is there may not be the newest any more.
+                        (this.toast)(tr_dyn(&format!("{e:#}")));
+                    }
                     false
                 }
             };
             let early = {
                 let mut st = this.state.borrow_mut();
                 st.loading = false;
+                st.fetching = false;
                 st.opening = false;
                 std::mem::take(&mut st.early)
             };
@@ -1222,30 +1318,41 @@ impl ChatView {
                 // Little or nothing stored yet: ask the network right away.
                 this.load_older(false);
             }
+            this.say();
         });
     }
 
-    /// Forgets the chat, e.g. when it was removed.
+    /// Leaves the chat, e.g. when it was removed. What was being written in it
+    /// waits, for as long as nobody says that it is gone for good.
     pub fn close(&self) {
         self.show_messages();
-        self.stop_recording(false);
-        self.leave_bar();
-        self.hunting.set_visible(false);
+        self.finish_recording();
+        self.drop_mark();
+        self.keep_draft();
+        self.fill_entry("");
         self.stack.set_visible_child_name("empty");
         self.page.set_title(tr("Chats"));
         self.clear();
-        let mut st = self.state.borrow_mut();
-        st.chat = None;
-        st.target = None;
-        st.opening = false;
-        st.early.clear();
-        st.generation += 1;
+        {
+            let mut st = self.state.borrow_mut();
+            st.chat = None;
+            st.typing_sent = false;
+            st.target = None;
+            st.fetching = false;
+            st.failed = false;
+            st.opening = false;
+            st.early.clear();
+            st.generation += 1;
+        }
+        self.say();
+        self.dress_action();
+        self.write_drafts();
     }
 
     /// Ends a recording under way and keeps it in the recorder row. Called
-    /// when the conversation goes out of sight, when a call takes the
-    /// microphone and at the longest length: nothing keeps recording unseen
-    /// or without end, and nothing recorded is lost either.
+    /// when the conversation is left or goes out of sight, when a call takes
+    /// the microphone and at the longest length: nothing keeps recording
+    /// unseen or without end, and nothing recorded is lost either.
     pub fn finish_recording(&self) {
         let Some(recorder) = self.state.borrow_mut().recorder.take() else { return };
         self.end_recording_notice();
@@ -1268,17 +1375,19 @@ impl ChatView {
         if !self.is_current(&chat.account, &chat.id) {
             return;
         }
-        self.title.set_title(&chat.name);
+        self.state.borrow_mut().chat = Some(chat.clone());
         self.keep_media.set_state(&chat.keep_media.to_variant());
         self.dress_buttons();
         self.page.set_title(if chat.name.is_empty() { tr("Chats") } else { &chat.name });
-        let typing = {
-            let mut st = self.state.borrow_mut();
-            st.chat = Some(chat.clone());
-            bubbles::activity_text(&st.typing_users, &st.recording_users, chat.kind != ChatKind::Direct)
-        };
-        let subtitle = if typing.is_empty() { chat.network.clone().unwrap_or_default() } else { typing };
-        self.title.set_subtitle(&subtitle);
+        self.show_status();
+    }
+
+    /// Shows whose chat it is, and what goes on there.
+    fn show_status(&self) {
+        let st = self.state.borrow();
+        let Some(chat) = &st.chat else { return };
+        let activity = bubbles::activity_text(&st.typing_users, &st.recording_users, chat.kind != ChatKind::Direct);
+        self.head.show(chat, head::status(&activity, chat, &st.accounts, st.details.as_ref()));
     }
 
     /// The buttons of the header, for what the chat and the service can do.
@@ -1287,16 +1396,29 @@ impl ChatView {
         for button in [&self.call_voice, &self.call_video] {
             button.set_visible(self.calls.get() && !searching);
         }
-        let entries = [
-            (&self.show_media, feature::SEARCH),
-            (&self.show_search, feature::SEARCH),
-            (&self.keep_media, feature::STORAGE),
-        ];
-        for (action, needs) in entries {
-            action.set_enabled(self.client.has(needs));
+        let muted = self.state.borrow().chat.as_ref().is_some_and(|chat| chat.muted);
+        let offers = menu::Offers::of(muted, |feature| self.client.has(feature));
+        // A menu that is open does not change under the finger for nothing.
+        if self.offers.replace(Some(offers)) != Some(offers) {
+            self.more.set_menu_model(Some(&menu::build(offers)));
         }
         self.leave_search.set_visible(searching);
-        self.more.set_visible(!searching && entries.iter().any(|(action, _)| action.is_enabled()));
+        self.head.root.set_visible(!searching);
+        self.header.set_show_title(searching);
+        self.more.set_visible(!searching);
+    }
+
+    /// Mutes the chat for a time, or no more.
+    fn mute(&self, span: Option<Span>) {
+        let Some(chat) = self.state.borrow().chat.clone() else { return };
+        let request = match span {
+            Some(span) => Some(chat_menu::mute(span, &chat, glib::real_time() / 1000)),
+            None => chat_menu::request(chat_menu::Entry::Unmute, &chat, false),
+        };
+        // The menu changes when the service says that the chat did.
+        if let Some(request) = request {
+            self.ask(request);
+        }
     }
 
     /// Who is writing in a chat now.
@@ -1313,20 +1435,15 @@ impl ChatView {
         if !self.is_current(account, chat) {
             return;
         }
-        let current = {
-            let mut st = self.state.borrow_mut();
-            note(&mut st);
-            st.chat.clone()
-        };
-        if let Some(chat) = current {
-            self.update_header(&chat);
-        }
+        note(&mut self.state.borrow_mut());
+        self.show_status();
     }
 
     /// The linked accounts changed.
     pub fn set_accounts(&self, accounts: &[Account]) {
         self.state.borrow_mut().accounts = accounts.to_vec();
         self.stickers.set_accounts(accounts);
+        self.show_status();
     }
 
     /// The sticker library changed in the daemon.
@@ -1337,8 +1454,11 @@ impl ChatView {
     /// Applies new or changed messages reported by the daemon.
     pub fn messages(&self, account: &str, chat: &str, messages: Vec<Message>) {
         if !self.is_current(account, chat) {
+            self.state.borrow_mut().drafts.messages(account, chat, &messages);
             return;
         }
+        self.search.messages(&messages);
+        self.see_about(&messages);
         if let Some(shared) = self.shared.borrow().as_ref() {
             shared.messages(account, chat, &messages);
         }
@@ -1351,9 +1471,11 @@ impl ChatView {
 
     pub fn remove(&self, account: &str, chat: &str, id: &str) {
         if !self.is_current(account, chat) {
+            self.state.borrow_mut().drafts.leave(&(account.to_string(), chat.to_string()), id);
             return;
         }
         self.search.forget(id);
+        self.leave_reply_to(id);
         if let Some(shared) = self.shared.borrow().as_ref() {
             shared.forget(id);
         }
@@ -1384,12 +1506,28 @@ impl ChatView {
             }
         }
         self.draw();
+        self.say();
     }
 
     /// Takes a message off the list.
     fn forget(&self, id: &str) {
+        let had = !self.state.borrow().items.is_empty();
         self.drop_item(id);
         self.draw();
+        let reads_on = {
+            let mut st = self.state.borrow_mut();
+            let emptied = had && st.items.is_empty();
+            if emptied {
+                // The network would only bring again what was cleared.
+                st.fruitless = rows::FRUITLESS;
+            }
+            emptied && st.store_more
+        };
+        if reads_on {
+            // There are older ones, and nothing to scroll to get them.
+            self.load_older(false);
+        }
+        self.say();
     }
 
     /// The same, with the bubbles still to be drawn.
@@ -1398,6 +1536,10 @@ impl ChatView {
         let mut st = self.state.borrow_mut();
         if let Some(pos) = st.items.iter().position(|i| i.msg.id == id) {
             let item = st.items.remove(pos);
+            if st.marked.as_deref() == Some(id) {
+                // The next one is the first new one now.
+                st.marked = st.items[pos..].iter().find(|item| rows::is_received(&item.msg)).map(|item| item.msg.id.clone());
+            }
             log::debug!("[ui] the list holds {} messages", st.items.len());
             drop(st);
             self.hold_above(&item.row);
@@ -1449,8 +1591,12 @@ impl ChatView {
         };
         let (from, to) = match put {
             Put::New(at) => {
+                let news = way == Way::Reported && rows::is_received(&m) && at == self.state.borrow().items.len();
                 self.insert(at, m, has_file);
                 self.requote(&id);
+                if news {
+                    self.came();
+                }
                 return;
             }
             Put::Stays(at) => (at, at),
@@ -1481,7 +1627,7 @@ impl ChatView {
 
     /// Gives a new message its row.
     fn insert(&self, at: usize, m: Message, has_file: bool) {
-        let row = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let row = swipe::Row::new();
         row.add_css_class("message");
         {
             let mut st = self.state.borrow_mut();
@@ -1491,6 +1637,7 @@ impl ChatView {
             let after = at.checked_sub(1).map(|at| st.items[at].row.clone());
             self.list.insert_child_after(&row, after.as_ref());
             st.items.insert(at, Item { msg: m, row, header: None, bubble: None, has_file, stale: true });
+            st.fruitless = 0;
             log::debug!("[ui] the list holds {} messages", st.items.len());
         }
         self.fix_header(at);
@@ -1528,13 +1675,15 @@ impl ChatView {
     /// the network. `by_user` tells a page asked for by scrolling from one
     /// asked for on opening the chat: only the first reports its failure.
     fn load_older(&self, by_user: bool) {
-        let (request, from_store, generation) = {
+        let (request, from_store, turn) = {
             let mut st = self.state.borrow_mut();
             let Some(chat) = st.chat.clone() else { return };
             if st.loading || !(st.store_more || st.net_more) {
                 return;
             }
             st.loading = true;
+            st.fetching = true;
+            st.asked += 1;
             let request = if st.store_more {
                 let oldest = st.oldest();
                 let loaded = st.items.iter().filter(|i| Some(i.msg.ts) == oldest).count();
@@ -1543,20 +1692,24 @@ impl ChatView {
             } else {
                 Request::LoadOlder { account: chat.account, chat: chat.id }
             };
-            (request, st.store_more, st.generation)
+            (request, st.store_more, (st.generation, st.asked))
         };
+        self.say();
         let (client, weak) = (self.client.clone(), self.me.clone());
         glib::spawn_future_local(async move {
             let reply = client.request(request).await;
             let Some(this) = weak.upgrade() else { return };
-            if this.state.borrow().generation != generation {
+            let is_last = |st: &State| (st.generation, st.asked) == turn;
+            if !is_last(&this.state.borrow()) {
                 return;
             }
+            this.state.borrow_mut().fetching = false;
             let (pause, again) = match reply {
                 Ok(Reply::Messages { messages, more }) => {
                     if from_store {
                         this.state.borrow_mut().store_more = more;
                         this.add_page(messages);
+                        this.mark_new();
                     } else {
                         // What the network returned went into the store. It
                         // also arrives as an event, but this answer may come
@@ -1564,9 +1717,10 @@ impl ChatView {
                         let mut st = this.state.borrow_mut();
                         st.net_more = more;
                         st.store_more = more;
+                        st.fruitless += u32::from(st.items.is_empty());
                     }
                     let mut st = this.state.borrow_mut();
-                    st.history_error = None;
+                    st.failed = false;
                     st.history_tries = 0;
                     // Hence the page is taken from the store at once: a chat
                     // with little on screen cannot be scrolled to ask for it.
@@ -1578,15 +1732,14 @@ impl ChatView {
                     // the phone asleep, so there may be more all the same.
                     let text = format!("{e:#}");
                     log::warn!("[ui] loading history: {text}");
+                    this.state.borrow_mut().failed = true;
                     // What the user wanted to go to cannot be reached now.
                     let hunted = this.state.borrow_mut().target.take().is_some();
-                    this.hunting.set_visible(false);
                     if by_user || hunted {
-                        // Scrolling up again asks again.
-                        let repeated = this.state.borrow_mut().history_error.replace(text.clone()).as_ref() == Some(&text);
-                        if !repeated || hunted {
+                        if hunted {
                             (this.toast)(tr_dyn(&text));
                         }
+                        // Scrolling up again asks again.
                         (RETRY_PAUSE, false)
                     } else {
                         // A chat with little on screen cannot be scrolled to
@@ -1598,19 +1751,39 @@ impl ChatView {
                     }
                 }
             };
+            this.say();
             glib::timeout_future(pause).await;
-            {
+            let goes_on = {
                 let mut st = this.state.borrow_mut();
-                if st.generation != generation {
+                if !is_last(&st) {
                     return;
                 }
                 st.loading = false;
-            }
+                st.items.is_empty() && !st.failed && rows::goes_on(rows::next_page(st.store_more, st.net_more), st.fruitless)
+            };
             this.look_for_target();
-            if again {
+            if again || goes_on {
                 this.load_older(by_user);
             }
         });
+    }
+
+    /// Asks again for what could not be loaded, because the user wants it.
+    fn try_again(&self) {
+        {
+            let mut st = self.state.borrow_mut();
+            if st.fetching {
+                return;
+            }
+            st.loading = false;
+            // A try that fails at once is to be seen as well.
+            st.waits_since = Instant::now().checked_sub(places::LATE);
+        }
+        if self.state.borrow().items.is_empty() {
+            self.load_newest();
+        } else {
+            self.load_older(true);
+        }
     }
 
     /// Puts text in the entry without it counting as the user typing.
@@ -1639,6 +1812,7 @@ impl ChatView {
 
     fn text_changed(&self) {
         self.dress_action();
+        self.note_draft();
         if self.text().trim().is_empty() {
             self.stop_typing();
         } else {
@@ -1664,6 +1838,16 @@ impl ChatView {
     fn show_bar(&self, title: &str, about: &Message) {
         self.reply_label.set_text(&format!("{title}\n{}", bubbles::one_line(&bubbles::summary(about))));
         self.reply_bar.set_visible(true);
+    }
+
+    /// The same for a message that is answered.
+    fn show_reply(&self, m: &Message) {
+        let who = if m.outgoing { tr("You") } else { &m.sender_name };
+        self.show_bar(&trf("Replying to {}", who), m);
+    }
+
+    /// Has the user write.
+    fn go_to_entry(&self) {
         if self.composer.visible_child_name().as_deref() == Some("text") {
             self.entry.grab_focus();
         }
@@ -1679,18 +1863,20 @@ impl ChatView {
         match &message {
             Some(m) => {
                 self.stop_edit();
-                let who = if m.outgoing { tr("You").to_string() } else { m.sender_name.clone() };
-                self.show_bar(&trf("Replying to {}", &who), m);
+                self.show_reply(m);
+                self.go_to_entry();
             }
             None => self.reply_bar.set_visible(false),
         }
         self.state.borrow_mut().reply_to = message;
+        self.note_draft();
     }
 
     /// The message that is answered, for what is sent now. The bar goes.
     fn take_reply(&self) -> Option<Message> {
         let replied = self.state.borrow_mut().reply_to.take()?;
         self.reply_bar.set_visible(false);
+        self.note_draft();
         Some(replied)
     }
 
@@ -1701,7 +1887,12 @@ impl ChatView {
             let st = self.state.borrow();
             st.reply_to.is_none() && st.editing.is_none()
         };
-        if replied.is_some() && free && self.is_still_current(key) {
+        if !self.is_still_current(key) {
+            // With its text, if that waits in the chat that was left.
+            let mut st = self.state.borrow_mut();
+            let key = st.called_now(key);
+            st.drafts.answer(&key, replied);
+        } else if replied.is_some() && free {
             self.set_reply(replied);
         }
     }
@@ -1718,6 +1909,14 @@ impl ChatView {
         replied.filter(|_| possible).map(|m| m.id.clone())
     }
 
+    /// Something is sent from here: the end is where it goes, and what was new
+    /// has been seen.
+    fn sent(&self) {
+        self.stick.set(true);
+        self.drop_mark();
+        self.look_at_end();
+    }
+
     fn send_text(&self) {
         if self.state.borrow().editing.is_some() {
             return self.send_edit();
@@ -1730,7 +1929,7 @@ impl ChatView {
         let replied = self.take_reply();
         let reply_to = replied.as_ref().map(|m| m.id.clone());
         self.entry.buffer().set_text("");
-        self.stick.set(true);
+        self.sent();
         let (client, weak) = (self.client.clone(), self.me.clone());
         glib::spawn_future_local(async move {
             let request = Request::SendText { account: account.clone(), chat: chat.clone(), body: body.clone(), reply_to };
@@ -1749,11 +1948,14 @@ impl ChatView {
     fn put_back(&self, key: &(String, String), body: &str) {
         if !self.is_still_current(key) {
             // That chat was left meanwhile: it waits there as its draft.
-            let mut st = self.state.borrow_mut();
-            let key = st.called_now(key);
-            let draft = st.drafts.entry(key).or_default();
-            draft.text = unsent_first(body, &draft.text);
-            return;
+            let key = {
+                let mut st = self.state.borrow_mut();
+                let key = st.called_now(key);
+                st.drafts.put_back(key.clone(), body);
+                key
+            };
+            self.note_draft();
+            return self.tell_draft(&key);
         }
         {
             // While a message is being changed the entry has its text.
@@ -1773,7 +1975,7 @@ impl ChatView {
         let Some((account, chat)) = self.key() else { return };
         let replied = self.take_reply();
         media.reply_to = self.quoted_by_media(&account, replied.as_ref());
-        self.stick.set(true);
+        self.sent();
         let (client, weak) = (self.client.clone(), self.me.clone());
         glib::spawn_future_local(async move {
             let request = Request::SendMedia { account: account.clone(), chat: chat.clone(), media: media.clone() };
@@ -1781,17 +1983,9 @@ impl ChatView {
             log::warn!("[ui] sending a recording: {e:#}");
             let Some(this) = weak.upgrade() else { return };
             (this.toast)(tr("Could not send the file").to_string());
-            let free = {
-                let st = this.state.borrow();
-                st.recorder.is_none() && st.unsent.is_none()
-            };
             let key = (account, chat);
-            if free && this.is_still_current(&key) {
-                this.hold_recording(media);
+            if this.keep_recording(&key, media) {
                 this.reply_again(&key, replied);
-            } else {
-                // Nothing refers to the file and there is nowhere to offer it.
-                let _ = std::fs::remove_file(&media.path);
             }
         });
     }
@@ -1805,13 +1999,14 @@ impl ChatView {
         self.record_level.set_value(0.0);
         self.composer.set_visible_child_name("record");
         self.state.borrow_mut().unsent = Some(media);
+        self.note_draft();
     }
 
     fn send_sticker(&self, sticker: String) {
         let Some((account, chat)) = self.key() else { return };
         let replied = self.take_reply();
         let reply_to = self.quoted_by_media(&account, replied.as_ref());
-        self.stick.set(true);
+        self.sent();
         let (client, weak) = (self.client.clone(), self.me.clone());
         glib::spawn_future_local(async move {
             let request = Request::SendSticker { account: account.clone(), chat: chat.clone(), sticker, reply_to };
@@ -1902,10 +2097,11 @@ impl ChatView {
         self.end_recording_notice();
         self.composer.set_visible_child_name("text");
         if let Some(media) = unsent {
+            self.note_draft();
             if send {
                 self.send_voice(media);
             } else {
-                let _ = std::fs::remove_file(&media.path);
+                drafts::throw_away(&media);
             }
         }
         let Some(recorder) = recorder else { return };
@@ -1939,6 +2135,7 @@ fn voice(recording: Recording) -> OutgoingMedia {
 
 #[cfg(test)]
 mod tests {
+    use super::drafts::Draft;
     use super::*;
 
     #[test]
@@ -1954,18 +2151,18 @@ mod tests {
         let key = |id: &str| ("a".to_string(), id.to_string());
         let chat = |id: &str| Chat { account: "a".into(), id: id.into(), name: id.into(), ..Chat::default() };
         let of = |chat: &str, id: &str| Message { account: "a".into(), chat: chat.into(), id: id.into(), ..Default::default() };
-        let draft = |text: &str| Draft { text: text.into(), edit: None };
+        let draft = |text: &str| Draft { text: text.into(), ..Default::default() };
         let mut state = State { chat: Some(chat("old")), reply_to: Some(of("old", "m")), ..Default::default() };
         state.editing = Some(Editing { message: of("old", "n"), before: "half".into() });
         state.recording_told = Some((key("old"), Instant::now()));
-        state.drafts = HashMap::from([(key("other"), draft("later"))]);
+        state.drafts.put(key("other"), draft("later"));
 
         assert!(state.renamed("old", &chat("new")).is_some());
         assert_eq!(state.chat.as_ref().map(|c| c.id.as_str()), Some("new"));
         assert_eq!(state.reply_to.as_ref().map(|m| m.chat.as_str()), Some("new"));
         assert_eq!(state.editing.as_ref().map(|e| (e.message.chat.as_str(), e.before.as_str())), Some(("new", "half")));
         assert_eq!(state.recording_told.as_ref().map(|told| &told.0), Some(&key("new")));
-        assert_eq!(state.drafts.keys().collect::<Vec<_>>(), [&key("other")]);
+        assert_eq!(state.drafts.keys(), [key("other")]);
         // What comes back for the old id belongs to the new one, also when it
         // changes once more and back.
         assert_eq!(state.called_now(&key("old")), key("new"));
@@ -1976,11 +2173,12 @@ mod tests {
         // One that is not on screen has its draft.
         assert!(state.renamed("other", &chat("another")).is_none());
         assert_eq!(state.chat.as_ref().map(|c| c.id.as_str()), Some("new"));
-        assert_eq!(state.drafts.remove(&key("another")).map(|d| d.text).as_deref(), Some("later"));
+        assert_eq!(state.drafts.take(&key("another")).map(|d| d.text).as_deref(), Some("later"));
         // Of two that are one now, what was written in both.
-        state.drafts = HashMap::from([(key("one"), draft("first")), (key("two"), draft("second"))]);
+        state.drafts.put(key("one"), draft("first"));
+        state.drafts.put(key("two"), draft("second"));
         assert!(state.renamed("one", &chat("two")).is_none());
-        assert_eq!(state.drafts.remove(&key("two")).map(|d| d.text).as_deref(), Some("first\nsecond"));
+        assert_eq!(state.drafts.take(&key("two")).map(|d| d.text).as_deref(), Some("first\nsecond"));
         // The one on screen takes another one in: its messages are more now.
         assert!(state.renamed("three", &chat("new")).is_some());
     }
@@ -1990,11 +2188,14 @@ mod tests {
         let key = |id: &str| ("a".to_string(), id.to_string());
         let chat = |id: &str| Chat { account: "a".into(), id: id.into(), ..Chat::default() };
         let of = |chat: &str, id: &str| Message { account: "a".into(), chat: chat.into(), id: id.into(), ..Default::default() };
-        let left = |text: &str, edit: Option<&str>| Draft { text: text.into(), edit: edit.map(|text| (of("luis", "m"), text.into())) };
-        let open = |id: &str, drafts: Vec<(&str, Draft)>| State {
-            chat: Some(chat(id)),
-            drafts: drafts.into_iter().map(|(id, draft)| (key(id), draft)).collect(),
-            ..Default::default()
+        let voice = |path: &str| OutgoingMedia { kind: MediaKind::Voice, path: path.into(), ..Default::default() };
+        let left = |text: &str, edit: Option<&str>| {
+            Draft { text: text.into(), edit: edit.map(|text| (of("luis", "m"), text.into())), ..Default::default() }
+        };
+        let open = |id: &str, drafts: Vec<(&str, Draft)>| {
+            let mut state = State { chat: Some(chat(id)), ..Default::default() };
+            drafts.into_iter().for_each(|(id, draft)| state.drafts.put(key(id), draft));
+            state
         };
         // Luis turns out to be Ana, whose conversation is open.
         let mut state = open("ana", vec![("luis", left("for Luis", Some("changed")))]);
@@ -2002,24 +2203,26 @@ mod tests {
         assert_eq!(goes_on.text, "for Luis");
         let (message, text) = goes_on.edit.unwrap();
         assert_eq!((message.id.as_str(), message.chat.as_str(), text.as_str()), ("m", "ana", "changed"));
-        assert!(state.drafts.is_empty());
+        assert!(state.drafts.keys().is_empty());
 
         // His is the one that is open, and hers was left.
         let mut state = open("luis", vec![("ana", left("for Ana", None))]);
         let goes_on = state.renamed("luis", &chat("ana")).unwrap();
         assert_eq!((goes_on.text.as_str(), goes_on.edit.is_none()), ("for Ana", true));
         assert_eq!(state.chat.as_ref().map(|c| c.id.as_str()), Some("ana"));
-        assert!(state.drafts.is_empty());
+        assert!(state.drafts.keys().is_empty());
         // It is told of once more.
         let again = state.renamed("luis", &chat("ana")).unwrap();
         assert!(again.text.is_empty() && again.edit.is_none());
 
         // The entry has the text of a message that is being changed: the rest
         // comes after that.
-        let mut state = open("ana", vec![("luis", left("for Luis", Some("changed")))]);
+        let recorded = Draft { recording: Some(voice("/nowhere/voice.ogg")), ..left("for Luis", Some("changed")) };
+        let mut state = open("ana", vec![("luis", recorded)]);
         state.editing = Some(Editing { message: of("ana", "n"), before: "for Ana".into() });
         let goes_on = state.renamed("luis", &chat("ana")).unwrap();
         assert!(goes_on.text.is_empty() && goes_on.edit.is_none());
+        assert_eq!(goes_on.recording, Some(voice("/nowhere/voice.ogg")));
         let editing = state.editing.unwrap();
         assert_eq!((editing.message.id.as_str(), editing.before.as_str()), ("n", "for Luis\nfor Ana"));
     }

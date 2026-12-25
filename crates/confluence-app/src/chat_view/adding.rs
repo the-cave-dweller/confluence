@@ -218,7 +218,7 @@ impl ChatView {
                 let replied = reply.borrow_mut().take();
                 let key = this.state.borrow().called_now(&key);
                 if this.is_current(&key.0, &key.1) {
-                    this.stick.set(true);
+                    this.sent();
                     let same = this.state.borrow().reply_to.as_ref().map(|m| &m.id) == replied.as_ref().map(|m| &m.id);
                     if same {
                         this.take_reply();

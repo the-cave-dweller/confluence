@@ -107,6 +107,11 @@ pub fn can_react(m: &Message) -> bool {
     !is_local(m) && !matches!(m.content, Content::Deleted)
 }
 
+/// Whether a message can be answered.
+pub fn can_reply(m: &Message) -> bool {
+    !is_local(m) && !matches!(m.content, Content::Deleted | Content::Notice { .. } | Content::Call { .. })
+}
+
 /// The entries of a message, in their order. None for one that has no menu.
 pub fn entries(m: &Message, may: &Gates) -> Vec<Entry> {
     if matches!(m.content, Content::Deleted | Content::Notice { .. } | Content::Call { .. }) {
@@ -127,7 +132,7 @@ pub fn entries(m: &Message, may: &Gates) -> Vec<Entry> {
     [
         (Entry::Retry, retry),
         (Entry::AsAudio, retry && voice),
-        (Entry::Reply, !local),
+        (Entry::Reply, can_reply(m)),
         (Entry::Copy, free && text_of(m).is_some()),
         (Entry::Forward, may.forward && !local && !m.no_forward && goes_on),
         (Entry::Edit, may.edit && may.edits && m.outgoing && !local && matches!(m.content, Content::Text { .. })),

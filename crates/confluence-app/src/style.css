@@ -332,14 +332,55 @@ button.retry {
   padding: 0 10px;
 }
 
-/* Over the messages: that one is looked for, and where to drop files */
-.hunting {
+/* Over the messages: what goes on, the way to the end, the circle of an
+ * answer, and where to drop files */
+.list-chip {
   margin: 8px;
   padding: 8px;
   border-radius: 9999px;
   color: @card_fg_color;
   background-color: @popover_bg_color;
   box-shadow: 0 1px 4px alpha(black, 0.25);
+}
+.list-chip label {
+  padding: 0 8px;
+}
+button.list-chip {
+  min-height: 28px;
+}
+button.list-chip:hover {
+  background-image: image(alpha(currentColor, 0.08));
+}
+.to-end-room {
+  margin: 0 12px 12px 12px;
+}
+button.to-end {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  color: @card_fg_color;
+  background-color: @popover_bg_color;
+  box-shadow: 0 2px 6px alpha(black, 0.2);
+}
+button.to-end:hover {
+  background-image: image(alpha(currentColor, 0.08));
+}
+.reply-mark {
+  border-radius: 16px;
+  color: @card_fg_color;
+  background-color: @popover_bg_color;
+  box-shadow: 0 1px 4px alpha(black, 0.25);
+}
+.reply-mark.ready {
+  color: @accent_fg_color;
+  background-color: @accent_bg_color;
+}
+/* Where the messages begin that are new */
+.unread-strip {
+  padding: 4px;
+  border-radius: 8px;
+  color: @accent_color;
+  background-color: alpha(@accent_bg_color, 0.12);
 }
 .drop-frame {
   margin: 12px;
@@ -382,6 +423,19 @@ button.media-cell .media-tile {
   margin: 4px 0;
   border-radius: 10px;
   background-color: alpha(currentColor, 0.08);
+}
+
+/* A page without anything in it */
+.empty-circle {
+  border-radius: 56px;
+  color: @accent_color;
+  background-color: alpha(@accent_bg_color, 0.12);
+}
+.empty-bubble {
+  border-radius: 14px;
+  color: @accent_color;
+  background-color: @popover_bg_color;
+  box-shadow: 0 1px 4px alpha(black, 0.2);
 }
 
 /* Chat list */

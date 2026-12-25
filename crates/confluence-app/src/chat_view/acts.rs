@@ -10,7 +10,7 @@ use confluence_core::ipc::{Request, feature};
 use confluence_core::model::*;
 
 use super::rows::{self, Hunt, Step};
-use super::{ChatView, Editing, unsent_first};
+use super::{ChatView, Editing, is_at_end, unsent_first};
 use crate::i18n::{tr, tr_dyn};
 use crate::message_menu::{self, Choice, Entry, Gates};
 use crate::shared_media::SharedMedia;
@@ -35,7 +35,7 @@ impl ChatView {
         let st = self.state.borrow();
         let at = st.items.iter().position(|i| i.msg.id == id || i.msg.replaces.as_deref() == Some(id))?;
         let shows = &st.items[album::first_of(&st.messages(), at)];
-        Some((st.items[at].msg.clone(), shows.row.clone(), shows.bubble.as_ref()?.widget.clone()))
+        Some((st.items[at].msg.clone(), shows.row.clone().upcast(), shows.bubble.as_ref()?.widget.clone()))
     }
 
     fn gates(&self, m: &Message) -> Gates {
@@ -128,7 +128,7 @@ impl ChatView {
     }
 
     /// Asks the service for something that shows by itself once it is done.
-    fn ask(&self, request: Request) {
+    pub(super) fn ask(&self, request: Request) {
         let (client, toast) = (self.client.clone(), self.toast.clone());
         glib::spawn_future_local(async move {
             if let Err(e) = client.request(request).await {
@@ -188,8 +188,14 @@ impl ChatView {
         });
     }
 
-    /// Has the entry change the text of a message, from `text` on.
+    /// Has the user change the text of a message, from `text` on.
     pub(super) fn start_edit(&self, m: Message, text: &str) {
+        self.show_edit(m, text);
+        self.go_to_entry();
+    }
+
+    /// Has the entry change the text of a message, without going there.
+    pub(super) fn show_edit(&self, m: Message, text: &str) {
         self.set_reply(None);
         let written = self.text();
         {
@@ -275,7 +281,6 @@ impl ChatView {
         self.finish_recording();
         self.sticker_toggle.set_active(false);
         self.body.set_visible_child_name("search");
-        self.header.set_title_widget(Some(&self.search.entry));
         self.view.set_reveal_bottom_bars(false);
         self.dress_buttons();
         self.search.start(key);
@@ -287,7 +292,6 @@ impl ChatView {
         }
         self.search.stop();
         self.body.set_visible_child_name("messages");
-        self.header.set_title_widget(Some(&self.title));
         self.view.set_reveal_bottom_bars(true);
         self.dress_buttons();
     }
@@ -333,22 +337,20 @@ impl ChatView {
             let mut st = self.state.borrow_mut();
             // Whoever is loading looks again when that is done.
             if st.loading {
-                let hunting = st.target.is_some();
                 drop(st);
-                self.hunting.set_visible(hunting);
-                return;
+                return self.say();
             }
             let Some(mut hunt) = st.target.take() else { return };
             let id = hunt.id.clone();
             let at = st.items.iter().position(|i| i.msg.id == id);
-            let row = at.map(|at| st.items[album::first_of(&st.messages(), at)].row.clone());
+            let row = at.map(|at| st.items[album::first_of(&st.messages(), at)].row.clone().upcast());
             let step = hunt.step(row.is_some(), rows::next_page(st.store_more, st.net_more));
             if matches!(step, Step::Ask(_)) {
                 st.target = Some(hunt);
             }
             (step, id, row)
         };
-        self.hunting.set_visible(matches!(step, Step::Ask(_)));
+        self.say();
         match (step, row) {
             (Step::Show, Some(row)) => self.show_row(row, id, PLACE_AGAIN.1),
             (Step::Ask(from), _) => {
@@ -369,15 +371,17 @@ impl ChatView {
         glib::timeout_add_local_once(PLACE_AGAIN.0, move || {
             let Some(this) = weak.upgrade() else { return };
             let adjustment = this.scroller.vadjustment();
-            let place = row.compute_bounds(&this.list).filter(|place| place.height() > 0.0 && row.is_mapped());
+            let place = this.place_in(&row).filter(|_| row.is_mapped());
             // The list may still be about to move for what came above.
             let settled = this.prepend_from.get().is_none() && this.moving.get() == 0;
             if tries > 0 && (place.is_none() || !settled) {
                 return this.show_row(row, id, tries - 1);
             }
             let Some(place) = place else { return };
-            let middle = (place.y() + place.height() / 2.0) as f64 + this.list.margin_top() as f64;
+            let middle = (place.y() + place.height() / 2.0) as f64;
             adjustment.set_value(middle - adjustment.page_size() / 2.0);
+            // Nobody tells when that is where it was already.
+            this.stick.set(is_at_end(&adjustment));
             log::debug!("[ui] went to a message");
             if let Some((_, _, bubble)) = this.now(&id) {
                 motion::flash(&bubble);

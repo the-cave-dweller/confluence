@@ -15,6 +15,7 @@ use crate::client::Client;
 use crate::i18n::{tr, tr_dyn};
 use crate::message_menu::text_of;
 use crate::paging::{self, Back};
+use crate::search::{Fate, fate};
 use crate::toasts::Toast;
 
 /// Characters shown before the first match in a line.
@@ -258,14 +259,44 @@ impl ChatSearch {
         self.root.set_visible_child_name(if none { "none" } else { "found" });
     }
 
+    /// Messages of the chat have changed: a deletion for everyone and an edit
+    /// are told like this.
+    pub fn messages(&self, messages: &[Message]) {
+        let (query, found) = {
+            let st = self.state.borrow();
+            (st.query.clone(), st.found.clone())
+        };
+        for id in found {
+            match fate(&id, messages, &query) {
+                Fate::Same => {}
+                Fate::Gone => self.forget(&id),
+                Fate::Told(m) => {
+                    let at = self.state.borrow().found.iter().position(|found| *found == id).map(|at| at as i32);
+                    if let Some((at, old)) = at.and_then(|at| Some((at, self.list.row_at_index(at)?))) {
+                        self.list.remove(&old);
+                        self.list.insert(&row(m, &query), at);
+                    }
+                }
+            }
+        }
+    }
+
     /// A message was deleted.
     pub fn forget(&self, id: &str) {
         let at = self.state.borrow().found.iter().position(|found| found == id);
-        if let Some(at) = at {
-            self.state.borrow_mut().found.remove(at);
-            if let Some(row) = self.list.row_at_index(at as i32) {
-                self.list.remove(&row);
-            }
+        let Some(at) = at else { return };
+        let none = {
+            let mut st = self.state.borrow_mut();
+            st.found.remove(at);
+            st.found.is_empty()
+        };
+        if let Some(row) = self.list.row_at_index(at as i32) {
+            self.list.remove(&row);
+        }
+        if none {
+            self.root.set_visible_child_name("none");
+            // There may be more that was not asked for yet.
+            self.ask();
         }
     }
 }

@@ -1,12 +1,16 @@
 //! Where the messages of a conversation go in its list, and which page of its
 //! history is asked for next. Nothing here knows of widgets.
 
-use confluence_core::model::{Message, Timestamp};
+use confluence_core::model::{Content, Message, Timestamp};
 
 /// Messages fetched from the store per page.
 pub const PAGE: u32 = 40;
 /// Older pages looked through for a message to go to.
 pub const HUNT_PAGES: u32 = 20;
+/// Pages of the network in a row that may bring nothing to an empty list before
+/// it is left at that. A chat that was cleared on this device has a history that
+/// is not shown again, however much of it comes.
+pub const FRUITLESS: u32 = 2;
 
 /// What the store orders messages by: their time, and among those of one time
 /// the number their network gave them. Of equal ones, the first to arrive is
@@ -88,6 +92,23 @@ pub fn before_window(store_more: bool, oldest: Option<Timestamp>, ts: Timestamp)
     store_more && oldest.is_some_and(|oldest| ts <= oldest)
 }
 
+/// Whether a message is one of those that count as new until they are read.
+/// What is told of the chat itself is not counted everywhere: a strip that is
+/// too high up hides nothing.
+pub fn is_received(m: &Message) -> bool {
+    !m.outgoing && !matches!(m.content, Content::Notice { .. })
+}
+
+/// Where the first message goes that was not read yet, among those that are
+/// loaded: `received` tells of each whether somebody else wrote it, and
+/// `unread` how many of those are new. Gives how many of them lie further back
+/// as well, and then the place is that of the first one received.
+pub fn unread_place(received: &[bool], unread: u32) -> Option<(usize, u32)> {
+    let theirs = received.iter().enumerate().rev().filter(|(_, theirs)| **theirs).map(|(at, _)| at);
+    let new: Vec<usize> = theirs.take(unread as usize).collect();
+    new.last().map(|first| (*first, unread - new.len() as u32))
+}
+
 /// Who gives the next page of older messages.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Source {
@@ -101,6 +122,17 @@ pub fn next_page(store_more: bool, net_more: bool) -> Option<Source> {
         Some(Source::Store)
     } else {
         net_more.then_some(Source::Network)
+    }
+}
+
+/// Whether a list without anything in it goes on by itself to what is older:
+/// nobody can scroll it to ask for that. `fruitless` counts the pages of the
+/// network that brought nothing.
+pub fn goes_on(next: Option<Source>, fruitless: u32) -> bool {
+    match next {
+        Some(Source::Store) => true,
+        Some(Source::Network) => fruitless < FRUITLESS,
+        None => false,
     }
 }
 
@@ -151,6 +183,39 @@ impl Hunt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_unread_message_is_counted_from_the_end() {
+        // Two that are read, two that are not with one of my own in between.
+        let received = [true, false, true, true, false, true];
+        assert_eq!(unread_place(&received, 1), Some((5, 0)));
+        assert_eq!(unread_place(&received, 2), Some((3, 0)));
+        assert_eq!(unread_place(&received, 4), Some((0, 0)));
+        // More than are loaded: the rest is further back.
+        assert_eq!(unread_place(&received, 9), Some((0, 5)));
+        assert_eq!(unread_place(&received[1..], 9), Some((1, 6)));
+        // Going on before the place that was found, with an older page.
+        assert_eq!(unread_place(&[true, true, true], 2), Some((1, 0)));
+        assert_eq!(unread_place(&received, 0), None);
+        assert_eq!((unread_place(&[], 3), unread_place(&[false, false], 3)), (None, None));
+    }
+
+    #[test]
+    fn an_empty_list_does_not_ask_without_end() {
+        // The network always has more, and none of it is shown.
+        let (mut store_more, mut fruitless, mut asked) = (true, 0, Vec::new());
+        while let Some(next) = next_page(store_more, true).filter(|next| goes_on(Some(*next), fruitless)) {
+            asked.push(next);
+            store_more = next == Source::Network;
+            fruitless += u32::from(next == Source::Network);
+            assert!(asked.len() < 20, "it asks without end");
+        }
+        use Source::{Network, Store};
+        assert_eq!(asked, [Store, Network, Store, Network, Store]);
+        // One that was emptied reads what the store still has, and no more.
+        assert!(goes_on(Some(Store), FRUITLESS) && !goes_on(Some(Network), FRUITLESS));
+        assert!(!goes_on(None, 0));
+    }
 
     /// A message of the store: its id and its time.
     type Stored = (String, Timestamp);

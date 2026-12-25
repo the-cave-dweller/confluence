@@ -75,7 +75,7 @@ fn says(m: &Message, query: &str) -> bool {
 
 /// What became of a message that was found.
 #[derive(PartialEq, Debug)]
-enum Fate<'a> {
+pub enum Fate<'a> {
     Same,
     /// It says something else, with what was looked for still in it.
     Told(&'a Message),
@@ -84,7 +84,7 @@ enum Fate<'a> {
 }
 
 /// `now` is what the service tells of messages of that chat.
-fn fate<'a>(id: &str, now: &'a [Message], query: &str) -> Fate<'a> {
+pub fn fate<'a>(id: &str, now: &'a [Message], query: &str) -> Fate<'a> {
     match now.iter().rfind(|m| m.id == id) {
         None => Fate::Same,
         Some(m) if says(m, query) => Fate::Told(m),
