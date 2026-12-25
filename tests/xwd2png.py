@@ -9,7 +9,8 @@ import sys
 import zlib
 
 
-def main(src, dst):
+def read(src):
+    """The width of the picture and its rows, of three bytes for each pixel."""
     data = open(src, "rb").read()
     header = struct.unpack(">25I", data[:100])
     header_size, width, height = header[0], header[4], header[5]
@@ -26,14 +27,19 @@ def main(src, dst):
             row[0::3], row[1::3], row[2::3] = line[2::4], line[1::4], line[0::4]
         else:  # X R G B
             row[0::3], row[1::3], row[2::3] = line[1::4], line[2::4], line[3::4]
-        rows.append(b"\x00" + bytes(row))
+        rows.append(bytes(row))
+    return width, rows
+
+
+def main(src, dst):
+    width, rows = read(src)
 
     def chunk(kind, body):
         return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
 
     png = b"\x89PNG\r\n\x1a\n"
-    png += chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
-    png += chunk(b"IDAT", zlib.compress(b"".join(rows), 6))
+    png += chunk(b"IHDR", struct.pack(">IIBBBBB", width, len(rows), 8, 2, 0, 0, 0))
+    png += chunk(b"IDAT", zlib.compress(b"".join(b"\x00" + row for row in rows), 6))
     png += chunk(b"IEND", b"")
     open(dst, "wb").write(png)
 

@@ -9,11 +9,11 @@ use adw::prelude::*;
 use gtk::{gdk, gio, glib, pango};
 use confluence_core::ipc::{Event, Reply, Request, feature};
 use confluence_core::model::*;
-use confluence_core::network::GENERIC_ICON;
+use confluence_core::network::{GENERIC_ICON, display_name};
 
 use crate::appearance::Theme;
 use crate::audio::{PlayState, Player};
-use crate::call::CallScreen;
+use crate::call::{About, CallScreen};
 use crate::chat_view::ChatView;
 use crate::client::{Client, Standing};
 use crate::i18n::{tr, trf};
@@ -581,6 +581,9 @@ impl MainWindow {
             }
         });
         this.play_along(app, &content);
+        content.prepend(&this.call_screen.bar.root);
+        let weak = this.me.clone();
+        this.call_screen.on_about(move |call| weak.upgrade().map(|this| this.about(call)).unwrap_or_default());
         let weak = this.me.clone();
         this.chat_view.on_forward(move |message| {
             let Some(this) = weak.upgrade() else { return };
@@ -670,6 +673,18 @@ impl MainWindow {
         self.place_tabs(wide);
         self.chat_view.refit();
         self.viewer.refit();
+        self.call_screen.refit();
+    }
+
+    /// Who a call is with, as the list has them.
+    fn about(&self, call: &CallInfo) -> About {
+        let chat = self.chat(&call.account, &call.chat);
+        let known = chat.clone().unwrap_or_else(|| Chat { account: call.account.clone(), ..Default::default() });
+        let network = tabs::network_of(&known, &self.accounts.borrow());
+        About {
+            face: chat.and_then(|chat| chat.avatar),
+            network: network.map(|id| (network::icon_of(&id), display_name(&id))),
+        }
     }
 
     /// The tabs are under the header on a desktop, and on a phone at the
@@ -810,6 +825,9 @@ impl MainWindow {
         let (weak, of) = (self.me.clone(), app.downgrade());
         self.window.connect_close_request(move |window| {
             let (Some(this), Some(app)) = (weak.upgrade(), of.upgrade()) else { return glib::Propagation::Proceed };
+            if this.call_screen.keeps_window() {
+                return glib::Propagation::Stop;
+            }
             this.viewer.close();
             if unseen(&this.player.state()) != Unseen::Stays {
                 return glib::Propagation::Proceed;
@@ -1058,6 +1076,7 @@ impl MainWindow {
 
     fn settings_are(&self, settings: Settings, status: ServiceStatus) {
         self.player.settings(&settings.playback);
+        self.call_screen.settings(&settings.calls);
         *self.kept.borrow_mut() = Some(Choice::remembered(&settings.interface));
         *self.told.borrow_mut() = Some((settings, status));
     }
@@ -1195,10 +1214,11 @@ impl MainWindow {
 
     /// Brings the window to the front on a chat, as a notification asks.
     pub fn show_chat(&self, key: &Key) {
-        // A call has its own screen, and the daemon asks for the caller's
+        // A call has its own screen, and a daemon may ask for the caller's
         // chat only to bring the app up: the conversation under the screen
         // stays the one the user was in.
-        if !self.call_screen.is_for(&key.0, &key.1) {
+        if !self.call_screen.stays_for(&key.0, &key.1) {
+            self.call_screen.leave();
             self.reveal(key);
             self.open_chat(key);
         }
@@ -1424,8 +1444,9 @@ impl MainWindow {
                 }
             }
             Event::Call { call } => {
-                if !matches!(call.state, CallState::Ended { .. }) {
-                    // The call takes the microphone and covers the recorder.
+                if self.call_screen.takes(&call) {
+                    // It takes the microphone, and its screen covers the
+                    // recorder.
                     self.chat_view.finish_recording();
                     self.player.pause();
                     self.viewer.pause();

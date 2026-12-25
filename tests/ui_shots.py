@@ -43,9 +43,18 @@ import xwd2png  # noqa: E402
 
 
 APP = "app.confluence.Confluence"
+# The cameras of a phone, each a pattern of its own.
+CAMERAS = [
+    {"id": id, "name": name, "facing": facing, "source": f"videotestsrc is-live=true pattern={pattern}"}
+    for id, name, facing, pattern in (
+        ("test.front", "Front Camera", "front", "ball"),
+        ("test.back", "Back Camera 1", "back", "smpte"),
+        ("test.back2", "Back Camera 2", "back", "snow"),
+    )
+]
 # Stand in for the camera, the microphone and the sound card.
 TEST_SOURCES = {
-    "CONFLUENCE_CAMERA": "videotestsrc is-live=true pattern=ball",
+    "CONFLUENCE_CAMERAS": json.dumps(CAMERAS[:1]),
     "CONFLUENCE_MICROPHONE": "audiotestsrc is-live=true wave=pink-noise volume=0.3",
     "CONFLUENCE_AUDIO_SINK": "fakesink sync=true",
 }
@@ -98,6 +107,17 @@ TABS = {
     "wide": {"row": 70, "whatsapp": 185, "unread": 171, "groups": 247, "accounts": 108, "second": 240, "show all": (145, 500)},
 }
 MINE = {"narrow": (360, 183), "wide": (990, 179)}
+# The buttons of a call, from the middle of its screen: in a call without
+# pictures, in one with them and one camera, and with several.
+CALL_BUTTONS = {
+    "voice": {"mute": -46, "hangup": 46},
+    "speaker": {"mute": -88, "speaker": 0, "hangup": 88},
+    "video": {"mute": -88, "camera": 0, "hangup": 88},
+    "cameras": {"mute": -109, "camera": -31, "flip": 39, "hangup": 109},
+}
+# Why a call ends, as the demo is asked for it.
+REASONS = ("busy", "declined", "missed", "failed", "elsewhere", "noaudio", "lost")
+CALL_AUDIO = "org.mobian_project.CallAudio"
 MPRIS = "org.mpris.MediaPlayer2.confluence"
 
 
@@ -120,6 +140,37 @@ for mime, data in (("text/uri-list", address + b"\\r\\n"), ("text/plain;charset=
     parts.append(Gdk.ContentProvider.new_for_bytes(mime, GLib.Bytes.new(data)))
 Gdk.Display.get_default().get_clipboard().set_content(Gdk.ContentProvider.new_union(parts))
 print("copied", flush=True)
+GLib.MainLoop().run()
+"""
+
+# The service of a phone that moves the sound of a call between the earpiece
+# and the loudspeaker.
+PHONE_AUDIO = """
+from gi.repository import Gio, GLib
+
+NAME, PATH = "org.mobian_project.CallAudio", "/org/mobian_project/CallAudio"
+INTERFACE = '''<node><interface name="org.mobian_project.CallAudio">
+<method name="EnableSpeaker"><arg name="enable" type="b" direction="in"/><arg name="success" type="b" direction="out"/></method>
+<property name="SpeakerState" type="u" access="read"/>
+</interface></node>'''
+state = 0
+
+
+def call(bus, sender, path, interface, method, parameters, invocation):
+    global state
+    state = int(parameters.unpack()[0])
+    changed = GLib.Variant("(sa{sv}as)", (NAME, {"SpeakerState": GLib.Variant("u", state)}, []))
+    bus.emit_signal(None, PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged", changed)
+    invocation.return_value(GLib.Variant("(b)", (True,)))
+
+
+def tell(bus, sender, path, interface, name):
+    return GLib.Variant("u", state)
+
+
+bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+bus.register_object(PATH, Gio.DBusNodeInfo.new_for_xml(INTERFACE).interfaces[0], call, tell, None)
+Gio.bus_own_name_on_connection(bus, NAME, Gio.BusNameOwnerFlags.NONE, lambda *_: print("there", flush=True), None)
 GLib.MainLoop().run()
 """
 
@@ -381,8 +432,8 @@ def main():
         # depends on what the demo account holds.
         action("open-chat", f"('{account}', '{chat}')")
 
-    def click(x, y):
-        xdo("mousemove", str(x), str(y), "click", "1")
+    def click(x, y, button="1"):
+        xdo("mousemove", str(x), str(y), "click", button)
         time.sleep(0.8)
 
     def until(what, true, limit=15):
@@ -405,6 +456,20 @@ def main():
             ["xdotool", "search", "--onlyvisible", "--class", "confluence"], env=env, stdout=subprocess.PIPE, text=True
         )
         return found.stdout.split()
+
+    def place_of(of, name):
+        """Where a button of the call on screen is: its screen is a sheet at the
+        bottom of a phone, and a card in the middle of a wide window."""
+        up = 84 if width < 700 else (height - 680) // 2 + 80
+        return width // 2 + CALL_BUTTONS[of][name], height - up
+
+    def call_button(of, name, button="1"):
+        click(*place_of(of, name), button)
+
+    def camera_log():
+        """The cameras that were started so far, and how many are on."""
+        started = logged(r"camera on: (\S+)")
+        return started, len(started) - len(logged("camera off"))
 
     def media_player(method, *parameters):
         """Asks the player on the private bus as a shell does."""
@@ -706,16 +771,32 @@ def main():
             shot("06e-search")
             click(68, height - 270)  # the sticker button again closes the panel
 
-        # Video call button in the conversation header.
-        click(width - 108, 24)
+        # Video call button in the conversation header. With one camera there
+        # is nothing to change it for.
+        assert camera_log() == ([], 0), "a camera was opened without a call"
+        click(width - (68 if args.older_service else 108), 24)  # there is no menu after it with an older one
         time.sleep(0.5)
         shot("07-calling")
-        time.sleep(2.5)
-        shot("08-in-call")
-        calls = client.call("list_calls")["calls"]
-        for call in calls:
+        if not args.older_service:
+            until("the camera is on", lambda: camera_log() == (["test.front"], 1))
+            time.sleep(1)
+            shot("08-in-call")
+            call_button("video", "camera", "3")
+            shot("08c-rotate-with-one-camera")
+            xdo("key", "Escape")
+            time.sleep(0.6)
+            assert client.call("list_calls")["calls"], "Escape in the menu of the camera ended the call"
+        else:
+            time.sleep(2.5)
+            # What such a service does once a call was answered on its
+            # notification: the screen of the call stays.
+            open_chat("ana")
+            shot("08-in-call")
+            assert not logged("its screen was left"), "the screen of the call went away"
+        for call in client.call("list_calls")["calls"]:
             client.call("call", account=call["account"], action={"action": "hangup", "call": call["id"]})
         shot("08b-call-ended")
+        assert camera_log()[1] == 0, "the camera is on after the call"
 
         if narrow:
             click(24, 24)  # back to the list
@@ -1082,6 +1163,39 @@ def main():
             click(width // 2, (height - 560 if narrow else (height - 560) // 2) + 130)
             until("it was forwarded", lambda: any(m["content"].get("body") == "Claro que si" for m in held_by("sg-noor").values()))
 
+        def calls():
+            return client.call("list_calls")["calls"]
+
+        def ask_for(command, chat="luis"):
+            """Has the demo make a call, and waits for it."""
+            before = [call["id"] for call in calls()]
+            client.call("send_text", account=account, chat=chat, body=command)
+            new = lambda: [call for call in calls() if call["id"] not in before]
+            return until(f"{command} came", new)[0]["id"]
+
+        def do(action, call, **about):
+            client.call("call", account=account, action={"action": action, "call": call, **about})
+
+        def state_of(call):
+            return next((one["state"]["state"] for one in calls() if one["id"] == call), None)
+
+        def raised_by_calls():
+            """With the window closed, only a call that is to notify brings it
+            back."""
+            client.call("set_settings", changes={"notifications": {"calls": False}})
+            call = ask_for("/call")
+            time.sleep(2)
+            assert not windows(), "a call that is not to notify brought the window back"
+            do("reject", call)
+            client.call("set_settings", changes={"notifications": {"calls": True}})
+            call = ask_for("/call")
+            until("the window came back", windows)
+            xdo("windowsize", windows()[0], str(width), str(height))
+            time.sleep(1)
+            shot("50-incoming-call")
+            do("reject", call)
+            time.sleep(1)
+
         def play_unseen():
             """Playing goes on with the window closed, and the system's controls
             work it."""
@@ -1106,6 +1220,10 @@ def main():
             until("the window came back", windows)
             time.sleep(0.5)
             shot("29-back-again")
+            media_player("org.mpris.MediaPlayer2.Player.Pause")
+            close_window(env["DISPLAY"], windows()[0])
+            until("the window closed", lambda: not windows())
+            raised_by_calls()
             media_player("org.mpris.MediaPlayer2.Player.Previous")
             close_window(env["DISPLAY"], windows()[0])
             print("ui shots: playing to the end without a window", flush=True)
@@ -1155,6 +1273,16 @@ def main():
             shot("46d-only-while-open")
             settings_page("general")
             changes({"service": {"background": True}}, row_end, 137)
+            press(row_middle, 310)
+            xdo("key", "Down", "Return")
+            until("the camera was chosen", lambda: sent()[-1] == {"calls": {"camera": "test.front"}})
+            assert kept()["calls"]["camera"] == "test.front"
+            shot("46g-camera-chosen")
+            client.call("set_settings", changes={"calls": {"camera": "usb.1"}})
+            shot("46h-camera-gone")
+            client.call("set_settings", changes={"calls": {"camera": "last"}})
+            assert not logged("asking the system for its cameras"), "the test asked for the cameras of this machine"
+            assert camera_log()[1] == 0, "the settings opened a camera"
 
             settings_page("notifications")
             shot("46e-notifications")
@@ -1279,9 +1407,12 @@ def main():
             service_there.wait(timeout=10)
             procs.append(subprocess.Popen([daemon], env={**env, "CONFLUENCE_HIDE_FEATURES": "switches"}))
             client = Client(service)
-            start_program(CONFLUENCE_KEEP_SERVICE="1")
+            start_program(CONFLUENCE_KEEP_SERVICE="1", CONFLUENCE_CAMERAS="[]")
             action("settings")
             shot("48-without-switches")
+            settings_page("general")
+            time.sleep(0.5)
+            shot("46i-no-camera")
             settings_page("media")
             to_the_end()
             shot("48b-media-without-switches")
@@ -1296,6 +1427,294 @@ def main():
             start_program(CONFLUENCE_SHOW_ALL_ROWS="1")
             settings_page("privacy")
             shot("24c-privacy-every-row")
+            leave_settings()
+
+        def the_calls():
+            """The screen of a call: its cameras, leaving it, why it ended, and
+            what else there may be."""
+            settings = lambda: client.call("get_settings")["settings"]["calls"]
+            sent = lambda: [asked["changes"] for asked in relay.requests("set_settings")]
+            asked_of_calls = lambda: [asked["action"] for asked in relay.requests("call")]
+            ended = lambda: len(logged(r"\[call\] it ended"))
+            screen = height - 760 if narrow else (height - 680) // 2 - 38  # its top edge, beside that of a phone
+            center = width // 2
+            again = (center, screen + (498 if narrow else 480))
+            leave = (33 if narrow else center - 182, screen + 66)
+
+            def stage():
+                """The pictures of the other side, above one's own."""
+                xdo("mousemove_relative", "--", "1", "1")
+                time.sleep(0.2)
+                xdo("mousemove_relative", "--", "-1", "-1")
+                time.sleep(0.2)
+                _, rows = xwd2png.read(os.path.join(fbdir, "Xvfb_screen0"))
+                return [row[3 * (center - 180):3 * (center + 180)] for row in rows[screen + 160:screen + 500]]
+
+            def pictures(camera, call):
+                """The pictures of this camera come back, and go on coming."""
+                until(f"{camera} is on", lambda: camera_log()[0][-1:] == [camera] and camera_log()[1] == 1)
+                time.sleep(1.5)
+                before = stage()
+                until(f"the pictures of {camera} move", lambda: stage() != before)
+                assert state_of(call) == "active", "the change of camera ended the call"
+
+            def with_cameras(*cameras):
+                leave_program()
+                start_program(CONFLUENCE_CAMERAS=json.dumps(cameras))
+                open_chat("ana")
+
+            with_cameras(*CAMERAS)
+            call = ask_for("/videocall")
+            time.sleep(1)
+            shot("50b-incoming-video-call")
+            assert camera_log()[1] == 0, "a camera is on before the call was answered"
+            do("accept", call)
+            pictures("test.front", call)
+            shot("51-video-call")
+            before = len(sent())
+            call_button("cameras", "flip")
+            pictures("test.back", call)
+            shot("51b-back-camera")
+            assert sent()[before:] == [{"calls": {"last_camera": "test.back"}}], sent()[before:]
+            assert settings()["camera"] == "last", "a flip changed the camera that calls start with"
+
+            # The third one is in the menu only.
+            call_button("cameras", "flip", "3")
+            shot("51c-cameras")
+            click(*((150, height - 98) if narrow else (center + 39, height - 204)))
+            pictures("test.back2", call)
+            shot("51d-third-camera")
+            call_button("cameras", "flip", "3")
+            click(*((150, height - 44) if narrow else (center + 39, height - 168)))
+            until("it was turned", lambda: settings()["rotation"] == {"test.back2": 1})
+            xdo("key", "Escape")
+            pictures("test.back2", call)
+            shot("51e-turned")
+            call_button("cameras", "flip")
+            pictures("test.front", call)
+            call_button("cameras", "flip")
+            pictures("test.back2", call)
+
+            call_button("cameras", "camera")
+            until("the camera is off", lambda: camera_log()[1] == 0)
+            shot("51f-camera-off")
+            call_button("cameras", "camera")
+            pictures("test.back2", call)
+
+            # Somewhere else, and back.
+            click(*leave)
+            until("nobody is filmed", lambda: camera_log()[1] == 0)
+            shot("52-call-bar")
+            assert state_of(call) == "active", "leaving the screen ended the call"
+            click(width - 72, 26)
+            until("it is muted", lambda: calls()[0]["muted"])
+            shot("52b-muted-from-the-bar")
+            click(150, 26)
+            pictures("test.back2", call)
+            shot("52c-back-in-the-call")
+            # A window that is closed would leave nothing to end the call with:
+            # first its screen goes, and then comes back.
+            for on in (0, 1):
+                close_window(env["DISPLAY"], windows()[0])
+                until("the camera follows the screen", lambda: camera_log()[1] == on)
+                time.sleep(1)
+                assert windows() and state_of(call) == "active", "closing the window lost the call"
+            call_button("cameras", "hangup")
+            until("it ended", lambda: not calls())
+            time.sleep(1)
+            assert camera_log()[1] == 0, "the camera is on after the call"
+
+            # One that was chosen, and stays chosen after a flip.
+            chosen = {"camera": "test.back2", "last_camera": None, "rotation": {"test.back2": None}}
+            client.call("set_settings", changes={"calls": chosen})
+            click(width - 108, 24)
+            call = until("the call began", calls)[0]["id"]
+            pictures("test.back2", call)
+            assert settings()["last_camera"] == "test.back2", "the camera a call started with is not the last one used"
+            call_button("cameras", "flip")
+            pictures("test.front", call)
+            until("it is the last one", lambda: settings()["last_camera"] == "test.front")
+            assert settings()["camera"] == "test.back2", "a flip changed the camera that calls start with"
+            do("hangup", call)
+            time.sleep(1)
+
+            # That one is not there any more. Two are enough for the button.
+            with_cameras(*CAMERAS[:2])
+            click(width - 108, 24)
+            call = until("the call began", calls)[0]["id"]
+            pictures("test.front", call)
+            shot("53-two-cameras")
+            # Held, the button opens the menu and changes nothing.
+            started = camera_log()[0]
+            xdo("mousemove", *map(str, place_of("cameras", "flip")), "mousedown", "1")
+            time.sleep(1.2)
+            xdo("mouseup", "1")
+            time.sleep(0.8)
+            shot("53b-held")
+            xdo("key", "Escape")
+            time.sleep(0.6)
+            assert camera_log()[0] == started, "holding the button changed the camera"
+            do("hangup", call)
+            time.sleep(1)
+            client.call("set_settings", changes={"calls": {"camera": "last"}})
+
+            # One that does not start: the one before goes on.
+            with_cameras(CAMERAS[0], {**CAMERAS[1], "id": "test.broken", "source": "videotestsrc num-buffers=0"})
+            click(width - 108, 24)
+            call = until("the call began", calls)[0]["id"]
+            pictures("test.front", call)
+            before = len(sent())
+            call_button("cameras", "flip")
+            until("it did not start", lambda: logged(r"camera test\.broken"))
+            shot("53c-did-not-start")
+            pictures("test.front", call)
+            assert len(sent()) == before, "a camera that did not start is remembered"
+            do("hangup", call)
+            time.sleep(1)
+
+            # The one a call starts with does not start: a tap leads away from
+            # it, also where the cameras do not say how they face.
+            desk = [{"id": id, "name": id, "source": source} for id, source in (
+                ("test.dead", "videotestsrc num-buffers=0"), ("test.desk", "videotestsrc is-live=true pattern=smpte"))]
+            with_cameras(*desk)
+            click(width - 108, 24)
+            call = until("the call began", calls)[0]["id"]
+            until("it did not start", lambda: logged(r"camera test\.dead"))
+            time.sleep(1)
+            call_button("cameras", "flip")
+            pictures("test.desk", call)
+            assert camera_log()[0][-2:] == ["test.dead", "test.desk"], camera_log()
+            do("hangup", call)
+            time.sleep(1)
+
+            # One that stops by itself is off, and is tried again when it is
+            # turned on.
+            with_cameras({**CAMERAS[0], "id": "test.short", "source": "videotestsrc is-live=true num-buffers=120"})
+            click(width - 108, 24)
+            call = until("the call began", calls)[0]["id"]
+            until("it stopped", lambda: logged("the camera stopped"))
+            until("it is off", lambda: not calls()[0]["camera_on"])
+            shot("53d-stopped")
+            before = len(camera_log()[0])
+            call_button("video", "camera")
+            until("it was tried again", lambda: len(camera_log()[0]) == before + 1)
+            do("hangup", call)
+            time.sleep(1)
+            with_cameras(*CAMERAS[:2])
+
+            for reason in REASONS:
+                before = ended()
+                ask_for(f"/call {reason}")
+                until(f"it ended: {reason}", lambda: ended() > before)
+                shot(f"54-ended-{reason}")
+                time.sleep(3)
+            # The last one stays, and can be placed again from its screen.
+            before = len(asked_of_calls())
+            click(*again)
+            call = until("the call began", calls)[0]["id"]
+            assert asked_of_calls()[before:] == [{"action": "start", "chat": "luis", "video": False}], asked_of_calls()[before:]
+            shot("54b-calling-again")
+            do("hangup", call)
+            time.sleep(1)
+            # Hung up before the service told of the next one: that one ends
+            # without ever being on screen.
+            ask_for("/call lost")
+            until("it ended", lambda: not calls())
+            time.sleep(1)
+            before = len(asked_of_calls())
+            with relay.telling:
+                click(*again)
+                until("the call began", calls)
+                shot("54c-placing")
+                call_button("voice", "mute")
+                call_button("voice", "hangup")
+            until("it was given up", lambda: not calls())
+            time.sleep(1)
+            shot("54d-given-up")
+            assert [asked["action"] for asked in asked_of_calls()[before:]] == ["start", "hangup"], asked_of_calls()[before:]
+
+            # Without sound for a while, and with another call meanwhile.
+            call = ask_for("/call reconnecting")
+            other = ask_for("/call", "ana")
+            until("the sound is lost", lambda: next(one for one in calls() if one["id"] == call)["reconnecting"])
+            shot("55-reconnecting")
+            assert state_of(other) == "ringing", "the second call was declined"
+            assert not [asked for asked in asked_of_calls() if asked["action"] == "reject"]
+            # Hung up from the bar: that call is over, and the other one rings.
+            click(*leave)
+            click(width - 30, 26)
+            until("the first one ended", lambda: state_of(call) is None)
+            time.sleep(1)
+            shot("56-the-other-call")
+            do("reject", other)
+            time.sleep(1)
+            # The same when the first one loses its connection.
+            client.call("send_text", account=account, chat="ana", body="/call")
+            time.sleep(0.5)
+            call = ask_for("/call lost")
+            until("the other one waits", lambda: len(calls()) == 2)
+            other = next(one["id"] for one in calls() if one["id"] != call)
+            until("the first one ended", lambda: state_of(call) is None)
+            shot("56b-instead-of-the-lost-one")
+            click(*((81, height - 94) if narrow else (center - 134, height - 114)))
+            until("it was declined on its screen", lambda: {"action": "reject", "call": other} in asked_of_calls())
+            until("it ended", lambda: not calls())
+            time.sleep(1)
+
+            # One that does not begin.
+            ask_for("/call connecting")
+            time.sleep(5)
+            shot("n24-connecting")
+            time.sleep(3.5)
+            shot("n24-connecting-call-again")
+            before = len(asked_of_calls())
+            click(*again)
+            until("it was placed again", lambda: len(asked_of_calls()) == before + 2)
+            assert [asked["action"] for asked in asked_of_calls()[before:]] == ["hangup", "start"]
+            call = until("the call began", calls)[0]["id"]
+            until("it is answered", lambda: state_of(call) == "active")
+            shot("n24-called-again")
+            do("hangup", call)
+            time.sleep(1)
+
+            # A phone that can move the sound to its loudspeaker.
+            phone = subprocess.Popen([sys.executable, "-c", PHONE_AUDIO], env=env, stdout=subprocess.PIPE, text=True)
+            procs.insert(0, phone)
+            assert phone.stdout.readline() == "there\n"
+            # With somebody who has a picture.
+            face = os.path.join(home, "face.png")
+            write_png(face, 200, 200, (40, 120, 90, 255))
+            relay.tell("chat", chat={**next(c for c in client.call("list_chats")["chats"] if c["id"] == "ana"), "avatar": face})
+            time.sleep(0.5)
+            click(width - 68, 24)
+            call = until("the call began", calls)[0]["id"]
+            until("the call-audio service was found", lambda: logged("call-audio service answers"))
+            time.sleep(1)
+            shot("57-speaker")
+            call_button("speaker", "speaker")
+            shot("57b-speaker-on")
+            spoken = subprocess.run(
+                ["gdbus", "call", "--session", "--dest", CALL_AUDIO, "--object-path", "/org/mobian_project/CallAudio",
+                 "--method", "org.freedesktop.DBus.Properties.Get", CALL_AUDIO, "SpeakerState"],
+                env=env, stdout=subprocess.PIPE, text=True, timeout=20,
+            ).stdout
+            assert "uint32 1" in spoken, spoken
+            do("hangup", call)
+            time.sleep(1)
+            # As many buttons as there may be, on the narrowest phone.
+            if narrow:
+                xdo("windowsize", windows()[0], str(NARROWEST), str(height))
+            call = ask_for("/videocall")
+            do("accept", call)
+            pictures("test.front", call)
+            shot("57c-every-button")
+            do("hangup", call)
+            time.sleep(1)
+
+            with open(app_log, encoding="utf-8", errors="replace") as f:
+                pipelines = re.findall(r"camera on: (.*)", f.read())
+            assert pipelines and all("(videotestsrc " in pipeline for pipeline in pipelines), pipelines
+            assert not logged("asking the system for its cameras"), "the test asked for the cameras of this machine"
 
         def settings_of_an_older_service():
             action("settings")
@@ -1367,6 +1786,7 @@ def main():
             come_back()
             the_settings()
             settings_of_others()
+            the_calls()
         client.call("hello")
         ok = all(p.poll() is None for p in procs)
         print("ui shots:", "ok" if ok else "A PROCESS DIED", "->", out)

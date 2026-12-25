@@ -492,17 +492,86 @@ row:selected .network-badge {
 }
 
 /* Calls */
+.call-page {
+  background-image: linear-gradient(to bottom, alpha(@accent_bg_color, 0.35), @window_bg_color 70%);
+}
+.call-top {
+  padding: 6px 14px 0 6px;
+  min-height: 44px;
+}
+.call-leave {
+  min-width: 44px;
+  min-height: 44px;
+}
+.call-who {
+  padding: 6px 18px;
+}
+.call-ring {
+  border-radius: 9999px;
+  background-color: alpha(@accent_bg_color, 0.12);
+}
+.call-ring.outer {
+  background-color: alpha(@accent_bg_color, 0.06);
+}
+button.call-again {
+  min-height: 44px;
+  padding: 0 18px;
+  color: @accent_color;
+}
+.call-controls {
+  padding: 18px 0 24px 0;
+}
+.call-answers {
+  padding: 18px 40px 30px 40px;
+}
 .call-button {
-  min-width: 56px;
-  min-height: 56px;
+  min-width: 64px;
+  min-height: 64px;
+  padding: 0;
+  -gtk-icon-size: 24px;
+}
+.call-button.small {
+  min-width: 48px;
+  min-height: 48px;
+  margin-top: 8px;
+  -gtk-icon-size: 20px;
+}
+.call-button.large {
+  min-width: 72px;
+  min-height: 72px;
+  -gtk-icon-size: 28px;
+}
+/* A switch that is on, or something that was turned off. */
+.call-button.lit {
+  background-color: @window_fg_color;
+  color: @window_bg_color;
 }
 .call-button.success {
   background-color: @success_bg_color;
   color: @success_fg_color;
 }
+.call-button.ends {
+  background-color: @destructive_bg_color;
+  color: @destructive_fg_color;
+}
 .call-video {
   border-radius: 12px;
   background-color: black;
+}
+.call-own {
+  margin: 0 12px 12px 0;
+  border-radius: 12px;
+  /* Dark pictures over dark ones. */
+  box-shadow: 0 0 0 1px alpha(white, 0.3);
+}
+.call-bar {
+  min-height: 44px;
+  padding: 0 6px;
+  background-color: @success_bg_color;
+  color: @success_fg_color;
+}
+button.call-back {
+  padding: 4px 6px;
 }
 
 .sticker-panel {

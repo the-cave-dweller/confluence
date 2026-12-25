@@ -115,6 +115,8 @@ pub enum Aged {
 pub enum Row {
     Background,
     Autostart,
+    /// The camera that video calls start with.
+    Camera,
     Notify,
     Preview,
     Sound,
@@ -160,6 +162,7 @@ impl Row {
         let parts: Vec<&str> = match self {
             Row::Background => vec!["service", "background"],
             Row::Autostart => vec!["service", "autostart"],
+            Row::Camera => vec!["calls", "camera"],
             Row::Notify => vec!["notifications", "enabled"],
             Row::Preview => vec!["notifications", "preview"],
             Row::Sound => vec!["notifications", "sound"],
@@ -234,6 +237,8 @@ pub struct Facts<'a> {
     pub settings: Option<&'a Settings>,
     pub accounts: &'a [Account],
     pub usage: Option<&'a StorageUsage>,
+    /// How many there are. Nothing until they were looked for.
+    pub cameras: Option<usize>,
     /// Shows also the rows that need an account of another network. For
     /// tests.
     pub every_row: bool,
@@ -286,11 +291,14 @@ impl Facts<'_> {
     }
 
     fn general(&self, settings: &Settings) -> Vec<Line> {
-        if !self.has(feature::SWITCHES) {
-            return Vec::new();
+        let mut lines = Vec::new();
+        if self.has(feature::SWITCHES) {
+            let ends = (!settings.service.background).then(|| tr("Needs \"Stay connected with the window closed\""));
+            lines.extend([Line::plain(Row::Background), Line::unless(Row::Autostart, ends)]);
         }
-        let ends = (!settings.service.background).then(|| tr("Needs \"Stay connected with the window closed\""));
-        vec![Line::plain(Row::Background), Line::unless(Row::Autostart, ends)]
+        // This program sees to it by itself, and the service only keeps it.
+        lines.push(Line::unless(Row::Camera, (self.cameras == Some(0)).then(|| tr("No camera found"))));
+        lines
     }
 
     fn notifications(&self, settings: &Settings) -> Vec<Line> {
@@ -404,7 +412,7 @@ mod tests {
     /// The rows of a page.
     fn lines(page: Page, names: &[&str], settings: &Settings, accounts: &[Account]) -> Vec<Line> {
         let features: Vec<String> = names.iter().map(|name| name.to_string()).collect();
-        let facts = Facts { features: Some(&features), settings: Some(settings), accounts, usage: None, every_row: false };
+        let facts = Facts { features: Some(&features), settings: Some(settings), accounts, usage: None, cameras: None, every_row: false };
         match facts.sheet(page) {
             Sheet::Rows(lines) => lines,
             other => panic!("{page:?}: {other:?}"),
@@ -439,7 +447,7 @@ mod tests {
         let (settings, accounts) = (Settings::default(), two());
         let features: Vec<String> = [feature::TRANSFERS, feature::STORAGE].map(String::from).to_vec();
         // Whatever is known from the one before it.
-        let older = Facts { features: Some(&features), settings: Some(&settings), accounts: &accounts, usage: None, every_row: true };
+        let older = Facts { features: Some(&features), settings: Some(&settings), accounts: &accounts, usage: None, cameras: None, every_row: true };
         for page in Page::ALL.into_iter().filter(|page| *page != Page::Appearance) {
             assert_eq!(older.sheet(page), Sheet::Older, "{page:?}");
             // Nor is one that is not there taken for an older one.
@@ -456,8 +464,9 @@ mod tests {
         let (settings, accounts) = (Settings::default(), [two(), vec![account("whatsapp-1", Protocol::Whatsapp)]].concat());
         let names = &EVERY[..3];
         let features: Vec<String> = names.iter().map(|name| name.to_string()).collect();
-        let facts = Facts { features: Some(&features), settings: Some(&settings), accounts: &accounts, usage: None, every_row: true };
-        assert_eq!(facts.pages(), [Page::Media, Page::Storage, Page::Privacy, Page::Appearance, Page::Accounts]);
+        let facts = Facts { features: Some(&features), settings: Some(&settings), accounts: &accounts, usage: None, cameras: None, every_row: true };
+        assert_eq!(facts.pages(), [Page::General, Page::Media, Page::Storage, Page::Privacy, Page::Appearance, Page::Accounts]);
+        assert_eq!(rows(&lines(Page::General, names, &settings, &accounts)), [Row::Camera]);
         assert!(!rows(&lines(Page::Media, names, &settings, &accounts)).contains(&Row::ImportStickers));
         assert_eq!(rows(&lines(Page::Privacy, names, &settings, &accounts)), [Row::ReadReceipts, Row::Typing, Row::Played]);
         let ids = ["matrix-1", "telegram-1", "whatsapp-1"].map(|id| Row::Account(id.into()));
@@ -472,7 +481,7 @@ mod tests {
     fn every_page_has_its_rows_in_order() {
         let (settings, accounts) = (Settings::default(), two());
         let of = |page| rows(&lines(page, &EVERY, &settings, &accounts));
-        assert_eq!(of(Page::General), [Row::Background, Row::Autostart]);
+        assert_eq!(of(Page::General), [Row::Background, Row::Autostart, Row::Camera]);
         let (first, second) = (Row::Notifies("matrix-1".into()), Row::Notifies("telegram-1".into()));
         assert_eq!(of(Page::Notifications), [Row::Notify, Row::Preview, Row::Sound, Row::Groups, Row::Calls, first, second]);
         // One account needs no switch of its own.
@@ -523,7 +532,7 @@ mod tests {
         grey(&paused, Row::Notifies("matrix-1".into()), tr("The account is paused"));
         assert_eq!(line(&paused, Row::Notifies("telegram-1".into())), Line::plain(Row::Notifies("telegram-1".into())));
         let features = EVERY.map(String::from);
-        let facts = Facts { features: Some(&features), settings: Some(&settings), accounts: &accounts, usage: None, every_row: false };
+        let facts = Facts { features: Some(&features), settings: Some(&settings), accounts: &accounts, usage: None, cameras: None, every_row: false };
         let page = facts.account("matrix-1");
         grey(&page, Row::Reconnect, tr("The account is paused"));
         grey(&page, Row::Notifies("matrix-1".into()), tr("The account is paused"));
@@ -544,7 +553,7 @@ mod tests {
         assert_eq!(line(&telegram, Row::Typing).note, Some(tr("Telegram's terms ask apps to show it")));
         assert!(telegram.iter().all(|line| !line.greyed), "both can still be turned off");
         let features = EVERY.map(String::from);
-        let facts = Facts { features: Some(&features), settings: Some(&settings), accounts: &[], usage: None, every_row: true };
+        let facts = Facts { features: Some(&features), settings: Some(&settings), accounts: &[], usage: None, cameras: None, every_row: true };
         assert!(matches!(facts.sheet(Page::Privacy), Sheet::Rows(lines) if rows(&lines).contains(&Row::Online)));
     }
 
@@ -554,7 +563,7 @@ mod tests {
         let features = EVERY.map(String::from);
         let of = |account: Account| {
             let accounts = [account];
-            let facts = Facts { features: Some(&features), settings: Some(&settings), accounts: &accounts, usage: None, every_row: false };
+            let facts = Facts { features: Some(&features), settings: Some(&settings), accounts: &accounts, usage: None, cameras: None, every_row: false };
             rows(&facts.account("a"))
         };
         let notes = Row::Notifies("a".into());
@@ -567,7 +576,23 @@ mod tests {
         let bridge = BridgeState { network: "signal".into(), connected: true, ..Default::default() };
         let beeper = Account { bridges: vec![bridge], needs_verification: true, ..well };
         assert_eq!(of(beeper), [Row::Bridges, Row::Reconnect, Row::Unlock, notes, Row::Remove]);
-        assert!(Facts { features: Some(&features), settings: Some(&settings), accounts: &[], usage: None, every_row: false }.account("a").is_empty());
+        assert!(Facts { features: Some(&features), settings: Some(&settings), accounts: &[], usage: None, cameras: None, every_row: false }.account("a").is_empty());
+    }
+
+    #[test]
+    fn the_camera_is_greyed_where_there_is_none() {
+        let (settings, features) = (Settings::default(), EVERY.map(String::from));
+        let of = |cameras| {
+            let facts = Facts { features: Some(&features), settings: Some(&settings), accounts: &[], usage: None, cameras, every_row: false };
+            match facts.sheet(Page::General) {
+                Sheet::Rows(lines) => line(&lines, Row::Camera),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(of(Some(0)), Line { row: Row::Camera, note: Some(tr("No camera found")), greyed: true });
+        assert_eq!(of(Some(1)), Line::plain(Row::Camera));
+        // They are being looked for.
+        assert_eq!(of(None), Line::plain(Row::Camera));
     }
 
     #[test]
@@ -575,7 +600,7 @@ mod tests {
         let (settings, features) = (Settings::default(), EVERY.map(String::from));
         let of = |usage: &StorageUsage| {
             let facts =
-                Facts { features: Some(&features), settings: Some(&settings), accounts: &[], usage: Some(usage), every_row: false };
+                Facts { features: Some(&features), settings: Some(&settings), accounts: &[], usage: Some(usage), cameras: None, every_row: false };
             match facts.sheet(Page::Storage) {
                 Sheet::Rows(lines) => lines,
                 other => panic!("{other:?}"),

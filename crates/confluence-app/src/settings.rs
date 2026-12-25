@@ -19,6 +19,7 @@ use gtk::{glib, pango};
 use serde_json::Value;
 
 use crate::appearance::Theme;
+use crate::cameras::{self, Camera};
 use crate::client::Client;
 use crate::i18n::tr;
 use crate::sticker_sync::SyncRow;
@@ -93,6 +94,8 @@ pub struct Dialog {
     /// Whether the usage was asked for, and whether it changed since.
     asking: Cell<bool>,
     stale: Cell<bool>,
+    /// The cameras there were when the page about them was opened.
+    cameras: Rc<RefCell<Option<Vec<Camera>>>>,
     sync: RefCell<Option<Rc<SyncRow>>>,
     /// Restarts a service of an older version, on the page about it.
     restart: RefCell<Option<gtk::Button>>,
@@ -192,6 +195,7 @@ impl Dialog {
                 usage: RefCell::default(),
                 asking: Cell::new(false),
                 stale: Cell::new(false),
+                cameras: Rc::default(),
                 sync: RefCell::default(),
                 restart: RefCell::default(),
                 client,
@@ -338,6 +342,18 @@ impl Dialog {
         self.refresh();
     }
 
+    /// Finds out which cameras there are. None of them is opened.
+    fn look_for_cameras(&self) {
+        let weak = self.me.clone();
+        glib::spawn_future_local(async move {
+            let there = cameras::list().await;
+            if let Some(this) = weak.upgrade() {
+                *this.cameras.borrow_mut() = Some(there);
+                this.refresh();
+            }
+        });
+    }
+
     /// Whether the service can be restarted now: a call would end with it.
     fn ask_calls(&self) {
         let Some(restart) = self.restart.borrow().clone() else { return };
@@ -357,6 +373,7 @@ impl Dialog {
             settings: settings.or(own.as_ref()),
             accounts: &accounts,
             usage: usage.as_deref(),
+            cameras: self.cameras.borrow().as_ref().map(Vec::len),
             every_row: self.every_row,
         })
     }
@@ -601,7 +618,7 @@ impl Dialog {
 
     /// A list to choose from. `choices` gives what there is for a value, which
     /// is always among them.
-    fn choice(&self, row: Row, title: &str, choices: fn(&Value) -> Choices) -> adw::ComboRow {
+    fn choice(&self, row: Row, title: &str, choices: impl Fn(&Value) -> Choices + 'static) -> adw::ComboRow {
         let widget = adw::ComboRow::new();
         widget.set_title(title);
         self.follow(&row, &widget, "");
@@ -701,7 +718,7 @@ mod tests {
         let items = items.map(|(class, bytes)| StorageItem { class, bytes, files: 1, clearable: true }).to_vec();
         let usage = StorageUsage { items, ..Default::default() };
         let of = |page, settings: &Settings, accounts: &[Account], usage| {
-            summary(page, &Facts { features: Some(&[]), settings: Some(settings), accounts, usage, every_row: false })
+            summary(page, &Facts { features: Some(&[]), settings: Some(settings), accounts, usage, cameras: None, every_row: false })
         };
         assert_eq!(of(Page::Notifications, &settings, &accounts, None).unwrap(), tr("On"));
         settings.service.background = false;
@@ -720,7 +737,7 @@ mod tests {
             assert_eq!(of(page, &settings, &accounts, Some(&usage)), None);
         }
         // Nothing is known of an older service.
-        let older = Facts { features: Some(&[]), settings: None, accounts: &accounts, usage: None, every_row: false };
+        let older = Facts { features: Some(&[]), settings: None, accounts: &accounts, usage: None, cameras: None, every_row: false };
         assert!(Page::ALL.iter().all(|page| summary(*page, &older).is_none()));
     }
 }

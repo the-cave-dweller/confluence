@@ -2,6 +2,7 @@
 //! have an overlay of their own: one of the window's would come up behind the
 //! dialog, or over the field being written in.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -58,6 +59,20 @@ pub fn on(overlay: &adw::ToastOverlay, seconds: u32) -> Toast {
             overlay.add_toast(plain(&text, seconds));
         }
     })
+}
+
+/// Shows a text on an overlay that was only just put on screen, as soon as it
+/// is there.
+pub fn once_there(overlay: &adw::ToastOverlay, seconds: u32, text: &str) {
+    if overlay.is_mapped() {
+        return overlay.add_toast(plain(text, seconds));
+    }
+    let text = Cell::new(Some(text.to_string()));
+    overlay.connect_map(move |overlay| {
+        if let Some(text) = text.take() {
+            overlay.add_toast(plain(&text, seconds));
+        }
+    });
 }
 
 /// Shows texts on an overlay while it is on screen, and gives them to

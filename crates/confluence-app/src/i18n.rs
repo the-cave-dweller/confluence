@@ -756,6 +756,19 @@ const ES: &[(&str, &str)] = &[
     ("Reconnect", "Reconectar"),
     ("Link again", "Volver a vincular"),
     ("Remove account", "Quitar la cuenta"),
+    ("Switch camera", "Cambiar de cámara"),
+    ("Rotate picture", "Girar imagen"),
+    ("Could not start that camera", "No se pudo iniciar esa cámara"),
+    ("No camera found", "No se encontró ninguna cámara"),
+    ("Calls", "Llamadas"),
+    ("Camera for video calls", "Cámara para videollamadas"),
+    ("Last used", "La última usada"),
+    ("{} (not connected)", "{} (no conectada)"),
+    ("Turn the microphone on", "Activar el micrófono"),
+    ("Speaker", "Altavoz"),
+    ("Call again", "Volver a llamar"),
+    ("Reconnecting…", "Reconectando…"),
+    ("Call with {} · {}", "Llamada con {} · {}"),
 ];
 
 fn spanish() -> bool {
