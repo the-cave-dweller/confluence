@@ -175,6 +175,29 @@ private Q_SLOTS:
         QCOMPARE(chatsShown(), QStringList{"ana"});
     }
 
+    // The mark made by hand goes when the chat is opened, and not when the
+    // window is come back to.
+    void aChatThatWasMarkedIsReadOnOpeningIt()
+    {
+        QJsonObject marked = chat("bea");
+        marked["marked_unread"] = true;
+        chats_ = {chat("ana"), marked};
+        p_->link.start();
+        QTRY_COMPARE(p_->chats.rowCount(), 2);
+        p_->shell.pickChat("a", "ana");
+        p_->shell.setChatShown(true);
+        QTest::qWait(30);
+        QVERIFY(peer_->asked("mark_read").isEmpty());
+        p_->shell.pickChat("a", "bea");
+        QTRY_COMPARE(peer_->asked("mark_read").size(), 1);
+        QCOMPARE(peer_->asked("mark_read").first()["chat"].toString(), "bea");
+        // Marked while it is open, it stays so.
+        p_->shell.setChatShown(false);
+        p_->shell.setChatShown(true);
+        QTest::qWait(30);
+        QCOMPARE(peer_->asked("mark_read").size(), 1);
+    }
+
     void aChatListThatComesLateIsOlderThanWhatWasReported()
     {
         chats_ = {chat("ana"), chat("bea"), chat("carl"), chat("dora", 0, "gone")};

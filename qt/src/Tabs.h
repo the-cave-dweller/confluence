@@ -4,12 +4,23 @@
 #include <QJsonObject>
 #include <QStringList>
 #include <QVariantMap>
+#include <functional>
 #include <optional>
 
 // What the list of chats shows: the tab of a network, the toggles beside the
 // tabs, and the account that narrows a tab down. `ChatList` holds the choice,
 // and these are its rules. The network of a chat is the one of
 // `networks::of`: empty while its account is not known.
+
+// Whether there is something to read in a chat, or the user marked it so.
+bool isUnread(const QJsonObject &chat);
+
+// How many chats the archive has, and how many of those are unread, muted ones
+// too.
+struct Archived {
+    int chats = 0, unread = 0;
+    bool operator==(const Archived &) const = default;
+};
 
 // What the user looks at.
 struct Choice {
@@ -31,14 +42,23 @@ struct Choice {
     QJsonObject changes(const Choice &before, const std::optional<Choice> &kept) const;
 
     // Whether the list has a chat of this network. Archived ones only show up
-    // when searched for. One that `stays` was opened, and does not go from
-    // under the user because it is read by that.
+    // when searched for, and in the archive. One that `stays` was opened, and
+    // does not go from under the user because it is read by that.
     bool shows(const QJsonObject &chat, const QString &network, bool stays) const;
+    // Whether the archive has it. The toggles are for the list, and leave it
+    // as it is.
+    bool archives(const QJsonObject &chat, const QString &network) const;
+    // What the archive has of these. `networkOf` gives the network of a chat.
+    Archived archived(const QList<QJsonObject> &chats, const std::function<QString(const QJsonObject &)> &networkOf) const;
     // The same, with as little changed as it takes for the list to have a chat
     // that was opened from outside of it.
     Choice revealing(const QJsonObject &chat, const QString &network, bool stays) const;
     // What the list says when it has nothing to show because of a toggle.
     QString nothing() const;
+
+private:
+    // Whether it is of the tab, and through the account that was chosen.
+    bool isIn(const QJsonObject &chat, const QString &network) const;
 };
 
 // What there is to choose from.

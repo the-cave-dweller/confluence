@@ -31,6 +31,9 @@ Base.TextField {
             anchors.verticalCenter: parent.verticalCenter
             text: field.hint
             color: Theme.dim
+            // Long words get smaller before they are cut.
+            fontSizeMode: Text.HorizontalFit
+            minimumPixelSize: Theme.small
             wrapMode: Text.NoWrap
             width: parent.width - x - 8
             elide: Text.ElideRight

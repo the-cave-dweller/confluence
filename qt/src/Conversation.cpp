@@ -68,11 +68,17 @@ Conversation::Conversation(Link *link, Accounts *accounts, ChatList *chats, Tran
             Q_EMIT headerChanged();
         }
     });
-    connect(chats, &ChatList::removed, this, [this](const ChatKey &key) {
+    connect(chats, &ChatList::emptied, this, &Conversation::startOver);
+    connect(chats, &ChatList::gone, this, [this](const ChatKey &key) {
         if (isOpen() && key == this->key())
             close();
+        // What was written in it goes with it.
         drafts_.remove(key);
         unsent_.remove(key);
+    });
+    connect(accounts, &Accounts::removed, this, [this](const QString &account) {
+        if (isOpen() && account == this->account())
+            close();
     });
     connect(accounts, &Accounts::changed, this, &Conversation::headerChanged);
     connect(link, &Link::event, this, [this](const QJsonObject &event) {
@@ -887,11 +893,31 @@ void Conversation::keepDrafts(const QJsonObject &event)
     };
     if (is(draft->reply.value("id").toString(), [](const QJsonObject &message) { return kindOf(message) == QLatin1String("deleted"); }))
         draft->reply.clear();
-    if (!is(draft->edit.value("id").toString(), [](const QJsonObject &message) { return !messages::isText(message); }))
-        return;
-    if (!isSameText(draft->edit, draft->edited) && !draft->edited.trimmed().isEmpty())
-        giveBack(key, {{++turn_, draft->edited, {}}});
-    draft->edit = {};
+    if (is(draft->edit.value("id").toString(), [](const QJsonObject &message) { return !messages::isText(message); }))
+        freeEdit(key, *draft);
+}
+
+void Conversation::freeEdit(const ChatKey &key, Draft &draft)
+{
+    if (!draft.edit.isEmpty() && !isSameText(draft.edit, draft.edited) && !draft.edited.trimmed().isEmpty())
+        giveBack(key, {{++turn_, draft.edited, {}}});
+    draft.edit = {};
+}
+
+// None of the messages of a chat is left. What is being written there stays,
+// without the one that it was about.
+void Conversation::startOver(const ChatKey &key)
+{
+    if (isOpen() && key == this->key()) {
+        if (editing_)
+            leaveEditOf(editing_->message["id"].toString());
+        if (!reply_.isEmpty())
+            replyTo({});
+        reload();
+    } else if (const auto draft = drafts_.find(key); draft != drafts_.end()) {
+        draft->reply.clear();
+        freeEdit(key, *draft);
+    }
 }
 
 void Conversation::deliver(const QJsonObject &request, const std::function<void(const QString &)> &done)

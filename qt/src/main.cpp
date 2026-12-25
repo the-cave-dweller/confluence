@@ -5,8 +5,10 @@
 #include "Background.h"
 #include "Calls.h"
 #include "ChatList.h"
+#include "ChatMenu.h"
 #include "Conversation.h"
 #include "EmojiView.h"
+#include "Everywhere.h"
 #include "Film.h"
 #include "Found.h"
 #include "Gallery.h"
@@ -16,6 +18,7 @@
 #include "Log.h"
 #include "Motion.h"
 #include "Mpris.h"
+#include "NewChat.h"
 #include "Outgoing.h"
 #include "Pictures.h"
 #include "Player.h"
@@ -117,6 +120,9 @@ int main(int argc, char **argv)
     Shared shared(&link, &chat);
     Found found(&link, &chat);
     Targets targets(&chats, &accounts);
+    ChatActs chatActs(&link, &accounts, &chats);
+    Everywhere everywhere(&link, &accounts, &chats);
+    NewChat newChat(&link, &accounts, &chats, &settings);
     Outgoing outgoing(&chat, &settings, &link);
     Library library(&link, &accounts);
     SignIn signIn(&link);
@@ -141,6 +147,9 @@ int main(int argc, char **argv)
     QObject::connect(&player, &Player::toast, &shell, say);
     QObject::connect(&shared, &Shared::toast, &shell, say);
     QObject::connect(&found, &Found::toast, &shell, say);
+    QObject::connect(&chatActs, &ChatActs::toast, &shell, say);
+    QObject::connect(&everywhere, &Everywhere::toast, &shell, say);
+    QObject::connect(&newChat, &NewChat::toast, &shell, say);
     QObject::connect(&outgoing, &Outgoing::toast, &shell, say);
     // The other side is told that a voice message is on its way.
     QObject::connect(&recorder, &Recorder::activeChanged, &chat, [&chat, &recorder] { chat.recording(recorder.active()); });
@@ -172,10 +181,14 @@ int main(int argc, char **argv)
     bridge("Found", &found);
     bridge("Targets", &targets);
     bridge("Outgoing", &outgoing);
+    bridge("ChatActs", &chatActs);
+    bridge("Everywhere", &everywhere);
+    bridge("NewChat", &newChat);
     StickerView::setLibrary(&library);
     VideoItem::setCalls(&calls);
     DropSpot::setOutgoing(&outgoing);
     qmlRegisterUncreatableType<MediaList>(uri, 1, 0, "MediaList", QStringLiteral("Shared has them"));
+    qmlRegisterUncreatableType<People>(uri, 1, 0, "People", QStringLiteral("NewChat has them"));
     qmlRegisterType<StickerView>(uri, 1, 0, "StickerView");
     qmlRegisterType<EmojiView>(uri, 1, 0, "EmojiView");
     qmlRegisterType<DropSpot>(uri, 1, 0, "DropSpot");

@@ -9,20 +9,13 @@
 
 #include <algorithm>
 
-namespace {
-
-// Letters shown before a match.
-constexpr qsizetype BEFORE = 24;
-
-} // namespace
-
-Excerpt Excerpt::of(const QString &text, const QString &query)
+Excerpt Excerpt::of(const QString &text, const QString &query, qsizetype before)
 {
     const QString line = messages::oneLine(text), wanted = messages::oneLine(query);
     const qsizetype at = wanted.isEmpty() ? -1 : line.indexOf(wanted, 0, Qt::CaseInsensitive);
     if (at < 0)
         return {line};
-    qsizetype from = std::max<qsizetype>(0, at - BEFORE);
+    qsizetype from = std::max<qsizetype>(0, at - before);
     if (from > 0) {
         // From the start of a word where one is near, and never from the
         // middle of a sign.

@@ -66,7 +66,7 @@ Recorder::Recorder(ChatList *chats, Conversation *chat, Calls *calls, QObject *p
     connect(chat, &Conversation::recordingRefused, this, &Recorder::giveBack);
     connect(chat, &Conversation::opened, this, [this, chat] { setChat(chat->key()); });
     connect(chat, &Conversation::closed, this, [this] { setChat({}); });
-    connect(chats, &ChatList::removed, this, &Recorder::forget);
+    connect(chats, &ChatList::gone, this, &Recorder::forget);
     // A call takes the microphone and covers the composer.
     connect(calls, &Calls::begins, this, &Recorder::keep);
 }

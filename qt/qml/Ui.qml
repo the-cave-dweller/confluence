@@ -23,11 +23,19 @@ QtObject {
     // The message whose menu is open: its bubble stands out. And how far the
     // messages move up so that the menu does not cover it.
     property string marked
+    // And the chat whose menu is, as `ChatMenu.key` names it.
+    property string about
     property real lift: 0
 
     // `action` runs `yes`; anything else that closes it runs `no`.
     function ask(title, text, action, destructive, yes, no) {
         host.asker.start({ title: title, text: text, action: action, destructive: destructive, yes: yes, no: no });
+    }
+    // Before something of a chat is lost. `question`: {title, text, action} and,
+    // where the other side can lose it too, the words of a `tick` with those
+    // that are true once it is on. `yes` gets whether it is.
+    function warn(question, yes) {
+        host.asker.start(Object.assign({ destructive: true, yes: yes }, question));
     }
     // The same with a line to write in, given to `yes`.
     function prompt(title, text, label, secret, action, yes) {
@@ -52,7 +60,7 @@ QtObject {
     // point of it. One with `entries` of its own shows those instead, and one
     // that `stays` leaves the menu open. `more`:
     // `sheet`, at the foot of a narrow window; `reactions`, {mine, run(emoji)},
-    // a row of them on top; `message`, the one it is about.
+    // a row of them on top; `message` or `chat`, the one it is about.
     function menu(item, entries, position, more) {
         host.menus.show(item, entries, position, more ?? {});
     }

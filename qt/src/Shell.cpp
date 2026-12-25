@@ -179,8 +179,13 @@ void Shell::show(const ChatKey &key)
     // One that was asked for before it is no longer wanted.
     pending_ = {};
     chats_->setOpened(key);
+    const QJsonObject chat = chats_->find(key);
     if (chat_->key() != key)
-        chat_->show(chats_->find(key));
+        chat_->show(chat);
+    // The mark made by hand is for the next time it is opened, which is now.
+    // Coming back to the window does not take it away.
+    if (chat["marked_unread"].toBool() && chat["unread"].toInt() == 0)
+        link_->send({{"method", "mark_read"}, {"account", key.first}, {"chat", key.second}});
     Q_EMIT chatWanted();
 }
 
@@ -279,7 +284,8 @@ QString Shell::clock(qint64 ms) const
 
 void Shell::act(const QString &name, const QString &parameter)
 {
-    static const QStringList screens{QStringLiteral("add-account"), QStringLiteral("settings"), QStringLiteral("stickers"), QStringLiteral("about")};
+    static const QStringList screens{
+        QStringLiteral("add-account"), QStringLiteral("new-chat"), QStringLiteral("settings"), QStringLiteral("stickers"), QStringLiteral("about")};
     // Two pages of the settings had a screen of their own once.
     static const QStringList pagesOnce{QStringLiteral("accounts"), QStringLiteral("appearance")};
     if (name == QLatin1String("quit")) {

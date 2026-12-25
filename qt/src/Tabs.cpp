@@ -16,17 +16,17 @@ const QString ALL = QStringLiteral("all");
 // on.
 constexpr int ENOUGH = 15;
 
-bool isUnread(const QJsonObject &chat)
-{
-    return chat["unread"].toInt() > 0 || chat["marked_unread"].toBool();
-}
-
 bool isGroup(const QJsonObject &chat)
 {
     return chat["kind"].toString() == QLatin1String("group");
 }
 
 } // namespace
+
+bool isUnread(const QJsonObject &chat)
+{
+    return chat["unread"].toInt() > 0 || chat["marked_unread"].toBool();
+}
 
 Choice Choice::remembered(const QVariantMap &settings)
 {
@@ -47,10 +47,30 @@ QJsonObject Choice::changes(const Choice &before, const std::optional<Choice> &k
     return out;
 }
 
+bool Choice::isIn(const QJsonObject &chat, const QString &network) const
+{
+    return (tab.isEmpty() || tab == network) && (account.isEmpty() || account == chat["account"].toString());
+}
+
 bool Choice::shows(const QJsonObject &chat, const QString &network, bool stays) const
 {
-    return !chat["archived"].toBool() && (tab.isEmpty() || tab == network) && (account.isEmpty() || account == chat["account"].toString())
-        && (!unread || stays || isUnread(chat)) && (!groups || isGroup(chat));
+    return !chat["archived"].toBool() && isIn(chat, network) && (!unread || stays || isUnread(chat)) && (!groups || isGroup(chat));
+}
+
+bool Choice::archives(const QJsonObject &chat, const QString &network) const
+{
+    return chat["archived"].toBool() && isIn(chat, network);
+}
+
+Archived Choice::archived(const QList<QJsonObject> &chats, const std::function<QString(const QJsonObject &)> &networkOf) const
+{
+    Archived out;
+    for (const QJsonObject &chat : chats)
+        if (chat["archived"].toBool() && archives(chat, tab.isEmpty() ? QString() : networkOf(chat))) {
+            ++out.chats;
+            out.unread += isUnread(chat);
+        }
+    return out;
 }
 
 Choice Choice::revealing(const QJsonObject &chat, const QString &network, bool stays) const

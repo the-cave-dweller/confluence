@@ -55,6 +55,11 @@ account that narrows it down, or what is looked for. `Choice` and `Overview`, in
 `Tabs`, are the rules of that, and the same as in the GTK interface. What the
 user chooses there is remembered in the settings of the daemon; where the
 program goes by itself, to show a chat that was opened from outside, is not.
+`Everywhere` has the messages that a search over the list finds in every
+account, the newest first. `ChatActs` does what the menu of a chat says, and
+`NewChat`, with the contacts in its `people`, begins a conversation or makes a
+group. `ChatLine` is what the row of a chat says, and `Fold` how a search
+compares: capitals and accents do not count.
 `Link` is the only one that talks to the daemon and connects again when it goes
 away. `Link::away` says that it has been gone for too long, or never stays long
 enough to give the lists. A daemon from before this version that lacks something
@@ -95,7 +100,9 @@ camera is open only while its call is on screen.
 dialogs are the desktop's own where there are any. What covers the window tells
 it (`Ui.cover`), so that a short note is shown over what the user looks at.
 `Acts` does what the entries of the menu of a message say, in the conversation
-and in the viewer. `EmojiGrid` is any emoji, to put anywhere. `SharedMedia` and
+and in the viewer, and `ChatMenu` is the one of a chat in the list. `ListRow`
+is what a chat, an archived one and a message that was found have in common.
+`EmojiGrid` is any emoji, to put anywhere. `SharedMedia` and
 `ChatSearch` take the place of the messages in `ChatPage` (`over`).
 
 - **Texts** come from the table in `crates/confluence-app/src/i18n.rs`, read by
@@ -115,6 +122,9 @@ and in the viewer. `EmojiGrid` is any emoji, to put anywhere. `SharedMedia` and
   list of a wide one, and are not there with one network. `ChatListPage.ground`
   is what they leave free, for the short notes. A toggle that is on stays in
   sight at the end of the line (`TabLine.kept`), as it hides chats.
+- **The archive** is a page of the list, behind its first row, which is there
+  while something is archived and nothing is looked for. A search looks in the
+  archive and in every network, whatever the tab.
 - **The list says what it knows** in `Chats.state`: until the daemon has told
   what there is, nobody is told that there are no accounts.
 - **Icons** are the ones in `icons/` and `data/icons`, painted in the colour of
@@ -134,6 +144,12 @@ and in the viewer. `EmojiGrid` is any emoji, to put anywhere. `SharedMedia` and
   window, and the message moves up to stay in sight. What is picked is done
   when the menu has gone, so that it can take the keyboard, and to the message
   as it is by then.
+- **The menu of a chat** goes by `caps`, of the chat or else of its account:
+  `chatmenu::entries` says which entries there are and `chatmenu::question` what
+  is asked before something is lost, with Cancel as the answer at hand. Taking it
+  away from the other side as well is a tick, which is off at first. A chat that
+  is emptied can be removed and back at once (`ChatList::emptied`): what the user
+  has written or recorded there goes only when the chat is `gone`.
 - **What is sent** has a row at once, with an id that starts with `local-`; the
   message that comes back says in `replaces` which row it is. Whatever keeps an
   id (the reply, the text being changed, the viewer, the player) follows it.
@@ -229,7 +245,9 @@ microphone, a camera or a sound card. The second drives the program with
 `tests/qt_fake_daemon.py` stands in for the daemon where the demo account
 falls short: files in every state, a daemon that fails, and an older one, which
 stays (`older`) or gives way to the real one (`replaced`). The scene `tabs` has
-accounts of many networks and then of one, and in `absent` there is no daemon at
+accounts of many networks and then of one, `rows` goes over the rows of the
+list, their menus, the search, the archive and the beginning of a conversation,
+and in `absent` there is no daemon at
 first. The scene `settings` goes through every page of the settings, changes
 what is on them and looks at what the daemon was sent; in `limited` the daemon
 has settings but neither the switches nor the storage, nor is there a camera.

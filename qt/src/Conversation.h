@@ -314,6 +314,8 @@ private:
     void sendEdit(const QString &body);
     void leaveEditOf(const QString &message);
     void keepDrafts(const QJsonObject &event);
+    void freeEdit(const ChatKey &key, Draft &draft);
+    void startOver(const ChatKey &key);
     // Asks for something that shows by itself once it is done.
     void act(const QJsonObject &request);
     void giveBack(const ChatKey &key, const QList<Unsent> &unsent);

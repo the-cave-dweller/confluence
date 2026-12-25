@@ -59,6 +59,32 @@ class TabsTest : public QObject
     static Choice at(const char *tab, bool unread = false, bool groups = false, const char *account = "") { return {tab, unread, groups, account}; }
 
 private Q_SLOTS:
+    void theArchiveFollowsTheTabAndNotTheToggles()
+    {
+        QList<QJsonObject> chats = this->chats();
+        const auto archived = [](const QJsonObject &chat) { return with(chat, "archived", true); };
+        chats.append(archived(with(unread(chat("wa", "put away", "")), "muted", true)));
+        chats.append(archived(with(chat("mx", "marked", "whatsapp"), "marked_unread", true)));
+        chats.append(archived(chat("mx", "read", "whatsapp")));
+        const auto of = [&chats](const Choice &choice) {
+            QStringList ids;
+            for (const QJsonObject &chat : chats)
+                if (choice.archives(chat, networkOf(chat)))
+                    ids.append(chat["id"].toString());
+            return ids;
+        };
+        QCOMPARE(of({}), QStringList({"old", "put away", "marked", "read"}));
+        QCOMPARE(of(at("whatsapp")), QStringList({"put away", "marked", "read"}));
+        QCOMPARE(of(at("signal")), QStringList());
+        QCOMPARE(of(at("whatsapp", true, true, "mx")), QStringList({"marked", "read"}));
+        // Muted and marked ones count too, each once.
+        const auto count = [&chats](const Choice &choice) { return choice.archived(chats, [](const QJsonObject &chat) { return networkOf(chat); }); };
+        QCOMPARE(count({}), (Archived{4, 3}));
+        QCOMPARE(count(at("whatsapp")), (Archived{3, 2}));
+        QCOMPARE(count(at("signal")), Archived());
+        QCOMPARE(count(at("whatsapp", true, true, "mx")), (Archived{2, 1}));
+    }
+
     void thereIsATabForEachNetworkWithChats()
     {
         const Overview overview = Overview::of(linked(), chats());

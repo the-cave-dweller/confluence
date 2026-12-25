@@ -154,6 +154,24 @@ private Q_SLOTS:
         QCOMPARE(kept()["network_mark"].toString(), "badge");
     }
 
+    void theListIsCompactWhenTheFileSaysSo()
+    {
+        QVERIFY(!theme_->compact());
+        theme_->set("compact", true);
+        QVERIFY(theme_->compact());
+        // What another version or a hand wrote is no answer to it.
+        for (const auto &[written, compact] : {std::pair(R"({"compact":true})", true), std::pair("{}", false), std::pair(R"({"compact":false})", false),
+                 std::pair(R"({"compact":"yes"})", false), std::pair(R"({"compact":null})", false)}) {
+            theme_.reset();
+            QFile file(paths::configDir() + "/appearance.json");
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            file.write(written);
+            file.close();
+            theme_ = std::make_unique<Theme>();
+            QCOMPARE(theme_->compact(), compact);
+        }
+    }
+
     // A background of a middling lightness gets white text, as in the other
     // interface, which reads the same file. On some of them that is faint.
     void aMiddlingBackgroundFollowsTheRuleOfBothInterfaces()

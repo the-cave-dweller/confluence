@@ -28,17 +28,12 @@ Row {
         size: 14
         color: stamp.message.played ? stamp.accent : stamp.dim
     }
-    Txt {
-        readonly property var signs: ({ pending: "◷", sent: "✓", delivered: "✓✓", read: "✓✓", failed: "⚠" })
-        visible: text !== ""
-        // What waits to be sent says so under it.
-        text: signs[stamp.message.status] ?? ""
-        Accessible.name: stamp.message.status === "failed" ? T.of("Not sent") : text
-        color: stamp.message.status === "failed" ? stamp.failed : stamp.message.status === "read" ? stamp.accent : stamp.dim
+    // What waits to be sent says so under it.
+    Delivery {
+        status: stamp.message.status ?? ""
+        dim: stamp.dim
+        accent: stamp.accent
+        failed: stamp.failed
         font.pixelSize: stamp.px
-        font.letterSpacing: text === "✓✓" ? -4 : 0
-        rightPadding: text === "✓✓" ? 4 : 0
-        font.weight: stamp.message.status === "read" ? Font.Bold : Font.Normal
-        wrapMode: Text.NoWrap
     }
 }

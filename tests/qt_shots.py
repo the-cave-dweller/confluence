@@ -7,7 +7,7 @@ there is no display, the bus address leads nowhere and HOME is a new folder.
 Nor does it reach a real camera, microphone or sound card: it fails if a
 program of the run holds one open.
 
-    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene absent|calls|camera|demo|full|leave|limited|looks|media|messages|older|replaced|settings|tabs|trouble|voice]...
+    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene absent|calls|camera|demo|full|leave|limited|looks|media|messages|older|replaced|rows|settings|tabs|trouble|voice]...
                               [--scheme dark|light] [--motion on|off] [--lang es_MX.UTF-8]
                               [--bin DIR] [--app BINARY] [--daemon BINARY] [--older-service]
 
@@ -21,7 +21,9 @@ is what can be done with one, what is sent and looked for; `older` has
 a daemon made before downloads were its business, and in `replaced` the
 interface puts the real one in its place. `tabs` is the list of chats with
 accounts of many networks, and then with one; in `absent` there is no daemon
-until the user tries again, and then it takes its time. `settings` goes
+until the user tries again, and then it takes its time. `rows` is what the rows
+of that list say and what their menu does, the archive, the search over all the
+chats, and the conversations and groups that begin there. `settings` goes
 through every page of the settings and changes what is on them; in `limited`
 the daemon has settings but neither the switches nor the storage, and there is
 no camera. `calls` is a phone with two cameras: calls that come and go, one more
@@ -58,8 +60,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 from daemon_smoke import Client, built, write_png  # noqa: E402
 
-SCENES = ["absent", "calls", "camera", "demo", "full", "leave", "limited", "looks", "media", "messages", "older", "replaced", "settings", "tabs", "trouble", "voice"]
-SIZES = {scene: ["360x720", "1100x720"] for scene in ("calls", "camera", "limited", "media", "messages", "settings", "tabs", "voice")}
+SCENES = ["absent", "calls", "camera", "demo", "full", "leave", "limited", "looks", "media", "messages", "older", "replaced", "rows", "settings", "tabs", "trouble", "voice"]
+SIZES = {scene: ["360x720", "1100x720"] for scene in ("calls", "camera", "limited", "media", "messages", "rows", "settings", "tabs", "voice")}
 
 
 # The cameras of a phone, each with a pattern of its own.
@@ -191,7 +193,7 @@ def run(options, scene, size):
             env["FAKE_TROUBLE"] = "1"
         if scene in ("older", "replaced"):
             env["FAKE_OLDER"] = "1"
-        if scene in ("absent", "settings", "tabs"):
+        if scene in ("absent", "rows", "settings", "tabs"):
             env["FAKE_NETWORKS"] = "1"
         if scene == "settings":
             env["FAKE_STORED"] = "1"
@@ -284,7 +286,7 @@ def run(options, scene, size):
             with open(look) as f:
                 saved = json.load(f)
             wanted = {"scheme": "dark", "accent": "#123456", "text_percent": 130, "radius": 4, "bubble_mine": None, "motion": "system", "media_motion": None,
-                      "network_mark": "badge", "other": "kept"}
+                      "network_mark": "badge", "compact": False, "other": "kept"}
             if any(saved.get(key, "missing") != value for key, value in wanted.items()):
                 print("the appearance file is not as expected:", saved)
                 code = 1

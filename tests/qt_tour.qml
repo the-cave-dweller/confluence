@@ -194,6 +194,17 @@ Item {
             pickTab("whatsapp"), [() => { Chats.unreadOnly = true; }, 300], until(() => Settings.value("interface.tab") === "whatsapp" && Settings.value("interface.unread_only") === true),
             check("both together", () => seen("wa-neighbours")), shot("07a-unread-in-a-tab"),
             key(Qt.Key_1, Qt.ControlModifier), [() => { Chats.showAll(); }, 300], until(() => Settings.value("interface.tab") === "all" && Settings.value("interface.unread_only") === false),
+
+            // What can be done with a chat, and the archived one.
+            ...menuOfChat("family"), offers("a group", ["Mark as read", "Pin", "Mute", "Archive", "Clear chat", "Leave", "Delete and leave"]), shot("07b-menu"), pick("Pin"), until(() => chatNamed("family").pinned), ...menuOfChat("family"), pick("Unpin"), until(() => !chatNamed("family").pinned),
+            tap("archive-row"), check("the old flat", () => seen("tg-old-flat")), shot("07c-archive"), key(Qt.Key_Escape),
+            tap("search"), type("good"), wait(600), until(() => !Everywhere.looking), check("said last, and in the messages", () => listed().includes("wa-marta") && Everywhere.count > 0), shot("07d-search"), key(Qt.Key_Escape),
+            // A group that is made is there, and open. It is not needed below.
+            tap(narrow ? "round-new" : "new-chat"), until(() => count("person") > 4), wait(200), shot("07e-new"), tap("new-group"), until(() => count("person") > 4), [() => { tour.find("person-field").forceActiveFocus(); }, 50],
+            type("bruno"), until(() => count("person") === 1), key(Qt.Key_Return), [() => { tour.find("person-field").text = ""; }, 100], type("elena"), until(() => count("person") === 1), tap("person"), tap("group-name"), type("Excursión"), check("two of them", () => count("person-chip") === 2), shot("07f-group"),
+            tap("group-create"), until(() => Chat.name === "Excursión"), wait(600), check("open", () => App.chatShown && count("group-create") === 0), shot("07g-group-made"), tap("entry"), type("¿A qué hora quedamos?"), key(Qt.Key_Return), until(() => rows("¿A qué hora quedamos?") === 1), wait(300), ...leaveChat(),
+            shot("07h-in-the-list"), [() => { root.other = Chat.chat; }, 10], ...menuOfChat(() => root.other), check("its menu", () => entries().includes(T.of("Delete and leave"))), pick("Delete and leave"), check("it asks", () => questionSays().includes(T.of("You will leave the group."))), shot("07i-leave"), tap("ask-accept"), until(() => !Chat.open), until(() => !listed().includes(root.other)),
+
             open("family"), until(() => count("bubble") > 1), shot("08-family"), ...leaveChat(),
 
             // The daemon fetches by its own rules; the rest waits for a tap.
@@ -931,6 +942,137 @@ Item {
         return tour.find(name) !== null;
     }
 
+    function chatNamed(id) { return chatRows().find(row => row.chat === id) ?? null; }
+    // The menu of a chat of the list: with a finger, or with a mouse.
+    function menuOfChat(id) {
+        const nth = () => {
+            for (let n = 0, item; (item = tour.find("chat-row", n)); ++n)
+                if (item.chat === idOf(id))
+                    return n;
+            return -1;
+        };
+        return [
+            [() => {
+                const view = tour.find("chats");
+                for (let n = 0; n < Chats.rowCount(); ++n)
+                    if (Chats.data(Chats.index(n, 0), chatRole) === idOf(id)) {
+                        view.positionViewAtIndex(n, ListView.Contain);
+                        return;
+                    }
+                return false;
+            }, 200],
+            ...(narrow ? [[() => { tour.press("chat-row", nth()); }, 1000], [() => { tour.release(); }, 400]] : [[() => { tour.tapOther("chat-row", nth()); }, 500]]),
+            check("large enough for a finger", () => fingers("menu-entry") && Ui.about.endsWith("\n" + idOf(id))),
+        ];
+    }
+    readonly property int chatRole: Qt.UserRole + 2
+    // What was asked for the last time with this method.
+    function lastAsked(method) {
+        const lines = tour.read(tour.option("LOG")).split("\n").filter(line => line.includes('"method": "' + method + '"'));
+        const last = lines[lines.length - 1];
+        return last ? JSON.parse(last.slice(last.indexOf("{"))) : null;
+    }
+    function questionSays() { return Ui.host.asker.opened ? [Ui.host.asker.question.title, Ui.host.asker.body].join("\n") : ""; }
+
+    // The rows of the list, their menu, the archive, the search over all of it
+    // and the conversations that begin there.
+    function list() {
+        const talk = word => [[() => { App.openChat("matrix-1", "room"); }, 700], [() => { Chat.sendText(word); }, 500], ...leaveChat()];
+        const high = height => () => chatRows().length > 5 && chatRows().every(row => row.height === height) && tour.find("archive-row").height === height;
+        const top = () => [() => { tour.find("chats").positionViewAtBeginning(); }, 200];
+        const people = () => { const out = []; for (let n = 0, item; (item = tour.find("person", n)); ++n) out.push(item.name); return out; };
+        const says = (...texts) => check("it asks: " + texts[0], () => texts.every(text => questionSays().includes(text)));
+        const look = text => [[() => { const field = tour.find("search-field"); field.clear(); field.forceActiveFocus(); }, 100], type(text), wait(400), until(() => !Everywhere.looking)];
+        const begin = [tap(narrow ? "round-new" : "new-chat"), until(() => count("person") > 4)];
+        return [
+            until(() => count("chat-row") >= 6), wait(300), check("even rows, of their height", high(narrow ? 72 : 64)), check("nothing looks chosen", () => chatRows().every(row => !row.current)),
+            check("pinned, muted and marked", () => having("chat-pinned") === 1 && chatNamed("office").pinned && chatNamed("general").muted && (narrow || has(chatNamed("studio"), "chat-dot"))), shot("r0-list"),
+            [() => { const view = tour.find("chats"); view.contentY = view.originY + view.contentHeight + view.bottomMargin - view.height; }, 300], check("how far each got", () => ["pending", "failed", "sent", "delivered"].every(status => chatRows().some(row => row.status === status))), shot("r0a-the-rest"), top(),
+            ...talk("others"), until(() => chatNamed("team").typing), wait(200), shot("r1-typing"), until(() => !chatNamed("team").typing),
+            act("appearance"), reveal("compact"), tap("compact"), shot("r2-appearance"), closeAll(), check("lower", high(56)), check("both interfaces read it", () => JSON.parse(tour.read(tour.option("LOOK"))).compact === true), shot("r2a-compact"),
+            [() => { Theme.set("scheme", Theme.dark ? "light" : "dark"); }, 300], shot("r2b-compact-other-scheme"), [() => { Theme.set("compact", false); }, 300], shot("r2c-other-scheme"), [() => { Theme.set("scheme", Theme.dark ? "light" : "dark"); }, 300],
+
+            // The menu of a group.
+            ...menuOfChat("team"), offers("a group of one's own", ["Mark as read", "Pin", "Mute", "Archive", "Clear chat", "Leave", "Delete and leave", "Delete group for everyone"]), shot("r3-group"),
+            check("the chat did not open", () => !Chat.open || Chat.chat === "room"), pick("Mute"), offers("for how long", ["8 hours", "1 week", "Always"]), shot("r3a-mute"), pick("8 hours"), until(() => chatNamed("team").muted),
+            check("until then", () => Math.abs(lastAsked("set_chat_muted").until - Date.now() - 28800000) < 60000), shot("r3b-muted"),
+            ...menuOfChat("team"), pick("Unmute"), until(() => !chatNamed("team").muted), ...menuOfChat("team"), pick("Pin"), until(() => chatNamed("team").pinned), wait(300), check("on top", () => listed().slice(0, 2).includes("team")),
+            ...menuOfChat("team"), pick("Unpin"), until(() => !chatNamed("team").pinned), ...menuOfChat("team"), pick("Mark as read"), until(() => chatNamed("team").unread === 0),
+            ...menuOfChat("team"), pick("Mark as unread"), until(() => chatNamed("team").flagged), wait(200), check("a dot", () => has(chatNamed("team"), "chat-dot") && !has(chatNamed("team"), "chat-count")), shot("r3c-marked"),
+            pickChat("team"), ...leaveChat(), until(() => !chatNamed("team").flagged),
+            ...menuOfChat("team"), pick("Delete group for everyone"), says(T.fill("Delete {} for everyone?", "Equipo de senderismo"), T.of("You will leave the group.")), shot("r3d-for-everyone"), key(Qt.Key_Return), check("the key says no", () => questionSays() === "" && asked("delete_chat") === 0),
+
+            // Of one with somebody.
+            ...menuOfChat("marta"), offers("a direct one", ["Mark as unread", "Pin", "Mute", "Archive", "Clear chat", "Block", "Delete chat"]), shot("r4-direct"),
+            pick("Block"), says(T.fill("Block {}?", "Marta Gil")), shot("r4a-block"), tap("ask-cancel"), check("not without a yes", () => asked("set_blocked") === 0),
+            ...menuOfChat("marta"), pick("Block"), tap("ask-accept"), until(() => asked("set_blocked") === 1), wait(300), ...menuOfChat("marta"), pick("Unblock"), check("that is not asked", () => questionSays() === ""), until(() => asked("set_blocked") === 2),
+            ...menuOfChat("marta"), pick("Clear chat"), says(T.of("Clear this chat?")), shot("r4b-clear"), tap("ask-tick"), tap("ask-accept"), until(() => chatNamed("marta").preview === ""), check("for her too", () => lastAsked("clear_chat").for_everyone === true),
+            ...menuOfChat("marta"), pick("Delete chat"), says(T.of("Delete this chat?")), shot("r4c-delete"), tap("ask-tick"), says(T.fill("It is deleted for {} too.", "Marta Gil")), shot("r4d-delete-for-both"), tap("ask-accept"), until(() => !listed().includes("marta")),
+            check("so it was asked", () => lastAsked("delete_chat").for_everyone === true),
+            ...menuOfChat("noor"), offers("a network that keeps it all", ["Mark as read", "Pin", "Mute", "Archive", "Clear on this device", "Delete chat"]), pick("Clear on this device"), says(T.of("Clear this chat?")), shot("r5-clear-here"), tap("ask-cancel"),
+            ...menuOfChat("loft"), offers("one that was left", ["Mark as unread", "Pin", "Mute", "Archive", "Clear chat", "Delete chat"]), shot("r6-left"), key(Qt.Key_Escape),
+            [() => { root.said = []; }, 10], ...menuOfChat("general"), pick("Pin"), until(() => root.said.length > 0), check("it says why, and nothing changes", () => saidLast("Connection lost") && !chatNamed("general").pinned), shot("r6a-refused"),
+            ...menuOfChat("readers"), pick("Leave"), says(T.fill("Leave {}?", "Club de lectura"), T.of("You will leave the group.")), shot("r7-leave"), tap("ask-accept"), until(() => asked("leave_chat") === 1), wait(400),
+            ...menuOfChat("readers"), offers("it can be deleted now", ["Mark as read", "Pin", "Mute", "Archive", "Clear chat", "Delete chat"]), key(Qt.Key_Escape),
+            ...menuOfChat("office"), pick("Delete and leave"), says(T.fill("Delete and leave {}?", "Oficina"), T.of("You will leave the group.")), shot("r7a-delete-and-leave"), tap("ask-accept"), until(() => !listed().includes("office")), wait(400),
+            // A conversation on screen that is emptied is still there.
+            [() => { App.openChat("whatsapp-1", "voices"); }, 700], check("full", () => count("bubble") > 1), ...leaveChat(), ...menuOfChat("voices"), pick("Clear chat"), tap("ask-accept"), wait(1000), check("empty, and open", () => Chat.open && Chat.chat === "voices" && every.count === 0),
+
+            // The archive.
+            top(), ...menuOfChat("carla"), pick("Archive"), until(() => Chats.archived === 2), wait(300), top(), check("out of the list", () => !listed().includes("carla")), tap("archive-row"),
+            check("a page of its own", () => seen("carla", "flat") && count("network-tab") + count("archive-row") + count("round-new") === 0 && tour.find("list-title").text === T.of("Archived")), shot("r8-archive"),
+            ...menuOfChat("carla"), offers("the way back", ["Mark as unread", "Pin", "Mute", "Unarchive", "Clear chat", "Block", "Delete chat"]), shot("r8a-unarchive"), pick("Unarchive"), until(() => seen("flat")),
+            pickChat("flat"), check("it opens", () => Chat.chat === "flat"), ...leaveChat(), check("and the page is still there", () => Chats.archive), key(Qt.Key_Escape), check("a key leaves it", () => !Chats.archive && count("archive-row") === 1),
+            tap("archive-row"), tap("archive-back"), check("and the arrow", () => !Chats.archive),
+
+            // Pulled down, or with the keys, wherever the keyboard is.
+            [() => { tour.find("chats").forceActiveFocus(); }, 100], ...(narrow ? [[() => { tour.drag("chats", 0, 160, 300); }, 700]] : [type("m")]),
+            check("a field to write in", () => tour.find("search-field")?.activeFocus && tour.find("search-field").text === (narrow ? "" : "m")), ...look("manana"), check("without the accents, and in what was said last", () => seen("news")), shot("r9-said-last"),
+            ...look("gracias"), check("chats and messages", () => count("chats-heading") === 1 && seen("studio") && Everywhere.count > 9), shot("r9a-both"),
+            [() => { tour.find("chats").contentY += 420; }, 400], shot("r9b-messages"), check("those of the archive say so", () => { for (let n = 0, item; (item = tour.find("found-message", n)); ++n) if (item.chat === "flat") return item.tagged; return false; }),
+            ...look("piso"), check("an archived chat", () => seen("flat") && has(chatNamed("flat"), "chat-tag") && count("messages-heading") === 0), shot("r9c-archived"),
+            ...look("zzz"), check("nothing", () => count("not-found") === 1 && count("chats-heading") === 0), shot("r9d-nothing"),
+            ...look("bien"), check("only messages", () => count("chats-heading") === 0 && count("messages-heading") === 1), tap("found-message", 1), until(() => tour.find("messages").sought === "b"), shot("r9e-found"), ...leaveChat(),
+            check("the search is still there", () => tour.find("search-field").text === "bien"), key(Qt.Key_Escape), check("until it is left", () => !Chats.searching && count("search-field") === 0 && count("network-tab") > 0),
+
+            // A conversation.
+            ...begin, check("large enough", () => fingers("person") && fingers("new-group") && fingers("new-account")), shot("n0-new"), check("those of the account", () => people()[0] === "Alba Ferrer"),
+            check("the keyboard waits on a phone", () => tour.find("person-field").activeFocus === !narrow),
+            tap("new-account"), shot("n1-accounts"), pick("Telegram · +34 600 000 001"), until(() => people().join() === "Pablo"), check("no groups there", () => count("new-group") === 0), shot("n1a-telegram"),
+            tap("new-account"), pick("WhatsApp · +34 600 000 001"), until(() => count("new-group") === 1 && count("person") > 4),
+            [() => { tour.find("person-field").forceActiveFocus(); }, 50], type("inigo"), until(() => people().join() === "Íñigo Sáenz"), wait(500), shot("n2-found"),
+            [() => { tour.find("person-field").text = ""; }, 100], type("nobody at all"), until(() => count("nobody") === 1), check("nobody", () => tour.find("nobody").text === T.of("No results")), shot("n2a-nobody"),
+            // Why the service cannot say who there is, and a number however it is written.
+            [() => { tour.find("person-field").text = ""; root.said = []; }, 100], type("fail"), until(() => count("nobody") === 1 && tour.find("nobody").text === T.of("Connection lost")), check("no note for it", () => root.said.length === 0), shot("n2c-trouble"),
+            [() => { tour.find("person-field").text = ""; }, 100], type("(611) 000-014"), until(() => people().join() === "Íñigo Sáenz"), shot("n2d-number"),
+            [() => { tour.find("person-field").text = ""; root.said = []; }, 100], type("nadie"), until(() => people().join() === "Nadie"), key(Qt.Key_Return), until(() => root.said.length > 0), check("it says why", () => saidLast("Connection lost") && count("people") === 1), shot("n2b-refused"),
+            [() => { tour.find("person-field").text = ""; }, 100], type("+34 699 111 222"), until(() => people().join() === "+34 699 111 222"), shot("n3-address"),
+            // Return behind the last figure waits for whom the service finds.
+            [() => { tour.find("person-field").text = ""; }, 100], [() => { tour.find("person-field").text = "+34 699 111 222"; tour.key(Qt.Key_Return, 0); }, 10], check("not yet", () => Chat.name !== "+34 699 111 222"), until(() => Chat.name === "+34 699 111 222"), wait(300), check("it is open", () => count("people") === 0 && App.chatShown), shot("n3a-begun"),
+            // The keyboard was in a conversation: Escape is still for the list.
+            tap("entry"), ...leaveChat(), tap("archive-row"), check("the archive", () => count("archive-back") === 1), key(Qt.Key_Escape), check("the whole list", () => count("archive-back") === 0),
+
+            // And a group.
+            ...begin, tap("new-group"), until(() => count("person") > 4), wait(200), check("not yet", () => !tour.find("group-create").enabled && tour.find("group-note").text === T.of("Add at least one person")), shot("n4-group"),
+            tap("person", 0), tap("person", 2), [() => { tour.find("person-field").forceActiveFocus(); }, 50], type("joaquin"), until(() => count("person") === 1), wait(300), tap("person"), check("three of them", () => count("person-chip") === 3 && !tour.find("group-create").enabled),
+            check("large enough", () => fingers("person") && (!narrow || fingers("person-chip")) && fingers("group-name") && fingers("group-create")), tap("group-name"), type("fail"), check("now it can", () => tour.find("group-create").enabled), shot("n4a-filled"),
+            tap("group-create"), until(() => tour.find("group-note")?.text === T.of("Connection lost")), check("nothing is lost", () => count("person-chip") === 3 && tour.find("group-name").text === "fail"), shot("n4b-failed"),
+            key(Qt.Key_Escape), check("the first page", () => count("group-name") === 0 && count("new-group") === 1), tap("new-group"), until(() => count("person-chip") === 3), tap("person-chip"), check("one less", () => count("person-chip") === 2),
+            [() => { const field = tour.find("group-name"); field.forceActiveFocus(); field.selectAll(); }, 50], type("Sierra"), key(Qt.Key_Return), until(() => Chat.name === "Sierra"), wait(400), check("it is open", () => count("group-name") === 0 && App.chatShown), shot("n5-made"),
+            check("with those", () => lastAsked("create_group").members.length === 2 && lastAsked("create_group").name === "Sierra"), ...leaveChat(), wait(300), check("on top of the list", () => listed()[0] === Chat.chat), shot("n5a-in-the-list"),
+            // The next one starts empty, and so does one with another account. Going back keeps what is looked for.
+            ...begin, tap("new-group"), until(() => count("person") > 4), wait(200), check("nothing is left of the last one", () => tour.find("person-field").text === "" && NewChat.members.query === "" && count("person-chip") === 0), shot("n6-another"),
+            [() => { tour.find("person-field").forceActiveFocus(); }, 50], type("bruno"), until(() => people().join() === "Bruno"), key(Qt.Key_Escape), check("another page, another search", () => tour.find("person-field").text === ""),
+            tap("new-group"), check("still there", () => tour.find("person-field").text === "bruno"), until(() => people().join() === "Bruno"), key(Qt.Key_Escape),
+            tap("new-account"), pick("WhatsApp · +52 55 1234 5678"), until(() => count("new-group") === 1 && count("person") > 4), tap("new-group"), until(() => count("person") > 4), wait(200),
+            check("nor with this one", () => tour.find("person-field").text === "" && NewChat.members.query === ""), shot("n6a-another-account"), closeDialogIfAny(), closeAll(),
+            // Asked for again while it still goes away.
+            ...begin, [() => { tour.find("person-field").forceActiveFocus(); }, 50], type("bruno"), until(() => people().join() === "Bruno"), [() => { tour.key(Qt.Key_Escape, 0); }, 30], act("new-chat"),
+            check("empty, and with everybody", () => tour.find("person-field").text === "" && NewChat.people.query === "" && count("person") > 4), closeAll(),
+            ...(narrow ? [] : [key(Qt.Key_N, Qt.ControlModifier), until(() => count("person") > 4), closeDialog()]),
+        ];
+    }
+
     // Many networks, then one.
     function tabs() {
         const every = ["", "whatsapp", "telegram", "matrix", "discord", "instagram", "signal", "carrier-pigeon"];
@@ -1029,6 +1171,7 @@ Item {
     function older() {
         return [
             until(() => count("chat-row") >= 8), check("it says so", () => Accounts.notice === T.of("The background service is from another version of Confluence. Restart it or the device.")), shot("d0-list"),
+            act("new-chat"), check("no conversation can begin", () => !NewChat.able && count("new-chat") + count("round-new") + count("person-field") === 0),
             [() => { App.openChat("whatsapp-1", "files"); }, 800], until(() => tour.find("messages").count === 28), ...pages("d1-states-", 3),
             check("nothing was asked for", () => asked("fetch_media") === 0),
             ...tapMessage("media-tile", "image-remote"), check("a tap asks", () => viewOf("image-remote") === "waiting" || viewOf("image-remote") === "here"), shot("d2-coming"),
@@ -1224,7 +1367,7 @@ Item {
         const scene = tour.option("SCENE");
         const motion = tour.option("MOTION");
         run([check("the motion asked for", () => !motion || Motion.choice === motion && Motion.on === (motion === "on")), scheme(tour.option("SCHEME") || "dark")]);
-        run(scene === "demo" ? demo() : scene === "calls" ? calls() : scene === "camera" ? camera() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "trouble" ? trouble() : full());
+        run(scene === "demo" ? demo() : scene === "calls" ? calls() : scene === "camera" ? camera() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "rows" ? list() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "trouble" ? trouble() : full());
         run([[() => { tour.finish(0); }, 100]]);
         next.start();
     }

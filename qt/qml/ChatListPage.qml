@@ -11,17 +11,52 @@ Item {
     property bool narrow: false
     // Where short notes go when the list is all there is: over the tabs.
     readonly property Item ground: view
+    // How the rows are laid out. Letters larger than usual make them higher.
+    readonly property var measure: {
+        const measure = Chats.measure(narrow, Theme.compact);
+        const line = Math.max(20, Math.ceil(letters.height));
+        return { avatar: measure.avatar, line: line, height: Math.max(measure.height, 2 * line + 13) };
+    }
+    // The archived chats are on it, and no search over them.
+    readonly property bool archive: Chats.archive && !Chats.searching
+    // Whether a conversation can be begun with the button over the list.
+    readonly property bool round: narrow && NewChat.able && !searching.checked && !Chats.archive && ["list", "nothing", "no-chats"].includes(Chats.state)
+    // Whether there is something to go back from.
+    readonly property bool deep: searching.checked || Chats.archive
     signal wanted(string screen, string page)
+    // A message that was found is to be shown in its conversation.
+    signal messageWanted(string account, string chat, string message)
+
+    FontMetrics { id: letters; font.family: Qt.application.font.family; font.pixelSize: Theme.fontSize }
 
     function search() {
         searching.checked = true;
         field.forceActiveFocus();
     }
+    function endSearch() {
+        searching.checked = false;
+        field.clear();
+    }
+    // Leaves the search, and then the archive.
+    function stepBack() {
+        if (searching.checked)
+            endSearch();
+        else
+            Chats.archive = false;
+    }
+    // What is written while no field has the keyboard is searched for.
+    function type(event) {
+        if (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier) || !/^[^\s\x00-\x1f\x7f]+$/.test(event.text))
+            return;
+        event.accepted = true;
+        search();
+        field.cursorPosition = field.length;
+        field.insert(field.length, event.text);
+    }
     function deselect() { view.forceActiveFocus(); }
     // The keys go from tab to tab, which are not there while searching.
     function turn(run) {
-        searching.checked = false;
-        field.clear();
+        endSearch();
         run();
     }
 
@@ -30,9 +65,19 @@ Item {
         width: parent.width
         height: 56
         IconButton {
+            id: back
+            objectName: "archive-back"
+            x: 6
+            anchors.verticalCenter: parent.verticalCenter
+            visible: page.archive
+            name: "back"
+            text: T.of("Back")
+            onClicked: Chats.archive = false
+        }
+        IconButton {
             id: searching
             objectName: "search"
-            x: 6
+            x: back.visible ? back.x + back.width : 6
             anchors.verticalCenter: parent.verticalCenter
             checkable: true
             name: "search"
@@ -45,13 +90,25 @@ Item {
             }
         }
         Column {
-            anchors { left: searching.right; right: more.left; margins: 6; verticalCenter: parent.verticalCenter }
+            anchors { left: searching.right; right: fresh.visible ? fresh.left : more.left; margins: 6; verticalCenter: parent.verticalCenter }
             Txt {
+                objectName: "list-title"
                 width: parent.width
                 horizontalAlignment: Text.AlignHCenter
-                text: "Confluence"
+                text: page.archive ? T.of("Archived") : "Confluence"
                 font.weight: Font.Bold
                 font.pixelSize: Theme.fontSize + 2
+                wrapMode: Text.NoWrap
+                elide: Text.ElideRight
+            }
+            // Of which network the archived chats are.
+            Txt {
+                visible: page.archive && text !== ""
+                width: parent.width
+                horizontalAlignment: Text.AlignHCenter
+                text: Chats.tabName
+                color: Theme.dim
+                font.pixelSize: Theme.small
                 wrapMode: Text.NoWrap
                 elide: Text.ElideRight
             }
@@ -61,7 +118,7 @@ Item {
                 id: connections
                 objectName: "connections"
                 readonly property string text: Accounts.troubled ? Accounts.troubled + ": " + Accounts.trouble : Accounts.trouble
-                visible: Accounts.trouble !== ""
+                visible: Accounts.trouble !== "" && !page.archive
                 anchors.horizontalCenter: parent.horizontalCenter
                 Accessible.role: Accessible.StaticText
                 Accessible.name: text
@@ -88,6 +145,15 @@ Item {
                     sourceComponent: Tip { parent: connections; text: connections.text; visible: true }
                 }
             }
+        }
+        IconButton {
+            id: fresh
+            objectName: "new-chat"
+            anchors { right: more.left; verticalCenter: parent.verticalCenter }
+            visible: !page.narrow && NewChat.able
+            name: "edit"
+            text: T.of("New conversation")
+            onClicked: page.wanted("new-chat", "")
         }
         IconButton {
             id: more
@@ -153,6 +219,7 @@ Item {
         Item {
             id: box
             visible: searching.checked
+            objectName: "search-box"
             y: banner.height
             width: parent.width
             height: searching.checked ? 56 : 0
@@ -162,10 +229,7 @@ Item {
                 anchors { left: parent.left; right: parent.right; margins: 10; verticalCenter: parent.verticalCenter }
                 hint: T.of("Search")
                 onTextChanged: Chats.query = text
-                Keys.onEscapePressed: {
-                    clear();
-                    searching.checked = false;
-                }
+                Keys.onEscapePressed: page.endSearch()
             }
         }
     }
@@ -177,23 +241,129 @@ Item {
         visible: Chats.state === "list"
         model: Chats
         clip: true
-        boundsBehavior: Flickable.StopAtBounds
-        bottomMargin: 6
+        // On a phone, pulling it down brings up the search. It stays where it
+        // is, and also one that is not longer than the window can be pulled.
+        boundsBehavior: page.narrow ? Flickable.DragOverBounds : Flickable.StopAtBounds
+        boundsMovement: Flickable.StopAtBounds
+        onVerticalOvershootChanged: {
+            if (page.narrow && dragging && verticalOvershoot < -56 && !searching.checked)
+                page.search();
+        }
+        bottomMargin: page.round ? 88 : 6
         reuseItems: true
         Base.ScrollBar.vertical: Bar {}
         move: Transition { NumberAnimation { property: "y"; duration: Motion.normal } }
         displaced: Transition { NumberAnimation { property: "y"; duration: Motion.normal } }
-        delegate: ChatRow { width: view.width }
+        delegate: ChatRow { width: view.width; measure: page.measure }
+
+        header: Item {
+            width: view.width
+            height: archived.visible ? archived.height : named.visible ? named.height : 0
+            // What is on top stays there when this comes or goes.
+            onHeightChanged: if (view.contentY <= view.originY + height + 1 || view.atYBeginning) Qt.callLater(view.positionViewAtBeginning)
+            ArchiveRow {
+                id: archived
+                visible: Chats.archived > 0 && !Chats.archive && !Chats.searching
+                width: parent.width
+                measure: page.measure
+                onClicked: {
+                    Chats.archive = true;
+                    back.forceActiveFocus();
+                }
+            }
+            Heading {
+                id: named
+                objectName: "chats-heading"
+                visible: Chats.searching && view.count > 0
+                text: T.of("Chats")
+            }
+        }
+        // The messages of every account, under the chats.
+        footer: Column {
+            id: messages
+            width: view.width
+            visible: Chats.searching
+            height: visible ? implicitHeight : 0
+            Heading {
+                objectName: "messages-heading"
+                visible: found.count > 0
+                text: T.of("Messages")
+            }
+            Repeater {
+                id: found
+                model: Chats.searching ? Everywhere : null
+                FoundRow {
+                    width: messages.width
+                    measure: page.measure
+                    onClicked: page.messageWanted(account, chat, message)
+                }
+            }
+            Item {
+                visible: Everywhere.looking
+                width: parent.width
+                height: 64
+                Spinner { anchors.centerIn: parent; size: 28 }
+            }
+        }
+        readonly property bool ending: Chats.searching && contentY + height > originY + contentHeight - 300
+        onEndingChanged: page.goOn()
         Connections {
             target: Chats
             function onChosen() { view.positionViewAtBeginning(); }
         }
+        // A page that is shorter than the window has no end to come near to.
+        Connections {
+            target: Everywhere
+            function onStateChanged() { Qt.callLater(page.goOn); }
+        }
+    }
+    function goOn() {
+        if (view.ending && !Everywhere.looking)
+            Everywhere.more();
+    }
+    component Heading: Item {
+        property alias text: words.text
+        width: view.width
+        height: words.height + 18
+        Txt { id: words; x: 16; y: 12; width: parent.width - 32; font.weight: Font.DemiBold }
     }
 
     Placeholders {
         objectName: "placeholders"
+        measure: page.measure
         anchors.fill: view
         visible: Chats.state === "loading"
+    }
+
+    Column {
+        objectName: "not-found"
+        visible: view.visible && Chats.searching && view.count === 0 && Everywhere.count === 0 && !Everywhere.looking
+        anchors.centerIn: view
+        width: Math.min(view.width - 48, 320)
+        spacing: 14
+        Icon { anchors.horizontalCenter: parent.horizontalCenter; name: "search"; size: 72; color: Theme.dim }
+        Txt {
+            width: parent.width
+            horizontalAlignment: Text.AlignHCenter
+            font.pixelSize: Theme.fontSize + 5
+            font.weight: Font.Bold
+            text: T.of("No results")
+        }
+    }
+
+    // Over the tabs, where the thumb is.
+    IconButton {
+        objectName: "round-new"
+        visible: page.round
+        anchors { right: view.right; bottom: view.bottom; margins: 16 }
+        width: 56
+        height: 56
+        rim: 0
+        size: 24
+        filled: true
+        name: "edit"
+        text: T.of("New conversation")
+        onClicked: page.wanted("new-chat", "")
     }
 
     // What there is instead of a list.

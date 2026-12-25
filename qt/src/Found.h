@@ -15,8 +15,9 @@ struct Excerpt {
     QString line;
     // Where the match is in it; none when it is not there.
     qsizetype from = -1, length = 0;
-    // Letters count the same in upper and in lower case.
-    static Excerpt of(const QString &text, const QString &query);
+    // Letters count the same in upper and in lower case. No more than `before`
+    // of them go before the match.
+    static Excerpt of(const QString &text, const QString &query, qsizetype before = 24);
     // As styled text, with the match in bold. What is written is no markup.
     QString styled() const;
     bool operator==(const Excerpt &) const = default;

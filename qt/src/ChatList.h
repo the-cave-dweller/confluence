@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 #pragma once
+#include "Fold.h"
 #include "Tabs.h"
 
 #include <QAbstractListModel>
@@ -16,12 +17,15 @@ class Settings;
 using ChatKey = QPair<QString, QString>; // account, chat
 
 // `Chats` in QML: the chats of the tab and the toggles the user chose, pinned
-// ones first, then the most recent. A search looks in every network, and it
-// alone finds archived ones. What is chosen is remembered in the settings.
+// ones first, then the most recent. A search looks in every network and among
+// the archived ones, which are a page of their own otherwise. What is chosen is
+// remembered in the settings.
 class ChatList : public QAbstractListModel
 {
     Q_OBJECT
-    Q_PROPERTY(QString query MEMBER query_ WRITE setQuery NOTIFY queryChanged)
+    Q_PROPERTY(QString query READ query WRITE setQuery NOTIFY queryChanged)
+    // Whether there is anything to look for in that.
+    Q_PROPERTY(bool searching READ searching NOTIFY queryChanged)
     // What stands in the place of the list: `loading` until the daemon has told
     // what there is, `away` when there is no daemon, `no-accounts`, `no-chats`,
     // `nothing` when a toggle hides every chat, or `list`.
@@ -39,6 +43,11 @@ class ChatList : public QAbstractListModel
     Q_PROPERTY(bool toggles READ toggles NOTIFY overviewChanged)
     // Whether the rows carry the mark of their network.
     Q_PROPERTY(bool marked READ marked NOTIFY overviewChanged)
+    // How many archived chats the tab has, and how many of them are unread.
+    Q_PROPERTY(int archived READ archived NOTIFY overviewChanged)
+    Q_PROPERTY(int archivedUnread READ archivedUnread NOTIFY overviewChanged)
+    // Whether the list is at those. It leaves them with the last one.
+    Q_PROPERTY(bool archive READ archive WRITE setArchive NOTIFY overviewChanged)
 
     // What is chosen. Only the user writes these: that is what is remembered,
     // and not where the program goes by itself.
@@ -46,12 +55,22 @@ class ChatList : public QAbstractListModel
     Q_PROPERTY(QString account READ account WRITE setAccount NOTIFY overviewChanged)
     Q_PROPERTY(bool unreadOnly READ unreadOnly WRITE setUnreadOnly NOTIFY overviewChanged)
     Q_PROPERTY(bool groupsOnly READ groupsOnly WRITE setGroupsOnly NOTIFY overviewChanged)
-    // What to say when `state` is `nothing`, and the icon of the tab.
+    // What to say when `state` is `nothing`, and the icon and the name of the
+    // tab; the one with everything has no name.
     Q_PROPERTY(QString nothing READ nothing NOTIFY overviewChanged)
     Q_PROPERTY(QString icon READ icon NOTIFY overviewChanged)
+    Q_PROPERTY(QString tabName READ tabName NOTIFY overviewChanged)
 
 public:
-    enum Role { AccountRole = Qt::UserRole + 1, ChatRole, NameRole, AvatarRole, PreviewRole, TimeRole, UnreadRole, MutedRole, PinnedRole,
+    enum Role { AccountRole = Qt::UserRole + 1, ChatRole, NameRole, AvatarRole, TimeRole, UnreadRole, MutedRole, PinnedRole, ArchivedRole,
+        // The user marked it, and there is nothing to count.
+        FlaggedRole,
+        // The last message: who wrote it where several do, the icon and the
+        // words of it, whether it was deleted, and how far it got when it is
+        // one of the user's own.
+        SenderRole, SignRole, PreviewRole, DeletedRole, DeliveryRole,
+        // Somebody is writing there now.
+        TypingRole,
         // The network it counts as: its id, icon and colour, empty while its
         // account is not known. `ViaRole` says through which account a bridged
         // one comes, where that is not plain to see.
@@ -64,7 +83,9 @@ public:
     QVariant data(const QModelIndex &index, int role) const override;
     QHash<int, QByteArray> roleNames() const override;
 
+    QString query() const { return query_; }
     void setQuery(const QString &query);
+    bool searching() const { return !wanted_.isEmpty(); }
     bool contains(const ChatKey &key) const { return all_.contains(key); }
     QJsonObject find(const ChatKey &key) const { return all_.value(key); }
     QList<QJsonObject> all() const { return all_.values(); }
@@ -73,14 +94,30 @@ public:
     void replace(const QJsonArray &chats);
     // The daemon told which chats there are, or failed to.
     void setLoaded();
+    // One that was begun from here. Its report may still be on its way, and is
+    // the newer one if it is not.
+    void admit(const QJsonObject &chat);
     // The times shown depend on what day it is.
     void refreshTimes();
+    static QString listTime(qint64 time);
+    // The network a chat counts as; empty while its account is not known.
+    QString networkOf(const QJsonObject &chat) const;
+    // How large a row is: {avatar, height}.
+    Q_INVOKABLE QVariantMap measure(bool narrow, bool compact) const;
 
     QString state() const;
     bool toggles() const { return overview_.hasToggles(); }
-    bool marked() const { return overview_.marks(choice_, !query_.isEmpty()); }
+    // The archive may have networks that have no tab.
+    bool marked() const { return overview_.marks(choice_, searching() || (archive_ && choice_.tab.isEmpty())); }
+    int archived() const { return archived_.chats; }
+    int archivedUnread() const { return archived_.unread; }
+    bool archive() const { return archive_; }
+    void setArchive(bool on);
     QString nothing() const { return choice_.nothing(); }
     QString icon() const;
+    QString tabName() const;
+    // The accounts of what is chosen, the one it is narrowed down to first.
+    QStringList accountsOfTab() const;
     QString tab() const { return choice_.tab; }
     void setTab(const QString &tab);
     QString account() const { return choice_.account; }
@@ -103,8 +140,13 @@ public:
 
     // How long the first lists wait for the settings, which say what is shown
     // of them: the daemon looks for programs before it tells those. Tests
-    // shorten it.
+    // shorten it, and the next ones.
     static inline int settingsMs = 1'000;
+    // Longest that somebody is said to be writing without that being told
+    // again.
+    static inline int typingMs = 30'000;
+    // How long a chat that was removed may take to be back.
+    static inline int goneMs = 500;
 
 Q_SIGNALS:
     void queryChanged();
@@ -114,21 +156,31 @@ Q_SIGNALS:
     // The user chose something else to see.
     void chosen();
     void updated(const QJsonObject &chat);
+    // Neither it nor its messages are there any more.
     void removed(const ChatKey &key);
+    // One that is emptied is removed and back at once. What the user made in a
+    // chat goes with it only when it is `gone`.
+    void emptied(const ChatKey &key);
+    void gone(const ChatKey &key);
 
 private:
-    QString networkOf(const QJsonObject &chat) const;
     QString via(const QJsonObject &chat) const;
     bool shows(const QJsonObject &chat) const;
     bool before(const QJsonObject &a, const QJsonObject &b) const;
     void put(const QJsonObject &chat);
     void remove(const ChatKey &key);
+    // Tell the others about a chat.
+    void tell(const QJsonObject &chat);
+    void tellRemoved(const ChatKey &key);
     // Puts a chat in its place among those shown, or takes it out.
     void place(const ChatKey &key);
     // Works out which chats are shown. Without a change the rows stay, unless
     // what is in them is `other`.
     void rebuild(bool other);
+    void look();
     void say(const QList<int> &roles);
+    void setTyping(const ChatKey &key, bool typing);
+    void sayTyping(const ChatKey &key);
 
     bool loaded() const;
     void awaitSettings();
@@ -144,11 +196,21 @@ private:
     QHash<ChatKey, QJsonObject> all_;
     // An account that was removed is here without a chat.
     QSet<ChatKey> reported_;
+    // Those that were removed and may be back.
+    QSet<ChatKey> missing_;
     QList<ChatKey> shown_;
-    QString query_;
+    // As it was written, and as it is compared.
+    QString query_, wanted_;
+    // Where the search finds each chat.
+    QHash<ChatKey, search::Hit> hits_;
+    // Where somebody is writing, and which time of those told that was.
+    QHash<ChatKey, quint64> typing_;
+    quint64 told_ = 0;
 
     Overview overview_;
     Choice choice_;
+    Archived archived_;
+    bool archive_ = false;
     // The one remembered, while the lists that say whether its tab is there
     // are not in. What is on screen meanwhile is as much of it as can be seen
     // to be chosen.

@@ -36,6 +36,7 @@ Used by tests/qt_shots.py. Words that make it do things, sent as a text:
     bridges up    and have it again
     one network   only the first WhatsApp account is left, with its chats
     many chats    ten more chats come in on it
+    others        in every other chat somebody writes for some seconds
     broken        the Matrix account fails, and says why
     signed out    it has to be linked again
     ffmpeg        is installed, which nobody is told of until the settings are
@@ -73,7 +74,14 @@ that reaches the network.
 
 With FAKE_NETWORKS=1 there are two accounts more: one of Beeper with chats of
 several networks, one of them in no table, and another one of WhatsApp.
-FAKE_KEPT is the tab the settings remember. With FAKE_SLOW=SECONDS the lists of
+FAKE_KEPT is the tab the settings remember. What can be done with a chat is
+done, and what each one allows is told apart: the group of walkers is the
+user's own, "Palomar" was left, in the one of Marta the other side can lose it
+too, Noor's is only emptied here, and in "general" everything is refused. A chat
+with more than ten messages goes and comes back when it is emptied. The Telegram
+account has contacts and makes no groups, the Matrix one has neither; a contact
+that is an address is found by writing it, looking for "fail" does not work,
+"Nadie" cannot be written to and a group with the name "fail" is not made. With FAKE_SLOW=SECONDS the lists of
 accounts and chats take that long, and the settings half a second more.
 
 With FAKE_STORED=1 a document was downloaded in every chat, of another size in
@@ -107,7 +115,8 @@ with open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8") as manifest:
     VERSION = re.search(r'^version = "(.*)"', manifest.read(), re.M)[1]
 # What it implements of the optional parts of the protocol, by their names in
 # `ipc::feature`.
-FEATURES = [name for name in ("settings", "transfers", "storage", "played", "voice_guard", "resend", "edit", "forward", "search", "recording", "replaces", "switches")
+FEATURES = [name for name in ("settings", "transfers", "storage", "played", "voice_guard", "resend", "edit", "forward", "search", "recording", "replaces", "switches", "caps",
+                         "mute", "chats", "chat_actions", "contacts")
             if name not in os.environ.get("FAKE_WITHOUT", "").split(",")]
 OLDER = os.environ.get("FAKE_OLDER") == "1"
 TROUBLE = os.environ.get("FAKE_TROUBLE") == "1"
@@ -116,9 +125,14 @@ STORED = os.environ.get("FAKE_STORED") == "1"
 SLOW = float(os.environ.get("FAKE_SLOW", "0"))
 # What an older daemon does not know.
 SINCE = ("list_transfers", "cancel_transfer", "get_settings", "set_settings", "network_hint", "storage_usage", "clear_storage", "mark_played",
-         "drop_media", "set_chat_keep_media", "resend", "forward", "search_messages", "list_media", "reconnect_account")
+         "drop_media", "set_chat_keep_media", "resend", "forward", "search_messages", "list_media", "reconnect_account", "set_chat_unread", "set_chat_pinned",
+         "set_chat_muted", "set_chat_archived", "clear_chat", "set_blocked", "leave_chat", "delete_chat", "list_contacts", "start_chat", "create_group")
 # What the made-up networks can do, and what the last one cannot.
-ABLE = {"edit": True, "delete": True, "reply_media": True, "upload_progress": True, "recording": True}
+ABLE = {"edit": True, "delete": True, "reply_media": True, "upload_progress": True, "recording": True, "pin": True, "archive": True, "mute": True,
+        "delete_chat": True, "contacts": True, "new_group": True}
+# What a chat allows, where it says nothing of its own.
+CAPS = ["chat.unread", "chat.clear", "chat.block", "chat.leave"]
+CONTACTS = ["Alba Ferrer", "Bruno", "Carmen Ortiz", "Élena Brandt", "Íñigo Sáenz", "Joaquín del Valle y Montes de Oca", "Lola", "Nadie", "Óscar", "Paula", "Quim", "Vera"]
 # Of a request that is answered once something has happened.
 LATER = {}
 ASLEEP = {"reply": "error", "message": "the phone did not answer; it has to be online to send older messages"}
@@ -231,23 +245,24 @@ class Fake:
                      "pending": [{"network": "telegram", "count": 6}, {"network": "matrix", "count": 8}]}
         self.accounts = [
             self.account("whatsapp-1", "whatsapp", "+34 600 000 001", "Lucía", calls=True, features=ABLE),
-            self.account("telegram-1", "telegram", "+34 600 000 001", "Lucía", features=ABLE),
-            self.account("matrix-1", "matrix", "@lucia:example.org", None, needs_verification=True, features={**ABLE, "reply_media": False, "upload_progress": False}),
+            self.account("telegram-1", "telegram", "+34 600 000 001", "Lucía", features={**ABLE, "new_group": False}),
+            self.account("matrix-1", "matrix", "@lucia:example.org", None, needs_verification=True, features={**ABLE, "reply_media": False, "upload_progress": False,
+                                                                                                                              "contacts": False, "new_group": False}),
         ]
         if OLDER:
             for account in self.accounts:
-                del account["features"]
+                del account["features"], account["caps"]
         self.chats = [
-            self.chat("whatsapp-1", "team", "Equipo de senderismo", "group", 12, 2 * MINUTE, "Marcos: ¿Salimos el sábado?"),
-            self.chat("whatsapp-1", "marta", "Marta Gil", "direct", 0, 40 * MINUTE, "🎤"),
+            self.chat("whatsapp-1", "team", "Equipo de senderismo", "group", 12, 2 * MINUTE, "Marcos: ¿Salimos el sábado?", caps=[*CAPS, "chat.delete_all"]),
+            self.chat("whatsapp-1", "marta", "Marta Gil", "direct", 0, 40 * MINUTE, "🎤", caps=[*CAPS, "chat.clear_all", "chat.delete_all"]),
             self.chat("telegram-1", "news", "Noticias del barrio", "channel", 120, 3 * 60 * MINUTE, "Corte de agua mañana de 9 a 12", muted=True),
             self.chat("telegram-1", "pablo", "Pablo", "direct", 1, DAY, "🏷"),
             self.chat("matrix-1", "room", "Sala de proyectos con un nombre muy largo que no cabe", "group", 0, 3 * DAY, "Nuria: De acuerdo"),
-            self.chat("matrix-1", "bridge", "Tía Rosa", "direct", 0, 30 * DAY, "📷", network="whatsapp"),
-            self.chat("whatsapp-1", "files", "Archivos", "direct", 0, 40 * DAY, "📄 Informe.pdf"),
+            self.chat("matrix-1", "bridge", "Tía Rosa", "direct", 0, 30 * DAY, "📷", network="whatsapp", last_outgoing=True, last_status="sent"),
+            self.chat("whatsapp-1", "files", "Archivos", "direct", 0, 40 * DAY, "📎 Informe.pdf", last_outgoing=True, last_status="delivered"),
             self.chat("whatsapp-1", "wide", "🐾 Zelix Wolf 🐾 - Music, Tech, & Video - DENFUR", "group", 0, 41 * DAY, "https://github.com/organicmaps/organicmaps"),
-            self.chat("whatsapp-1", "voices", "Notas de voz", "direct", 0, 42 * DAY, "🎤", avatar=os.path.join(data, "face.png")),
-            self.chat("whatsapp-1", "unsent", "Envíos", "direct", 0, 43 * DAY, "Esto no salió"),
+            self.chat("whatsapp-1", "voices", "Notas de voz", "direct", 0, 42 * DAY, "🎤", avatar=os.path.join(data, "face.png"), last_outgoing=True, last_status="pending"),
+            self.chat("whatsapp-1", "unsent", "Envíos", "direct", 0, 43 * DAY, "Esto no salió", last_outgoing=True, last_status="failed"),
         ]
         if NETWORKS:
             self.more_networks()
@@ -295,12 +310,12 @@ class Fake:
         chat = lambda id_, name, kind, unread, ago, preview, network, **more: self.chat("beeper-1", id_, name, kind, unread, ago * MINUTE, preview, network=network, **more)
         self.chats += [
             self.chat("whatsapp-2", "office", "Oficina", "group", 2, 25 * MINUTE, "Irene: Está en la carpeta", pinned=True),
-            chat("noor", "Noor", "direct", 1, 5, "¿Quedamos en el andén seis?", "signal"),
+            chat("noor", "Noor", "direct", 1, 5, "¿Quedamos en el andén seis?", "signal", caps=[]),
             chat("readers", "Club de lectura", "group", 5, 12, "Eva: Voy por el capítulo diez", "whatsapp"),
-            chat("carla", "Carla Montenegro de la Fuente", "direct", 0, 55, "Te lo mando luego", "whatsapp"),
+            chat("carla", "Carla Montenegro de la Fuente", "direct", 0, 55, "Te lo mando luego", "whatsapp", last_outgoing=True, last_status="read"),
             chat("general", "general", "group", 30, 65, "bot: Compilación terminada", "discord", muted=True),
             chat("studio", "Estudio Luz", "direct", 0, 90, "Gracias, me encantan", "instagram", marked_unread=True),
-            chat("loft", "Palomar", "group", 0, 130, "Han vuelto todas", "carrier-pigeon"),
+            chat("loft", "Palomar", "group", 0, 130, "Han vuelto todas", "carrier-pigeon", membership="left"),
             chat("flat", "Piso antiguo", "group", 4, 9000, "Adiós a todos", "telegram", archived=True),
         ]
 
@@ -317,12 +332,12 @@ class Fake:
     @staticmethod
     def account(id_, protocol, label, name, **more):
         return {"id": id_, "protocol": protocol, "label": label, "display_name": name, "state": {"state": "online"},
-                "needs_verification": False, "calls": False, **more}
+                "needs_verification": False, "calls": False, "caps": CAPS, **more}
 
     @staticmethod
     def chat(account, id_, name, kind, unread, ago, preview, **more):
         return {"account": account, "id": id_, "name": name, "avatar": None, "kind": kind, "unread": unread, "muted": False, "pinned": False,
-                "archived": False, "last_ts": NOW - ago, "preview": preview, "network": None, **more}
+                "archived": False, "last_ts": NOW - ago, "preview": preview, "network": None, "membership": "member", **more}
 
     @staticmethod
     def message(chat, id_, content, ts, mine=False, who=None, **more):
@@ -804,13 +819,117 @@ class Fake:
         return {"reply": "messages", "messages": [], "more": False}
 
     def on_mark_read(self, body):
-        for chat in self.chats:
-            if (chat["account"], chat["id"]) == (body["account"], body["chat"]):
-                chat["unread"] = 0
-                self.later(0.01, self.emit, "chat", chat=dict(chat))
+        # One that was marked by hand is no longer.
+        self.becomes(body, after=0.01, unread=0, marked_unread=False)
 
     def find_chat(self, body):
         return next(c for c in self.chats if (c["account"], c["id"]) == (body["account"], body["chat"]))
+
+    def becomes(self, body, after=0.05, **what):
+        """A chat changes, which every interface is told of."""
+        with self.lock:
+            chat = self.find_chat(body)
+            chat.update(what)
+            self.later(after, self.emit, "chat", chat=dict(chat))
+
+    def goes(self, body):
+        """Nothing is left of a chat."""
+        with self.lock:
+            self.chats.remove(self.find_chat(body))
+            del self.messages[(body["account"], body["chat"])]
+            self.later(0.05, self.emit, "chat_removed", account=body["account"], chat=body["chat"])
+
+    def refuses(self, body):
+        """Why something of a chat cannot be done, unless it can."""
+        return {"reply": "error", "message": "Connection lost"} if body["chat"] == "general" or self.fails(body) else None
+
+    def on_set_chat_unread(self, body):
+        return self.refuses(body) or self.becomes(body, marked_unread=body["unread"])
+
+    def on_set_chat_pinned(self, body):
+        return self.refuses(body) or self.becomes(body, pinned=body["pinned"])
+
+    def on_set_chat_archived(self, body):
+        return self.refuses(body) or self.becomes(body, archived=body["archived"])
+
+    def on_set_chat_muted(self, body):
+        # Until nobody knows when is a zero.
+        until = body.get("until")
+        assert not until or until > NOW
+        return self.refuses(body) or self.becomes(body, muted=until is not None, muted_until=until or None)
+
+    def on_set_blocked(self, body):
+        body = {**body, "chat": body["user"]}
+        assert self.find_chat(body)["kind"] == "direct"
+        return self.refuses(body) or self.becomes(body, blocked=body["blocked"], closed="blocked" if body["blocked"] else None)
+
+    def on_clear_chat(self, body):
+        refused = self.refuses(body)
+        if refused:
+            return refused
+        of = {"account": body["account"], "chat": body["chat"]}
+        with self.lock:
+            messages, self.messages[(body["account"], body["chat"])] = self.messages[(body["account"], body["chat"])], []
+            if len(messages) > 10:
+                self.later(0.05, self.emit, "chat_removed", **of)
+            else:
+                for message in messages:
+                    self.later(0.05, self.emit, "message_removed", message=message["id"], **of)
+        return self.becomes(body, after=0.1, preview="", unread=0, marked_unread=False, last_outgoing=False)
+
+    def on_leave_chat(self, body):
+        refused = self.refuses(body)
+        if refused:
+            return refused
+        assert self.find_chat(body)["kind"] != "direct"
+        return self.goes(body) if body["delete"] else self.becomes(body, membership="left")
+
+    def on_delete_chat(self, body):
+        return self.refuses(body) or self.goes(body)
+
+    def contacts(self, account):
+        """Those of an account: who has a direct chat, and others."""
+        known = [{"account": account, "id": c["id"], "name": c["name"], "detail": None, "avatar": c["avatar"], "chat": c["id"]}
+                 for c in self.chats if c["account"] == account and c["kind"] == "direct"]
+        names = [] if account == "telegram-1" else CONTACTS
+        return known + [{"account": account, "id": f"new{i}", "name": name, "detail": f"+34 611 000 0{10 + i}", "avatar": None, "chat": None} for i, name in enumerate(names)]
+
+    def on_list_contacts(self, body):
+        found, query = self.contacts(body["account"]), (body.get("query") or "").strip().lower()
+        if query == "fail":
+            return self.takes(0.3, {"reply": "error", "message": "Connection lost"})
+        if query:
+            found = [c for c in found if query in c["name"].lower() or query in (c["detail"] or "")]
+            if re.fullmatch(r"\+[\d ]{8,}|@\w{4,}", query) and not found:
+                found = [{"account": body["account"], "id": query, "name": query, "detail": query, "avatar": None, "chat": None}]
+        return self.takes(0.3, {"reply": "contacts", "contacts": found})
+
+    def made(self, account, id_, name, kind, preview=""):
+        with self.lock:
+            chat = self.chat(account, id_, name, kind, 0, 0, preview, last_ts=int(time.time() * 1000))
+            self.chats.append(chat)
+            self.messages[(account, id_)] = []
+            self.later(0.05, self.emit, "chat", chat=dict(chat))
+            return chat
+
+    def on_start_chat(self, body):
+        if body["contact"].startswith(("+", "@")):
+            name = body["contact"]
+        else:
+            who = next(c for c in self.contacts(body["account"]) if c["id"] == body["contact"])
+            name = who["name"]
+            if who["chat"]:
+                return {"reply": "chat", "chat": self.find_chat({**body, "chat": who["chat"]})}
+        if name == "Nadie":
+            return self.takes(0.3, {"reply": "error", "message": "Connection lost"})
+        chat = next((c for c in self.chats if (c["account"], c["id"]) == (body["account"], f"with-{body['contact']}")), None)
+        return self.takes(0.3, {"reply": "chat", "chat": chat or self.made(body["account"], f"with-{body['contact']}", name, "direct")})
+
+    def on_create_group(self, body):
+        assert body["members"] and body["name"] == body["name"].strip() != ""
+        if body["name"] == "fail":
+            return self.takes(0.5, {"reply": "error", "message": "Connection lost"})
+        return self.takes(0.5, {"reply": "chat", "chat": self.made(body["account"], f"group{len(self.chats)}", body["name"], "group")})
 
     def sent(self, body, content, **more):
         chat = self.find_chat(body)
@@ -914,7 +1033,8 @@ class Fake:
         def words(content):
             return (content["body"] if content["type"] == "text" else content.get("caption") if content["type"] == "media" else None) or ""
 
-        every = self.messages[(body["account"], body["chat"])]
+        # Without a chat, those of all of them.
+        every = [m for (account, chat), some in self.messages.items() if account == body["account"] and body["chat"] in (chat, None) for m in some]
         return self.page_of([m for m in every if body["query"].lower() in words(m["content"]).lower()], body)
 
     def on_list_media(self, body):
@@ -985,6 +1105,11 @@ class Fake:
             self.chats = [chat for chat in self.chats if chat["account"] == self.accounts[0]["id"]]
             for account in others:
                 self.later(0.1, self.emit, "account_removed", account=account["id"])
+        elif word == "others":
+            for chat in self.chats:
+                if chat["id"] != body["chat"]:
+                    for after, users in ((0.1, ["Eva"]), (5, [])):
+                        self.later(after, self.emit, "typing", account=chat["account"], chat=chat["id"], users=users)
         elif word == "many chats":
             for i in range(10):
                 more = self.chat(self.accounts[0]["id"], f"more{i}", f"Vecino {i + 1}", "direct", i % 3, (50 + i) * DAY, "Hola")

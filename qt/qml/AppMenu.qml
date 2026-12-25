@@ -36,6 +36,7 @@ Base.Popup {
         about = Qt.rect(0, top, item.width, item.height);
         open();
         Ui.marked = message;
+        Ui.about = more.chat ?? "";
         lifts = sheet && message !== "";
         settle();
     }
@@ -74,6 +75,7 @@ Base.Popup {
     onAboutToHide: {
         lifts = false;
         Ui.marked = "";
+        Ui.about = "";
         Ui.lift = 0;
     }
 

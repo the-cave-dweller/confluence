@@ -65,7 +65,7 @@ foreach(file IN LISTS QML_FILES)
     get_filename_component(name "${file}" NAME)
     set_source_files_properties("${file}" PROPERTIES QT_RESOURCE_ALIAS "${name}")
 endforeach()
-set_source_files_properties(qml/Ui.qml qml/Pack.qml qml/Acts.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
+set_source_files_properties(qml/Ui.qml qml/Pack.qml qml/Acts.qml qml/ChatMenu.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 qt_add_qml_module(confluence-qt URI ConfluenceUi VERSION 1.0 NO_PLUGIN QML_FILES ${QML_FILES})
 
 file(GLOB ICONS CONFIGURE_DEPENDS icons/*.svg "${TOP}/data/icons/hicolor/symbolic/apps/*.svg" "${TOP}/data/icons/*.svg")

@@ -138,6 +138,7 @@ private Q_SLOTS:
         p_.reset();
         peer_.reset();
         Link::awayMs = 5'000;
+        ChatList::typingMs = 30'000;
         Link::holdMs = 15'000;
         ChatList::settingsMs = 1'000;
     }
@@ -201,6 +202,122 @@ private Q_SLOTS:
         p_->chats.setQuery("");
         QCOMPARE(shown(), QStringList{"noor"});
         QVERIFY(!p_->chats.marked());
+    }
+
+    void aSearchFindsNamesFirstAndThenWhatWasSaid()
+    {
+        const auto said = [](QJsonObject chat, const char *name, const char *preview, bool pinned = false) {
+            chat["name"] = name;
+            chat["preview"] = preview;
+            chat["pinned"] = pinned;
+            return chat;
+        };
+        chats_ = {said(chat("wa", "ana", 90), "Ana", "¿Mañana?"), said(chat("wa", "team", 80, 0, nullptr, "group"), "Team", "Íñigo: 📷"),
+            said(chat("mx", "nino", 10), "El Niño de Mañana", "Hello"), said(chat("mx", "old", 20), "Mañana es tarde", "Hello"), said(chat("mx", "noor", 5), "Noor", "manana", true)};
+        start();
+        QSignalSpy query(&p_->chats, &ChatList::queryChanged);
+        p_->chats.setQuery(" MANANA");
+        QVERIFY(p_->chats.searching());
+        // Pinned ones first among those of a kind, then the latest.
+        QCOMPARE(shown(), QStringList({"old", "nino", "noor", "ana"}));
+        p_->chats.setQuery("inigo");
+        QCOMPARE(shown(), QStringList{"team"});
+        // The rest follows what is reported.
+        peer_->say({{"event", "chat"}, {"chat", said(chat("wa", "ana", 95), "Ana", "Pregunta a Iñigo")}});
+        QTRY_COMPARE(shown(), QStringList({"ana", "team"}));
+        // Blanks look for nothing.
+        p_->chats.setQuery("  ");
+        QVERIFY(!p_->chats.searching());
+        QCOMPARE(shown().size(), 5);
+        QCOMPARE(query.size(), 3);
+    }
+
+    void theArchiveIsAPageOfTheList()
+    {
+        const auto archived = [](QJsonObject chat) {
+            chat["archived"] = true;
+            return chat;
+        };
+        chats_.append(archived(chat("wa", "flat", 40, 4, nullptr, "group")));
+        chats_.append(archived(chat("mx", "tg", 30, 0, "telegram")));
+        start();
+        QCOMPARE(p_->chats.archived(), 2);
+        QCOMPARE(p_->chats.archivedUnread(), 1);
+        QVERIFY(!shown().contains("flat"));
+        QSignalSpy chosen(&p_->chats, &ChatList::chosen);
+        p_->chats.setArchive(true);
+        QCOMPARE(shown(), QStringList({"flat", "tg"}));
+        QCOMPARE(chosen.size(), 1);
+        QVERIFY(p_->chats.marked());
+        QCOMPARE(p_->chats.tabName(), "");
+        // A search looks everywhere, and comes back to it.
+        p_->chats.setQuery("ros");
+        QCOMPARE(shown(), QStringList{"rosa"});
+        p_->chats.setQuery("");
+        QCOMPARE(shown(), QStringList({"flat", "tg"}));
+        // Choosing a tab goes back to the list.
+        p_->chats.setTab("whatsapp");
+        QVERIFY(!p_->chats.archive());
+        QCOMPARE(p_->chats.archived(), 1);
+        QCOMPARE(p_->chats.tabName(), "WhatsApp");
+        p_->chats.setArchive(true);
+        p_->chats.setTab("whatsapp");
+        QVERIFY(!p_->chats.archive());
+        QCOMPARE(shown(), QStringList({"ana", "team", "rosa"}));
+        // The toggles are for the list, and a chat opened from outside is in it.
+        p_->chats.setUnreadOnly(true);
+        p_->chats.setArchive(true);
+        QCOMPARE(shown(), QStringList{"flat"});
+        QCOMPARE(p_->chats.state(), "list");
+        p_->shell.openChat("wa", "flat");
+        QVERIFY(p_->chats.archive());
+        p_->shell.openChat("mx", "noor");
+        QVERIFY(!p_->chats.archive() && shown().contains("noor"));
+        // The last one that leaves it takes it along.
+        p_->chats.setTab("whatsapp");
+        p_->chats.setArchive(true);
+        peer_->say({{"event", "chat"}, {"chat", chat("wa", "flat", 40, 4, nullptr, "group")}});
+        QTRY_VERIFY(!p_->chats.archive());
+        QVERIFY(shown().contains("flat"));
+        QCOMPARE(p_->chats.archived(), 0);
+        p_->chats.setArchive(true);
+        QVERIFY(!p_->chats.archive());
+    }
+
+    void aRowSaysWhatIsGoingOn()
+    {
+        QJsonObject team = chat("wa", "team", 80, 0, nullptr, "group");
+        team["preview"] = "Carlos: 🏷";
+        team["marked_unread"] = true;
+        QJsonObject ana = chat("wa", "ana", 90);
+        ana["preview"] = "See you";
+        ana["last_outgoing"] = true;
+        ana["last_status"] = "failed";
+        chats_ = {ana, team};
+        ChatList::typingMs = 100;
+        start();
+        const auto of = [this](int row, int role) { return p_->chats.index(row).data(role); };
+        QCOMPARE(of(0, ChatList::DeliveryRole).toString(), "failed");
+        QCOMPARE(of(1, ChatList::DeliveryRole).toString(), "");
+        QCOMPARE(of(1, ChatList::SenderRole).toString(), "Carlos");
+        QCOMPARE(of(1, ChatList::SignRole).toString(), "confluence-sticker-symbolic");
+        QCOMPARE(of(1, ChatList::PreviewRole).toString(), text("Sticker"));
+        QVERIFY(of(1, ChatList::FlaggedRole).toBool() && !of(0, ChatList::FlaggedRole).toBool());
+        // Somebody writes, until that is told or for a while.
+        const auto typing = [this](const QJsonArray &users) { peer_->say({{"event", "typing"}, {"account", "wa"}, {"chat", "team"}, {"users", users}}); };
+        typing({"Carlos"});
+        QTRY_VERIFY(of(1, ChatList::TypingRole).toBool());
+        QVERIFY(!of(0, ChatList::TypingRole).toBool());
+        typing({});
+        QTRY_VERIFY(!of(1, ChatList::TypingRole).toBool());
+        typing({"Carlos"});
+        QTRY_VERIFY(of(1, ChatList::TypingRole).toBool());
+        QTRY_VERIFY(!of(1, ChatList::TypingRole).toBool());
+        ChatList::typingMs = 30'000;
+        typing({"Carlos"});
+        QTRY_VERIFY(of(1, ChatList::TypingRole).toBool());
+        peer_->leave();
+        QTRY_VERIFY(!of(1, ChatList::TypingRole).toBool());
     }
 
     void aToggleThatHidesEverythingSaysSo()

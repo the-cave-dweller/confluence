@@ -2,6 +2,7 @@
 #include "ChatList.h"
 
 #include "Accounts.h"
+#include "ChatLine.h"
 #include "Link.h"
 #include "Log.h"
 #include "Networks.h"
@@ -19,19 +20,19 @@ ChatKey keyOf(const QJsonObject &chat)
     return {chat["account"].toString(), chat["id"].toString()};
 }
 
-QString listTime(qint64 ts)
+} // namespace
+
+QString ChatList::listTime(qint64 time)
 {
-    if (ts <= 0)
+    if (time <= 0)
         return {};
-    const QDateTime when = QDateTime::fromMSecsSinceEpoch(ts), now = QDateTime::currentDateTime();
+    const QDateTime when = QDateTime::fromMSecsSinceEpoch(time), now = QDateTime::currentDateTime();
     if (when.date() == now.date())
         return when.toString(QStringLiteral("HH:mm"));
     if (when.daysTo(now) < 6)
         return QLocale().dayName(when.date().dayOfWeek(), QLocale::ShortFormat);
     return when.toString(QStringLiteral("d/M/yy"));
 }
-
-} // namespace
 
 ChatList::ChatList(Link *link, Accounts *accounts, Settings *settings, QObject *parent)
     : QAbstractListModel(parent)
@@ -56,7 +57,12 @@ ChatList::ChatList(Link *link, Accounts *accounts, Settings *settings, QObject *
     });
     if (settings)
         connect(settings, &Settings::changed, this, &ChatList::restore);
-    connect(link, &Link::upChanged, this, [this] { reported_.clear(); });
+    connect(link, &Link::upChanged, this, [this] {
+        reported_.clear();
+        // Nobody says any more who is writing.
+        typing_.clear();
+        say({TypingRole});
+    });
     connect(link, &Link::event, this, [this](const QJsonObject &event) {
         const QString kind = event["event"].toString();
         if (kind == QLatin1String("chat")) {
@@ -67,6 +73,8 @@ ChatList::ChatList(Link *link, Accounts *accounts, Settings *settings, QObject *
             const ChatKey key(event["account"].toString(), event["chat"].toString());
             reported_.insert(key);
             remove(key);
+        } else if (kind == QLatin1String("typing")) {
+            setTyping({event["account"].toString(), event["chat"].toString()}, !event["users"].toArray().isEmpty());
         }
     });
     // The network of a chat depends on what the account is.
@@ -103,8 +111,6 @@ QVariant ChatList::data(const QModelIndex &index, int role) const
         return chat["name"].toString();
     case AvatarRole:
         return chat["avatar"].toString();
-    case PreviewRole:
-        return chat["preview"].toString();
     case TimeRole:
         return listTime(chat["last_ts"].toInteger());
     case UnreadRole:
@@ -113,6 +119,22 @@ QVariant ChatList::data(const QModelIndex &index, int role) const
         return chat["muted"].toBool();
     case PinnedRole:
         return chat["pinned"].toBool();
+    case ArchivedRole:
+        return chat["archived"].toBool();
+    case FlaggedRole:
+        return chat["marked_unread"].toBool() && chat["unread"].toInt() == 0;
+    case SenderRole:
+        return Preview::of(chat).sender;
+    case SignRole:
+        return Preview::of(chat).icon;
+    case PreviewRole:
+        return Preview::of(chat).text;
+    case DeletedRole:
+        return Preview::of(chat).deleted;
+    case DeliveryRole:
+        return chatline::delivery(chat, Preview::of(chat));
+    case TypingRole:
+        return typing_.contains(keyOf(chat));
     case NetworkRole:
         return networkOf(chat);
     case NetworkIconRole:
@@ -134,7 +156,7 @@ QString ChatList::networkOf(const QJsonObject &chat) const
 
 QString ChatList::via(const QJsonObject &chat) const
 {
-    if (!query_.isEmpty() || overview_.sharing(choice_.tab).isEmpty())
+    if (searching() || overview_.sharing(choice_.tab).isEmpty())
         return {};
     const QJsonObject account = accounts_->find(chat["account"].toString());
     return networks::isBridged(account["protocol"].toString(), chat) ? textWith("via {}", networks::shortLabel(account, accounts_->raw())) : QString();
@@ -145,22 +167,49 @@ QString ChatList::icon() const
     return networks::iconOf(choice_.tab);
 }
 
+QString ChatList::tabName() const
+{
+    return choice_.tab.isEmpty() ? QString() : networks::displayName(choice_.tab);
+}
+
+QStringList ChatList::accountsOfTab() const
+{
+    QStringList out;
+    if (!choice_.account.isEmpty())
+        out.append(choice_.account);
+    for (const Overview::Tab &tab : overview_.tabs)
+        if (tab.network == choice_.tab)
+            out += tab.accounts;
+    return out;
+}
+
+QVariantMap ChatList::measure(bool narrow, bool compact) const
+{
+    const chatline::Measure measure = chatline::measure(narrow, compact);
+    return {{"avatar", measure.avatar}, {"height", measure.height}};
+}
+
 QHash<int, QByteArray> ChatList::roleNames() const
 {
-    return {{AccountRole, "account"}, {ChatRole, "chat"}, {NameRole, "name"}, {AvatarRole, "avatar"}, {PreviewRole, "preview"}, {TimeRole, "time"},
-        {UnreadRole, "unread"}, {MutedRole, "muted"}, {PinnedRole, "pinned"}, {NetworkRole, "network"},
+    return {{AccountRole, "account"}, {ChatRole, "chat"}, {NameRole, "name"}, {AvatarRole, "avatar"}, {TimeRole, "time"}, {UnreadRole, "unread"},
+        {MutedRole, "muted"}, {PinnedRole, "pinned"}, {ArchivedRole, "archived"}, {FlaggedRole, "flagged"}, {SenderRole, "sender"}, {SignRole, "sign"},
+        {PreviewRole, "preview"}, {DeletedRole, "deleted"}, {DeliveryRole, "delivery"}, {TypingRole, "typing"}, {NetworkRole, "network"},
         {NetworkIconRole, "networkIcon"}, {NetworkColorRole, "networkColor"}, {ViaRole, "via"}};
 }
 
 bool ChatList::shows(const QJsonObject &chat) const
 {
-    if (query_.isEmpty())
-        return choice_.shows(chat, choice_.tab.isEmpty() ? QString() : networkOf(chat), keyOf(chat) == opened_);
-    return chat["name"].toString().contains(query_, Qt::CaseInsensitive);
+    if (searching())
+        return hits_.value(keyOf(chat)) != search::Hit::None;
+    const QString network = choice_.tab.isEmpty() ? QString() : networkOf(chat);
+    return archive_ ? choice_.archives(chat, network) : choice_.shows(chat, network, keyOf(chat) == opened_);
 }
 
 bool ChatList::before(const QJsonObject &a, const QJsonObject &b) const
 {
+    // Those found by their name go first.
+    if (const search::Hit ha = hits_.value(keyOf(a)), hb = hits_.value(keyOf(b)); ha != hb)
+        return ha > hb;
     const bool pa = a["pinned"].toBool(), pb = b["pinned"].toBool();
     if (pa != pb)
         return pa;
@@ -173,12 +222,31 @@ void ChatList::put(const QJsonObject &chat)
 {
     const ChatKey key = keyOf(chat);
     all_.insert(key, chat);
+    if (searching())
+        hits_.insert(key, search::hit(chat, wanted_));
     const bool shown = shown_.contains(key);
     place(key);
     if (const int at = int(shown_.indexOf(key)); shown && at >= 0)
         Q_EMIT dataChanged(index(at), index(at));
     stale_.start(0);
+    tell(chat);
+}
+
+void ChatList::tell(const QJsonObject &chat)
+{
     Q_EMIT updated(chat);
+    if (const ChatKey key = keyOf(chat); missing_.remove(key))
+        Q_EMIT emptied(key);
+}
+
+void ChatList::tellRemoved(const ChatKey &key)
+{
+    missing_.insert(key);
+    Q_EMIT removed(key);
+    QTimer::singleShot(goneMs, this, [this, key] {
+        if (missing_.remove(key))
+            Q_EMIT gone(key);
+    });
 }
 
 void ChatList::place(const ChatKey &key)
@@ -213,11 +281,19 @@ void ChatList::remove(const ChatKey &key)
 {
     if (!all_.remove(key))
         return;
+    hits_.remove(key);
+    typing_.remove(key);
     place(key);
     if (key == opened_)
         opened_ = {};
     stale_.start(0);
-    Q_EMIT removed(key);
+    tellRemoved(key);
+}
+
+void ChatList::admit(const QJsonObject &chat)
+{
+    if (!all_.contains(keyOf(chat)))
+        put(chat);
 }
 
 void ChatList::replace(const QJsonArray &chats)
@@ -233,14 +309,15 @@ void ChatList::replace(const QJsonArray &chats)
             all_.insert(it.key(), it.value());
     if (!all_.contains(opened_))
         opened_ = {};
+    look();
     if (!std::exchange(loaded_, true))
         awaitSettings();
     settle(true);
     for (auto it = old.begin(); it != old.end(); ++it)
         if (!all_.contains(it.key()))
-            Q_EMIT removed(it.key());
+            tellRemoved(it.key());
     for (const QJsonObject &chat : std::as_const(all_))
-        Q_EMIT updated(chat);
+        tell(chat);
 }
 
 void ChatList::rebuild(bool other)
@@ -263,12 +340,48 @@ void ChatList::say(const QList<int> &roles)
         Q_EMIT dataChanged(index(0), index(int(shown_.size()) - 1), roles);
 }
 
+// Has the search look at every chat.
+void ChatList::look()
+{
+    hits_.clear();
+    if (searching())
+        for (auto it = all_.cbegin(); it != all_.cend(); ++it)
+            hits_.insert(it.key(), search::hit(it.value(), wanted_));
+}
+
+void ChatList::setTyping(const ChatKey &key, bool typing)
+{
+    if (!typing) {
+        if (typing_.remove(key))
+            sayTyping(key);
+        return;
+    }
+    const bool news = !typing_.contains(key);
+    typing_[key] = ++told_;
+    if (news)
+        sayTyping(key);
+    QTimer::singleShot(typingMs, this, [this, key, told = told_] {
+        if (typing_.value(key) == told)
+            setTyping(key, false);
+    });
+}
+
+void ChatList::sayTyping(const ChatKey &key)
+{
+    if (const int at = int(shown_.indexOf(key)); at >= 0)
+        Q_EMIT dataChanged(index(at), index(at), {TypingRole});
+}
+
 void ChatList::setQuery(const QString &query)
 {
     if (query == query_)
         return;
     query_ = query;
-    rebuild(true);
+    if (const QString wanted = search::wanted(query); wanted != wanted_) {
+        wanted_ = wanted;
+        look();
+        rebuild(true);
+    }
     Q_EMIT queryChanged();
     Q_EMIT overviewChanged();
 }
@@ -299,7 +412,7 @@ QString ChatList::state() const
         return QStringLiteral("loading");
     // What was told once stays, also while the daemon is away.
     if (!all_.isEmpty())
-        return query_.isEmpty() && (choice_.unread || choice_.groups) && shown_.isEmpty() ? QStringLiteral("nothing") : QStringLiteral("list");
+        return !searching() && !archive_ && (choice_.unread || choice_.groups) && shown_.isEmpty() ? QStringLiteral("nothing") : QStringLiteral("list");
     if (link_->away())
         return QStringLiteral("away");
     if (!loaded())
@@ -321,6 +434,12 @@ void ChatList::settle(bool other)
             later_.reset();
     }
     choice_ = overview_.settle(choice_);
+    archived_ = choice_.archived(all_.values(), [this](const QJsonObject &chat) { return networkOf(chat); });
+    // The last one has left it.
+    if (archive_ && archived_.chats == 0 && loaded()) {
+        archive_ = false;
+        recheck_ = true;
+    }
     if (std::exchange(recheck_, false) || other || choice_ != before)
         rebuild(other);
     publish();
@@ -377,13 +496,16 @@ void ChatList::choose(const Choice &next)
     later_.reset();
     wait_.stop();
     const Choice before = choice_;
+    // That is a choice of the list, and not of the archive.
+    const bool back = std::exchange(archive_, false);
+    recheck_ |= back;
     if (next != before) {
         opened_ = {};
         choice_ = next;
         recheck_ = true;
     }
     settle();
-    if (next != before)
+    if (next != before || back)
         Q_EMIT chosen();
     if (!settings_ || !link_->has(QStringLiteral("settings")))
         return;
@@ -391,6 +513,16 @@ void ChatList::choose(const Choice &next)
         kept_ = next;
         settings_->remember(QStringLiteral("interface"), changes);
     }
+}
+
+void ChatList::setArchive(bool on)
+{
+    if (on == archive_)
+        return;
+    archive_ = on;
+    recheck_ = true;
+    settle();
+    Q_EMIT chosen();
 }
 
 void ChatList::setTab(const QString &tab)
@@ -445,6 +577,8 @@ void ChatList::goBeside(bool forward)
 void ChatList::reveal(const ChatKey &key)
 {
     const auto chat = all_.constFind(key);
+    if (chat != all_.cend() && !(*chat)["archived"].toBool())
+        setArchive(false);
     // While the remembered choice waits, `settle` does it for the chat that is
     // opened, as this one is about to be.
     if (chat == all_.cend() || later_)

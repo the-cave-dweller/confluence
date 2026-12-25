@@ -38,6 +38,19 @@ Base.ApplicationWindow {
     color: Theme.window
     font.pixelSize: Theme.fontSize
     Component.onCompleted: Ui.host = window
+    // What nobody else takes is for the list: it leaves the search and the
+    // archive, and on a desktop what is written is searched for.
+    contentItem.focus: true
+    contentItem.Keys.onPressed: event => {
+        if (covered || (narrow && inChat))
+            return;
+        if (list.deep && (event.key === Qt.Key_Escape || event.key === Qt.Key_Back)) {
+            event.accepted = true;
+            list.stepBack();
+        } else if (!narrow) {
+            list.type(event);
+        }
+    }
 
     function leaveChat() {
         inChat = false;
@@ -45,7 +58,10 @@ Base.ApplicationWindow {
     }
     // `page`: where to open it, for a screen that has several.
     function show(screen, page) {
-        const known = { "add-account": addAccount, "settings": settings, "stickers": stickers, "about": about };
+        // It can be asked for from outside, too, when there is no account for it.
+        if (screen === "new-chat" && !NewChat.able)
+            return;
+        const known = { "add-account": addAccount, "settings": settings, "stickers": stickers, "about": about, "new-chat": newChat };
         if (!known[screen].item?.opened)
             known[screen].start(page);
         else if (screen === "settings")
@@ -110,6 +126,11 @@ Base.ApplicationWindow {
         onActivated: App.act("settings")
     }
     Shortcut {
+        sequences: [StandardKey.New]
+        enabled: !window.covered && NewChat.able
+        onActivated: App.act("new-chat")
+    }
+    Shortcut {
         sequences: [StandardKey.Find]
         enabled: (!window.narrow || !window.inChat) && !viewer.active
         onActivated: list.search()
@@ -157,6 +178,7 @@ Base.ApplicationWindow {
         enabled: !viewer.active
         narrow: window.narrow
         onWanted: (screen, page) => window.show(screen, page)
+        onMessageWanted: (account, chat, message) => window.showMessage(account, chat, message)
         Behavior on x {
             enabled: window.narrow
             NumberAnimation { duration: Motion.normal; easing.type: Easing.OutCubic }
@@ -262,6 +284,17 @@ Base.ApplicationWindow {
     }
     Screen { id: stickers; sourceComponent: Component { StickerManager {} } }
     Screen { id: about; sourceComponent: Component { About {} } }
+    Screen {
+        id: newChat
+        sourceComponent: Component {
+            NewChatDialog {
+                onBegun: (account, chat) => {
+                    list.endSearch();
+                    App.openChat(account, chat);
+                }
+            }
+        }
+    }
     Screen { id: forwarding; sourceComponent: Component { ForwardDialog {} } }
     Screen { id: detailing; sourceComponent: Component { Details {} } }
     Screen { id: sending; sourceComponent: Component { SendPreview {} } }

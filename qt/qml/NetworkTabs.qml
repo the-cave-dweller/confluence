@@ -9,7 +9,7 @@ Item {
     // At the foot of the list, for the thumb, or else on top of it.
     property bool atFoot: false
 
-    readonly property bool shown: Chats.toggles && Chats.query === "" && Chats.state !== "loading"
+    readonly property bool shown: Chats.toggles && !Chats.searching && !Chats.archive && Chats.state !== "loading"
     readonly property bool shared: Chats.sharing.length > 0
     visible: shown
     height: !shown ? 0 : shared ? 88 : 44

@@ -319,6 +319,25 @@ while :; do sleep 0.02; done
         QCOMPARE(files().size(), 1);
     }
 
+    // One that is emptied goes and is back at once.
+    void itStaysInAChatThatIsEmptied()
+    {
+        p_->chats.replace({chat("ana"), chat("bea")});
+        const auto empty = [this](const char *id) {
+            peer_->say({{"event", "chat_removed"}, {"account", "a"}, {"chat", id}});
+            peer_->say({{"event", "chat"}, {"chat", chat(id)}});
+            QTest::qWait(ChatList::goneMs + 100);
+        };
+        record();
+        empty("ana");
+        QVERIFY(recorder().active());
+        p_->chat.show(chat("bea"));
+        empty("ana");
+        QCOMPARE(files().size(), 1);
+        p_->chat.show(chat("ana"));
+        QVERIFY(recorder().held());
+    }
+
     void itGoesWithItsChatAndWithTheProgram()
     {
         p_->chats.replace({chat("ana"), chat("bea")});

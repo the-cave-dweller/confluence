@@ -562,6 +562,84 @@ private Q_SLOTS:
         QCOMPARE(entry_, "");
     }
 
+    // One that is emptied goes and is back at once.
+    void aChatThatIsEmptiedStaysOpen()
+    {
+        fill(3, [](int i) -> qint64 { return i * 1000; });
+        open();
+        write("half a word");
+        chat_->replyTo("m1");
+        chats_->replace({chat("ana")});
+        store_.clear();
+        const auto loads = peer_->asked("get_messages").size();
+        QSignalSpy closed(chat_.get(), &Conversation::closed);
+        peer_->say({{"event", "chat_removed"}, {"account", "a"}, {"chat", "ana"}});
+        peer_->say({{"event", "chat"}, {"chat", chat("ana")}});
+        QTRY_COMPARE(peer_->asked("get_messages").size(), loads + 1);
+        QTest::qWait(ChatList::goneMs + 100);
+        QVERIFY(chat_->isOpen() && closed.isEmpty());
+        QCOMPARE(entry_, "half a word");
+        // There is nothing to answer any more.
+        QVERIFY(shown().isEmpty() && chat_->reply().isEmpty());
+        // Without its account it is gone at once.
+        peer_->say({{"event", "account_removed"}, {"account", "a"}});
+        QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, ChatList::goneMs / 2);
+    }
+
+    // The same for what was written in one that was left.
+    void whatIsWrittenStaysInAChatThatIsEmptied()
+    {
+        const auto refill = [this] { fill(3, [](int i) -> qint64 { return i * 1000; }); };
+        const auto empty = [this](bool back) {
+            store_.clear();
+            peer_->say({{"event", "chat_removed"}, {"account", "a"}, {"chat", "ana"}});
+            if (back)
+                peer_->say({{"event", "chat"}, {"chat", chat("ana")}});
+            QTest::qWait(ChatList::goneMs + 100);
+        };
+        chats_->replace({chat("ana"), chat("bea")});
+        refill();
+        open();
+        write("half a word");
+        chat_->replyTo("m1");
+        open("bea");
+        empty(true);
+        open();
+        QCOMPARE(entry_, "half a word");
+        QVERIFY(chat_->reply().isEmpty());
+
+        // A text that was not taken meanwhile.
+        write({});
+        instead_["send_text"] = {};
+        chat_->sendText("one");
+        QTRY_COMPARE(peer_->asked("send_text").size(), 1);
+        open("bea");
+        peer_->reply(peer_->idOf("send_text"), error("not now"));
+        QTRY_COMPARE(toasts_.size(), 1);
+        empty(true);
+        open();
+        QCOMPARE(entry_, "one");
+
+        // What was made of a message is a text of its own without it.
+        refill();
+        write({});
+        open("bea");
+        open();
+        chat_->edit("m2");
+        write("changed");
+        open("bea");
+        empty(true);
+        open();
+        QVERIFY(!chat_->editing());
+        QCOMPARE(entry_, "changed");
+
+        // One that does not come back takes it along.
+        open("bea");
+        empty(false);
+        open();
+        QCOMPARE(entry_, "");
+    }
+
     // One is given back and stands in the entry when the chat is left, and the
     // one before it only after that.
     void whatCameBackKeepsItsOrderAroundALeave()

@@ -12,12 +12,14 @@ Rectangle {
     width: count > 0 ? Math.max(20, number.implicitWidth + 12) : 0
     height: 20
     radius: 10
-    color: muted ? Qt.alpha(Theme.text, 0.3) : Theme.accent
+    // Of a chat that makes no sound: grey, and as easy to read.
+    readonly property color still: Qt.tint(Theme.window, Qt.alpha(Theme.text, 0.45))
+    color: muted ? still : Theme.accent
     Txt {
         id: number
         anchors.centerIn: parent
         text: badge.count > 99 ? "99+" : badge.count
-        color: badge.muted ? Theme.text : Theme.onAccent
+        color: badge.muted ? Theme.readable(Theme.text, badge.still) : Theme.onAccent
         font.pixelSize: 12
         font.weight: Font.Bold
         wrapMode: Text.NoWrap

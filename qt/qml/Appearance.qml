@@ -136,11 +136,25 @@ Item {
             title: T.of("Chat list")
             ChoiceRow {
                 title: T.of("Network mark")
-                last: true
                 name: "network-mark"
                 ways: [{ id: "badge", title: T.of("Badge") }, { id: "edge", title: T.of("Coloured edge") }]
                 current: Theme.networkEdge ? "edge" : "badge"
                 onChosen: id => Theme.set("network_mark", id)
+            }
+            ActionRow {
+                objectName: "compact"
+                title: T.of("Compact list")
+                last: true
+                tappable: true
+                Accessible.role: Accessible.CheckBox
+                Accessible.checked: Theme.compact
+                onClicked: Theme.set("compact", !Theme.compact)
+                Toggle {
+                    on: Theme.compact
+                    focusPolicy: Qt.NoFocus
+                    Accessible.ignored: true
+                    onClicked: Theme.set("compact", !Theme.compact)
+                }
             }
         }
         Group {

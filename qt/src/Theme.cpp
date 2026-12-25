@@ -140,6 +140,8 @@ void Theme::save()
         out["motion"] = "system";
     if (!out.contains(QLatin1String("network_mark")))
         out["network_mark"] = "badge";
+    if (!out.contains(QLatin1String("compact")))
+        out["compact"] = false;
     for (const char *key : {"accent", "bubble_mine", "bubble_theirs", "background", "wallpaper", "radius", "media_motion"})
         if (!out.contains(QLatin1String(key)))
             out[QLatin1String(key)] = QJsonValue::Null;
@@ -290,6 +292,8 @@ void Theme::set(const QString &key, const QVariant &value)
             look_.remove(key);
         else
             look_[key] = value.toInt();
+    } else if (key == QLatin1String("compact")) {
+        look_[key] = value.toBool();
     } else {
         look_[key] = value.toString();
     }

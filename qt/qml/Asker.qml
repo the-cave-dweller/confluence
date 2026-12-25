@@ -4,25 +4,32 @@ import QtQuick.Templates as Base
 import Confluence
 
 // A question with two answers, or more of them one over the other, and a line
-// to write in or something to choose when it asks for one.
+// to write in, something to tick or something to choose when it asks for one.
 Base.Popup {
     id: asker
     property var question: ({})
     property bool answered: false
+    property bool ticked: false
+    // What it says under its title, which a tick can change.
+    readonly property string body: (ticked && question.ticked ? question.ticked : question.text) ?? ""
 
     function start(what) {
         question = what;
         answered = false;
+        ticked = false;
         entry.clear();
         open();
         if (what.label)
             entry.forceActiveFocus();
+        // What cannot be undone is not what a key does first.
+        else if (what.destructive)
+            cancel.forceActiveFocus();
     }
     function accept() {
         if (question.label && entry.text.trim() === "")
             return;
         answered = true;
-        const answer = question.content ? extra.item.answer : entry.text;
+        const answer = question.content ? extra.item.answer : question.tick ? ticked : entry.text;
         const yes = question.yes;
         close();
         yes(answer);
@@ -71,7 +78,7 @@ Base.Popup {
                 }
                 Txt {
                     width: parent.width
-                    text: asker.question.text ?? ""
+                    text: asker.body
                     horizontalAlignment: Text.AlignHCenter
                     maximumLineCount: 12
                     elide: Text.ElideRight
@@ -84,6 +91,19 @@ Base.Popup {
                         secret: !!asker.question.secret
                         last: true
                         onAccepted: asker.accept()
+                    }
+                }
+                Group {
+                    visible: !!asker.question.tick
+                    ActionRow {
+                        objectName: "ask-tick"
+                        title: asker.question.tick ?? ""
+                        tappable: true
+                        last: true
+                        Accessible.role: Accessible.CheckBox
+                        Accessible.checked: asker.ticked
+                        onClicked: asker.ticked = !asker.ticked
+                        lead: Component { Tick { on: asker.ticked } }
                     }
                 }
                 Loader {
@@ -117,24 +137,36 @@ Base.Popup {
                 text: T.of("Cancel")
                 onClicked: asker.close()
             }
-            Row {
+            // Side by side, or one over the other where the words are long.
+            Item {
+                id: two
+                readonly property real half: (width - 12) / 2
+                readonly property bool stacked: longest.advanceWidth + 32 > half
                 visible: asker.question.ways === undefined
                 width: parent.width
-                spacing: 12
+                height: stacked ? 96 : 44
+                TextMetrics { id: longest; font.family: Qt.application.font.family; font.pixelSize: Theme.fontSize; font.weight: Font.DemiBold; text: asker.question.action ?? "" }
                 TextButton {
+                    id: cancel
                     objectName: "ask-cancel"
-                    width: (parent.width - 12) / 2
+                    y: two.stacked ? 52 : 0
+                    width: two.stacked ? two.width : two.half
                     text: T.of("Cancel")
                     onClicked: asker.close()
+                    Keys.onReturnPressed: clicked()
+                    Keys.onEnterPressed: clicked()
                 }
                 TextButton {
                     objectName: "ask-accept"
-                    width: (parent.width - 12) / 2
+                    x: two.stacked ? 0 : two.half + 12
+                    width: cancel.width
                     text: asker.question.action ?? ""
                     suggested: !asker.question.destructive
                     destructive: !!asker.question.destructive
                     enabled: extra.item?.ready ?? true
                     onClicked: asker.accept()
+                    Keys.onReturnPressed: clicked()
+                    Keys.onEnterPressed: clicked()
                 }
             }
         }

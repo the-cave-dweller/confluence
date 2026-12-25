@@ -73,8 +73,8 @@ Q_SIGNALS:
     void chatShownChanged();
     // `brief`: for what the user already knows and only wants confirmed.
     void toast(const QString &text, bool brief = false);
-    // `add-account`, `settings`, `stickers` or `about`. `page` is the one of the
-    // settings to open them at, and empty for the list of them.
+    // `add-account`, `new-chat`, `settings`, `stickers` or `about`. `page` is the
+    // one of the settings to open them at, and empty for the list of them.
     void wanted(const QString &screen, const QString &page = {});
     // The window should show the conversation.
     void chatWanted();

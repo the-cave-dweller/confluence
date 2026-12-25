@@ -50,6 +50,8 @@ class Theme : public QObject
     // Whether the network of a chat is a strip of its colour at the side of
     // the row, and not a mark on its picture.
     Q_PROPERTY(bool networkEdge READ networkEdge NOTIFY changed)
+    // Whether the rows of the chat list are lower.
+    Q_PROPERTY(bool compact READ compact NOTIFY changed)
     // Sizes of text, in pixels, from the font of the desktop.
     Q_PROPERTY(int fontSize MEMBER fontSize_ NOTIFY changed)
     Q_PROPERTY(int small MEMBER small_ NOTIFY changed)
@@ -67,6 +69,8 @@ public:
     int radius() const;
     int tail() const { return look_["radius"].isDouble() ? radius() : 4; }
     bool networkEdge() const { return look_["network_mark"].toString() == QLatin1String("edge"); }
+    // Off for anything that is no answer to it.
+    bool compact() const { return look_["compact"].toBool(); }
     QVariantMap look() const;
     QVariantList presets() const;
 
