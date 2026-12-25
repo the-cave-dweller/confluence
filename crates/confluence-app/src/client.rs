@@ -36,6 +36,7 @@ const UNDERSTANDS: &[&str] = &[
     feature::CONTACTS,
     feature::IDENTITY,
     feature::DETAILS,
+    feature::LINK_PREVIEWS,
 ];
 
 /// Where the package puts the programs. Only from there is the systemd unit
@@ -214,6 +215,12 @@ impl Client {
                 glib::timeout_future(Duration::from_secs(1)).await;
             }
         });
+    }
+
+    /// Whether the daemon still hears what is asked of it. What is told of a
+    /// lost connection comes a moment later.
+    pub fn is_up(&self) -> bool {
+        self.0.writer.borrow().is_some()
     }
 
     /// Has a daemon that does not come up started once more.

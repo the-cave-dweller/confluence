@@ -42,7 +42,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
-from daemon_smoke import Client, built, write_png  # noqa: E402
+from daemon_smoke import Client, built, stage_sends, unstage_sends, write_png  # noqa: E402
 import xwd2png  # noqa: E402
 
 
@@ -97,7 +97,7 @@ SPEED = {"narrow": 270, "wide": 298}
 DAY_ROW = 37
 # The middle of the sticker of the chat `family` while it is the last message:
 # from the left edge, at the same two sizes, and up from the bottom edge.
-STICKER = {"narrow": (77, 170), "wide": (425, 170)}
+STICKER = {"narrow": (115, 170), "wide": (463, 170)}
 # The quotes in two messages of the chat `ana` as it opens: the first one's
 # original is some pages up, the other's never comes.
 QUOTES = {
@@ -181,6 +181,13 @@ CALL_AUDIO = "org.mobian_project.CallAudio"
 MPRIS = "org.mpris.MediaPlayer2.confluence"
 
 
+# What is in the last bubble of a conversation, from its lower edge: the link
+# that begins a text, the picture of its card, and the first reaction. And the
+# switch of the previews, from the upper one.
+BUBBLES = {
+    "narrow": {"link": (80, 144), "card": (120, 190), "reaction": (47, 129), "previews": (345, 480)},
+    "wide": {"link": (420, 124), "card": (460, 190), "reaction": (395, 128), "previews": (885, 405)},
+}
 # Another program where somebody copied a link, or, with the name of a file, a
 # picture of a web page: both come with their address, as a list of files and
 # as a text.
@@ -470,6 +477,19 @@ def main():
         os.makedirs(os.path.join(env["XDG_CONFIG_HOME"], "confluence"))
         with open(os.path.join(env["XDG_CONFIG_HOME"], "confluence", "appearance.json"), "w") as f:
             json.dump({"motion": motion}, f)
+    # What opens a link here only notes it: no browser of this machine is ever
+    # started, and no page is asked for.
+    opened = os.path.join(home, "opened")
+    opener = os.path.join(home, "open-link")
+    with open(opener, "w") as f:
+        f.write(f'#!/bin/sh\nprintf "%s\\n" "$1" >> "{opened}"\n')
+    os.chmod(opener, 0o700)
+    os.makedirs(os.path.join(env["XDG_DATA_HOME"], "applications"))
+    with open(os.path.join(env["XDG_DATA_HOME"], "applications", "links.desktop"), "w") as f:
+        f.write(f"[Desktop Entry]\nType=Application\nName=Links\nExec={opener} %u\nMimeType=x-scheme-handler/http;x-scheme-handler/https;\n")
+    os.makedirs(env["XDG_CONFIG_HOME"], exist_ok=True)
+    with open(os.path.join(env["XDG_CONFIG_HOME"], "mimeapps.list"), "w") as f:
+        f.write("[Default Applications]\nx-scheme-handler/http=links.desktop\nx-scheme-handler/https=links.desktop\n")
     procs = []
     app_log = os.path.join(home, "app.log")
 
@@ -536,6 +556,17 @@ def main():
 
     def call_button(of, name, button="1"):
         click(*place_of(of, name), button)
+
+    def links_opened():
+        """The links that were opened so far. Asked before one is touched, it
+        makes sure that this is all that comes of it."""
+        for scheme in ("http", "https"):
+            says = subprocess.run(["gio", "mime", f"x-scheme-handler/{scheme}"], env=env, stdout=subprocess.PIPE, text=True, timeout=20)
+            assert "links.desktop" in says.stdout.splitlines()[0], says.stdout
+        if not os.path.exists(opened):
+            return []
+        with open(opened, encoding="utf-8") as f:
+            return f.read().splitlines()
 
     def camera_log():
         """The cameras that were started so far, and how many are on."""
@@ -607,6 +638,33 @@ def main():
             procs.remove(alone)
             alone.terminate()
             alone.wait(timeout=10)
+
+            # One that ends right after each connection is not there either.
+            os.makedirs(os.path.join(nowhere, "confluence"), mode=0o700)
+            ends = socket.socket(socket.AF_UNIX)
+            ends.bind(os.path.join(nowhere, "confluence", "daemon.sock"))
+            ends.listen()
+            came = []
+
+            def hang_up():
+                while True:
+                    try:
+                        near, _ = ends.accept()
+                    except OSError:
+                        return
+                    came.append(time.time())
+                    near.close()
+
+            threading.Thread(target=hang_up, daemon=True).start()
+            alone = start_program(XDG_RUNTIME_DIR=nowhere, CONFLUENCE_KEEP_SERVICE="1")
+            until("it gave up on one that ends again and again", lambda: gave_up() > 1)
+            assert len(came) > 2, came
+            shot("00c-ends-again-and-again")
+            procs.remove(alone)
+            alone.terminate()
+            alone.wait(timeout=10)
+            ends.shutdown(socket.SHUT_RDWR)
+            ends.close()
 
         narrow = width < 700
         if not args.older_service:
@@ -1829,15 +1887,17 @@ def main():
             shot("78e-list-after-a-restart")
             open_chat("luis")
             shot("78f-draft-after-a-restart")
+            before = len(relay.requests("send_text"))
             click(width - 200, height - 32)
             xdo("key", "Return")
-            until("it was sent", lambda: relay.requests("send_text"))
+            until("it was sent", lambda: relay.requests("send_text")[before:])
             sent = relay.requests("send_text")[-1]
             assert (sent["body"], sent["reply_to"]) == ("Llevo el postre", answered), sent
             open_chat("wa-marta")
             shot("78k-recorded-before-the-restart")
+            before = len(relay.requests("send_media"))
             click(*record)
-            until("the recording was sent", lambda: relay.requests("send_media"))
+            until("the recording was sent", lambda: relay.requests("send_media")[before:])
             media = relay.requests("send_media")[-1]["media"]
             assert media["kind"] == "voice" and media["duration_ms"] > 2000, media
             until("nothing waits any more", lambda: not os.path.exists(drafts))
@@ -1997,6 +2057,337 @@ def main():
                 shot("82b-narrow-after-the-search")
                 xdo("windowsize", windows()[0], str(width), str(height))
                 time.sleep(1)
+
+        def the_bubbles():
+            """What is in the bubbles: faces and names in their colours, what
+            was reacted, quotes, links that open and what they look like, and
+            what has not left yet."""
+            place = BUBBLES["narrow" if narrow else "wide"]
+            up = lambda name: (place[name][0], height - place[name][1])
+            minute = 60_000
+            text = lambda body: {"type": "text", "body": body}
+            photos, media = held_by("wa-photos"), held_by("media")
+            view = lambda n, caption=None: {**photos[f"demo-view-{n}"]["content"], "caption": caption}
+
+            def tells(chat, rows):
+                relay.tell("messages", account=account, chat=chat, messages=rows)
+                time.sleep(1)
+
+            def takes_back(chat, rows):
+                for m in rows:
+                    relay.tell("message_removed", account=account, chat=chat, message=m["id"])
+
+            # A group whose people have faces, with a bubble of every kind.
+            faces = {}
+            for name, color in (("mum", (196, 98, 16, 255)), ("carlos", (38, 126, 120, 255))):
+                faces[name] = os.path.join(home, f"face-{name}.png")
+                write_png(faces[name], 96, 96, color)
+            people = client.call("chat_details", account=account, chat="family")["details"]
+            for member in people["members"]:
+                member["avatar"] = faces.get(member["id"])
+            asked = lambda body: body["method"] == "chat_details" and body["chat"] == "family"
+            relay.answers = lambda body: {"reply": "chat_details", "details": people} if asked(body) else None
+            names = {"mum": "Mum", "carlos": "Carlos", "elena": "Élena Brandt", "lucia": "Lucía", "me": "Demo"}
+            start = int(time.time() * 1000) + minute
+            rows = []
+
+            def one(sender, content, at, **more):
+                mine = sender == "me"
+                rows.append(
+                    {
+                        "account": account, "chat": "family", "id": f"told-{len(rows)}", "sender": sender, "sender_name": names[sender],
+                        "outgoing": mine, "ts": start + at * minute + len(rows), "status": "read" if mine else "sent", "content": content, **more,
+                    }
+                )
+                return rows[-1]["id"]
+
+            sample = lambda id, **more: {**media[id]["content"], **more}
+            one("mum", text("He mirado el tiempo: el sábado hará sol"), 0)
+            fridge = one("mum", text("¿Quién lleva la nevera?"), 0)
+            one(
+                "mum", text("Todo está en https://example.org/ y en <b>su</b> web & más"), 1,
+                reactions=[
+                    {"emoji": "👍", "count": 3, "mine": True}, {"emoji": "😮", "count": 1, "mine": False},
+                    {"emoji": "emoji:party", "count": 2, "mine": False, "picture": faces["carlos"]}, {"emoji": "emoji:gone", "count": 1, "mine": False},
+                ],
+            )
+            parts = [one("carlos", view(i + 1), 2, album="trip", order=i + 1) for i in range(4)]
+            one("carlos", text("Así estaba el año pasado"), 2, reply_to=fridge, reactions=[{"emoji": "❤️", "count": 12, "mine": False}])
+            one("me", text("Yo la llevo"), 3, reply_to=parts[1], reactions=[{"emoji": "🎉", "count": 2, "mine": True}])
+            one("elena", sample("m-photo", caption="El puerto"), 4)
+            one("elena", sample("m-video"), 4)
+            one("carlos", {"type": "deleted"}, 5)
+            one("carlos", {"type": "call", "video": True, "missed": False, "duration_ms": 65_000}, 6)
+            one("elena", sample("m-song"), 8)
+            one("lucia", sample("m-voice-1"), 9)
+            one("lucia", {"type": "unsupported", "description": "Mapa en directo"}, 9)
+            one("me", sample("m-doc"), 10, reply_to=parts[0])
+            open_chat("family")
+            tells("family", rows)
+            shot("96-group")
+            for name in ("96b-group-above", "96c-group-further-up", "96d-group-further-up", "96e-group-further-up"):
+                wheel("4", 6 if narrow else 5)
+                shot(name)
+            restyle(scheme="dark")
+            shot("96f-group-dark")
+            wheel("5", 6)
+            shot("96g-group-dark")
+            wheel("5", 40)
+            shot("96h-group-dark")
+            restyle(scheme="system")
+            takes_back("family", rows)
+
+            # Whose words are quoted may turn out once the quote is there: from
+            # those who are in the group, or from a message of theirs.
+            def on_screen(left=0):
+                """The messages on screen, from so far to the right on, with
+                the pointer out of their way."""
+                for away in (0, 1, 0):
+                    xdo("mousemove", str(middle + away), str(height - 32))
+                    time.sleep(0.4)
+                _, lines = xwd2png.read(os.path.join(fbdir, "Xvfb_screen0"))
+                return [line[3 * (pane + left) : 3 * (width - 20)] for line in lines[60 : height - 90]]
+
+            def differ(a, b):
+                """Whether two screens do. A picture or a letter is not drawn
+                the same to the last bit each time."""
+                far = lambda one, other: one != other and any(abs(x - y) > 24 for x, y in zip(one, other))
+                return sum(map(far, a, b)) > 3
+
+            known = threading.Event()
+
+            def in_time(body):
+                if not asked(body):
+                    return None
+                known.wait(20)
+                return {"reply": "chat_details", "details": people}
+
+            def quotes_of(name, id, at):
+                return {
+                    "account": account, "chat": "family", "id": id, "sender": "mum", "sender_name": "Mum", "outgoing": False, "status": "sent",
+                    "ts": start + 20 * minute + at, "content": text("Sí"), "reply_to": f"before-{id}", "reply": {"sender_name": name, "text": "¿Llevo pan?"},
+                }
+
+            open_chat("luis")
+            relay.answers = in_time
+            open_chat("family")
+            rows = [quotes_of("Élena Brandt", "told-of-elena", 1), quotes_of("Nadia", "told-of-nadia", 2)]
+            tells("family", rows)
+            shot("96i-nobody-known-yet")
+            beside_faces = 60 if narrow else 136
+            quoted = lambda: on_screen(beside_faces)[-210:]
+            before = quoted()
+            known.set()
+            time.sleep(1.5)
+            shot("96j-a-member-is-quoted")
+            now = quoted()
+            assert differ(now, before), "the quote of a member has the same colour as before"
+            rows.append({**rows[0], "id": "told-by-nadia", "sender": "nadia", "sender_name": "Nadia", "ts": start + 20 * minute, "reply_to": None, "reply": None})
+            tells("family", rows[-1:])
+            shot("96k-who-wrote-is-quoted")
+            assert differ(quoted()[-100:], now[-100:]), "the quote of who wrote has the same colour as before"
+            relay.answers = lambda body: None
+            takes_back("family", rows)
+
+            # Albums with one caption and with several, and one of files.
+            now = int(time.time() * 1000) + minute
+            row = {"account": account, "chat": "luis", "sender": "luis", "sender_name": "Luis", "outgoing": False, "status": "sent"}
+            album = lambda name, at, contents, **more: [
+                {**row, "id": f"told-{name}-{i}", "ts": now + at, "order": i + 1, "album": name, "content": content, **more}
+                for i, content in enumerate(contents)
+            ]
+            page = lambda name, caption: sample("m-doc", file_name=name, caption=caption, path=None, state="remote")
+            rows = album("one", 0, [view(1), view(2, "La vuelta, en https://example.org/")])
+            rows += album("files", 1, [page("Uno.pdf", "Este va primero"), page("Dos.pdf", "Y este después")])
+            rows += album("two", 2, [view(3, "El primero"), view(4, "El segundo")])
+            rows[-1]["reactions"] = [{"emoji": "👍", "count": 1, "mine": True}]
+            open_chat("luis")
+            tells("luis", rows)
+            shot("97-captions")
+            # What was given to a part is taken back from that part.
+            relay.answers = lambda body: {"reply": "ok"} if body["method"] == "react" else None
+            before = len(relay.requests("react"))
+            click(*up("reaction"))
+            until("it was taken back", lambda: relay.requests("react")[before:])
+            back = relay.requests("react")[-1]
+            assert (back["message"], back["emoji"]) == ("told-two-1", ""), back
+            relay.answers = lambda body: None
+            takes_back("luis", rows)
+            # What is under a picture goes on in another line where that ends,
+            # and the time stays in the bubble.
+            many = [("👍", 2), ("❤️", 1), ("😂", 24), ("🎉", 2), ("😮", 1), ("🙏", 5), ("🔥", 1)]
+            given = lambda of: [{"emoji": emoji, "count": count, "mine": False} for emoji, count in of]
+            rows = [{**row, "id": "told-long", "ts": now, "content": view(5, "Las vistas desde la ventana, la primera de las tardes"), "reactions": given(many)}]
+            tells("luis", rows)
+            shot("97e-long-caption")
+            takes_back("luis", rows)
+
+            # A reaction of others is joined with a tap, and left with another.
+            open_chat("ana")
+            say("Quedamos el lunes")
+            answer = max(held_by("ana").values(), key=lambda m: (m["ts"], m.get("order", 0)))
+            reacted = lambda of: [{**answer, "reactions": given(of)}]
+            tells("ana", reacted(many))
+            shot("97b-reactions")
+            tells("ana", reacted(many[:2]))
+            before = len(relay.requests("react"))
+            mine = lambda: [r["emoji"] for r in held_by("ana")[answer["id"]].get("reactions") or [] if r["mine"]]
+            click(*up("reaction"))
+            until("it was joined", lambda: mine() == ["👍"])
+            shot("97c-joined")
+            click(*up("reaction"))
+            until("it was left", lambda: not mine())
+            shot("97d-left")
+            asked = [(asked["message"], asked["emoji"]) for asked in relay.requests("react")[before:]]
+            assert asked == [(answer["id"], "👍"), (answer["id"], "")], asked
+
+            # A link opens with a tap. Its message can be held and pulled there
+            # as anywhere else.
+            known = links_opened()
+            now = int(time.time() * 1000) + minute
+            says = lambda id, at, body: {**row, "id": id, "ts": now + at, "content": text(body)}
+            rows = [says("told-far", 0, "https://later.example/ es para luego")]
+            rows += [says(f"told-between-{n}", n + 1, f"Paso {n + 1}") for n in range(12)]
+            rows += [says("told-link", 20, "https://example.org/ es la web, y esto es texto")]
+            open_chat("luis")
+            tells("luis", rows)
+            shot("98-link")
+            link = up("link")
+            bare = on_screen()
+            opens = lambda: links_opened()[len(known):]
+            click(*link)
+            until("the link was opened", lambda: opens() == ["https://example.org/"])
+
+            def twice(x, y):
+                xdo("mousemove", str(x), str(y), "click", "--repeat", "2", "--delay", "80", "1")
+                time.sleep(1.5)
+
+            # Twice in a row is once, and answers nothing.
+            twice(*link)
+            assert opens() == ["https://example.org/"] * 2, opens()
+            assert not differ(on_screen(), bare), "two clicks on a link did more than to open it"
+
+            def drags(x, y, across, down):
+                xdo("mousemove", str(x), str(y), "mousedown", "1")
+                for _ in range(10):
+                    xdo("mousemove_relative", "--", str(across), str(down))
+                    time.sleep(0.03)
+                time.sleep(0.2)
+                xdo("mouseup", "1")
+                time.sleep(0.6)
+
+            def pulls(x, y):
+                drags(x, y, 8, 0)
+
+            def stays(**places):
+                """Dragged anywhere but to the right a message stays as it is,
+                and nothing is opened or answered."""
+                before, known = on_screen(), links_opened()
+                for name, (x, y) in places.items():
+                    for across, down in ((-8, 0), (0, -8), (0, 8)):
+                        drags(x, y, across, down)
+                        way = f"dragged by {across}, {down} from the {name}"
+                        assert all(p.poll() is None for p in procs), f"the program ended, {way}"
+                        assert links_opened() == known, f"a link was opened, {way}"
+                        assert not differ(on_screen(), before), f"the messages are not as they were, {way}"
+
+            stays(link=link, text=(link[0] + 150, link[1]), other=(link[0], link[1] - 57))
+            xdo("mousemove", *map(str, link), "mousedown", "1")
+            time.sleep(0.8)
+            xdo("mouseup", "1")
+            shot("98b-held-on-a-link")
+            escape()
+            time.sleep(0.5)
+            click(*link, "3")
+            shot("98c-menu-on-a-link")
+            escape()
+            time.sleep(0.5)
+
+            pulls(*link)
+            shot("98d-pulled-from-a-link")
+            answers_none = (width - 32 if narrow else 1000, height - 96)
+            click(*answers_none)
+            assert len(opens()) == 2, "holding or pulling a message opened its link"
+
+            # Nobody asks what a link looks like unless the user wants to know.
+            # Then it is asked for those on screen alone, and once.
+            wanted = lambda: [asked["url"] for asked in relay.requests("link_preview")]
+            assert wanted() == [], f"nobody wants to know what {wanted()} look like"
+            # Only the page of the demo is ever asked of the service.
+            of_others = lambda body: body["method"] == "link_preview" and body["url"] != "https://example.org/"
+            relay.answers = lambda body: {"reply": "link_preview", "preview": None} if of_others(body) else None
+
+            def switch_previews(name, on):
+                settings_page("privacy")
+                time.sleep(0.5)
+                changes = lambda: [asked["changes"] for asked in relay.requests("set_settings")]
+                before = len(changes())
+                click(*place["previews"])
+                until("the switch was sent", lambda: changes()[before:])
+                assert changes()[before:] == [{"privacy": {"link_previews": on}}], changes()[before:]
+                shot(name)
+                leave_settings()
+
+            switch_previews("98e-previews-on", True)
+            until("the link was asked", wanted)
+            time.sleep(1.5)
+            shot("98f-link-card")
+            assert wanted() == ["https://example.org/"], wanted()
+            restyle(scheme="dark")
+            shot("98g-link-card-dark")
+            restyle(scheme="system")
+            click(*up("card"))
+            until("the page was opened", lambda: opens() == ["https://example.org/"] * 3)
+            twice(*up("card"))
+            assert opens() == ["https://example.org/"] * 4, opens()
+            stays(card=up("card"))
+            pulls(*up("card"))
+            shot("98h-pulled-from-a-card")
+            click(*answers_none)
+            assert len(opens()) == 4, "pulling a message opened its link"
+            assert wanted() == ["https://example.org/"], f"{wanted()} are not all on screen"
+            wheel("4", 9)
+            until("the other link was asked", lambda: wanted()[1:] == ["https://later.example/"])
+            wheel("5", 40)
+            wheel("4", 9)
+            open_chat("ana")
+            open_chat("luis")
+            wheel("4", 40)
+            time.sleep(1)
+            seen = wanted()
+            assert len(set(seen)) == len(seen), f"a link was asked for more than once: {seen}"
+            # The same messages again: what is known of their link is shown at
+            # once, and goes when nobody wants it any more.
+            tells("luis", rows)
+            wheel("5", 120)
+            assert differ(on_screen(), bare), "the card did not come back"
+            switch_previews("98i-previews-off", False)
+            wheel("5", 120)
+            shot("98j-no-card")
+            assert not differ(on_screen(), bare), "the messages are not as they were before the previews"
+            rows.append(says("told-more", 21, "Y https://more.example/ también"))
+            tells("luis", rows[-1:])
+            time.sleep(1)
+            shot("98k-another-link")
+            assert wanted() == seen, f"nobody wants to know any more what {wanted()} look like"
+            relay.answers = lambda body: None
+            takes_back("luis", rows)
+
+            # What did not leave, what waits, and what is on its way.
+            stage_sends(client, 30)
+            open_chat("ana")
+            shot("99-on-the-way")
+            wheel("4", 4)
+            shot("99b-failed")
+            restyle(scheme="dark")
+            shot("99c-failed-dark")
+            restyle(scheme="system")
+            unstage_sends(client)
+            open_chat("ana")
+            client.call("send_text", account=account, chat="ana", body="/offline 6")
+            time.sleep(1)
+            shot("99d-waits-for-the-connection")
+            until("all of it left", lambda: not any(m["status"] == "pending" for m in held_by("ana").values()))
 
         def the_details():
             """The page about a chat: who it is or who is in it, what is done there
@@ -2410,6 +2801,9 @@ def main():
             to_the_end()
             shot("21e-copies")
 
+            # Each kind of files has a row: without what was sent and the picture
+            # of a link, the button beneath them is in sight.
+            client.call("clear_storage", classes=["files", "other"], older_than_days=0, account=None)
             settings_page("storage")
             shot("22-settings-storage")
             usage = lambda: client.call("storage_usage")["usage"]
@@ -2896,6 +3290,7 @@ def main():
             photos()
             renamed()
             the_conversation()
+            the_bubbles()
             the_details()
 
         # Long words, on the narrowest phone. In a group, where the sender is

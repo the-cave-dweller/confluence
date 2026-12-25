@@ -182,9 +182,10 @@ pub struct MainWindow {
     linked: Cell<bool>,
     /// Whether the accounts and the chats were told once.
     loaded: Cell<bool>,
-    /// The daemon has had time enough to come up, and did not.
+    /// The daemon has had time enough to come up, and did not tell the lists.
     out_of_reach: Cell<bool>,
-    /// Counts the times it was waited for.
+    /// Whether it is still waited for, and counts the times it was.
+    awaited: Cell<bool>,
     waits: Cell<u64>,
     /// Whether what the sidebar shows is about to be worked out again.
     stale: Cell<bool>,
@@ -635,6 +636,7 @@ impl MainWindow {
             linked: Cell::new(false),
             loaded: Cell::new(false),
             out_of_reach: Cell::new(false),
+            awaited: Cell::new(false),
             waits: Cell::new(0),
             stale: Cell::new(false),
             login_listener: RefCell::new(None),
@@ -1449,16 +1451,19 @@ impl MainWindow {
         }
     }
 
-    /// Gives the daemon some time to come up, from now on.
+    /// Gives the daemon some time to come up, from now on. It runs until the
+    /// lists were told: a connection alone does not end it, as a daemon may
+    /// end right after each one.
     fn await_service(&self) {
         self.out_of_reach.set(false);
+        self.awaited.set(true);
         let turn = self.waits.get() + 1;
         self.waits.set(turn);
         let weak = self.me.clone();
         glib::timeout_add_local_once(REACH_LIMIT, move || {
             if let Some(this) = weak.upgrade()
                 && this.waits.get() == turn
-                && !this.linked.get()
+                && this.awaited.get()
             {
                 log::info!("[ui] nobody answers as the service");
                 this.out_of_reach.set(true);
@@ -1470,10 +1475,11 @@ impl MainWindow {
     /// Called when the connection to the daemon comes up or goes down.
     pub fn link_changed(&self, up: bool) {
         self.linked.set(up);
-        self.out_of_reach.set(false);
         if !up {
             self.mismatch.set(false);
-            self.await_service();
+            if !self.awaited.get() {
+                self.await_service();
+            }
             self.refresh_status();
             self.refresh_settings();
             // Nobody would say that they stopped.
@@ -1533,7 +1539,11 @@ impl MainWindow {
                     }
                     this.replace_chats(as_named_now(chats, &renames));
                 }
-                this.loaded.set(this.loaded.get() || this.linked.get());
+                if this.client.is_up() {
+                    this.loaded.set(true);
+                    this.awaited.set(false);
+                    this.out_of_reach.set(false);
+                }
                 this.refresh_status();
             }
             let calls = client.request(Request::ListCalls).await;
@@ -1624,6 +1634,7 @@ impl MainWindow {
         let changed = self.told.borrow().as_ref().map(|(before, _)| paused(before)) != Some(paused(&settings));
         self.player.settings(&settings.playback);
         self.call_screen.settings(&settings.calls);
+        self.chat_view.want_previews(settings.privacy.link_previews);
         *self.kept.borrow_mut() = Some(Choice::remembered(&settings.interface));
         *self.told.borrow_mut() = Some((settings, status));
         if changed {
@@ -1880,7 +1891,8 @@ impl MainWindow {
             chats: !chats.is_empty(),
             accounts: !accounts.is_empty(),
             loaded: self.loaded.get(),
-            out_of_reach: self.out_of_reach.get(),
+            // While a connection stands it may only be slow.
+            out_of_reach: self.out_of_reach.get() && !self.linked.get(),
             hidden,
             not_found: searching && none && self.found.is_empty() && !self.found.is_looking(),
         });

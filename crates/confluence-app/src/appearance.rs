@@ -17,6 +17,7 @@ use confluence_core::paths;
 
 use crate::i18n::tr;
 use crate::motion::{self, MediaMotion, Motion};
+use crate::senders::COLORS;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "snake_case")]
@@ -149,10 +150,17 @@ fn readable(color: (u8, u8, u8), on: (u8, u8, u8)) -> (u8, u8, u8) {
         .unwrap_or(ends[0])
 }
 
-/// The accent to write with inside the user's own bubbles and the others'.
-/// Bubbles of the theme are not known here, only the toolkit's usual colours
-/// for them, which is near enough.
-fn bubble_accents(look: &Appearance, dark: bool, system_accent: (u8, u8, u8)) -> [(u8, u8, u8); 2] {
+/// What is written on: the user's own bubbles, the others' and what is behind
+/// both. Bubbles of the theme are not known here, only the toolkit's usual
+/// colours for them, which is near enough.
+struct Grounds {
+    mine: (u8, u8, u8),
+    theirs: (u8, u8, u8),
+    /// Nothing is known of a picture: what stands on one has a bubble.
+    behind: Option<(u8, u8, u8)>,
+}
+
+fn grounds(look: &Appearance, dark: bool, system_accent: (u8, u8, u8)) -> Grounds {
     let chosen = |color: &Option<String>| color.as_deref().and_then(parse);
     let accent = chosen(&look.accent).unwrap_or(system_accent);
     let window = if dark { (0x22, 0x22, 0x26) } else { (0xfa, 0xfa, 0xfb) };
@@ -161,7 +169,69 @@ fn bubble_accents(look: &Appearance, dark: bool, system_accent: (u8, u8, u8)) ->
     let mine = chosen(&look.bubble_mine).unwrap_or(mix(ground.unwrap_or(window), accent, 0.24));
     let theirs = chosen(&look.bubble_theirs).or(ground.map(card_on));
     let theirs = theirs.unwrap_or(if dark { mix(window, (255, 255, 255), 0.08) } else { (255, 255, 255) });
-    [readable(accent, mine), readable(accent, theirs)]
+    Grounds { mine, theirs, behind: look.wallpaper.is_none().then(|| ground.unwrap_or(window)) }
+}
+
+/// The accent to write with inside the user's own bubbles and the others'.
+fn bubble_accents(look: &Appearance, dark: bool, system_accent: (u8, u8, u8)) -> [(u8, u8, u8); 2] {
+    let accent = look.accent.as_deref().and_then(parse).unwrap_or(system_accent);
+    let on = grounds(look, dark, system_accent);
+    [on.mine, on.theirs].map(|ground| readable(accent, ground))
+}
+
+/// The colours that tell people apart, on a light ground and on a dark one.
+const SENDERS: [[(u8, u8, u8); COLORS]; 2] = [
+    [
+        (0x1a, 0x5f, 0xb4),
+        (0x1b, 0x7a, 0x4f),
+        (0x8f, 0x54, 0x00),
+        (0xa5, 0x1d, 0x2d),
+        (0x81, 0x3d, 0x9c),
+        (0x63, 0x45, 0x2c),
+        (0x0f, 0x6e, 0x7c),
+        (0xb5, 0x15, 0x4f),
+    ],
+    [
+        (0x99, 0xc1, 0xf1),
+        (0x8f, 0xf0, 0xa4),
+        (0xf9, 0xd5, 0x6e),
+        (0xf8, 0xa5, 0xa0),
+        (0xdc, 0x8a, 0xdd),
+        (0xd9, 0xb9, 0x9b),
+        (0x7f, 0xd6, 0xe0),
+        (0xf7, 0xa0, 0xc0),
+    ],
+];
+
+/// How much of the text's colour a quote has over the bubble it is in.
+const QUOTE_TINT: f64 = 0.07;
+
+/// The names of people in their colours, and the bar of what is quoted from
+/// them, on every ground they stand on.
+fn sender_css(look: &Appearance, dark: bool, system_accent: (u8, u8, u8)) -> String {
+    let on = grounds(look, dark, system_accent);
+    let mut out = String::new();
+    // A sticker has no bubble, but for one over a picture. It comes last: it
+    // is of the user or of others as well.
+    let places = [("mine", Some(on.mine)), ("theirs", Some(on.theirs)), ("sticker", on.behind)];
+    for (class, ground) in places {
+        let Some(ground) = ground else { continue };
+        let light = lightness(ground) > 0.6;
+        let tinted = mix(ground, if light { (0, 0, 0) } else { (255, 255, 255) }, QUOTE_TINT);
+        for (n, color) in SENDERS[usize::from(!light)].into_iter().enumerate() {
+            let name = readable(color, ground);
+            // The tint takes the ground of a quote nearer to its text. Where
+            // that would turn the name to the other side, it stays.
+            let quoted = Some(readable(color, tinted)).filter(|color| contrast(*color, ground) >= 4.5).unwrap_or(name);
+            let (name, quoted) = (hex(name), hex(quoted));
+            out += &format!(
+                ".bubble.{class} label.sender-{n} {{ color: {name}; }}\n\
+                 .bubble.{class} .quote label.sender-{n} {{ color: {quoted}; }}\n\
+                 .bubble.{class} .quote.sender-{n} {{ border-left-color: {quoted}; }}\n"
+            );
+        }
+    }
+    out
 }
 
 /// The others' bubbles on a chosen background: a shade apart from it, as
@@ -245,7 +315,12 @@ pub fn css(look: &Appearance, dark: bool, system_accent: (u8, u8, u8)) -> String
         out += &format!(".bubble {{ font-size: {}%; }}\n", look.text_percent.clamp(70, 200));
     }
     if let Some(radius) = look.radius {
-        out += &format!(".bubble {{ border-radius: {}px; }}\n", radius.min(28));
+        let radius = radius.min(28);
+        out += &format!(".bubble {{ border-radius: {radius}px; }}\n");
+        // A picture lies a little inside, and its corners go along. In an album
+        // only those of all of it are round.
+        out += &format!(".bubble .media-tile, .bubble .media-album {{ border-radius: {}px; }}\n", radius.saturating_sub(3));
+        out += ".bubble .media-album .media-tile { border-radius: 0; }\n";
     }
     if look.network_mark == NetworkMark::Edge {
         // A row has both, and one of them is seen.
@@ -391,7 +466,8 @@ impl Theme {
             Scheme::Light => adw::ColorScheme::ForceLight,
             Scheme::Dark => adw::ColorScheme::ForceDark,
         });
-        self.provider.load_from_string(&css(&look, manager.is_dark(), system_accent(&manager)));
+        let (dark, accent) = (manager.is_dark(), system_accent(&manager));
+        self.provider.load_from_string(&(css(&look, dark, accent) + &sender_css(&look, dark, accent)));
         let changed = self.changed.borrow().clone();
         if let Some(changed) = changed {
             changed();
@@ -744,7 +820,14 @@ impl Theme {
         messages.set_title(tr("Messages"));
         let text = adw::SpinRow::with_range(70.0, 200.0, 5.0);
         text.set_title(tr("Text size"));
-        text.set_subtitle("%");
+        // Its text has a sign that is no digit.
+        text.set_numeric(false);
+        text.connect_output(|row| {
+            row.set_text(&format!("{} %", row.value().round()));
+            true
+        });
+        // What is no number changes nothing.
+        text.connect_input(|row| Some(Ok(percent(&row.text()).unwrap_or(row.value()))));
         let theme = self.clone();
         text.connect_value_notify(move |row| {
             let value = row.value().round() as u32;
@@ -801,6 +884,11 @@ impl Theme {
         page.add(&motion);
         page
     }
+}
+
+/// The number somebody wrote for a percentage, with or without its sign.
+fn percent(written: &str) -> Option<f64> {
+    written.replace('%', "").trim().replace(',', ".").parse::<f64>().ok().filter(|value| value.is_finite())
 }
 
 #[cfg(test)]
@@ -888,6 +976,65 @@ mod tests {
         let sheet = css(&look, false);
         assert!(on(&sheet).is_none(), "{sheet}");
         assert!(sheet.contains(".bubble.theirs.sticker .accent { color: @bubble_theirs_accent; }"), "{sheet}");
+    }
+
+    #[test]
+    fn a_percentage_is_read_as_it_is_written() {
+        assert_eq!(["100 %", "105%", " 90 ", "87,5 %"].map(percent), [Some(100.0), Some(105.0), Some(90.0), Some(87.5)]);
+        assert_eq!(["", "%", "big", "1 0", "inf", "nan"].map(percent), [None; 6]);
+    }
+
+    #[test]
+    fn names_have_colours_that_read_wherever_they_stand() {
+        let chosen = |colors: &Option<[&str; 4]>| match colors {
+            Some([accent, mine, theirs, background]) => Appearance {
+                accent: Some(accent.to_string()),
+                bubble_mine: Some(mine.to_string()),
+                bubble_theirs: Some(theirs.to_string()),
+                background: Some(background.to_string()),
+                ..Appearance::default()
+            },
+            None => Appearance::default(),
+        };
+        let written = |sheet: &str, rule: &str| {
+            let from = sheet.split(&format!("{rule} {{ ")).nth(1)?;
+            parse(from.split(": ").nth(1)?.split(';').next()?)
+        };
+        for (name, colors) in PRESETS {
+            for dark in [true, false] {
+                for wallpaper in [None, Some("/a.jpg".to_string())] {
+                    let look = Appearance { wallpaper: wallpaper.clone(), ..chosen(&colors) };
+                    let sheet = sender_css(&look, dark, (0x35, 0x84, 0xe4));
+                    let on = grounds(&look, dark, (0x35, 0x84, 0xe4));
+                    for (class, ground) in [("mine", Some(on.mine)), ("theirs", Some(on.theirs)), ("sticker", on.behind)] {
+                        for n in 0..COLORS {
+                            let own = written(&sheet, &format!(".bubble.{class} label.sender-{n}"));
+                            let quoted = written(&sheet, &format!(".bubble.{class} .quote label.sender-{n}"));
+                            let bar = written(&sheet, &format!(".bubble.{class} .quote.sender-{n}"));
+                            assert_eq!((own.is_some(), quoted), (ground.is_some(), bar), "{name}: {sheet}");
+                            for (color, ground) in [own, quoted].into_iter().flatten().zip([ground; 2].into_iter().flatten()) {
+                                assert!(contrast(color, ground) >= 4.5, "{name}, {class} {n}: {sheet}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // On the plain bubbles they are what they were chosen to be.
+        for (dark, colors) in [(false, SENDERS[0]), (true, SENDERS[1])] {
+            let sheet = sender_css(&Appearance::default(), dark, (0x35, 0x84, 0xe4));
+            for (n, color) in colors.into_iter().enumerate() {
+                assert_eq!(written(&sheet, &format!(".bubble.theirs label.sender-{n}")), Some(color));
+            }
+        }
+    }
+
+    #[test]
+    fn pictures_follow_the_corners_of_their_bubble() {
+        let of = |radius| css(&Appearance { radius: Some(radius), ..Appearance::default() }, true);
+        assert!(of(20).contains(".bubble .media-tile, .bubble .media-album { border-radius: 17px; }"));
+        assert!(of(2).contains(".bubble .media-tile, .bubble .media-album { border-radius: 0px; }"));
+        assert!(of(20).ends_with(".bubble .media-album .media-tile { border-radius: 0; }\n"));
     }
 
     #[test]

@@ -146,6 +146,13 @@ impl ChatView {
         self.ask(Request::React { account, chat, message, emoji });
     }
 
+    /// The same for a message that is known by its id.
+    pub(super) fn react_to(&self, id: &str, emoji: &str) {
+        if let Some((m, ..)) = self.now(id) {
+            self.react(&m, emoji);
+        }
+    }
+
     /// Keeps a message as a sticker.
     fn keep(&self, m: &Message, network: Protocol) {
         let (account, chat, message) = transfers::key_of(m);

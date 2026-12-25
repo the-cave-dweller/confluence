@@ -425,7 +425,7 @@ pub fn present(
         demo.connect_activated(move |_| dialog.begin(LoginStart::Demo));
         protocols.add(&demo);
     }
-    this.nav.add(&page(tr("Choose a protocol"), "protocols", &protocols));
+    this.nav.add(&page(tr("What do you want to add?"), "protocols", &protocols));
     for (row, tag) in [(&matrix, "matrix"), (&beeper, "beeper"), (&whatsapp, "whatsapp"), (&telegram, "telegram")] {
         let nav = this.nav.clone();
         row.connect_activated(move |_| nav.push_by_tag(tag));

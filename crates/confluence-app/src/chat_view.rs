@@ -4,8 +4,10 @@ mod acts;
 mod adding;
 mod aside;
 mod drafts;
+mod faces;
 pub mod head;
 mod keeping;
+mod linked;
 mod menu;
 mod places;
 mod rows;
@@ -25,18 +27,19 @@ use confluence_core::paths::state_dir;
 
 use crate::album;
 use crate::audio::{self, Player, Queue, Recorder, Recording, Track};
-use crate::bubbles::{self, Action};
+use crate::bubbles::{self, Action, QuoteColor, Quoted};
 use crate::chat_menu::{self, Span};
 use crate::chat_search::ChatSearch;
 use crate::client::Client;
 use crate::empty_state::empty_state;
 use crate::i18n::{tr, tr_dyn, trf};
+use crate::previews::Previews;
 use crate::shared_media::SharedMedia;
 use crate::sticker_panel::StickerPanel;
 use crate::toasts::Toast;
 use crate::transfers::{self, Key, Transfers, View};
 use crate::viewer::{self, Viewer};
-use crate::{fit, motion, pictures, stage};
+use crate::{fit, links, motion, pictures, stage};
 
 use aside::{Aside, OnChat, OnChoice};
 use drafts::Drafts;
@@ -96,6 +99,10 @@ struct Bubble {
     widget: gtk::Widget,
     /// The ids of the messages in it.
     parts: Vec<String>,
+    /// Where the face of who sent it goes, in a group.
+    face: Option<adw::Bin>,
+    /// The colour of what it quotes.
+    quote: Option<QuoteColor>,
 }
 
 /// What the daemon reported while the first page of a chat was on its way.
@@ -326,6 +333,13 @@ pub struct ChatView {
     very_wide: Cell<bool>,
     /// Counts the times that was asked who is there.
     asked_details: Cell<u64>,
+    /// The pictures of those who are there that were read so far, by their
+    /// file.
+    faces: RefCell<HashMap<String, Option<gdk::Texture>>>,
+    /// What the links look like, and counts the times that those on screen
+    /// were to be looked at.
+    previews: Rc<RefCell<Previews>>,
+    looks: Cell<u64>,
     /// Lets the user choose where to forward a message.
     on_forward: RefCell<Option<ToForward>>,
     /// Told when what waits to be sent in a chat is another.
@@ -672,6 +686,9 @@ impl ChatView {
             pane: Cell::new(false),
             very_wide: Cell::new(false),
             asked_details: Cell::new(0),
+            faces: RefCell::default(),
+            previews: Rc::default(),
+            looks: Cell::new(0),
             on_forward: RefCell::new(None),
             on_draft: RefCell::new(None),
             on_choice: RefCell::new(None),
@@ -871,6 +888,7 @@ impl ChatView {
             if this.state.borrow().failed {
                 this.say();
             }
+            this.look_at_links();
         });
         let weak = this.me.clone();
         adjustment.connect_changed(move |adj| {
@@ -878,6 +896,7 @@ impl ChatView {
             let Some(this) = weak.upgrade() else { return };
             this.look_at_width();
             this.look_at_end();
+            this.look_at_links();
             let before = this.prepend_from.take();
             // This runs while the list is being laid out, when a new position
             // is not applied to what is on screen; move right after instead.
@@ -933,12 +952,18 @@ impl ChatView {
 
     fn context(&self) -> Rc<bubbles::Context> {
         let weak = self.me.clone();
+        let looks = self.me.clone();
+        let kind = self.state.borrow().chat.as_ref().map(|c| c.kind);
         Rc::new(bubbles::Context {
             client: self.client.clone(),
             player: self.player.clone(),
             transfers: self.transfers.clone(),
             avatar: self.face(),
-            group: self.state.borrow().chat.as_ref().is_some_and(|c| c.kind != ChatKind::Direct),
+            group: kind.is_some_and(|kind| kind != ChatKind::Direct),
+            // In a channel all comes from the same one, which the header shows.
+            faces: kind == Some(ChatKind::Group),
+            face_of: Rc::new(move |sender| looks.upgrade()?.picture_of(sender)),
+            previews: self.previews.clone(),
             accounts: self.state.borrow().accounts.clone(),
             on_action: Rc::new(move |action| {
                 let Some(this) = weak.upgrade() else { return };
@@ -950,6 +975,8 @@ impl ChatView {
                     Action::Open(id) => this.open_media(&id),
                     Action::Look(id) => this.look_at_media(&id),
                     Action::Unreadable(id) => this.unreadable(&id),
+                    Action::React { message, emoji } => this.react_to(&message, &emoji),
+                    Action::Link(link) => links::open(&link, &this.page, &this.toast),
                 }
             }),
         })
@@ -1048,17 +1075,17 @@ impl ChatView {
             album::runs(&st.messages()).into_iter().filter(|run| !st.is_drawn(run)).collect()
         };
         if runs.is_empty() {
+            self.fix_faces();
+            self.fix_quotes();
             return self.fix_strip();
         }
         let ctx = self.context();
-        let bubbles: Vec<gtk::Widget> = {
+        let bubbles: Vec<bubbles::Shown> = {
             let st = self.state.borrow();
             let all = st.messages();
             let build = |run: &std::ops::Range<usize>| {
                 let parts = &all[run.clone()];
-                let answered = parts.iter().find_map(|m| m.reply_to.as_ref());
-                let quoted = answered.and_then(|id| all.iter().find(|m| m.id == *id)).copied();
-                bubbles::build(parts, &ctx, quoted)
+                bubbles::build(parts, &ctx, &self.quoted_by(parts, &all))
             };
             runs.iter().map(build).collect()
         };
@@ -1067,6 +1094,7 @@ impl ChatView {
             self.hold_above(&self.state.borrow().items[first].row);
             let mut st = self.state.borrow_mut();
             let parts = st.items[run.clone()].iter().map(|i| i.msg.id.clone()).collect();
+            let bubbles::Shown { widget, face, quote } = bubble;
             for (at, item) in st.items[run].iter_mut().enumerate() {
                 if let Some(old) = item.bubble.take() {
                     item.row.remove(&old.widget);
@@ -1075,10 +1103,26 @@ impl ChatView {
                 item.has_file = bubbles::has_file(&item.msg);
                 item.stale = false;
             }
-            st.items[first].row.append(&bubble);
-            st.items[first].bubble = Some(Bubble { widget: bubble, parts });
+            st.items[first].row.append(&widget);
+            st.items[first].bubble = Some(Bubble { widget, parts, face, quote });
         }
+        self.fix_faces();
+        self.fix_quotes();
         self.fix_strip();
+        self.look_at_links();
+    }
+
+    /// The message that one of these answers, among all that are here, and who
+    /// wrote it.
+    fn quoted_by<'a>(&self, parts: &[&Message], all: &[&'a Message]) -> Quoted<'a> {
+        let Some(answer) = parts.iter().find(|m| m.reply_to.is_some()) else { return Quoted::default() };
+        let message = all.iter().find(|m| Some(&m.id) == answer.reply_to.as_ref()).copied();
+        let sender = match (message, &answer.reply) {
+            (Some(m), _) => (!m.outgoing).then(|| m.sender.clone()),
+            (None, Some(reply)) => self.sender_named(&reply.sender_name),
+            (None, None) => None,
+        };
+        Quoted { message, sender }
     }
 
     /// Keeps what is on screen where it is when a row above it is about to
@@ -1169,6 +1213,7 @@ impl ChatView {
             st.fruitless = 0;
             st.target = None;
             st.details = None;
+            self.faces.borrow_mut().clear();
             // Opening it is what makes them read.
             st.unread = chat.unread;
             st.typing_users.clear();

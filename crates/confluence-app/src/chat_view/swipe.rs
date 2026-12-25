@@ -2,6 +2,7 @@
 //! click of a mouse.
 
 use std::cell::{Cell, RefCell};
+use std::iter;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -9,7 +10,7 @@ use gtk::{gdk, glib, graphene};
 use gtk::subclass::prelude::*;
 
 use super::ChatView;
-use crate::{message_menu, motion};
+use crate::{links, message_menu, motion};
 
 /// Movement after which it is plain where the finger goes. Less than what the
 /// toolkit waits for before it goes back a page.
@@ -150,19 +151,64 @@ impl ChatView {
         Some((item.msg.id.clone(), row, item.bubble.as_ref()?.widget.clone()))
     }
 
+    /// Whether the card of a link is at a point of the list. It is a button,
+    /// which takes a press for itself.
+    fn is_card(&self, x: f64, y: f64) -> bool {
+        let picked = self.list.pick(x, y, gtk::PickFlags::DEFAULT);
+        iter::successors(picked, |widget| widget.parent()).any(|widget| widget.has_css_class("link-card"))
+    }
+
+    /// Whether a link in a text is at a point of the list.
+    fn is_link(&self, x: f64, y: f64) -> bool {
+        let label = self.list.pick(x, y, gtk::PickFlags::DEFAULT).and_downcast::<gtk::Label>();
+        label.is_some_and(|label| {
+            let point = self.list.compute_point(&label, &graphene::Point::new(x as f32, y as f32));
+            point.is_some_and(|point| links::at(&label, f64::from(point.x()), f64::from(point.y())).is_some())
+        })
+    }
+
     /// Lets the messages be pulled and clicked twice.
     pub(super) fn listen_to_swipes(&self) {
+        // On the card of a link the pull has to come before it, and anywhere
+        // else after what is there: a player has a line of its own to pull.
+        self.list.add_controller(self.pulls(true));
+        self.list.add_controller(self.pulls(false));
+
+        let clicks = gtk::GestureClick::new();
+        clicks.set_button(gdk::BUTTON_PRIMARY);
+        let weak = self.me.clone();
+        clicks.connect_pressed(move |gesture, times, x, y| {
+            let touch = gesture.current_event_device().is_some_and(|device| device.source() == gdk::InputSource::Touchscreen);
+            if times != 2 || touch {
+                return;
+            }
+            // The first of the two opened the link that is there.
+            if let Some(this) = weak.upgrade().filter(|this| !this.is_link(x, y))
+                && let Some(m) = this.at(x, y).and_then(|(id, ..)| this.message(&id))
+            {
+                this.set_reply(Some(m));
+            }
+        });
+        self.list.add_controller(clicks);
+    }
+
+    /// What pulls the messages, from the card of a link in them or from
+    /// anywhere else.
+    fn pulls(&self, on_cards: bool) -> gtk::GestureDrag {
         let drag = gtk::GestureDrag::new();
-        let held: Rc<RefCell<Option<Pull>>> = Rc::default();
+        if on_cards {
+            drag.set_propagation_phase(gtk::PropagationPhase::Capture);
+        }
+        let held: Rc<RefCell<Option<Rc<Pull>>>> = Rc::default();
         let (weak, holds) = (self.me.clone(), held.clone());
         drag.connect_drag_begin(move |gesture, x, y| {
             holds.take();
             let Some(this) = weak.upgrade() else { return };
             let from = this.page.root().and_then(|root| this.list.compute_point(&root, &graphene::Point::new(x as f32, y as f32)));
-            let found = from.filter(|from| from.x() >= EDGE).and_then(|_| this.at(x, y));
+            let found = from.filter(|from| from.x() >= EDGE && this.is_card(x, y) == on_cards).and_then(|_| this.at(x, y));
             match found {
                 Some((id, row, bubble)) => {
-                    holds.replace(Some(Pull { id, row, bubble, by: Cell::new(0.0), on: Cell::new(false) }));
+                    holds.replace(Some(Rc::new(Pull { id, row, bubble, by: Cell::new(0.0), on: Cell::new(false) })));
                 }
                 None => {
                     gesture.set_state(gtk::EventSequenceState::Denied);
@@ -171,14 +217,17 @@ impl ChatView {
         });
         let (weak, holds) = (self.me.clone(), held.clone());
         drag.connect_drag_update(move |gesture, dx, dy| {
-            let (Some(this), Some(pull)) = (weak.upgrade(), &*holds.borrow()) else { return };
+            // Not borrowed any longer than this: to deny the finger ends the
+            // drag at once, and what hears of that takes it out of there.
+            let held = holds.borrow().clone();
+            let (Some(this), Some(pull)) = (weak.upgrade(), held) else { return };
             if !pull.on.get() {
                 match aim(dx, dy) {
                     Aim::Unclear => return,
                     Aim::Pulls => {
                         pull.on.set(true);
                         gesture.set_state(gtk::EventSequenceState::Claimed);
-                        this.place_mark(pull);
+                        this.place_mark(&pull);
                     }
                     Aim::Elsewhere => {
                         gesture.set_state(gtk::EventSequenceState::Denied);
@@ -186,7 +235,7 @@ impl ChatView {
                     }
                 }
             }
-            this.pull(pull, follows(dx));
+            this.pull(&pull, follows(dx));
         });
         let (weak, holds) = (self.me.clone(), held.clone());
         drag.connect_drag_end(move |_, _, _| {
@@ -204,23 +253,7 @@ impl ChatView {
                 this.let_go(&pull);
             }
         });
-        self.list.add_controller(drag);
-
-        let clicks = gtk::GestureClick::new();
-        clicks.set_button(gdk::BUTTON_PRIMARY);
-        let weak = self.me.clone();
-        clicks.connect_pressed(move |gesture, times, x, y| {
-            let touch = gesture.current_event_device().is_some_and(|device| device.source() == gdk::InputSource::Touchscreen);
-            if times != 2 || touch {
-                return;
-            }
-            if let Some(this) = weak.upgrade()
-                && let Some(m) = this.at(x, y).and_then(|(id, ..)| this.message(&id))
-            {
-                this.set_reply(Some(m));
-            }
-        });
-        self.list.add_controller(clicks);
+        drag
     }
 
     /// Puts the circle at the height of the bubble, where that was.

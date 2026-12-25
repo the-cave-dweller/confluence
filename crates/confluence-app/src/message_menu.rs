@@ -339,7 +339,7 @@ fn details_of(m: &Message, when: &str) -> Vec<(&'static str, String)> {
 }
 
 pub fn show_details(m: &Message, over: &impl IsA<gtk::Widget>) {
-    let when = glib::DateTime::from_unix_local(m.ts / 1000).and_then(|d| d.format("%-d %B %Y, %H:%M:%S"));
+    let when = glib::DateTime::from_unix_local(m.ts / 1000).and_then(|d| d.format(&format!("{}, %H:%M:%S", tr("%-d %B %Y"))));
     let when = when.map(|w| w.to_string()).unwrap_or_default();
     let group = adw::PreferencesGroup::new();
     for (name, value) in details_of(m, &when) {

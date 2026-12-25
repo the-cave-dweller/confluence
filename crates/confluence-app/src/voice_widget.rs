@@ -160,8 +160,9 @@ impl Voice {
 fn face(ctx: &Context, m: &Message, voice: bool) -> gtk::Widget {
     let name = if m.sender_name.is_empty() && m.outgoing { tr("You") } else { &m.sender_name };
     let avatar = adw::Avatar::new(FACE, Some(name), true);
-    if !m.outgoing && !ctx.group {
-        avatar.set_custom_image(ctx.avatar.as_ref());
+    if !m.outgoing {
+        let picture = if ctx.group { (ctx.face_of)(&m.sender) } else { ctx.avatar.clone() };
+        avatar.set_custom_image(picture.as_ref());
     }
     let framed = gtk::Overlay::new();
     framed.set_child(Some(&avatar));

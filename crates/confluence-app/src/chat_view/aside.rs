@@ -319,7 +319,7 @@ impl ChatView {
             let Some(this) = weak.upgrade().filter(there) else { return };
             match reply {
                 Ok(Reply::ChatDetails { details }) => {
-                    this.state.borrow_mut().details = Some(details);
+                    this.members_are(details);
                     this.show_status();
                     this.show_aside();
                 }

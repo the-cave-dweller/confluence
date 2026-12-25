@@ -57,6 +57,26 @@ pub fn caption_of(m: &Message) -> Option<&str> {
     }
 }
 
+/// Where the captions of an album go: those of its files each under its own,
+/// when there are several, and beneath all of it the one there is, or the
+/// first of its pictures.
+pub fn captions<'a>(pictures: &[&'a Message], files: &[&'a Message]) -> (Vec<Option<&'a str>>, Option<&'a str>) {
+    let of = |parts: &[&'a Message]| parts.iter().map(|m| caption_of(m)).collect::<Vec<_>>();
+    let (above, own) = (of(pictures), of(files));
+    let mut all = above.iter().chain(&own).flatten();
+    match (all.next(), all.next()) {
+        (_, Some(_)) => (own, above.into_iter().flatten().next()),
+        (one, None) => (vec![None; files.len()], one.copied()),
+    }
+}
+
+/// The part of an album that a tap on one of its reactions is about: the one
+/// the user gave it to, or else one that has it.
+pub fn reacted<'a>(parts: &[&'a Message], emoji: &str) -> Option<&'a Message> {
+    let has = |mine: bool| parts.iter().find(|m| m.reactions.iter().any(|r| r.emoji == emoji && (r.mine || !mine)));
+    has(true).or_else(|| has(false)).copied()
+}
+
 /// How far the parts of an album got: as far as the one that got least.
 pub fn worst(parts: &[&Message]) -> Delivery {
     let rank = |status: Delivery| match status {
@@ -314,6 +334,40 @@ mod tests {
         let queued = Message { send: Some(waits.clone()), ..two };
         assert_eq!(together(&[&one, &queued, &three]).send, Some(waits));
         assert_eq!(together(&[&one, &three]).send, None);
+    }
+
+    #[test]
+    fn several_captions_go_each_with_its_file() {
+        let of = |kind: MediaKind, caption: &str| {
+            let media = Media { kind, caption: Some(caption.into()).filter(|text: &String| !text.is_empty()), ..Default::default() };
+            Message { content: Content::Media(media), ..Default::default() }
+        };
+        let (picture, file) = (|text: &str| of(MediaKind::Image, text), |text: &str| of(MediaKind::File, text));
+        let place = |pictures: &[Message], files: &[Message]| {
+            let (own, all) = captions(&pictures.iter().collect::<Vec<_>>(), &files.iter().collect::<Vec<_>>());
+            (own.into_iter().map(|text| text.unwrap_or_default().to_string()).collect::<Vec<_>>(), all.map(str::to_string))
+        };
+        // One is that of all of it, wherever it came with.
+        assert_eq!(place(&[], &[file(""), file("Both")]), (vec!["".into(), "".into()], Some("Both".into())));
+        assert_eq!(place(&[picture("Here")], &[file("")]), (vec!["".into()], Some("Here".into())));
+        assert_eq!(place(&[picture("")], &[]), (vec![], None));
+        assert_eq!(place(&[], &[file("One"), file(""), file("Two")]), (vec!["One".into(), "".into(), "Two".into()], None));
+        assert_eq!(place(&[picture("Here")], &[file("One")]), (vec!["One".into()], Some("Here".into())));
+        // Those of the pictures are read where each is seen on its own.
+        assert_eq!(place(&[picture("One"), picture("Two")], &[]), (vec![], Some("One".into())));
+    }
+
+    #[test]
+    fn a_reaction_is_taken_back_from_the_part_that_has_it() {
+        let with = |id: &str, reactions: &[(&str, bool)]| {
+            let of = |(emoji, mine): &(&str, bool)| Reaction { emoji: emoji.to_string(), count: 1, mine: *mine, ..Default::default() };
+            Message { reactions: reactions.iter().map(of).collect(), ..part(id, "ana", 1, "a") }
+        };
+        let parts = [with("a1", &[]), with("a2", &[("👍", false)]), with("a3", &[("👍", true), ("😮", false)])];
+        let parts: Vec<&Message> = parts.iter().collect();
+        let of = |emoji: &str| reacted(&parts, emoji).map(|m| m.id.as_str());
+        assert_eq!((of("👍"), of("😮"), of("🎉")), (Some("a3"), Some("a3"), None));
+        assert_eq!(reacted(&parts[..2], "👍").map(|m| m.id.as_str()), Some("a2"));
     }
 
     /// Whether two places lie on each other or nearer than the gap.

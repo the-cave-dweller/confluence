@@ -141,6 +141,8 @@ pub enum Row {
     Typing,
     Played,
     Online,
+    /// Whether links show what they lead to.
+    LinkPreviews,
     /// The look, which this program keeps by itself.
     Look,
     Account(String),
@@ -195,6 +197,7 @@ impl Row {
             Row::Typing => vec!["privacy", "typing"],
             Row::Played => vec!["privacy", "played"],
             Row::Online => vec!["privacy", "online"],
+            Row::LinkPreviews => vec!["privacy", "link_previews"],
             Row::Connected(account) => vec!["accounts", "connect", account],
             _ => Vec::new(),
         };
@@ -357,6 +360,7 @@ impl Facts<'_> {
         if self.has(feature::SWITCHES) && (self.every_row || self.has_account_of(Protocol::Whatsapp)) {
             lines.push(Line::plain(Row::Online));
         }
+        lines.extend(self.has(feature::LINK_PREVIEWS).then(|| Line::plain(Row::LinkPreviews)));
         lines
     }
 
@@ -407,7 +411,7 @@ mod tests {
     use super::*;
     use crate::network::tests::account;
 
-    const EVERY: [&str; 4] = [feature::SETTINGS, feature::STORAGE, feature::PLAYED, feature::SWITCHES];
+    const EVERY: [&str; 5] = [feature::SETTINGS, feature::STORAGE, feature::PLAYED, feature::SWITCHES, feature::LINK_PREVIEWS];
 
     /// The rows of a page.
     fn lines(page: Page, names: &[&str], settings: &Settings, accounts: &[Account]) -> Vec<Line> {
@@ -494,7 +498,9 @@ mod tests {
         let storage = of(Page::Storage);
         let kept = [Aged::Images, Aged::Videos, Aged::Voice, Aged::Files].map(Row::Keep);
         assert_eq!(storage, [&[Row::Usage, Row::Clear][..], &kept, &[Row::IncludeSent, Row::Ceiling]].concat());
-        assert_eq!(of(Page::Privacy), [Row::ReadReceipts, Row::Typing, Row::Played]);
+        assert_eq!(of(Page::Privacy), [Row::ReadReceipts, Row::Typing, Row::Played, Row::LinkPreviews]);
+        // It is off until the user wants it.
+        assert_eq!(Row::LinkPreviews.value(&json!(settings)), json!(false));
         let ids = accounts.iter().flat_map(|a| [Row::Account(a.id.clone()), Row::Connected(a.id.clone())]);
         assert_eq!(of(Page::Accounts), ids.chain([Row::AddAccount]).collect::<Vec<_>>());
     }

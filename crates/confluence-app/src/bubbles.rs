@@ -1,7 +1,8 @@
 //! Widgets for one message, or for an album of several: bubble, quote, body,
-//! footer and what stands under it. Its media are built in `media_tile` and
-//! `voice_widget`, and its menu in `message_menu`.
+//! link, reactions, footer and what stands under it. Its media are built in
+//! `media_tile` and `voice_widget`, and its menu in `message_menu`.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -12,16 +13,32 @@ use confluence_core::model::*;
 use crate::album;
 use crate::audio::Player;
 use crate::client::Client;
-use crate::fit::{Fit, Lies, Size, Wrap};
+use crate::fit::{Fit, Lies, Size, Snug, Wrap};
 use crate::i18n::{decimal_mark, tr, tr_dyn, trf};
 use crate::message_menu;
+use crate::previews::{self, Card, Previews};
 use crate::transfers::{self, Transfers};
-use crate::{media_tile, motion, pictures, voice_widget};
+use crate::{links, media_tile, motion, pictures, senders, voice_widget};
 
 /// Width in characters that a line of a bubble asks for at most.
 const LINE_CHARS: i32 = 36;
 /// Side of the small picture in a quote.
 const QUOTE_SIDE: i32 = 36;
+/// The same of a reaction that is a picture.
+const REACTION_SIDE: i32 = 18;
+/// Side of the face beside a bubble, and the room between the two.
+const FACE: i32 = 32;
+const FACE_GAP: i32 = 6;
+/// The picture of a link: its width in a bubble with room for it, and its
+/// height at most.
+const LINK_PICTURE: (i32, i32) = (264, 160);
+/// Width that the reactions to a picture ask for at most, that of the
+/// narrowest one.
+const UNDER_PICTURE: i32 = 220;
+/// Room between two reactions in a line, and between two lines of them.
+const REACTION_GAP: (i32, i32) = (4, 8);
+/// Longest side it is read at.
+pub const LINK_PICTURE_SIDE: u32 = 800;
 /// What the id of a message begins with until its network gives it one.
 pub const LOCAL: &str = "local-";
 
@@ -41,7 +58,13 @@ pub enum Action {
     Look(String),
     /// The picture of a message cannot be drawn.
     Unreadable(String),
+    /// Give a message a reaction, or take it back.
+    React { message: String, emoji: String },
+    /// Open a link.
+    Link(String),
 }
+
+type FaceOf = Rc<dyn Fn(&str) -> Option<gdk::Texture>>;
 
 #[derive(Clone)]
 pub struct Context {
@@ -53,6 +76,13 @@ pub struct Context {
     pub avatar: Option<gdk::Texture>,
     /// Whether incoming bubbles name their sender.
     pub group: bool,
+    /// Whether they have the face of who sent them beside them.
+    pub faces: bool,
+    /// The picture of somebody in the conversation, by what a message calls
+    /// its sender, as far as the network tells.
+    pub face_of: FaceOf,
+    /// What the links look like.
+    pub previews: Rc<RefCell<Previews>>,
     /// The linked accounts, for what their networks can do.
     pub accounts: Vec<Account>,
     pub on_action: Rc<dyn Fn(Action)>,
@@ -92,7 +122,7 @@ pub fn day_label(ts: Timestamp) -> String {
         tr("Yesterday").to_string()
     } else {
         glib::DateTime::from_unix_local(ts / 1000)
-            .and_then(|d| d.format("%-d %B %Y"))
+            .and_then(|d| d.format(tr("%-d %B %Y")))
             .map(|s| s.to_string())
             .unwrap_or_default()
     }
@@ -168,6 +198,16 @@ fn text_label(text: &str) -> gtk::Label {
     label
 }
 
+/// What somebody wrote, with links that open when they are tapped.
+fn written(ctx: &Context, text: &str) -> gtk::Label {
+    let label = text_label(text);
+    if let Some(markup) = links::markup(text) {
+        let on_action = ctx.on_action.clone();
+        links::show(&label, &markup, move |link| on_action(Action::Link(link.to_string())));
+    }
+    label
+}
+
 fn dim_label(text: &str) -> gtk::Label {
     let label = text_label(text);
     label.add_css_class("dim-label");
@@ -192,12 +232,16 @@ fn is_picture(media: &Media) -> bool {
     matches!(media.kind, MediaKind::Image | MediaKind::Video) && !media.path.as_deref().is_some_and(pictures::is_refused)
 }
 
-/// Puts the caption of a message under its media.
-fn with_caption(body: gtk::Widget, caption: &str) -> gtk::Widget {
+/// Puts the caption of a message under its media. Under a picture it goes on
+/// in another line where that ends.
+fn with_caption(ctx: &Context, body: gtk::Widget, caption: &str, picture: bool) -> gtk::Widget {
     let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
     column.append(&body);
-    let text = text_label(caption);
+    let text = written(ctx, caption);
     text.add_css_class("media-caption");
+    if picture {
+        text.set_max_width_chars(1);
+    }
     column.append(&text);
     column.upcast()
 }
@@ -218,22 +262,23 @@ fn media_widget(ctx: &Rc<Context>, m: &Message, media: &Media, stamp: &gtk::Widg
         }
     };
     match caption {
-        Some(caption) => Body { widget: with_caption(body, caption), stamped },
+        Some(caption) => Body { widget: with_caption(ctx, body, caption, is_picture(media)), stamped },
         None => Body { widget: body, stamped },
     }
 }
 
-/// The parts of an album, which `whole` stands for: its pictures side by side
-/// and its files one under the other.
-fn album_widget(ctx: &Rc<Context>, parts: &[&Message], whole: &Message, stamp: &gtk::Widget) -> Body {
+/// The parts of an album: its pictures side by side and its files one under
+/// the other.
+fn album_widget<'a>(ctx: &Rc<Context>, parts: &[&'a Message], stamp: &gtk::Widget) -> Body {
     let with_media = parts.iter().filter_map(|m| match &m.content {
         Content::Media(media) => Some((*m, media)),
         _ => None,
     });
     let (pictures, files): (Vec<_>, Vec<_>) = with_media.partition(|(_, media)| is_picture(media));
-    let caption = album::caption_of(whole);
+    let messages = |parts: &[(&'a Message, &'a Media)]| parts.iter().map(|(m, _)| *m).collect::<Vec<_>>();
+    let (own, caption) = album::captions(&messages(&pictures), &messages(&files));
     // The time goes on the last of them, or under the caption.
-    let bare = caption.is_none().then_some(stamp);
+    let bare = (caption.is_none() && own.last().is_none_or(Option::is_none)).then_some(stamp);
     let column = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).accessible_role(gtk::AccessibleRole::Group).build();
     column.update_property(&[gtk::accessible::Property::Label(&trf("Album, {} items", &parts.len().to_string()))]);
     let last = bare.filter(|_| files.is_empty());
@@ -248,11 +293,16 @@ fn album_widget(ctx: &Rc<Context>, parts: &[&Message], whole: &Message, stamp: &
             MediaKind::Voice | MediaKind::Audio => voice_widget::build(ctx, m, media, stamp),
             _ => media_tile::file(ctx, m, media, kind_name(media.kind), stamp),
         };
+        let row = match own[at] {
+            Some(caption) => with_caption(ctx, row, caption, !pictures.is_empty()),
+            None => row,
+        };
         column.append(&media_tile::as_part(row, m));
     }
+    let stamped = bare.is_some();
     match caption {
-        Some(caption) => Body { widget: with_caption(column.upcast(), caption), stamped: false },
-        None => Body { widget: column.upcast(), stamped: true },
+        Some(caption) => Body { widget: with_caption(ctx, column.upcast(), caption, !pictures.is_empty()), stamped },
+        None => Body { widget: column.upcast(), stamped },
     }
 }
 
@@ -468,19 +518,16 @@ fn quote_of(m: &Message, quoted: Option<&Message>) -> Quote {
     }
 }
 
-/// A small square with the first of these pictures that is there.
-fn quote_picture(files: &[String]) -> Option<gtk::Widget> {
-    let file = files.iter().find(|file| std::path::Path::new(file).is_file())?.clone();
+/// A picture that fills its place, once the file is read.
+fn filled(file: &str, side: u32) -> gtk::Picture {
     let picture = gtk::Picture::new();
     picture.set_can_shrink(true);
     picture.set_content_fit(gtk::ContentFit::Cover);
     picture.set_overflow(gtk::Overflow::Hidden);
-    picture.add_css_class("quote-picture");
-    let side = QUOTE_SIDE as u32 * 3;
-    if let Some(kept) = pictures::kept(&file, side) {
+    if let Some(kept) = pictures::kept(file, side) {
         picture.set_paintable(Some(&kept.texture));
     } else {
-        let weak = picture.downgrade();
+        let (weak, file) = (picture.downgrade(), file.to_string());
         glib::spawn_future_local(async move {
             let fitted = pictures::fitted(&file, side).await;
             if let (Some(picture), Some(fitted)) = (weak.upgrade(), fitted) {
@@ -489,33 +536,94 @@ fn quote_picture(files: &[String]) -> Option<gtk::Widget> {
             }
         });
     }
-    let size = Size::Line { least: QUOTE_SIDE, most: QUOTE_SIDE, height: QUOTE_SIDE };
-    let held = Fit::new(&picture, size);
+    picture
+}
+
+/// A small square with the first of these pictures that is there.
+fn small_picture(files: &[String], side: i32) -> Option<gtk::Widget> {
+    let file = files.iter().find(|file| std::path::Path::new(file).is_file())?;
+    let picture = filled(file, side as u32 * 3);
+    picture.add_css_class("quote-picture");
+    let held = Fit::new(&picture, Size::Line { least: side, most: side, height: side });
     held.set_valign(gtk::Align::Center);
     Some(held.upcast())
 }
 
+/// A text that goes on in so many lines at most.
+fn short_label(text: &str, class: &str, lines: i32) -> gtk::Label {
+    let label = gtk::Label::new(Some(text));
+    label.set_xalign(0.0);
+    label.set_ellipsize(pango::EllipsizeMode::End);
+    label.set_max_width_chars(30);
+    if lines > 1 {
+        label.set_wrap(true);
+        label.set_wrap_mode(pango::WrapMode::WordChar);
+        label.set_lines(lines);
+    }
+    label.add_css_class(class);
+    label
+}
+
+/// The message that another one answers, as far as it is known.
+#[derive(Default)]
+pub struct Quoted<'a> {
+    /// All of it, when it is loaded.
+    pub message: Option<&'a Message>,
+    /// What messages call who sent it, unless that is the user.
+    pub sender: Option<String>,
+}
+
+/// What says in a quote who wrote what is quoted: its bar, and the name in it.
+pub struct QuoteColor {
+    quote: gtk::Box,
+    name: gtk::Label,
+    class: RefCell<Option<String>>,
+}
+
+impl QuoteColor {
+    /// Gives it the colour of who that is, by what messages call them. Without
+    /// anybody it has that of the theme.
+    pub fn is_of(&self, sender: Option<&str>) {
+        let class = sender.map(senders::class_of);
+        let before = self.class.replace(class.clone());
+        if before == class {
+            return;
+        }
+        match &before {
+            Some(class) => {
+                self.name.remove_css_class(class);
+                self.quote.remove_css_class(class);
+            }
+            None => self.name.remove_css_class("accent"),
+        }
+        match &class {
+            Some(class) => {
+                self.name.add_css_class(class);
+                self.quote.add_css_class(class);
+            }
+            None => self.name.add_css_class("accent"),
+        }
+    }
+}
+
 /// The message that `m` answers, over its own text. A tap goes there.
-fn quote_box(ctx: &Context, m: &Message, id: &str, quoted: Option<&Message>) -> gtk::Widget {
-    let shown = quote_of(m, quoted);
+fn quote_box(ctx: &Context, m: &Message, id: &str, quoted: &Quoted) -> (gtk::Widget, Option<QuoteColor>) {
+    let shown = quote_of(m, quoted.message);
     let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
     text.set_valign(gtk::Align::Center);
-    let line = |text: &str, class: &str| {
-        let label = gtk::Label::new(Some(text));
-        label.set_xalign(0.0);
-        label.set_ellipsize(pango::EllipsizeMode::End);
-        label.set_max_width_chars(30);
-        label.add_css_class(class);
-        label
-    };
-    if !shown.who.is_empty() {
-        text.append(&line(&shown.who, "caption-heading"));
-    }
-    // One line: what it answers may have many.
-    text.append(&line(&one_line(&shown.what), "caption"));
     let quote = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     quote.add_css_class("quote");
-    if let Some(picture) = quote_picture(&shown.pictures) {
+    let color = (!shown.who.is_empty()).then(|| {
+        let name = short_label(&shown.who, "caption-heading", 1);
+        name.add_css_class("accent");
+        text.append(&name);
+        let color = QuoteColor { quote: quote.clone(), name, class: RefCell::default() };
+        color.is_of(quoted.sender.as_deref());
+        color
+    });
+    // What it answers may have many lines.
+    text.append(&short_label(&one_line(&shown.what), "caption", 2));
+    if let Some(picture) = small_picture(&shown.pictures, QUOTE_SIDE) {
         quote.append(&picture);
     }
     quote.append(&text);
@@ -526,7 +634,7 @@ fn quote_box(ctx: &Context, m: &Message, id: &str, quoted: Option<&Message>) -> 
         tap.connect_released(move |_, _, _, _| on_action(Action::Quoted(id.clone())));
         quote.add_controller(tap);
     }
-    quote.upcast()
+    (quote.upcast(), color)
 }
 
 /// The part of an album at a point of its bubble.
@@ -568,34 +676,145 @@ fn opens_menu(widget: &impl IsA<gtk::Widget>, ctx: &Context, parts: &[&Message])
     widget.add_controller(long_press);
     let right_click = gtk::GestureClick::new();
     right_click.set_button(gdk::BUTTON_SECONDARY);
-    right_click.connect_pressed(move |_, _, x, y| open(x, y));
+    // Before a text with links in it, which has a menu of its own.
+    right_click.set_propagation_phase(gtk::PropagationPhase::Capture);
+    right_click.connect_pressed(move |g, _, x, y| {
+        g.set_state(gtk::EventSequenceState::Claimed);
+        open(x, y);
+    });
     widget.add_controller(right_click);
 }
 
 /// One reaction and how many gave it.
-fn reaction(r: &Reaction) -> gtk::Widget {
-    let count = if r.count > 1 { format!(" {}", r.count) } else { String::new() };
-    if r.emoji.starts_with("emoji:") {
-        // One of the network's own pictures, which are not shown here: a sign
-        // stands for it, and not its name.
-        let chip = gtk::Box::builder().spacing(4).accessible_role(gtk::AccessibleRole::Img).build();
-        chip.update_property(&[gtk::accessible::Property::Label(&format!("{}{count}", tr("Custom emoji")))]);
-        chip.append(&gtk::Image::from_icon_name("face-smile-symbolic"));
-        if !count.is_empty() {
-            chip.append(&gtk::Label::new(Some(count.trim_start())));
-        }
-        return chip.upcast();
+fn reaction(r: &Reaction) -> gtk::Button {
+    let face = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    face.add_css_class("face");
+    let button = gtk::Button::new();
+    button.set_child(Some(&face));
+    let own = r.emoji.starts_with("emoji:");
+    if own {
+        // One of the network's own pictures. A sign stands for one that is
+        // not here, and not its name.
+        let files: Vec<String> = r.picture.iter().cloned().collect();
+        let sign = || gtk::Image::from_icon_name("face-smile-symbolic").upcast();
+        face.append(&small_picture(&files, REACTION_SIDE).unwrap_or_else(sign));
+    } else {
+        let sign = gtk::Label::new(Some(&r.emoji));
+        // On some networks a reaction is any text.
+        sign.set_ellipsize(pango::EllipsizeMode::End);
+        sign.set_max_width_chars(16);
+        face.append(&sign);
     }
-    let chip = gtk::Label::new(Some(&format!("{}{count}", r.emoji)));
-    // On some networks a reaction is any text.
-    chip.set_ellipsize(pango::EllipsizeMode::End);
-    chip.set_max_width_chars(16);
-    chip.upcast()
+    if r.count > 1 {
+        face.append(&gtk::Label::new(Some(&r.count.to_string())));
+    }
+    let name = if own { tr("Custom emoji") } else { &r.emoji };
+    button.update_property(&[gtk::accessible::Property::Label(&format!("{name} {}", r.count))]);
+    let pressed = if r.mine { gtk::AccessibleTristate::True } else { gtk::AccessibleTristate::False };
+    button.update_state(&[gtk::accessible::State::Pressed(pressed)]);
+    button.add_css_class("reaction");
+    if r.mine {
+        button.add_css_class("mine");
+    }
+    button
+}
+
+/// The reactions to a message, or to an album, which `whole` stands for. A tap
+/// on one gives it too, or takes it back.
+fn reactions(ctx: &Context, parts: &[&Message], whole: &Message) -> gtk::Widget {
+    // Many go on in another line, and under a picture where that ends.
+    let row = Wrap::with_lines(REACTION_GAP.0, REACTION_GAP.1, Lies::AtStart);
+    if parts.iter().any(|m| matches!(&m.content, Content::Media(media) if is_picture(media))) {
+        row.ask_at_most(UNDER_PICTURE);
+    }
+    row.add_css_class("reactions");
+    for r in &whole.reactions {
+        let button = reaction(r);
+        match album::reacted(parts, &r.emoji).filter(|m| message_menu::can_react(m)) {
+            Some(m) => {
+                let (on_action, message, emoji) = (ctx.on_action.clone(), m.id.clone(), r.emoji.clone());
+                button.connect_clicked(move |_| on_action(Action::React { message: message.clone(), emoji: emoji.clone() }));
+            }
+            None => {
+                button.set_can_target(false);
+                button.set_focusable(false);
+            }
+        }
+        row.append(&button);
+    }
+    row.upcast()
+}
+
+/// What the link of a message leads to. A tap opens what was written there,
+/// whatever the page says that its address is.
+fn link_card(ctx: &Context, link: &str, card: &Card) -> gtk::Widget {
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let Card { preview, picture } = card;
+    let there = |text: &Option<String>| text.as_deref().map(one_line).filter(|text| !text.is_empty());
+    if let Some(site) = there(&preview.site) {
+        let site = short_label(&site, "caption", 1);
+        site.add_css_class("accent");
+        column.append(&site);
+    }
+    if let Some(title) = there(&preview.title) {
+        column.append(&short_label(&title, "heading", 2));
+    }
+    if let Some(description) = there(&preview.description) {
+        column.append(&short_label(&description, "caption", 3));
+    }
+    // It may have been cleaned away since.
+    let file = preview.image.as_deref().filter(|file| std::path::Path::new(file).is_file());
+    if let (Some(file), Some((width, height))) = (file, *picture) {
+        let image = filled(file, LINK_PICTURE_SIDE);
+        image.add_css_class("quote-picture");
+        let (most, tall) = LINK_PICTURE;
+        let own = (f64::from(most) * f64::from(height) / f64::from(width.max(1))).round() as i32;
+        let frame = Fit::new(&image, Size::Line { least: 0, most, height: own.clamp(1, tall) });
+        frame.set_margin_top(4);
+        column.append(&frame);
+    }
+    let button = gtk::Button::new();
+    button.set_child(Some(&column));
+    for class in ["flat", "link-card"] {
+        button.add_css_class(class);
+    }
+    let (on_action, link) = (ctx.on_action.clone(), link.to_string());
+    button.connect_clicked(move |_| on_action(Action::Link(link.clone())));
+    links::only_taps(&button);
+    button.upcast()
+}
+
+/// What shows a message in its row.
+pub struct Shown {
+    pub widget: gtk::Widget,
+    /// Where the face of who sent it goes, in a group.
+    pub face: Option<adw::Bin>,
+    /// The colour of what it quotes, if that has a name.
+    pub quote: Option<QuoteColor>,
+}
+
+/// The face of somebody, for the place beside a bubble.
+pub fn face(name: &str, picture: Option<&gdk::Texture>) -> adw::Avatar {
+    let face = adw::Avatar::new(FACE, Some(name), true);
+    face.set_custom_image(picture);
+    face
+}
+
+/// Puts a bubble beside the place for a face, which it leaves free as well
+/// where there is none.
+fn beside_face(bubble: gtk::Widget) -> Shown {
+    let face = adw::Bin::new();
+    face.set_size_request(FACE, -1);
+    face.set_valign(gtk::Align::End);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, FACE_GAP);
+    row.append(&face);
+    row.append(&bubble);
+    Shown { widget: row.upcast(), face: Some(face), quote: None }
 }
 
 /// Builds what shows a message, or the album of several. `quoted` is the
-/// message it replies to, when that one is loaded.
-pub fn build(parts: &[&Message], ctx: &Rc<Context>, quoted: Option<&Message>) -> gtk::Widget {
+/// message it replies to.
+pub fn build(parts: &[&Message], ctx: &Rc<Context>, quoted: &Quoted) -> Shown {
     let whole;
     let m = match parts {
         [m] => *m,
@@ -628,7 +847,7 @@ pub fn build(parts: &[&Message], ctx: &Rc<Context>, quoted: Option<&Message>) ->
         label.add_css_class("service-line");
         label.add_css_class("caption");
         label.set_halign(gtk::Align::Center);
-        return label.upcast();
+        return Shown { widget: label.upcast(), face: None, quote: None };
     }
 
     let bubble = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -642,11 +861,14 @@ pub fn build(parts: &[&Message], ctx: &Rc<Context>, quoted: Option<&Message>) ->
         bubble.add_css_class("media");
     }
     bubble.add_css_class(if m.outgoing { "mine" } else { "theirs" });
-    bubble.set_halign(if m.outgoing { gtk::Align::End } else { gtk::Align::Start });
+    // What goes under a picture or a file has the width of that and no more.
+    let held: gtk::Widget = if is(|_| true) { Snug::new(&bubble).upcast() } else { bubble.clone().upcast() };
+    held.set_halign(if m.outgoing { gtk::Align::End } else { gtk::Align::Start });
+    let faced = ctx.faces && !m.outgoing;
     if m.outgoing {
-        bubble.set_margin_start(40);
+        held.set_margin_start(40);
     } else {
-        bubble.set_margin_end(40);
+        held.set_margin_end(if faced { 24 } else { 40 });
     }
 
     if ctx.group && !m.outgoing && !m.sender_name.is_empty() {
@@ -656,18 +878,20 @@ pub fn build(parts: &[&Message], ctx: &Rc<Context>, quoted: Option<&Message>) ->
         name.set_max_width_chars(LINE_CHARS);
         name.add_css_class("sender-name");
         name.add_css_class("caption-heading");
-        name.add_css_class("accent");
+        name.add_css_class(&senders::class_of(&m.sender));
         bubble.append(&name);
     }
 
-    if let Some(id) = &m.reply_to {
-        bubble.append(&quote_box(ctx, m, id, quoted));
-    }
+    let quote = m.reply_to.as_ref().and_then(|id| {
+        let (quote, color) = quote_box(ctx, m, id, quoted);
+        bubble.append(&quote);
+        color
+    });
 
     let stamp = stamp(m);
     let body: Body = match &m.content {
-        Content::Text { body } => text_label(body).upcast::<gtk::Widget>().into(),
-        Content::Media(_) if parts.len() > 1 => album_widget(ctx, parts, m, &stamp),
+        Content::Text { body } => written(ctx, body).upcast::<gtk::Widget>().into(),
+        Content::Media(_) if parts.len() > 1 => album_widget(ctx, parts, &stamp),
         Content::Media(media) => media_widget(ctx, m, media, &stamp),
         Content::Deleted => {
             let label = dim_label(tr("Message deleted"));
@@ -680,39 +904,33 @@ pub fn build(parts: &[&Message], ctx: &Rc<Context>, quoted: Option<&Message>) ->
     };
     bubble.append(&body.widget);
 
-    // Many reactions go on in another line.
-    let footer = Wrap::new(4, Lies::AtEnd);
-    footer.add_css_class("bubble-footer");
-    footer.set_halign(gtk::Align::End);
-    for r in &m.reactions {
-        let chip = reaction(r);
-        chip.add_css_class("reaction");
-        if r.mine {
-            chip.add_css_class("mine");
-        }
-        footer.append(&chip);
+    if let (Some(link), Some(card)) = (previews::link_of(m), ctx.previews.borrow().card_of(m)) {
+        bubble.append(&link_card(ctx, link, card));
+    }
+    if !m.reactions.is_empty() {
+        bubble.append(&reactions(ctx, parts, m));
     }
     if !body.stamped {
-        footer.append(&stamp);
-    }
-    if !body.stamped || !m.reactions.is_empty() {
-        bubble.append(&footer);
+        stamp.add_css_class("bubble-footer");
+        stamp.set_halign(gtk::Align::End);
+        bubble.append(&stamp);
     }
     let beneath = match m.status {
         Delivery::Failed if m.outgoing => Some(not_sent(ctx, parts)),
         _ => waiting(m),
     };
-    let all: gtk::Widget = match beneath {
+    let all = match beneath {
         Some(beneath) => {
             let column = gtk::Box::new(gtk::Orientation::Vertical, 2);
-            column.append(&bubble);
+            column.append(&held);
             column.append(&beneath);
-            column.upcast()
+            Shown { widget: column.upcast(), face: None, quote }
         }
-        None => bubble.upcast(),
+        None if faced => Shown { quote, ..beside_face(held) },
+        None => Shown { widget: held, face: None, quote },
     };
     if !matches!(m.content, Content::Deleted) {
-        opens_menu(&all, ctx, parts);
+        opens_menu(&all.widget, ctx, parts);
     }
     all
 }

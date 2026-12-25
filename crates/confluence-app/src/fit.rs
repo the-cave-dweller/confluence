@@ -150,10 +150,53 @@ mod imp {
     }
 
     #[derive(Default)]
+    pub struct Snug;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Snug {
+        const NAME: &'static str = "ConfluenceSnug";
+        type Type = super::Snug;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for Snug {
+        fn dispose(&self) {
+            while let Some(child) = self.obj().first_child() {
+                child.unparent();
+            }
+        }
+    }
+
+    impl WidgetImpl for Snug {
+        fn request_mode(&self) -> gtk::SizeRequestMode {
+            gtk::SizeRequestMode::HeightForWidth
+        }
+
+        fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
+            let Some(child) = self.obj().first_child() else { return (0, 0, -1, -1) };
+            let (least, own, ..) = child.measure(gtk::Orientation::Horizontal, -1);
+            if orientation == gtk::Orientation::Horizontal {
+                return (least, own, -1, -1);
+            }
+            let (least, own, ..) = child.measure(orientation, super::snug(least, own, for_size));
+            (least, own, -1, -1)
+        }
+
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            if let Some(child) = self.obj().first_child() {
+                child.allocate(width, height, baseline, None);
+            }
+        }
+    }
+
+    #[derive(Default)]
     pub struct Wrap {
         /// Between two in a line, and between two lines.
         pub gap: Cell<i32>,
+        pub lines: Cell<i32>,
         pub lies: Cell<Lies>,
+        /// The width it asks for at most, unless it is 0.
+        pub most: Cell<i32>,
     }
 
     #[glib::object_subclass]
@@ -212,7 +255,8 @@ mod imp {
             if orientation == gtk::Orientation::Horizontal {
                 let least = self.children().iter().map(|c| c.measure(gtk::Orientation::Horizontal, -1).0).max().unwrap_or(0);
                 let all: i32 = sizes.iter().map(|s| s.1).sum::<i32>() + gap * (sizes.len() as i32 - 1).max(0);
-                return (least, all.max(least), -1, -1);
+                let most = if self.most.get() > 0 { self.most.get() } else { i32::MAX };
+                return (least, all.min(most).max(least), -1, -1);
             }
             let widths: Vec<i32> = sizes.iter().map(|s| s.1).collect();
             let mut lines = lines(&widths, gap, room);
@@ -220,7 +264,7 @@ mod imp {
                 lines.truncate(1);
             }
             let tall = |line: &std::ops::Range<usize>| sizes[line.clone()].iter().map(|s| s.2).max().unwrap_or(0);
-            let height = lines.iter().map(tall).sum::<i32>() + gap * (lines.len() as i32 - 1).max(0);
+            let height = lines.iter().map(tall).sum::<i32>() + self.lines.get() * (lines.len() as i32 - 1).max(0);
             (height, height, -1, -1)
         }
 
@@ -251,7 +295,7 @@ mod imp {
                     child.size_allocate(&place, -1);
                     x += widths[i] + gap;
                 }
-                y += tall + gap;
+                y += tall + self.lines.get();
             }
         }
     }
@@ -377,6 +421,29 @@ impl Fit {
     }
 }
 
+/// The width that something gets where there is so much room, when it takes no
+/// more than its own. Negative room is any.
+fn snug(least: i32, own: i32, room: i32) -> i32 {
+    if room < 0 { own } else { room.clamp(least, own.max(least)) }
+}
+
+glib::wrapper! {
+    /// Holds one widget that never gets more than its own width, and is as high
+    /// as it is at that one. A box takes the height it would have with all the
+    /// room there is, where a text needs fewer lines.
+    pub struct Snug(ObjectSubclass<imp::Snug>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl Snug {
+    pub fn new(child: &impl IsA<gtk::Widget>) -> Snug {
+        let snug: Snug = glib::Object::new();
+        child.set_parent(&snug);
+        snug
+    }
+}
+
 glib::wrapper! {
     /// A row of widgets that goes on in another line where they do not fit.
     pub struct Wrap(ObjectSubclass<imp::Wrap>)
@@ -386,10 +453,22 @@ glib::wrapper! {
 
 impl Wrap {
     pub fn new(gap: i32, lies: Lies) -> Wrap {
+        Wrap::with_lines(gap, gap, lies)
+    }
+
+    /// One with other room between its lines than in them.
+    pub fn with_lines(gap: i32, lines: i32, lies: Lies) -> Wrap {
         let wrap: Wrap = glib::Object::new();
         wrap.imp().gap.set(gap);
+        wrap.imp().lines.set(lines);
         wrap.imp().lies.set(lies);
         wrap
+    }
+
+    /// Has it ask for no more than this, and go on in another line then.
+    pub fn ask_at_most(&self, width: i32) {
+        self.imp().most.set(width);
+        self.queue_resize();
     }
 
     pub fn append(&self, child: &impl IsA<gtk::Widget>) {
@@ -437,6 +516,13 @@ mod tests {
         assert_eq!(that_fit(&[90], 4, 73), 0);
         assert_eq!(that_fit(&[90, 10], 4, 73), 0);
         assert_eq!(that_fit(&[], 4, 73), 0);
+    }
+
+    #[test]
+    fn nothing_is_measured_wider_than_it_gets() {
+        assert_eq!([-1, 100, 200, 560].map(|room| snug(120, 328, room)), [328, 120, 200, 328]);
+        // One that says less than it needs.
+        assert_eq!(snug(120, 0, 560), 120);
     }
 
     #[test]

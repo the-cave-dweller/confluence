@@ -127,6 +127,9 @@ impl Dialog {
         let silent = tr("When off, WhatsApp may also stop telling you when others are typing");
         others.add(&self.switch(online, tr("Online while I use Confluence"), silent));
         page.add(&others);
+        let links = self.group(tr("Links"), &[Row::LinkPreviews]);
+        links.add(&self.switch(Row::LinkPreviews, tr("Preview links"), tr("The site learns that the link was opened")));
+        page.add(&links);
         page
     }
 }

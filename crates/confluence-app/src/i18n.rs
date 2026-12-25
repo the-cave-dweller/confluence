@@ -202,7 +202,7 @@ const ES: &[(&str, &str)] = &[
     ("None", "Ninguna"),
     ("Pictures", "Imágenes"),
     ("Back to the default", "Volver al predeterminado"),
-    ("Ready-made themes", "Temas listos"),
+    ("Ready-made themes", "Temas predefinidos"),
     ("System", "Sistema"),
     ("Ocean", "Océano"),
     ("Forest", "Bosque"),
@@ -843,6 +843,10 @@ const ES: &[(&str, &str)] = &[
     ("Links", "Enlaces"),
     ("You left this group", "Saliste de este grupo"),
     ("Could not open the link", "No se pudo abrir el enlace"),
+    ("What do you want to add?", "¿Qué quieres añadir?"),
+    ("%-d %B %Y", "%-d de %B de %Y"),
+    ("Preview links", "Vista previa de enlaces"),
+    ("The site learns that the link was opened", "El sitio se entera de que se abrió el enlace"),
 ];
 
 fn spanish() -> bool {
