@@ -50,6 +50,9 @@ public:
     // The finished message comes in `recorded`.
     Q_INVOKABLE void send();
     Q_INVOKABLE void discard();
+    // The program ends: one that is under way is kept with its chat, if the
+    // conversation keeps what waits there. Returns once its file is complete.
+    void finish();
     // One that was not sent waits again, unless there is another by now: then
     // nothing refers to its file any more.
     void giveBack(const QString &account, const QString &chat, const QJsonObject &media);
@@ -87,6 +90,8 @@ private:
     void drop(Take &take);
     void tellState();
 
+    // Where a recording that waits is kept for the next time.
+    Conversation *conversation_;
     // The conversation on screen, and the recording of each.
     ChatKey chat_;
     QHash<ChatKey, TakePtr> takes_;

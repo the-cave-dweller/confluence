@@ -21,7 +21,7 @@ constexpr int PROTOCOL = 1;
 const QStringList UNDERSTOOD{QStringLiteral("transfers"), QStringLiteral("settings"), QStringLiteral("storage"), QStringLiteral("played"),
     QStringLiteral("resend"), QStringLiteral("edit"), QStringLiteral("forward"), QStringLiteral("search"), QStringLiteral("recording"),
     QStringLiteral("replaces"), QStringLiteral("switches"), QStringLiteral("mute"), QStringLiteral("chats"), QStringLiteral("contacts"),
-    QStringLiteral("identity")};
+    QStringLiteral("identity"), QStringLiteral("details")};
 
 // The kind of reply of every request whose reply is read. One of another kind
 // would pass for an empty list or a zero.
@@ -51,6 +51,7 @@ const QHash<QString, QString> &answers()
         {"list_contacts", "contacts"},
         {"start_chat", "chat"},
         {"create_group", "chat"},
+        {"chat_details", "chat_details"},
     };
     return all;
 }

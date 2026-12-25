@@ -15,6 +15,7 @@ inline QString xdg(const char *variable, const char *fallback)
 
 inline QString configDir() { return xdg("XDG_CONFIG_HOME", ".config"); }
 inline QString cacheDir() { return xdg("XDG_CACHE_HOME", ".cache"); }
+inline QString stateDir() { return xdg("XDG_STATE_HOME", ".local/state"); }
 
 inline QString socketPath()
 {

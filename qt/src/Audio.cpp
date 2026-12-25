@@ -54,6 +54,7 @@ QJsonArray waveform(const QList<int> &levels)
 
 Recorder::Recorder(ChatList *chats, Conversation *chat, Calls *calls, QObject *parent)
     : QObject(parent)
+    , conversation_(chat)
 {
     tick_.setInterval(100);
     connect(&tick_, &QTimer::timeout, this, [this] {
@@ -64,6 +65,8 @@ Recorder::Recorder(ChatList *chats, Conversation *chat, Calls *calls, QObject *p
     });
     connect(this, &Recorder::recorded, chat, &Conversation::sendRecording);
     connect(chat, &Conversation::recordingRefused, this, &Recorder::giveBack);
+    connect(chat, &Conversation::recordingKept, this, &Recorder::giveBack);
+    connect(chat, &Conversation::draftDropped, this, &Recorder::forget);
     connect(chat, &Conversation::opened, this, [this, chat] { setChat(chat->key()); });
     connect(chat, &Conversation::closed, this, [this] { setChat({}); });
     connect(chats, &ChatList::gone, this, &Recorder::forget);
@@ -74,9 +77,10 @@ Recorder::Recorder(ChatList *chats, Conversation *chat, Calls *calls, QObject *p
 
 Recorder::~Recorder()
 {
-    // Nothing would offer them again.
+    // Nothing would offer them again, unless they are kept.
     for (const TakePtr &take : std::as_const(takes_))
-        drop(*take);
+        if (take->state != Take::Kept || take->media.isEmpty() || !conversation_->keepsDrafts())
+            drop(*take);
 }
 
 bool Recorder::active() const
@@ -126,6 +130,7 @@ void Recorder::forget(const ChatKey &chat)
         drop(*take);
         tellState();
     }
+    conversation_->holdRecording(chat, {});
 }
 
 // What is recorded in a conversation, or waits there, stays in it under its
@@ -143,6 +148,9 @@ void Recorder::follow(const ChatKey &old, const ChatKey &now)
         else if (takes_.insert(now, take); other)
             drop(*other);
     }
+    conversation_->holdRecording(old, {});
+    const TakePtr left = takes_.value(now);
+    conversation_->holdRecording(now, left && left->state == Take::Kept ? left->media : QJsonObject());
     tellState();
 }
 
@@ -244,6 +252,8 @@ void Recorder::ended(const TakePtr &take)
     take->media = {{"kind", "voice"}, {"path", take->path}, {"mime", "audio/ogg; codecs=opus"}, {"duration_ms", take->length}, {"waveform", waveform(take->levels)}};
     if (take->state == Take::Sent)
         Q_EMIT recorded(take->chat.first, take->chat.second, take->media);
+    else
+        conversation_->holdRecording(take->chat, take->media);
 }
 
 void Recorder::lose(const TakePtr &take)
@@ -272,10 +282,20 @@ void Recorder::send()
     if (!take || (std::exchange(take->state, Take::Sent) == Take::Recording && !end(take)))
         return;
     takes_.remove(chat_);
+    conversation_->holdRecording(chat_, {});
     tellState();
     // One that was kept may still be on its way to its last page.
     if (!take->media.isEmpty())
         Q_EMIT recorded(take->chat.first, take->chat.second, take->media);
+}
+
+void Recorder::finish()
+{
+    keep();
+    const QList<TakePtr> takes = takes_.values();
+    for (const TakePtr &take : takes)
+        if (take->state == Take::Kept && take->process && !take->process->waitForFinished(2000))
+            qCWarning(LOG) << "[audio] a recording was not complete in time";
 }
 
 void Recorder::discard()
@@ -297,6 +317,7 @@ void Recorder::giveBack(const QString &account, const QString &chat, const QJson
         return;
     }
     takes_.insert(key, take);
+    conversation_->holdRecording(key, media);
     tellState();
 }
 

@@ -7,12 +7,15 @@ there is no display, the bus address leads nowhere and HOME is a new folder.
 Nor does it reach a real camera, microphone or sound card: it fails if a
 program of the run holds one open.
 
-    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene absent|calls|camera|demo|full|leave|limited|looks|media|messages|older|photos|replaced|rows|settings|tabs|trouble|voice]...
+    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene absent|calls|camera|conversation|demo|full|leave|limited|looks|media|messages|older|photos|replaced|rows|settings|states|tabs|trouble|voice]...
                               [--scheme dark|light] [--motion on|off] [--lang es_MX.UTF-8]
                               [--bin DIR] [--app BINARY] [--daemon BINARY] [--older-service]
 
-Scenes: `demo` uses the real daemon with its demo account; the others use
-tests/qt_fake_daemon.py, which has more networks and contacts nothing. In
+Scenes: `demo` and `conversation` use the real daemon with its demo account; the
+others use tests/qt_fake_daemon.py, which has more networks and contacts
+nothing. `conversation` goes from the header of one to its end: its menu, what
+waits to be sent, which is there again after the interface was killed, what is
+new and what has nothing; `states` is the same with networks that go away. In
 `leave` things are left half done and found again; in `trouble` that daemon
 fails, goes away and comes back. `media` has files in every state, the viewer
 and messages that are too wide, and is as narrow as a phone gets, and so is
@@ -60,8 +63,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 from daemon_smoke import Client, built, write_png  # noqa: E402
 
-SCENES = ["absent", "calls", "camera", "demo", "full", "leave", "limited", "looks", "media", "messages", "older", "photos", "replaced", "rows", "settings", "tabs", "trouble", "voice"]
-SIZES = {scene: ["360x720", "1100x720"] for scene in ("calls", "camera", "limited", "media", "messages", "photos", "rows", "settings", "tabs", "voice")}
+SCENES = ["absent", "calls", "camera", "conversation", "demo", "full", "leave", "limited", "looks", "media", "messages", "older", "photos", "replaced", "rows", "settings", "states", "tabs", "trouble", "voice"]
+SIZES = {scene: ["360x720", "1100x720"] for scene in ("calls", "camera", "conversation", "limited", "media", "messages", "photos", "rows", "settings", "states", "tabs", "voice")}
+# Those with the real daemon.
+REAL = ("conversation", "demo")
 
 
 # The cameras of a phone, each with a pattern of its own.
@@ -193,7 +198,7 @@ def run(options, scene, size):
             env["FAKE_TROUBLE"] = "1"
         if scene in ("older", "replaced"):
             env["FAKE_OLDER"] = "1"
-        if scene in ("absent", "rows", "settings", "tabs"):
+        if scene in ("absent", "rows", "settings", "states", "tabs"):
             env["FAKE_NETWORKS"] = "1"
         if scene == "settings":
             env["FAKE_STORED"] = "1"
@@ -211,9 +216,11 @@ def run(options, scene, size):
         subprocess.run(["gst-inspect-1.0", "opusenc"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
         socket_path = os.path.join(env["XDG_RUNTIME_DIR"], "confluence", "daemon.sock")
         data = os.path.join(home, "made-up")
-        command = [options.daemon] if scene == "demo" else [sys.executable, os.path.join(ROOT, "tests", "qt_fake_daemon.py"), socket_path, data]
+        command = [options.daemon] if scene in REAL else [sys.executable, os.path.join(ROOT, "tests", "qt_fake_daemon.py"), socket_path, data]
         # The tour writes this one when it wants the daemon to be there.
         wanted = os.path.join(home, "daemon-wanted")
+        # And this one to be killed, once: a second round goes on after it.
+        end = os.path.join(home, "kill-wanted")
 
         def start_daemon():
             with open(os.path.join(out, "daemon.log"), "w") as log:
@@ -226,7 +233,7 @@ def run(options, scene, size):
             if processes[0].poll() is not None or time.time() > deadline:
                 raise RuntimeError("the daemon did not start, see " + out + "/daemon.log")
             time.sleep(0.1)
-        if scene == "demo":
+        if scene in REAL:
             threading.Thread(target=fill_library, args=(socket_path, home), daemon=True).start()
             if "transfers" in features(socket_path) and not options.older_service:
                 del env["CONFLUENCE_KEEP_SERVICE"]
@@ -256,12 +263,19 @@ def run(options, scene, size):
             "CONFLUENCE_QT_TOUR_PHOTO": os.path.join(data, "photo.jpg"),
             "CONFLUENCE_QT_TOUR_LOG": os.path.join(out, "daemon.log"),
             "CONFLUENCE_QT_TOUR_WANTED": wanted,
+            "CONFLUENCE_QT_TOUR_KILL": end,
+            "CONFLUENCE_QT_TOUR_DRAFTS": os.path.join(home, ".local", "state", "confluence", "drafts-qt.json"),
+            "CONFLUENCE_QT_TOUR_ROUND": "1",
         }
-        with open(os.path.join(out, "app.log"), "w") as log:
-            app = subprocess.Popen([options.app], env=app_env, stdout=log, stderr=log, stdin=subprocess.DEVNULL)
-        processes.append(app)
+
+        def start_app():
+            with open(os.path.join(out, "app.log"), "a") as log:
+                processes.append(subprocess.Popen([options.app], env=app_env, stdout=log, stderr=log, stdin=subprocess.DEVNULL))
+            return processes[-1]
+
+        app = start_app()
         # The demo account takes its time to call and to answer.
-        deadline = time.time() + (300 if scene == "demo" else 180)
+        deadline = time.time() + (300 if scene in REAL else 180)
         held = set()
         while app.poll() is None:
             if time.time() > deadline:
@@ -269,6 +283,11 @@ def run(options, scene, size):
             held |= devices(home)
             if scene == "absent" and len(processes) == 1 and os.path.exists(wanted):
                 start_daemon()
+            if app_env["CONFLUENCE_QT_TOUR_ROUND"] == "1" and os.path.exists(end):
+                app.kill()
+                app.wait()
+                app_env["CONFLUENCE_QT_TOUR_ROUND"] = "2"
+                app = start_app()
             time.sleep(0.3)
         code = app.returncode
         if scene == "replaced":

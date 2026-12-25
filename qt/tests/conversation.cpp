@@ -179,6 +179,20 @@ class ConversationTest : public QObject
             qFatal("the test cannot write");
         return file.fileName();
     }
+    // Where the messages begin that are new, in the list on screen.
+    QString news() const
+    {
+        QStringList out;
+        for (int row = 0; row < chat_->rowCount(); ++row)
+            if (chat_->index(row).data(Conversation::NewsRole).toBool())
+                out.append(chat_->index(row).data(Conversation::IdRole).toString());
+        return out.join(' ');
+    }
+    static QJsonObject with(QJsonObject one, const char *key, const QJsonValue &value)
+    {
+        one[QLatin1String(key)] = value;
+        return one;
+    }
     // As the view does near the start of the messages: a page that did not
     // fill it is followed by a request for the next one.
     void follow()
@@ -273,25 +287,34 @@ private Q_SLOTS:
         QVERIFY(chat_->index(2).data(Conversation::EditedRole).toBool());
     }
 
-    void aFailureIsSaidOnceAndDoesNotEndTheHistory()
+    // Where the older messages would come in, and not in a passing note.
+    void aFailureIsSaidInItsPlaceAndDoesNotEndTheHistory()
     {
         fill(60, [](int i) -> qint64 { return i * 1000; });
         open();
         instead_["get_messages"] = error("no luck");
+        QCOMPARE(chat_->says(), QString());
         for (int i = 0; i < 3; ++i) {
             chat_->loadOlder(true);
             QTRY_VERIFY(!chat_->loading());
+            QCOMPARE(chat_->says(), "failed");
         }
         QCOMPARE(peer_->asked("get_messages").size(), 4);
-        QCOMPARE(toasts_, QStringList{"no luck"});
+        QVERIFY(toasts_.isEmpty());
         QVERIFY(chat_->more());
+        // Away from there nobody waits for them.
+        chat_->setNearStart(false);
+        QCOMPARE(chat_->says(), QString());
+        chat_->setNearStart(true);
+        QCOMPARE(chat_->says(), "failed");
         // Nothing is asked for by itself.
         QTest::qWait(100);
         QCOMPARE(peer_->asked("get_messages").size(), 4);
 
         instead_.clear();
-        chat_->loadOlder(true);
+        chat_->tryAgain();
         QTRY_COMPARE(shown(), stored());
+        QCOMPARE(chat_->says(), QString());
     }
 
     // It cannot be scrolled to ask again.
@@ -305,12 +328,18 @@ private Q_SLOTS:
         QTest::qWait(300);
         QCOMPARE(peer_->asked("load_older").size(), 6);
         QVERIFY(toasts_.isEmpty());
-        QVERIFY(chat_->more());
+        QCOMPARE(chat_->says(), "failed");
+        QVERIFY(chat_->more() && !chat_->begins());
 
         instead_.clear();
         chat_->loadOlder(false);
         QTRY_VERIFY(!chat_->loading());
         QCOMPARE(peer_->asked("load_older").size(), 7);
+        QCOMPARE(chat_->says(), QString());
+        // What the network brought is in the store, which has nothing older.
+        QVERIFY(!chat_->begins());
+        chat_->loadOlder(false);
+        QTRY_VERIFY(chat_->begins());
     }
 
     // The last page of the store is short, so the network is asked at once:
@@ -324,7 +353,7 @@ private Q_SLOTS:
         follow();
         QCOMPARE(shown().size(), 40);
         chat_->loadOlder(true);
-        QTRY_COMPARE(toasts_, QStringList{"the phone sleeps"});
+        QTRY_COMPARE(chat_->says(), "failed");
         QCOMPARE(shown(), stored());
         QCOMPARE(peer_->asked("load_older").size(), 1);
         // Not by itself, but as soon as the user scrolls after the rest.
@@ -334,11 +363,11 @@ private Q_SLOTS:
         chat_->loadOlder(true);
         QTRY_COMPARE(peer_->asked("load_older").size(), 2);
         QTRY_VERIFY(!chat_->loading());
-        QCOMPARE(toasts_.size(), 1);
+        QVERIFY(toasts_.isEmpty());
         QVERIFY(chat_->more());
     }
 
-    void scrollingInTheRestOfAnAutomaticTrySaysWhyAndShortensIt()
+    void scrollingInTheRestOfAnAutomaticTryShortensIt()
     {
         Paging::restMs = 300;
         fill(2, [](int i) -> qint64 { return i * 1000; });
@@ -347,12 +376,10 @@ private Q_SLOTS:
         // At 0, 1 and 3 rests; the next would be at 7.
         QTRY_COMPARE(peer_->asked("load_older").size(), 3);
         QTest::qWait(50);
-        QVERIFY(toasts_.isEmpty());
         QElapsedTimer time;
         time.start();
         for (int i = 0; i < 3; ++i)
             chat_->loadOlder(true);
-        QCOMPARE(toasts_, QStringList{"the phone sleeps"});
         QCOMPARE(peer_->asked("load_older").size(), 3);
         QTRY_COMPARE(peer_->asked("load_older").size(), 4);
         QVERIFY2(time.elapsed() < 800, qPrintable(QString::number(time.elapsed())));
@@ -360,7 +387,7 @@ private Q_SLOTS:
         QTRY_VERIFY(!chat_->loading());
         QTest::qWait(500);
         QCOMPARE(peer_->asked("load_older").size(), 4);
-        QCOMPARE(toasts_.size(), 1);
+        QVERIFY(toasts_.isEmpty());
     }
 
     void afterTheFirstRestScrollingAsksAtOnce()
@@ -380,7 +407,7 @@ private Q_SLOTS:
         QVERIFY2(time.elapsed() < 500, qPrintable(QString::number(time.elapsed())));
     }
 
-    // It is told of the failure without scrolling again.
+    // It is the user's from there on, and is not tried again by itself.
     void scrollingWhileAnAutomaticRequestIsOnItsWay()
     {
         fill(2, [](int i) -> qint64 { return i * 1000; });
@@ -390,7 +417,10 @@ private Q_SLOTS:
         chat_->loadOlder(true);
         QCOMPARE(peer_->asked("load_older").size(), 1);
         peer_->reply(peer_->idOf("load_older"), error("the phone sleeps"));
-        QTRY_COMPARE(toasts_, QStringList{"the phone sleeps"});
+        QTRY_COMPARE(chat_->says(), "failed");
+        QTRY_VERIFY(!chat_->loading());
+        QTest::qWait(300);
+        QCOMPARE(peer_->asked("load_older").size(), 1);
     }
 
     void anotherChatIsNotAskedForWhatTheLastOneWas()
@@ -425,9 +455,264 @@ private Q_SLOTS:
         fill(3, [](int i) -> qint64 { return i * 1000; });
         instead_["get_messages"] = error("busy");
         chat_->show(chat("ana"));
-        QTRY_COMPARE(toasts_, QStringList{"busy"});
+        QTRY_COMPARE(chat_->says(), "failed");
+        QVERIFY(toasts_.isEmpty());
         instead_.clear();
         QTRY_COMPARE(shown(), stored());
+
+        // By the user, before that would be tried again.
+        Paging::restMs = 60'000;
+        instead_["get_messages"] = error("busy");
+        chat_->show(chat("other"));
+        QTRY_COMPARE(chat_->says(), "failed");
+        instead_.clear();
+        chat_->tryAgain();
+        QCOMPARE(chat_->says(), "loading");
+        QTRY_COMPARE(shown(), stored());
+        QCOMPARE(chat_->says(), QString());
+    }
+
+    // What came while the connection was away is missing then, whatever there
+    // is before it.
+    void theNewestThatDidNotComeAreAskedForAgain_data()
+    {
+        QTest::addColumn<int>("stored");
+        QTest::newRow("nothing is older") << 5;
+        QTest::newRow("there are older ones") << 100;
+    }
+    void theNewestThatDidNotComeAreAskedForAgain()
+    {
+        QFETCH(int, stored);
+        const bool some = stored > Paging::PAGE;
+        fill(stored, [](int i) -> qint64 { return i * 1000; });
+        open();
+        if (!some)
+            chat_->loadOlder(true);
+        QTRY_COMPARE(chat_->begins(), !some);
+        instead_["get_messages"] = error("busy");
+        chat_->reload();
+        QTRY_COMPARE(chat_->says(), "failed");
+        QCOMPARE(shown().size(), std::min(stored, Paging::PAGE));
+        store_.append(message("missed", 900'000));
+        // Neither the next failure nor older ones make up for them.
+        chat_->tryAgain();
+        QCOMPARE(chat_->says(), "loading");
+        QTRY_COMPARE(chat_->says(), "failed");
+        instead_.clear();
+        if (some) {
+            chat_->loadOlder(true);
+            QTRY_VERIFY(!chat_->loading());
+            QCOMPARE(shown().first(), "m20");
+            QCOMPARE(chat_->says(), "failed");
+        }
+        chat_->tryAgain();
+        QTRY_COMPARE(shown().last(), "missed");
+        QCOMPARE(chat_->says(), QString());
+        // From there on it is about the older ones again.
+        if (!some)
+            return;
+        peer_->forget();
+        instead_["get_messages"] = error("busy");
+        chat_->loadOlder(true);
+        QTRY_COMPARE(chat_->says(), "failed");
+        instead_.clear();
+        chat_->tryAgain();
+        QTRY_COMPARE(chat_->says(), QString());
+        QVERIFY(!peer_->asked("get_messages").last()["before"].isNull());
+    }
+
+    // The network of a chat that was cleared here alone has it all, and none
+    // of it is shown again.
+    void whatNobodySeesIsNotAskedForWithoutEnd()
+    {
+        instead_["load_older"] = {{"reply", "messages"}, {"messages", QJsonArray{}}, {"more", true}};
+        follow();
+        chat_->show(chat("ana"));
+        QTRY_COMPARE(chat_->says(), "empty");
+        QTest::qWait(200);
+        QCOMPARE(peer_->asked("load_older").size(), places::FRUITLESS);
+        QVERIFY(!chat_->more() && !chat_->begins());
+
+        // One that is emptied while it is open does not ask at all.
+        store_ = {message("m0", 1000)};
+        instead_.remove("load_older");
+        open("ana");
+        QTRY_VERIFY(chat_->begins());
+        instead_["load_older"] = {{"reply", "messages"}, {"messages", QJsonArray{}}, {"more", true}};
+        peer_->forget();
+        store_.clear();
+        peer_->say({{"event", "message_removed"}, {"account", "a"}, {"chat", "ana"}, {"message", "m0"}});
+        QTRY_COMPARE(chat_->says(), "empty");
+        QTest::qWait(100);
+        QVERIFY(peer_->asked("load_older").isEmpty());
+        // What is written goes in it like in any other.
+        peer_->say(reported({message("hello", 2000)}));
+        QTRY_COMPARE(shown(), QStringList{"hello"});
+        QCOMPARE(chat_->says(), QString());
+    }
+
+    // Loading is only said when it takes its time.
+    void aLongWaitIsSaid()
+    {
+        fill(3, [](int i) -> qint64 { return i * 1000; });
+        instead_["get_messages"] = {};
+        QElapsedTimer time;
+        time.start();
+        chat_->show(chat("ana"));
+        QCOMPARE(chat_->says(), QString());
+        QTRY_COMPARE(chat_->says(), "loading");
+        QVERIFY2(time.elapsed() >= places::LATE_MS, qPrintable(QString::number(time.elapsed())));
+        // The next one has waited for nothing yet.
+        time.start();
+        chat_->show(chat("other"));
+        QCOMPARE(chat_->says(), QString());
+        QTRY_COMPARE(chat_->says(), "loading");
+        QVERIFY2(time.elapsed() >= places::LATE_MS, qPrintable(QString::number(time.elapsed())));
+        chat_->close();
+        QCOMPARE(chat_->says(), QString());
+    }
+
+    void theNewOnesBeginWhereItWasLeft()
+    {
+        fill(60, [](int i) -> qint64 { return i * 1000; });
+        store_[57]["outgoing"] = true;
+        QSignalSpy found(chat_.get(), &Conversation::newsFound);
+        chat_->show(with(chat("ana"), "unread", 4));
+        QTRY_VERIFY(!chat_->loading());
+        // My own one in between is none of them.
+        QCOMPARE(news(), "m55");
+        QCOMPARE(found.size(), 1);
+        QCOMPARE(found.first().first().toInt(), 4);
+
+        // What comes while it is looked at changes nothing there.
+        QSignalSpy came(chat_.get(), &Conversation::came);
+        peer_->say(reported({message("new", 90'000)}));
+        QTRY_COMPARE(came.size(), 1);
+        QCOMPARE(news(), "m55");
+        // Nor does one of my own from another device count as something new.
+        peer_->say(reported({with(message("mine", 91'000), "outgoing", true)}));
+        QTRY_COMPARE(shown().last(), "mine");
+        QCOMPARE(came.size(), 1);
+        // The first of them is taken back: the next one is it.
+        peer_->say({{"event", "message_removed"}, {"account", "a"}, {"chat", "ana"}, {"message", "m55"}});
+        QTRY_COMPARE(news(), "m56");
+        // The answer to them is one that knows of them.
+        chat_->sendText("hello");
+        QTRY_COMPARE(news(), "");
+
+        // The next time there is nothing new.
+        open();
+        QCOMPARE(news(), "");
+        QCOMPARE(found.size(), 1);
+    }
+
+    void moreThatAreNewThanAPageHas()
+    {
+        fill(300, [](int i) -> qint64 { return i * 1000; });
+        chat_->show(with(chat("ana"), "unread", 50));
+        QTRY_VERIFY(!chat_->loading());
+        QCOMPARE(peer_->asked("get_messages").last()["limit"].toInt(), 60);
+        QCOMPARE(shown().size(), 60);
+        QCOMPARE(news(), "m250");
+
+        // They begin before all that is loaded: it is known once that is.
+        chat_->show(with(chat("ana"), "unread", 220));
+        QTRY_VERIFY(!chat_->loading());
+        QCOMPARE(shown().size(), 200);
+        QCOMPARE(news(), "");
+        peer_->say(reported({message("new", 900'000)}));
+        QTRY_COMPARE(shown().size(), 201);
+        chat_->loadOlder(true);
+        QTRY_COMPARE(news(), "m80");
+        // There are not so many: the first there is.
+        fill(5, [](int i) -> qint64 { return i * 1000; });
+        chat_->show(with(chat("ana"), "unread", 9));
+        QTRY_COMPARE(news(), "m0");
+    }
+
+    // Only some of them are stored, and the network brings the others: it
+    // reports them, or they come with the next page of the store.
+    void theNewOnesThatAreFurtherBackMoveTheLine_data()
+    {
+        QTest::addColumn<bool>("reported");
+        QTest::newRow("reported") << true;
+        QTest::newRow("in the store") << false;
+    }
+    void theNewOnesThatAreFurtherBackMoveTheLine()
+    {
+        QFETCH(bool, reported);
+        fill(4, [](int i) -> qint64 { return (i + 10) * 1000; });
+        instead_["load_older"] = {};
+        QSignalSpy found(chat_.get(), &Conversation::newsFound), moved(chat_.get(), &Conversation::newsMoved);
+        chat_->show(with(chat("ana"), "unread", 6));
+        // All that is here is new.
+        QTRY_COMPARE(news(), "m0");
+        QTRY_COMPARE(peer_->asked("load_older").size(), 1);
+        QCOMPARE(found.size(), 1);
+        QVERIFY(moved.isEmpty());
+
+        const QList<QJsonObject> older{message("o0", 1000), message("o1", 2000), message("o2", 3000)};
+        store_ = older + store_;
+        if (reported) {
+            peer_->say(ConversationTest::reported({older[0], older[1], older[2]}));
+            QTRY_COMPARE(shown().size(), 7);
+        }
+        follow();
+        peer_->reply(peer_->idOf("load_older"), {{"reply", "messages"}, {"messages", QJsonArray{}}, {"more", false}});
+        QTRY_COMPARE(shown().size(), 7);
+        QCOMPARE(news(), "o1");
+        QCOMPARE(found.size(), 1);
+        QCOMPARE(moved.size(), 1);
+        QCOMPARE(moved.first().first().toInt(), 5);
+        // Once all are found it stays there.
+        peer_->say(ConversationTest::reported({message("new", 90'000)}));
+        QTRY_COMPARE(shown().size(), 8);
+        QCOMPARE(news(), "o1");
+        QCOMPARE(moved.size(), 1);
+    }
+
+    // Of a chat without anything stored, all of them come from the network. They
+    // are reported like those that somebody writes just now, and are not.
+    void theNewOnesOfAChatThatHadNothingStored()
+    {
+        instead_["load_older"] = {};
+        QSignalSpy came(chat_.get(), &Conversation::came), moved(chat_.get(), &Conversation::newsMoved);
+        chat_->show(with(with(chat("ana"), "unread", 2), "last_ts", 3000));
+        QTRY_COMPARE(peer_->asked("load_older").size(), 1);
+        peer_->say(reported({message("o0", 1000), message("o1", 2000), message("o2", 3000)}));
+        QTRY_COMPARE(shown().size(), 3);
+        QCOMPARE(news(), "o1");
+        QCOMPARE(moved.size(), 1);
+        QVERIFY(came.isEmpty());
+        peer_->say(reported({message("new", 4000)}));
+        QTRY_COMPARE(came.size(), 1);
+        QCOMPARE(news(), "o1");
+    }
+
+    // The conversation of a phone is out of sight behind the list.
+    void whatCameOutOfSightIsMarked()
+    {
+        fill(5, [](int i) -> qint64 { return i * 1000; });
+        chat_->show(with(chat("ana"), "unread", 1));
+        QTRY_COMPARE(news(), "m4");
+        chat_->outOfSight();
+        QCOMPARE(news(), "");
+        QSignalSpy found(chat_.get(), &Conversation::newsFound);
+        peer_->say(reported({message("new-1", 9000), message("new-2", 9001)}));
+        QTRY_COMPARE(shown().size(), 7);
+        chat_->comeBack(2);
+        QCOMPARE(news(), "new-1");
+        QCOMPARE(found.size(), 1);
+        chat_->comeBack(0);
+        QCOMPARE(news(), "new-1");
+    }
+
+    // The line is over the album, whichever part was the first new one.
+    void theNewOnesBeginWithAnAlbum()
+    {
+        store_ = {message("before", 1000), part("p0", 0), part("p1", 1), part("p2", 2), message("after", 3000)};
+        chat_->show(with(chat("ana"), "unread", 3));
+        QTRY_COMPARE(news(), "p0");
     }
 
     void aTextThatIsNotTakenComesBack()
@@ -569,6 +854,11 @@ private Q_SLOTS:
         open("other");
         open();
         QCOMPARE(entry_, "");
+        // What was to be answered waits without a word as well.
+        QCOMPARE(chat_->reply()["id"], "m1");
+        chat_->replyTo({});
+        open("other");
+        open();
         QVERIFY(chat_->reply().isEmpty());
     }
 
@@ -2216,6 +2506,48 @@ private Q_SLOTS:
         chat_->dropFile("m");
         QTRY_COMPARE(dropped.size(), 1);
         QCOMPARE(dropped.first().first(), "m");
+    }
+
+    // Once for every time that it is opened, where the network tells.
+    void whoIsThereIsAskedOnce()
+    {
+        const auto account = [](const char *id, bool tells) {
+            return QJsonObject{{"id", id}, {"protocol", "whatsapp"}, {"label", id}, {"state", QJsonObject{{"state", "online"}}}, {"features", QJsonObject{{"details", tells}}}};
+        };
+        greetAs({"settings", "identity", "details"});
+        accounts_->replace({account("a", true), account("b", false)});
+        instead_["chat_details"] = {{"reply", "chat_details"}, {"details", QJsonObject{{"account", "a"}, {"chat", "ana"}, {"online", true}}}};
+        chat_->show(chat("ana"));
+        // The network is there from the first moment on.
+        QCOMPARE(chat_->detail(), "WhatsApp · a");
+        const QString there = text("online") + " · WhatsApp · a";
+        QTRY_COMPARE(chat_->detail(), there);
+        QCOMPARE(chat_->detailTone(), "plain");
+        peer_->say({{"event", "typing"}, {"account", "a"}, {"chat", "ana"}, {"users", QJsonArray{"Ana"}}});
+        QTRY_COMPARE(chat_->detail(), text("typing…"));
+        QCOMPARE(chat_->detailTone(), "lively");
+        peer_->say({{"event", "typing"}, {"account", "a"}, {"chat", "ana"}, {"users", QJsonArray{}}});
+        QTRY_COMPARE(chat_->detail(), there);
+        QJsonObject down = account("a", true);
+        down["state"] = QJsonObject{{"state", "offline"}};
+        peer_->say({{"event", "account"}, {"account", down}});
+        QTRY_COMPARE(chat_->detail(), text("Offline"));
+        QCOMPARE(chat_->detailTone(), "trouble");
+        peer_->say({{"event", "account"}, {"account", account("a", true)}});
+        QTRY_COMPARE(chat_->detail(), there);
+        chat_->reload();
+        QTRY_VERIFY(!chat_->loading());
+        QCOMPARE(peer_->asked("chat_details").size(), 1);
+
+        // It is not that of the next one.
+        QJsonObject other = chat("ana");
+        other["account"] = "b";
+        chat_->show(other);
+        QCOMPARE(chat_->detail(), "WhatsApp · b");
+        open("ana");
+        QTRY_COMPARE(peer_->asked("chat_details").size(), 2);
+        QTest::qWait(30);
+        QCOMPARE(peer_->asked("chat_details").size(), 2);
     }
 
     void callsAreOfferedInDirectChatsOnly()

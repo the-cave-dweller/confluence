@@ -20,6 +20,7 @@
 #include "Mpris.h"
 #include "NewChat.h"
 #include "Outgoing.h"
+#include "Paths.h"
 #include "Pictures.h"
 #include "Player.h"
 #include "Preferences.h"
@@ -29,6 +30,7 @@
 #include "SignIn.h"
 #include "StickerView.h"
 #include "Storage.h"
+#include "Swipe.h"
 #include "Targets.h"
 #include "Texts.h"
 #include "Theme.h"
@@ -132,6 +134,14 @@ int main(int argc, char **argv)
     Shell shell(&link, &accounts, &settings, &chats, &chat, &calls);
     Storage storage(&link, &accounts, &chats);
     Preferences preferences(&link, &accounts, &settings, &storage);
+    Swipe swipe;
+    // Each interface has a file of its own: a draft is what one window was
+    // writing.
+    chat.keepDraftsIn(paths::stateDir() + QStringLiteral("/drafts-qt.json"));
+    QObject::connect(&app, &QApplication::aboutToQuit, &chat, [&chat, &recorder] {
+        recorder.finish();
+        chat.writeDrafts();
+    });
 
     const auto say = [&shell](const QString &text) { Q_EMIT shell.toast(text); };
     QObject::connect(&accounts, &Accounts::complaint, &shell, say);
@@ -184,6 +194,7 @@ int main(int argc, char **argv)
     bridge("ChatActs", &chatActs);
     bridge("Everywhere", &everywhere);
     bridge("NewChat", &newChat);
+    bridge("Swipe", &swipe);
     StickerView::setLibrary(&library);
     VideoItem::setCalls(&calls);
     DropSpot::setOutgoing(&outgoing);

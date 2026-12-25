@@ -90,6 +90,11 @@ void Shell::setChatShown(bool shown)
     if (shown == chatShown_)
         return;
     chatShown_ = shown;
+    // What came meanwhile, before the daemon is told that it is read.
+    if (shown)
+        chat_->comeBack(chats_->find(chat_->key())["unread"].toInt());
+    else
+        chat_->outOfSight();
     Q_EMIT chatShownChanged();
     reportFocus();
 }

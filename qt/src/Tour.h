@@ -2,6 +2,7 @@
 #pragma once
 #include <QDir>
 #include <QEvent>
+#include <QEventPoint>
 #include <QMimeData>
 #include <QObject>
 #include <QPointF>
@@ -33,7 +34,11 @@ public:
     // After `hold` it is still down.
     Q_INVOKABLE bool hold(const QString &name, int x, int y, int ms = 200, int nth = 0);
     Q_INVOKABLE bool drag(const QString &name, int x, int y, int ms = 200, int nth = 0);
-    Q_INVOKABLE bool tapTwice(const QString &name);
+    Q_INVOKABLE bool tapTwice(const QString &name, int nth = 0);
+    // A finger on a touch screen, which goes so far from the middle of an item
+    // and is still down until `lift`.
+    Q_INVOKABLE bool pull(const QString &name, int x, int y, int nth = 0);
+    Q_INVOKABLE void lift();
     // Turns the wheel by one notch over an item, with Ctrl held.
     Q_INVOKABLE bool wheel(const QString &name, bool up);
     // What of an item sticks out at a side of it, or nothing.
@@ -56,6 +61,7 @@ public:
 
 private:
     void mouse(QEvent::Type type, Qt::MouseButton button, Qt::MouseButtons buttons);
+    void touch(QEventPoint::State state);
     // Takes the hand to the middle of an item. Without it the run ends.
     bool aim(const QString &name, int nth);
     bool carry(const QString &name, std::unique_ptr<QMimeData> data);

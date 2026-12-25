@@ -4,6 +4,7 @@
 #include <QList>
 #include <QObject>
 #include <QString>
+#include <QStringList>
 #include <QVariantMap>
 #include <optional>
 
@@ -54,6 +55,11 @@ QString icon(Entry entry);
 // Whether something is lost by it.
 bool loses(Entry entry);
 
+// What the menu of the open conversation has, by name and in its order. `chat`:
+// the entries of its chat; `search` and `keep`: whether the daemon can search
+// in it, and keep its media.
+QStringList ofOpen(const QList<Entry> &chat, bool search, bool keep);
+
 // What to ask the daemon for. Nothing for `Mute`, which needs a time.
 // `everyone` is the answer to a question that has it.
 QJsonObject request(Entry entry, const QJsonObject &chat, bool everyone);
@@ -91,6 +97,8 @@ public:
     // [{name, text, icon, danger}]; `spans`, [{text}], on the one that needs a
     // time.
     Q_INVOKABLE QVariantList entriesOf(const QString &account, const QString &chat) const;
+    // The names of what the menu of the conversation has while the chat is open.
+    Q_INVOKABLE QStringList ofOpen(const QString &account, const QString &chat) const;
     // {title, text, action, tick, ticked}, or nothing when it is done at once.
     Q_INVOKABLE QVariantMap questionOf(const QString &account, const QString &chat, const QString &entry) const;
     // Does it with the chat as it is by now, if it can still be done.

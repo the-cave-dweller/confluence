@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 import QtQuick
+import QtQuick.Templates as Base
 import Confluence
 
 // One message: the day it starts, if it does, and its bubble or line. That of an
@@ -49,7 +50,14 @@ Item {
     required property var parts
     required property bool joined
     required property bool hasMenu
+    // Whether the messages begin with it that were not read yet.
+    required property bool news
+    // Whether it can be answered.
+    required property bool answers
     property int most: 760
+    // How far its bubble is pulled to the side.
+    property real by: 0
+    readonly property alias bubble: bubble
     // The one the user asked for: it stands out for a moment.
     property bool sought: false
     // Its menu is open, or that of one of its parts.
@@ -59,7 +67,20 @@ Item {
     readonly property int side: Math.max(8, (width - most) / 2)
     // Between it and the one above.
     readonly property int apart: 6
-    height: joined ? 0 : apart + (heading.visible ? heading.height + 10 : 0) + (service ? line.height + 6 : bubble.height)
+    height: joined ? 0 : apart + (heading.visible ? heading.height + 10 : 0) + (strip.visible ? strip.height + 6 : 0) + (service ? line.height + 6 : bubble.height)
+
+    // Whether something at a point of it is there to be clicked.
+    function takesClicks(point): bool {
+        for (let at = row; at; ) {
+            if (at instanceof Base.AbstractButton || at instanceof MouseArea || at instanceof SeekLine)
+                return true;
+            const under = at.childAt(point.x, point.y);
+            if (under)
+                point = at.mapToItem(under, point.x, point.y);
+            at = under;
+        }
+        return false;
+    }
 
     component ServiceLine: Rectangle {
         property alias text: words.text
@@ -81,6 +102,29 @@ Item {
     }
 
     ServiceLine { id: heading; visible: row.day !== ""; y: row.apart + 4; text: row.day }
+    // Over a picture as well there is something behind it.
+    Rectangle {
+        id: strip
+        objectName: "news-strip"
+        visible: row.news && !row.joined
+        x: row.side
+        y: row.apart + (heading.visible ? heading.height + 10 : 0)
+        width: row.width - 2 * row.side
+        height: fresh.height + 8
+        radius: 8
+        color: Qt.tint(Theme.background, Qt.alpha(Theme.accent, 0.12))
+        Txt {
+            id: fresh
+            anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter }
+            text: T.of("Unread messages")
+            color: Theme.readable(Theme.accent, parent.color)
+            font.pixelSize: Theme.small
+            font.weight: Font.Bold
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.NoWrap
+            elide: Text.ElideRight
+        }
+    }
     ServiceLine {
         id: line
         visible: row.service
@@ -93,6 +137,7 @@ Item {
         visible: !row.service && !row.joined
         anchors.bottom: parent.bottom
         x: row.outgoing ? row.width - row.side - width : row.side
+        transform: Translate { x: row.by }
         message: row
         most: Math.min(520, row.width - 2 * row.side - 44)
         Rectangle {

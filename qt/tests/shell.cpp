@@ -198,6 +198,101 @@ private Q_SLOTS:
         QCOMPARE(peer_->asked("mark_read").size(), 1);
     }
 
+    // The unread ones are counted before the daemon is told that they are read,
+    // also when a phone comes back to the open one from the list.
+    void whatIsNewIsMarkedBeforeItIsRead()
+    {
+        const auto message = [](int n) {
+            const QString id = QStringLiteral("m%1").arg(n);
+            return QJsonObject{{"account", "a"}, {"chat", "ana"}, {"id", id}, {"ts", 1000 * n}, {"content", QJsonObject{{"type", "text"}, {"body", id}}}};
+        };
+        const auto news = [this] {
+            QStringList out;
+            for (int row = 0; row < p_->chat.rowCount(); ++row)
+                if (p_->chat.index(row).data(Conversation::NewsRole).toBool())
+                    out.append(p_->chat.index(row).data(Conversation::IdRole).toString());
+            return out;
+        };
+        chats_ = {chat("ana", 2)};
+        messages_ = {message(1), message(2), message(3), message(4)};
+        // Only what somebody looks at is read.
+        QQuickWindow window;
+        p_->shell.setWindow(&window);
+        window.show();
+        window.requestActivate();
+        QTRY_VERIFY(window.isActive());
+        p_->link.start();
+        QTRY_COMPARE(p_->chats.rowCount(), 1);
+        p_->shell.pickChat("a", "ana");
+        p_->shell.setChatShown(true);
+        QTRY_COMPARE(news(), QStringList{"m3"});
+        QTRY_COMPARE(peer_->asked("mark_read").size(), 1);
+        peer_->say({{"event", "chat"}, {"chat", chat("ana", 0)}});
+        QTRY_COMPARE(unreadShown(), 0);
+        QCOMPARE(news(), QStringList{"m3"});
+
+        p_->shell.setChatShown(false);
+        QVERIFY(news().isEmpty());
+        peer_->say({{"event", "messages"}, {"account", "a"}, {"chat", "ana"}, {"messages", QJsonArray{message(5)}}});
+        peer_->say({{"event", "chat"}, {"chat", chat("ana", 1)}});
+        QTRY_COMPARE(unreadShown(), 1);
+        p_->shell.setChatShown(true);
+        QCOMPARE(news(), QStringList{"m5"});
+        QTRY_COMPARE(peer_->asked("mark_read").size(), 2);
+        // It knows the window, which goes now.
+        p_.reset();
+    }
+
+    // A chat got another id while the lists were asked for: they have it by
+    // that one, and what the daemon told of it is held back until they are in.
+    void whatIsWrittenFollowsAChatWhoseNewIdCameWithTheLists()
+    {
+        chats_ = {chat("ana"), chat("bea")};
+        p_->link.start();
+        QTRY_COMPARE(p_->chats.rowCount(), 2);
+        p_->shell.pickChat("a", "ana");
+        p_->chat.setDraft("half a sentence");
+        p_->shell.pickChat("a", "bea");
+
+        waiting_ = {"list_chats"};
+        peer_->forget();
+        peer_->drop();
+        QTRY_COMPARE(peer_->asked("list_chats").size(), 1);
+        peer_->say({{"event", "chat_renamed"}, {"account", "a"}, {"old", "ana"}, {"chat", chat("ana-2")}});
+        chats_ = {chat("ana-2"), chat("bea")};
+        waiting_.clear();
+        peer_->reply(peer_->idOf("list_chats"), answer("list_chats"));
+        QTRY_COMPARE(chatsShown(), QStringList({"ana-2", "bea"}));
+        QTest::qWait(ChatList::goneMs + 50);
+        p_->shell.pickChat("a", "ana-2");
+        QCOMPARE(p_->chat.draft(), "half a sentence");
+    }
+
+    // The daemon does not say which accounts there are: that is not to say that
+    // there are none.
+    void whatIsWrittenStaysWhenTheAccountsAreRefused()
+    {
+        chats_ = {chat("ana"), chat("bea")};
+        const auto refuse = [this] {
+            QTRY_COMPARE(peer_->asked("list_accounts").size(), 1);
+            peer_->reply(peer_->idOf("list_accounts"), {{"reply", "error"}, {"message", "busy"}});
+        };
+        waiting_ = {"list_accounts"};
+        p_->link.start();
+        refuse();
+        QTRY_COMPARE(p_->chats.rowCount(), 2);
+        p_->shell.pickChat("a", "ana");
+        p_->chat.setDraft("half a sentence");
+        p_->shell.pickChat("a", "bea");
+        peer_->forget();
+        peer_->drop();
+        refuse();
+        QTest::qWait(ChatList::goneMs + 100);
+        QCOMPARE(p_->chats.rowCount(), 2);
+        p_->shell.pickChat("a", "ana");
+        QCOMPARE(p_->chat.draft(), "half a sentence");
+    }
+
     void aChatListThatComesLateIsOlderThanWhatWasReported()
     {
         chats_ = {chat("ana"), chat("bea"), chat("carl"), chat("dora", 0, "gone")};

@@ -27,6 +27,7 @@ Used by tests/qt_shots.py. Words that make it do things, sent as a text:
     restart       the daemon goes away for two seconds and is the same again
     revoke ID     the message with that id is deleted for everyone
     remove ID     it is deleted, and nothing is left of it
+    late          the messages that are asked for next take three seconds
     lose ID       the same, and nobody is told
     recording     the other side records a voice message for some seconds
     fail          what is sent next, whatever it is, does not leave
@@ -78,6 +79,9 @@ chat the first text sent and the first request for older messages fail. In the
 one of Marta, who has little more than a page stored, that is the first one
 that reaches the network.
 
+Of who is in a chat it tells how many they are, that Marta is there and when
+Pablo was; the Matrix account does not tell.
+
 With FAKE_NETWORKS=1 there are two accounts more: one of Beeper with chats of
 several networks, one of them in no table, and another one of WhatsApp.
 FAKE_KEPT is the tab the settings remember. What can be done with a chat is
@@ -126,7 +130,7 @@ with open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8") as manifest:
 # What it implements of the optional parts of the protocol, by their names in
 # `ipc::feature`.
 FEATURES = [name for name in ("settings", "transfers", "storage", "played", "voice_guard", "resend", "edit", "forward", "search", "recording", "replaces", "switches", "caps",
-                         "mute", "chats", "chat_actions", "contacts", "identity")
+                         "mute", "chats", "chat_actions", "contacts", "identity", "details")
             if name not in os.environ.get("FAKE_WITHOUT", "").split(",")]
 OLDER = os.environ.get("FAKE_OLDER") == "1"
 TROUBLE = os.environ.get("FAKE_TROUBLE") == "1"
@@ -137,10 +141,10 @@ SLOW = float(os.environ.get("FAKE_SLOW", "0"))
 # What an older daemon does not know.
 SINCE = ("list_transfers", "cancel_transfer", "get_settings", "set_settings", "network_hint", "storage_usage", "clear_storage", "mark_played",
          "drop_media", "set_chat_keep_media", "resend", "forward", "search_messages", "list_media", "reconnect_account", "set_chat_unread", "set_chat_pinned",
-         "set_chat_muted", "set_chat_archived", "clear_chat", "set_blocked", "leave_chat", "delete_chat", "list_contacts", "start_chat", "create_group")
+         "set_chat_muted", "set_chat_archived", "clear_chat", "set_blocked", "leave_chat", "delete_chat", "list_contacts", "start_chat", "create_group", "chat_details")
 # What the made-up networks can do, and what the last one cannot.
 ABLE = {"edit": True, "delete": True, "reply_media": True, "upload_progress": True, "recording": True, "pin": True, "archive": True, "mute": True,
-        "delete_chat": True, "contacts": True, "new_group": True}
+        "delete_chat": True, "contacts": True, "new_group": True, "details": True}
 # What a chat allows, where it says nothing of its own.
 CAPS = ["chat.unread", "chat.clear", "chat.block", "chat.leave"]
 CONTACTS = ["Alba Ferrer", "Bruno", "Carmen Ortiz", "Élena Brandt", "Íñigo Sáenz", "Joaquín del Valle y Montes de Oca", "Lola", "Nadie", "Óscar", "Paula", "Quim", "Vera"]
@@ -275,7 +279,7 @@ class Fake:
             self.account("whatsapp-1", "whatsapp", "+34 600 000 001", "Lucía", calls=True, features=ABLE),
             self.account("telegram-1", "telegram", "+34 600 000 001", "Lucía", features={**ABLE, "new_group": False}),
             self.account("matrix-1", "matrix", "@lucia:example.org", None, needs_verification=True, features={**ABLE, "reply_media": False, "upload_progress": False,
-                                                                                                                              "contacts": False, "new_group": False}),
+                                                                                                                              "contacts": False, "new_group": False, "details": False}),
         ]
         if OLDER:
             for account in self.accounts:
@@ -924,7 +928,7 @@ class Fake:
                 content = message["content"]
                 if content.get("kind") == "image" and not os.path.exists(content["path"]):
                     self.later(1, self.begin, (body["account"], body["chat"], message["id"]))
-        return {"reply": "messages", "messages": older[-body["limit"]:], "more": len(older) > body["limit"]}
+        return self.in_time({"reply": "messages", "messages": older[-body["limit"]:], "more": len(older) > body["limit"]})
 
     def fails(self, body):
         """Whether this is the first request of its kind in a chat, in trouble."""
@@ -937,7 +941,25 @@ class Fake:
     def on_load_older(self, body):
         if body["chat"] == "marta" and self.fails(body):
             return ASLEEP
-        return {"reply": "messages", "messages": [], "more": False}
+        return self.in_time({"reply": "messages", "messages": [], "more": False})
+
+    def in_time(self, answer):
+        """The answer with messages, which is late when that was asked for."""
+        if self.next != "late":
+            return answer
+        self.next = None
+        return self.takes(3, answer)
+
+    def on_chat_details(self, body):
+        chat = self.find_chat(body)
+        details = {"account": chat["account"], "chat": chat["id"]}
+        if chat["kind"] != "direct":
+            details["member_count"] = 3 + len(chat["name"])
+        elif chat["id"] == "marta":
+            details["online"] = True
+        elif chat["id"] == "pablo":
+            details.update(online=False, last_seen=NOW - 40 * MINUTE)
+        return {"reply": "chat_details", "details": details}
 
     def on_mark_read(self, body):
         # One that was marked by hand is no longer.
@@ -1208,7 +1230,7 @@ class Fake:
             self.later(0.1, self.drop, body, *word.split(" "))
         elif word == "recording":
             self.later(0.1, self.records, body)
-        elif word in ("fail", "slow", "refuse"):
+        elif word in ("fail", "slow", "refuse", "late"):
             answer = self.sent(body, word)
             self.next = word
             return answer

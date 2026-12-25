@@ -71,6 +71,8 @@ public:
         SenderRole, SignRole, PreviewRole, DeletedRole, DeliveryRole,
         // Somebody is writing there now.
         TypingRole,
+        // What waits to be sent in it, in one line.
+        DraftRole,
         // The network it counts as: its id, icon and colour, empty while its
         // account is not known. `ViaRole` says through which account a bridged
         // one comes, where that is not plain to see.
@@ -106,6 +108,8 @@ public:
     static QString listTime(qint64 time);
     // The network a chat counts as; empty while its account is not known.
     QString networkOf(const QJsonObject &chat) const;
+    // What waits to be sent in a chat now; nothing when it is empty.
+    void setDraft(const ChatKey &key, const QString &line);
     // How large a row is: {avatar, height}.
     Q_INVOKABLE QVariantMap measure(bool narrow, bool compact) const;
 
@@ -160,6 +164,8 @@ Q_SIGNALS:
     // The user chose something else to see.
     void chosen();
     void updated(const QJsonObject &chat);
+    // The list of the daemon is in.
+    void listed();
     // The network calls a chat something else: what there is of it goes on
     // under that id. Both may have been in the list, and are one now.
     void renamed(const ChatKey &old, const ChatKey &now);
@@ -217,6 +223,7 @@ private:
     // Where somebody is writing, and which time of those told that was.
     QHash<ChatKey, quint64> typing_;
     quint64 told_ = 0;
+    QHash<ChatKey, QString> drafts_;
 
     Overview overview_;
     Choice choice_;

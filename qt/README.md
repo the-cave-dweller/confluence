@@ -68,7 +68,10 @@ started: `Starter` does that with the systemd unit when the program is
 installed, or else runs the one beside it. `Transfers` knows what is being downloaded, and `Media` says how a
 file is shown because of it. `Film` draws a video. `Paging` is the arithmetic
 of older messages: where a row goes, which page is asked for next and, in
-`Hunt`, how far back a message is looked for. `Messages` says a message in
+`Hunt`, how far back a message is looked for. `Head` is the line under the name
+of a conversation, `Places` where its new messages begin and what it says when
+it has none to show, `Swipe` when a finger pulls a message to answer it, and
+`Drafts` the file with what waits to be sent. `Messages` says a message in
 words, `MessageMenu` what can be done with it and `OneFile` what may leave with
 it. `EmojiView` is the list of `emoji.txt`, by groups or by what the user looks
 for. `Track` is a voice message or an audio file to play, and
@@ -100,7 +103,9 @@ camera is open only while its call is on screen.
 dialogs are the desktop's own where there are any. What covers the window tells
 it (`Ui.cover`), so that a short note is shown over what the user looks at.
 `Acts` does what the entries of the menu of a message say, in the conversation
-and in the viewer, and `ChatMenu` is the one of a chat in the list. `ListRow`
+and in the viewer, and `ChatMenu` is the one of a chat in the list. `EmptyState`
+is a page with nothing in it, and `Greeting` a conversation with nothing yet.
+`ListRow`
 is what a chat, an archived one and a message that was found have in common.
 `EmojiGrid` is any emoji, to put anywhere. `SharedMedia` and
 `ChatSearch` take the place of the messages in `ChatPage` (`over`).
@@ -150,6 +155,40 @@ is what a chat, an archived one and a message that was found have in common.
   away from the other side as well is a tick, which is off at first. A chat that
   is emptied can be removed and back at once (`ChatList::emptied`): what the user
   has written or recorded there goes only when the chat is `gone`.
+- **The menu of a conversation** is `chatmenu::ofOpen`; what mutes it is the
+  entry of the menu of its row.
+- **The line under the name** (`Chat.detail`) says the first of these there is:
+  who is writing or recording, that nothing goes in or out, or who is there and
+  through which network and account. It is always as high as its letters, so
+  that nothing moves. `chat_details` is asked for once, when the conversation
+  opens, and never by a clock.
+- **What waits to be sent** in each chat is its text, the message it answers,
+  the one that was being changed and the recording. It is in
+  `~/.local/state/confluence/drafts-qt.json`, which only the user can read,
+  written a second after the last change, when the chat is left and when the
+  program ends; the row of the chat says so. What waits in a chat that is gone
+  goes with it, half a second after the list came without it: it may have got
+  another id, which is told later. A message that is answered and is not there
+  any more takes the line over the entry with it, and the text stays. The GTK
+  interface has a file of its own.
+- **What is new** is counted from the end with the `unread` of the chat, read
+  before the daemon is told that it was seen (`Shell::setChatShown`). The
+  conversation opens where it begins. When it turns out to begin further back,
+  as only the network had the rest, the view goes there unless the user has
+  scrolled by then (`newsMoved`).
+- **The end** of the messages is in sight from 80 px on (`near`): from there what
+  arrives is followed, and from anywhere else there is a button that goes back
+  and counts it. Whatever moves the view says which of the two it is.
+- **What a conversation says** (`Chat.says`) is over its messages, or in their
+  place: that it loads, after a fifth of a second, that it could not, with a way
+  to try again, or that there is nothing yet. No note says so besides, unless it
+  was the newest messages that did not come after a new connection: then they
+  are what is asked for again. One with nothing on screen asks for older
+  messages twice at most: what was cleared on this device only would be asked
+  for without end.
+- **To answer** a message, a finger pulls it to the right and a mouse clicks it
+  twice. Which way the finger goes is decided once, so that the list, the
+  position of a voice message and a photo keep theirs.
 - **What is sent** has a row at once, with an id that starts with `local-`; the
   message that comes back says in `replaces` which row it is. Whatever keeps an
   id (the reply, the text being changed, the viewer, the player) follows it.
@@ -197,7 +236,7 @@ is what a chat, an archived one and a message that was found have in common.
   and `Component.onDestruction`, as a touch is not cancelled when its item goes.
 - **Recordings** are in `~/.cache/confluence/media/ACCOUNT/outgoing`, which
   only the user can read. One that is not sent waits in its conversation until
-  it is sent or thrown away, or until the program ends. One under 700 ms is
+  it is sent or thrown away, also when the program ends. One under 700 ms is
   thrown away, and a note says so. Without `opusenc` nothing is recorded, and a
   note says what is missing.
 
@@ -255,7 +294,10 @@ The scene `calls` has two cameras, calls that come and are placed, one during
 another, and what they end with, `camera` has one camera, and the demo account
 of `demo` sends back what three cameras gave. The scene `voice` has
 voice messages in every state, the player and its bar, and `messages` has the
-menu, what is sent, what does not leave and what is looked for. An error of QML in
+menu, what is sent, what does not leave and what is looked for. The scene
+`conversation` goes from the header of one to its end with the demo account, and
+the program is killed on the way to see what it finds again; `states` does the
+same with networks and a daemon that go away. An error of QML in
 the log makes a scene fail, and so does a camera that is no pattern. With
 `--motion off` the pictures are of a program that does not move. Variables of the
 program that tests set:

@@ -26,6 +26,9 @@ ListRow {
     required property bool deleted
     required property string delivery
     required property bool typing
+    // What waits to be sent in it. While it is on screen its entry says so.
+    required property string draft
+    readonly property bool waits: draft !== "" && !typing && !current
 
     objectName: "chat-row"
     lit: unread > 0 || flagged
@@ -33,7 +36,7 @@ ListRow {
     tagged: Chats.searching && archived
     current: App.chatShown && Chat.account === account && Chat.chat === chat
     picked: Ui.about === ChatMenu.key(account, chat)
-    Accessible.description: typing ? words.text : (sender ? sender + ": " : "") + preview
+    Accessible.description: typing ? words.text : waits ? from.text + " " + draft : (sender ? sender + ": " : "") + preview
     onClicked: App.pickChat(account, chat)
     // A finger that stays does not open the chat.
     onPressAndHold: ChatMenu.open(row, account, chat, Qt.point(pressX, pressY))
@@ -47,18 +50,20 @@ ListRow {
 
     Txt {
         id: from
+        objectName: "chat-from"
         visible: text !== ""
         height: parent.height
         width: Math.min(Math.ceil(implicitWidth), Math.round(parent.width * 0.4))
         verticalAlignment: Text.AlignVCenter
-        text: row.sender && !row.typing ? row.sender + ":" : ""
+        text: row.waits ? T.of("Draft:") : row.sender && !row.typing ? row.sender + ":" : ""
+        color: row.waits ? Theme.error : Theme.text
         wrapMode: Text.NoWrap
         elide: Text.ElideRight
     }
     Icon {
         id: mark
         objectName: "chat-sign"
-        visible: row.sign !== "" && !row.typing
+        visible: row.sign !== "" && !row.typing && !row.waits
         anchors { left: from.right; leftMargin: from.visible && visible ? 5 : 0; verticalCenter: parent.verticalCenter }
         width: visible ? size : 0
         name: row.sign
@@ -71,9 +76,9 @@ ListRow {
         anchors { left: mark.right; leftMargin: from.visible || mark.visible ? 5 : 0; right: ends.left; rightMargin: 8 }
         height: parent.height
         verticalAlignment: Text.AlignVCenter
-        text: row.typing ? T.of("typing…") : row.preview
+        text: row.typing ? T.of("typing…") : row.waits ? row.draft : row.preview
         color: row.typing ? Theme.accentText : Theme.dim
-        font.italic: row.deleted && !row.typing
+        font.italic: row.deleted && !row.typing && !row.waits
         wrapMode: Text.NoWrap
         elide: Text.ElideRight
         maximumLineCount: 1

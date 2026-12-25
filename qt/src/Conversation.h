@@ -2,9 +2,12 @@
 #pragma once
 #include "Album.h"
 #include "ChatList.h"
+#include "Drafts.h"
+#include "Head.h"
 #include "Media.h"
 #include "MessageMenu.h"
 #include "Paging.h"
+#include "Places.h"
 
 #include <QAbstractListModel>
 #include <QSet>
@@ -32,10 +35,18 @@ class Conversation : public QAbstractListModel
     Q_PROPERTY(QString chat READ chat NOTIFY chatChanged)
     Q_PROPERTY(QString name READ name NOTIFY headerChanged)
     Q_PROPERTY(QString avatar READ avatar NOTIFY headerChanged)
+    // The line under the name, and its tone: `plain`, `lively` or `trouble`.
     Q_PROPERTY(QString detail READ detail NOTIFY headerChanged)
+    Q_PROPERTY(QString detailTone READ detailTone NOTIFY headerChanged)
     Q_PROPERTY(bool calls READ calls NOTIFY headerChanged)
     Q_PROPERTY(bool loading READ loading NOTIFY loadingChanged)
     Q_PROPERTY(bool more READ more NOTIFY loadingChanged)
+    // What it says besides its messages: `loading`, `failed`, `empty` or
+    // nothing. And whether there are none before those that are here.
+    Q_PROPERTY(QString says READ says NOTIFY saysChanged)
+    Q_PROPERTY(bool begins READ begins NOTIFY saysChanged)
+    // Whether the list is near its start, or has nothing to scroll.
+    Q_PROPERTY(bool nearStart MEMBER nearStart_ WRITE setNearStart NOTIFY saysChanged)
     // Whether a download can be stopped.
     Q_PROPERTY(bool stoppable READ stoppable NOTIFY stoppableChanged)
     // Whether a message to go to is being looked for in older pages.
@@ -84,7 +95,10 @@ public:
         // Of an album: its messages in their order, each with what a role says
         // of it alone, by its name. And whether it is shown with one before it.
         PartsRole, JoinedRole,
-        MenuRole,
+        // Whether the messages begin with it that were not read yet.
+        NewsRole,
+        // Whether it has a menu, and whether it can be answered.
+        MenuRole, AnswerRole,
     };
 
     // A message as it is shown.
@@ -118,11 +132,17 @@ public:
     QString chat() const { return chat_["id"].toString(); }
     QString name() const { return chat_["name"].toString(); }
     QString avatar() const { return chat_["avatar"].toString(); }
-    QString detail() const;
+    head::Status status() const;
+    QString detail() const { return status().text; }
+    QString detailTone() const { return status().name(); }
     bool calls() const;
     bool loading() const { return loading_; }
     bool stoppable() const;
-    bool more() const { return paging_.more(); }
+    // Nobody can scroll an empty list, and it does not ask without end.
+    bool more() const { return items_.isEmpty() ? places::goesOn(paging_.source(), fruitless_) : paging_.more(); }
+    QString says() const;
+    bool begins() const { return begins_; }
+    void setNearStart(bool near);
     bool hunting() const { return !hunt_.id().isEmpty(); }
     bool searchable() const;
     bool keepable() const;
@@ -131,10 +151,26 @@ public:
     bool editing() const { return editing_.has_value(); }
     QVariantMap bar() const;
     QString draft() const { return draft_; }
-    void setDraft(const QString &draft) { draft_ = draft; }
+    void setDraft(const QString &draft);
+
+    // Has a file keep what waits to be sent in every chat, and takes up what is
+    // in it. Without one that lasts as long as the program.
+    void keepDraftsIn(const QString &path);
+    bool keepsDrafts() const { return file_.has_value(); }
+    // Puts all of that in the file now, instead of when it rests.
+    void writeDrafts();
+    // How long nothing has changed before it goes in the file. Tests shorten it.
+    static inline int quietMs = 1'000;
+    // The voice message that waits in a chat, or that none does when it is
+    // empty.
+    void holdRecording(const ChatKey &key, const QJsonObject &media);
 
     void show(const QJsonObject &chat);
     void close();
+    // It goes out of sight, and is still the one that is open; and it is in
+    // sight again, with so many messages that came meanwhile.
+    void outOfSight();
+    void comeBack(int unread);
     // Loads the conversation on screen again, after the daemon was out of
     // reach: its events were missed. What is being written stays.
     void reload();
@@ -143,6 +179,8 @@ public:
     // fill the screen: only the first says why it failed. While the second is
     // on its way, or rests after a failure, the user can make it the first.
     Q_INVOKABLE void loadOlder(bool asked);
+    // Asks again for what could not be loaded, because the user wants it.
+    Q_INVOKABLE void tryAgain();
     // Whether something is being written, for the other side to see.
     Q_INVOKABLE void writing(bool active);
     Q_INVOKABLE void replyTo(const QString &message);
@@ -291,6 +329,17 @@ Q_SIGNALS:
     void reached(int row, const QString &message);
     // Something arrived from the other side.
     void received();
+    // The same of one message, which is the last one now.
+    void came();
+    // Messages that were not read yet begin at this row.
+    void newsFound(int row);
+    // They begin further back than was known when that was told: at this row.
+    void newsMoved(int row);
+    void saysChanged();
+    // A voice message was left in a chat when the program ended the last time.
+    void recordingKept(const QString &account, const QString &chat, const QJsonObject &media);
+    // A chat with something waiting in it is not there any more.
+    void draftDropped(const ChatKey &key);
     void huntingChanged();
     // What there is to show of the file of a message changed; of any of them,
     // when it names none.
@@ -338,6 +387,8 @@ private:
         int left;
     };
     int find(const QString &id) const;
+    // The row that shows a message, which is that of its album; -1 without one.
+    int shownAt(const QString &id) const;
     // The row of the message, or of the one that took its place, and its id.
     int now(const QString &id) const;
     QString nameNow(const QString &id) const;
@@ -350,12 +401,22 @@ private:
     // events were missed, or it has another id now.
     enum class Load { Open, Again, Follow };
     void loadNewest(Load why);
-    void loaded(const QString &error, bool few);
+    void loaded(const QString &error, bool few, Load why);
+    void askDetails();
+    // Works out what is said besides the messages.
+    void say();
+    bool markNew();
+    // The same when older messages came, which may be new as well.
+    void markFurther();
+    void setMark(const QString &id);
+    void dropMark();
     void follow(const ChatKey &old, const ChatKey &now);
     void moveDraft(const ChatKey &old, const ChatKey &now);
     void mergeNext(const Merging &before);
     void merge(const QJsonArray &messages, QSet<QString> &there);
     void seek(const ChatKey &key);
+    void lookUp(const ChatKey &key, const QJsonObject &was);
+    void checkAbout();
     void found(const ChatKey &key, const QJsonObject &was, const QJsonObject &now);
     void bringAgain();
     void finish(const std::shared_ptr<Fetch> &fetch, const QString &error);
@@ -377,7 +438,6 @@ private:
     void page(const QJsonArray &messages);
     void rest(int ms, bool good, bool again);
     void takeOver();
-    void complain(const QString &error);
     void endHunt();
     void startEdit(const QJsonObject &message, const QString &text);
     QJsonObject stopEdit();
@@ -385,6 +445,13 @@ private:
     void leaveEditOf(const QString &message);
     void keepDrafts(const QJsonObject &event);
     void freeEdit(const ChatKey &key, Draft &draft);
+    // What waits in a chat, whether it is on screen or not.
+    Kept waitingIn(const ChatKey &key) const;
+    QList<ChatKey> waiting() const;
+    // Something that waits in it is another now.
+    void note(const ChatKey &key);
+    void forgetDraft(const ChatKey &key);
+    void dropLost();
     void startOver(const ChatKey &key);
     // Asks for something that shows by itself once it is done.
     void act(const QJsonObject &request);
@@ -418,9 +485,29 @@ private:
     // Whether the last request is the user's, how it went, and whether it is
     // made again after the rest.
     bool asked_ = false, good_ = false, again_ = false;
-    // The last failure of older messages that was said: the same one is said
-    // once. And the one of this rest, when the user does not know of it.
-    QString failure_, unsaid_;
+    // Whether messages are on their way, and whether the last ones that were
+    // asked for did not come.
+    bool fetching_ = false, failed_ = false;
+    // Whether the newest ones may be missing on the list, as they did not come
+    // when they were asked for again.
+    bool behind_ = false;
+    // Pages of the network that brought nothing to an empty list.
+    int fruitless_ = 0;
+    // Whether something is waited for, and what runs until that has taken its
+    // time.
+    bool waiting_ = false;
+    QTimer late_;
+    places::Says says_ = places::Says::Nothing;
+    bool begins_ = false, nearStart_ = true;
+    // The first message that was not read yet, and how many of those are still
+    // to be found further back. Before the first page came, all of them are.
+    QString marked_;
+    int unread_ = 0;
+    // While nothing of the conversation was stored, the time of the last message
+    // it had when it was opened. Up to there none that comes is a new one.
+    qint64 known_ = 0;
+    // What the network says of who is there, once it did.
+    QJsonObject details_;
     // What the daemon reports while the newest messages are on their way.
     QList<QJsonObject> early_;
     // Texts that were not sent, of conversations that were left meanwhile.
@@ -430,6 +517,11 @@ private:
     QString draft_;
     // Of the conversations that were left.
     QHash<ChatKey, Draft> drafts_;
+    // The voice messages that wait, of all of them.
+    QHash<ChatKey, QJsonObject> recordings_;
+    std::optional<DraftFile> file_;
+    // Runs from the last change until that is in the file.
+    QTimer quiet_;
     int turn_ = 0;
     // Runs while a message on the list waits for some seconds to pass.
     QTimer countdown_;

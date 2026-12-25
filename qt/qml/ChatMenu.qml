@@ -16,7 +16,7 @@ QtObject {
     }
     function entriesOf(account, chat) {
         return ChatActs.entriesOf(account, chat).map(entry => {
-            const row = { text: entry.text, icon: entry.icon, danger: entry.danger, run: () => act(account, chat, entry.name) };
+            const row = { name: entry.name, text: entry.text, icon: entry.icon, danger: entry.danger, run: () => act(account, chat, entry.name) };
             if (entry.spans)
                 row.entries = entry.spans.map((span, place) => ({ text: span.text, run: () => ChatActs.mute(account, chat, place) }));
             return row;

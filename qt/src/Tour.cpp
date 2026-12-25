@@ -13,9 +13,17 @@
 #include <QKeyEvent>
 #include <QMetaObject>
 #include <QMouseEvent>
+#include <QPointingDevice>
+#include <QTimer>
 #include <QUrl>
 #include <QWheelEvent>
 #include <algorithm>
+
+// What Qt Test touches a window with; that library is not part of the program.
+// It is not among what Qt promises to keep, and the program goes without it.
+QT_BEGIN_NAMESPACE
+Q_GUI_EXPORT __attribute__((weak)) bool qt_handleTouchEventv2(QWindow *window, const QPointingDevice *device, const QList<QEventPoint> &points, Qt::KeyboardModifiers modifiers);
+QT_END_NAMESPACE
 
 namespace {
 
@@ -96,6 +104,37 @@ void Tour::mouse(QEvent::Type type, Qt::MouseButton button, Qt::MouseButtons but
     QMouseEvent event(type, at_, window_->mapToGlobal(at_), button, buttons, Qt::NoModifier);
     event.setTimestamp(time_);
     QCoreApplication::sendEvent(window_, &event);
+}
+
+void Tour::touch(QEventPoint::State state)
+{
+    using Is = QInputDevice::Capability;
+    static const QPointingDevice screen(QStringLiteral("a finger"), 1, QInputDevice::DeviceType::TouchScreen, QPointingDevice::PointerType::Finger, Is::Position | Is::Area, 10, 0);
+    if (qt_handleTouchEventv2)
+        qt_handleTouchEventv2(window_, &screen, {QEventPoint(1, state, at_, window_->mapToGlobal(at_))}, Qt::NoModifier);
+    else
+        qCWarning(LOG) << "[tour] this Qt has nothing to touch the window with";
+}
+
+bool Tour::pull(const QString &name, int x, int y, int nth)
+{
+    if (!aim(name, nth))
+        return false;
+    const QPointF from = at_;
+    touch(QEventPoint::State::Pressed);
+    // Each in a frame of its own: those of one frame arrive as one.
+    constexpr int steps = 10;
+    for (int i = 1; i <= steps; ++i)
+        QTimer::singleShot(16 * i, this, [this, to = from + QPointF(x, y) * i / steps] {
+            at_ = to;
+            touch(QEventPoint::State::Updated);
+        });
+    return true;
+}
+
+void Tour::lift()
+{
+    touch(QEventPoint::State::Released);
 }
 
 bool Tour::press(const QString &name, int nth)
@@ -179,9 +218,9 @@ bool Tour::drag(const QString &name, int x, int y, int ms, int nth)
     return true;
 }
 
-bool Tour::tapTwice(const QString &name)
+bool Tour::tapTwice(const QString &name, int nth)
 {
-    return tap(name) && tap(name);
+    return tap(name, nth) && tap(name, nth);
 }
 
 bool Tour::wheel(const QString &name, bool up)

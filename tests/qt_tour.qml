@@ -236,7 +236,7 @@ Item {
             [() => { root.said = []; }, 10], ...tapMessage("quote", "demo-quote-lost"), until(() => root.said.length > 0), check("it is too far back", () => saidLast("That message is too far back to show here")), shot("09c-too-far"),
             [() => { tour.find("messages").toEnd(); }, 3000],
             tap("entry"), type("Hola, probando"), shot("10-typed"), key(Qt.Key_Return),
-            until(() => Chat.detail !== ""), shot("11-writing"), wait(2600), shot("12-reply"), check("what was sent has one row", () => rows("Hola, probando") === 1),
+            until(() => Chat.detailTone === "lively"), shot("11-writing"), wait(2600), shot("12-reply"), check("what was sent has one row", () => rows("Hola, probando") === 1),
             // Its menu, and its text changed.
             ...menuOf(() => saying("Hola, probando").message), shot("12a-menu"), pick("Edit"), type(" otra vez"), key(Qt.Key_Return), until(() => rows("Hola, probando otra vez") === 1), check("changed", () => saying("Hola, probando otra vez").edited && rows("Hola, probando") === 0), shot("12b-edited"),
             // One that does not leave, and is not lost.
@@ -457,7 +457,8 @@ Item {
             until(() => count("chat-row") >= 6), shot("30-list"),
             tap("search"), tap("search-field"), type("mar"), shot("31-search"), tap("search"),
             tap("chat-row", 0), until(() => count("bubble") > 3), wait(400), shot("32-end"),
-            check("opens at the newest", () => tour.find("messages").fromEnd < 4),
+            check("opens where the new ones begin", () => newsAt() > 40 && newsAt() < 120),
+            tap("to-end"), wait(300), check("and goes to the newest", () => tour.find("messages").fromEnd < 4),
             [() => { const view = tour.find("messages"); view.stuck = false; view.contentY -= view.height * 0.8; }, 400], shot("33-middle"),
             tap("play"), wait(900), check("a voice message plays", () => Player.playing && Player.position > 200), shot("33b-playing"), tap("play"),
             check("and pauses", () => !Player.playing), tap("bar-close"),
@@ -517,6 +518,9 @@ Item {
             required property string fileState
             required property int percent
             required property string body
+            required property bool outgoing
+            required property bool news
+            required property string quoteWhat
             required property string status
             required property bool edited
             required property string waits
@@ -709,12 +713,12 @@ Item {
             check("and that it is over", () => /"active": false[^\n]*"voice": true/.test(tour.read(tour.option("LOG")))),
 
             // Everything that was sent here, by kinds.
-            open("files"), tap("chat-menu"), offers("of a conversation", ["Media", "Search in this chat", "Keep the media of this conversation"]), shot("r1-chat-menu"), pick("Media"), until(() => count("media-look") > 8), wait(300), shot("r2-looks"),
+            open("files"), tap("chat-menu"), offers("of a conversation", ["Search in this chat", "Media", "Mute", "Keep the media of this conversation", "Appearance"]), shot("r1-chat-menu"), pick("Media"), until(() => count("media-look") > 8), wait(300), shot("r2-looks"),
             check("in order, with the composer away", () => Shared.looks !== null && !tour.find("send-files") && tour.find("media-look").message === "image-here"),
             tap("media-look", 0), check("seen large", () => viewing("image-here")), key(Qt.Key_Left), check("then the next of them", () => viewing("image-remote")), shot("r3-from-there"), key(Qt.Key_Escape), check("and back there", () => count("media-look") > 8),
             tap("media-tab", 1), check("files", () => count("shared-row") > 3), shot("r4-files"), tap("media-tab", 2), check("sounds", () => count("shared-row") > 3), shot("r5-sounds"),
             tap("play"), wait(700), shot("r6-plays"), [() => { Player.stop(); }, 100], tap("chat-back"), check("the messages again", () => !tour.find("media-tab") && tour.find("entry") !== null),
-            tap("chat-menu"), pick("Keep the media of this conversation"), until(() => Chat.keepMedia), tap("chat-menu"), check("it says so", () => tour.find("menu-entry", 2).chosen), shot("r7-kept"), key(Qt.Key_Escape),
+            tap("chat-menu"), pick("Keep the media of this conversation"), until(() => Chat.keepMedia), tap("chat-menu"), check("it says so", () => tour.find("menu-entry", 3).chosen), shot("r7-kept"), key(Qt.Key_Escape),
 
             // Looked for in the conversation, however far back it is.
             open("team"), [() => { before = asked("get_messages"); }, 10], tap("chat-menu"), pick("Search in this chat"), type("antiguo número 1"), until(() => count("found-row") > 5), wait(200), shot("s1-found"),
@@ -1265,7 +1269,7 @@ Item {
             ...tapMessage("media-tile", "image-remote"), check("the viewer works", () => viewing("image-remote")), wait(300), shot("d4-viewer"), key(Qt.Key_Escape),
             // Only what needs nothing of it.
             ...menuOf("image-here"), offers("little can be done", ["Reply", "Copy", "Save a copy…", "Open with another application", "Save to stickers", "Details"]), shot("d5-menu"), key(Qt.Key_Escape),
-            check("and nothing with the conversation", () => tour.find("chat-menu") === null),
+            tap("chat-menu"), offers("and with the conversation", ["Appearance"]), key(Qt.Key_Escape),
             [() => { Outgoing.offer(Outgoing.here(), [App.fileUrl(tour.option("PHOTO"))], false); }, 700], tap("send-files-go"), wait(900), check("a file has one row", () => tour.find("messages").count === 29 && newest().status === "read"), shot("d6-sent"),
             check("it only got what it knows", () => asked("fetch_media") === 2 && asked("list_transfers") + asked("cancel_transfer") + asked("get_settings") + asked("network_hint") + asked("quit") === 0),
 
@@ -1333,6 +1337,173 @@ Item {
         ];
     }
 
+    // The header of the conversation: what it says, and where that is.
+    function headSays(...words) { return Chat.detail === words.join(" · "); }
+    function headPlaces() {
+        return ["chat-name", "chat-detail", "chat-menu"].map(name => {
+            const item = tour.find(name), at = item.mapToItem(null, 0, 0);
+            return [at.x, at.y, item.height].join();
+        }).join(";");
+    }
+    // How far under the top of the messages the new ones begin.
+    function newsAt() { return tour.find("news-strip")?.mapToItem(tour.find("messages"), 0, 0).y ?? -1; }
+    // They begin a little under the top, or all that follows is in sight.
+    function newsSeen() {
+        const at = newsAt(), view = tour.find("messages");
+        return at >= 0 && (Math.abs(view.fromEnd) < 1 ? at < view.height - 20 : at > 40 && at < 120);
+    }
+    // How many of the other side they are.
+    function newsCount() {
+        for (let row = 0, n = 0; row < every.count; ++row) {
+            n += every.objectAt(row).outgoing ? 0 : 1;
+            if (every.objectAt(row).news)
+                return n;
+        }
+        return 0;
+    }
+    // The menu of the conversation, and one of its entries.
+    function chatMenu() { return [tap("chat-menu"), check("large enough for a finger", () => fingers("menu-entry"))]; }
+    readonly property var usual: ["Search in this chat", "Media", "Mute", "Keep the media of this conversation", "Appearance"]
+    // The last message of the other side.
+    function theirs() {
+        for (let row = 0; row < every.count; ++row)
+            if (!every.objectAt(row).outgoing)
+                return every.objectAt(row).message;
+        return "";
+    }
+    // Pulled with a finger, which is still there after it.
+    function pull(message, x, y) { return [() => tour.pull("bubble", x, y ?? 0, nthOf("bubble", idOf(message))), 300]; }
+    function lift() { return [() => { tour.lift(); }, 500]; }
+    // What the program keeps on the disk of what waits to be sent.
+    function drafts() { const text = tour.read(tour.option("DRAFTS")); return text ? JSON.parse(text) : []; }
+    function draftOf(id) { return chatNamed(id)?.draft ?? ""; }
+
+    // One conversation from its header to its end, with the demo account. What
+    // waits to be sent in it is there again after the interface was killed,
+    // which tests/qt_shots.py does between the two rounds.
+    function conversation() { return tour.option("ROUND") === "2" ? conversationAgain() : conversationFirst(); }
+    function conversationFirst() {
+        const open = chat => [() => { App.openChat("demo-1", chat); }, 900];
+        const entry = () => tour.find("entry"), view = () => tour.find("messages");
+        const answered = "Llevo el";
+        let places = "", id = "";
+        return [
+            wait(900), tap("instead-action"), tap("net-demo"), until(() => count("chat-row") >= 4 && !tour.find("net-demo")), wait(1200),
+            check("no chat is open", () => !Chat.open && (narrow || count("no-chat") === 1)), shot("70-list"),
+
+            // Who is there. Nothing moves when that changes.
+            open("ana"), until(() => Chat.detail.startsWith(T.of("online") + " · ")), shot("76-online"),
+            open("luis"), until(() => Chat.detail.startsWith(T.of("last seen {}").replace("{}", ""))), shot("76b-last-seen"),
+            open("tg-stargazers"), until(() => Chat.detail.startsWith(T.count("1 member", "{} members", 1284) + " · ")), until(() => !Chat.loading), wait(400), check("where the new ones begin, though one came from the network", () => newsCount() === 5 && newsSeen()), shot("76c-members"),
+            open("luis"), [() => { places = headPlaces(); }, 10], say("Hola"), until(() => Chat.detailTone === "lively"), check("nothing moved", () => headPlaces() === places), shot("76d-typing"),
+            until(() => Chat.detailTone === "plain"), wait(300), check("nor when it was over", () => headPlaces() === places && saying("Hola") !== null && newest().body !== "Hola"),
+
+            // The menu, and how long it is quiet.
+            ...chatMenu(), offers("all of it", usual), shot("77-menu"), pick("Mute"), offers("for how long", ["8 hours", "1 week", "Always"]), shot("77b-menu-mute"), pick("1 week"), until(() => ChatActs.ofOpen("demo-1", "luis").includes("unmute")),
+            ...chatMenu(), offers("the way back", usual.map(name => name === "Mute" ? "Unmute" : name)), shot("77c-menu-of-a-muted-chat"), pick("Unmute"), wait(300),
+            ...chatMenu(), offers("as before", usual), pick("Appearance"), wait(400), shot("77d-appearance"), closeAll(),
+
+            // A message is answered by pulling it. One that is let go too soon,
+            // or that goes up, is not.
+            [() => { id = theirs(); }, 10], ...goTo(() => id),
+            pull(() => id, 40), check("it goes with the finger", () => view().pulled === id && view().by > 0), lift(), check("not far enough", () => Chat.reply.id === undefined && view().by === 0),
+            pull(() => id, 10, -60), lift(), check("that was to scroll", () => Chat.reply.id === undefined && view().pulled === ""),
+            pull(() => id, 90), shot("78-pulled"), lift(), check("answered", () => Chat.reply.id === id), tap("entry"), type(answered), shot("78b-draft"),
+            ...(narrow ? leaveChat() : [open("ana")]), check("it waits", () => draftOf("luis") === answered), shot("78c-draft-in-the-list"),
+            // So does a recording that is under way when another chat comes.
+            open("wa-marta"), tap("send"), wait(1500), check("it records", () => Recorder.active), open("luis"), check("the text and its answer", () => entry().text === answered && Chat.reply.id === id), shot("78d-draft-taken-up"),
+            tap("entry"), type(" postre"), wait(1600), check("written down", () => drafts().length === 2 && drafts().some(kept => kept.chat === "luis" && kept.text === "Llevo el postre")),
+            // It ends without a word, as when the battery does.
+            [() => { tour.write(tour.option("KILL"), id); }, 1000], until(() => false),
+        ];
+    }
+    function conversationAgain() {
+        const open = chat => [() => { App.openChat("demo-1", chat); }, 900];
+        const entry = () => tour.find("entry"), view = () => tour.find("messages");
+        const up = [() => { view().stuck = false; view().contentY = Math.max(view().originY, view().contentY - view().height); }, 300];
+        const id = tour.read(tour.option("KILL"));
+        let before = 0;
+        return [
+            until(() => count("chat-row") >= 6), wait(600), check("it still waits", () => draftOf("luis") === "Llevo el postre"), shot("78e-list-after-a-restart"),
+            open("luis"), check("the text and what it answers", () => entry().text === "Llevo el postre" && Chat.reply.id === id), shot("78f-draft-after-a-restart"),
+            tap("entry"), key(Qt.Key_Return), until(() => saying("Llevo el postre") !== null), wait(300), check("it answers", () => saying("Llevo el postre").quoteWhat !== ""), shot("78g-sent"),
+            open("wa-marta"), check("the recording as well", () => Recorder.held && !Recorder.active), shot("78k-recorded-before-the-restart"), tap("record-send"), until(() => newest().kind === "voice"),
+            until(() => drafts().length === 0), wait(1500),
+
+            // What is new begins with a line, once.
+            open("wa-neighbours"), until(() => count("news-strip") === 1), check("all of it fits, so it is at the end", () => view().stuck && Math.abs(view().fromEnd) < 1), shot("79-unread"), open("ana"), open("wa-neighbours"), check("read", () => count("news-strip") === 0), shot("79b-read"),
+
+            // Away from the end, and back.
+            open("ana"), check("at the end", () => count("to-end") === 0), say("Una más"), up, up, check("the way back", () => count("to-end") === 1), shot("80-away-from-the-end"),
+            until(() => view().missed === 1), wait(200), shot("80b-one-came"), check("large enough for a finger", () => fingers("to-end")), tap("to-end"), wait(500), check("there", () => view().stuck && view().missed === 0 && view().fromEnd < 1 && count("to-end") === 0), shot("80c-at-the-end"),
+
+            // The bar takes one there as well.
+            [() => tour.hold("messages-bar", 0, -60), 300], check("away with the bar", () => !view().stuck && view().fromEnd >= 80), [() => { tour.release(); }, 400], check("the way back once more", () => count("to-end") === 1), tap("to-end"), wait(500),
+            // Taken to a message at the end, one is there: what comes is seen.
+            say("Y otra"), [() => { before = every.count; Chat.reach(newest().message); }, 400], check("it is the last one", () => view().fromEnd < 1), until(() => every.count > before), wait(400),
+            check("the next one is in sight", () => view().stuck && view().missed === 0 && view().fromEnd < 1), shot("80d-the-next-one"),
+            // From a little further up it is as well, or it is said that it came.
+            say("Una tercera"), [() => { before = every.count; view().stuck = false; view().contentY -= 30; }, 300], check("the way back from there, too", () => count("to-end") === 1), until(() => every.count > before), wait(300),
+            check("and how many came", () => !view().stuck && view().missed === 1 && count("to-end-count") === 1), tap("to-end"), wait(500),
+
+            // One that does not load, and one that was cleared.
+            open("broken"), until(() => Chat.says === "failed"), wait(200), shot("81b-failed"), [() => { before = root.said.length; }, 10], tap("chat-failed"), until(() => Chat.says === "failed"), wait(300), check("nothing else says so", () => root.said.length === before), shot("81c-failed-again"),
+            open("tg-old-flat"), [() => { ChatActs.run("demo-1", "tg-old-flat", "clear"); }, 900], until(() => Chat.says === "empty"), until(() => count("greeting-sticker") > 0), wait(300), check("nothing begins there", () => count("chat-begins") === 0), shot("81d-nothing"),
+            tap("greeting-sticker"), until(() => newest()?.kind === "sticker" || every.count > 1), wait(300), check("that was hello", () => Chat.says === "" && count("chat-empty") === 0), shot("81e-hello"),
+
+            // The search over all the chats, also from the entry of one.
+            tap("entry"), key(Qt.Key_K, Qt.ControlModifier), wait(300), check("the list, ready to be written in", () => tour.find("search-field")?.activeFocus && (!narrow || !App.chatShown)), shot("82-search-of-the-list"),
+            type("noor"), wait(500), check("it is", () => tour.find("search-field").text === "noor"), key(Qt.Key_Escape),
+            // The page of a conversation is still the one that is open.
+            ...(narrow ? [] : [open("ana"), tap("entry"), key(Qt.Key_K, Qt.ControlModifier), key(Qt.Key_Escape), [() => { tour.resize(400, 720); }, 500], check("on a narrow window as well", () => App.chatShown && tour.find("entry") !== null), shot("82b-narrow-after-the-search"), [() => { tour.resize(1100, 720); }, 500]]),
+        ];
+    }
+
+    // The same with networks that are made up, which do as they are told.
+    function states() {
+        const open = (account, chat) => [() => { App.openChat(account, chat); }, 700];
+        const marta = open("whatsapp-1", "marta"), pablo = open("telegram-1", "pablo"), readers = open("beeper-1", "readers");
+        const entry = () => tour.find("entry");
+        const mine = "+34 600 000 001", kept = "¿A qué hora?";
+        const away = () => Accounts.notice === T.of("Background service not reachable");
+        const holds = () => entry()?.text === kept && Chat.reply.id === "a";
+        let places = "", before = 0;
+        return [
+            until(() => count("chat-row") >= 6), wait(300), ...(narrow ? [] : [check("nothing is open", () => count("no-chat") === 1), shot("00-right-pane")]),
+
+            // Two accounts of one network, one that others connect to theirs,
+            // and one that tells nothing.
+            marta, check("she is there", () => headSays(T.of("online"), "WhatsApp", mine)), check("asked once", () => asked("chat_details") === 1), shot("01-two-accounts"),
+            open("whatsapp-2", "office"), check("the other one", () => headSays(T.count("1 member", "{} members", 10), "WhatsApp", "+52 55 1234 5678")), check("a few are over the entry", () => count("news-strip") === 1 && Math.abs(tour.find("messages").fromEnd) < 1), shot("01b-the-other"),
+            pablo, check("the only one of its network", () => Chat.detail.endsWith(" · Telegram") && Chat.detail.startsWith(T.fill("last seen {}", ""))), shot("01c-last-seen"),
+            open("beeper-1", "noor"), check("through another one", () => headSays("Signal", T.fill("via {}", "Beeper"))), shot("02-through-beeper"),
+            open("beeper-1", "loft"), check("a network in no table", () => !Chat.detail.includes("carrier-pigeon")), shot("02b-unknown-network"),
+            [() => { before = asked("chat_details"); }, 10], open("matrix-1", "room"), check("not asked where it cannot tell", () => asked("chat_details") === before && headSays("Matrix", "@lucia:example.org")), shot("02c-matrix"),
+            readers, [() => { places = headPlaces(); }, 10], say("bridges down"), until(() => Chat.detailTone === "trouble"), check("not connected", () => headSays(T.of("Offline")) && headPlaces() === places), shot("03-offline"),
+            say("recording"), until(() => Chat.detailTone === "lively"), check("what goes on is said first", () => headPlaces() === places), shot("03b-recording"), until(() => Chat.detailTone === "trouble"),
+            say("bridges up"), until(() => Chat.detailTone === "plain"), check("as before", () => headPlaces() === places && asked("chat_details") === before + 1),
+
+            // What is new begins with a line, once, though it is read at once.
+            open("whatsapp-1", "team"), until(() => count("news-strip") === 1), check("a little under the top", () => newsAt() > 40 && newsAt() < 120), shot("04-unread"),
+            until(() => chatNamed("team")?.unread === 0 || narrow), open("whatsapp-1", "team"), check("still there while it is open", () => count("news-strip") === 1),
+
+            // It takes its time.
+            pablo, say("late"), open("whatsapp-1", "voices"), check("it says so", () => Chat.says === "loading" && count("chat-loading") === 1), shot("05-loading"), until(() => Chat.says === ""), wait(300), check("and then not", () => count("chat-loading") === 0 && every.count > 0),
+
+            // What is written stays with its answer, though the service goes
+            // away meanwhile, and when that message is deleted.
+            marta, pull("a", 90), lift(), tap("entry"), type(kept), check("written", holds),
+            pablo, check("not here", () => entry().text === "" && Chat.reply.id === undefined), say("restart"), marta, check("there", holds),
+            until(away), check("without the service", holds), until(() => !away()), wait(800), check("and with it again", holds), shot("06-after-a-reconnection"),
+            pablo, check("in the list", () => narrow || draftOf("marta") === kept), marta, check("once more", holds),
+            [() => { Chat.remove("a", true); }, 400], check("nothing to answer any more", () => Chat.reply.id === undefined && entry().text === kept), shot("07-answered-one-deleted"),
+            [() => { entry().clear(); }, 1500], check("and nothing waits", () => drafts().length === 0),
+
+            // With a mouse, two clicks answer.
+            ...goTo("b"), [() => { tour.tapTwice("bubble", nthOf("bubble", "b")); }, 400], check("answered", () => Chat.reply.id === "b"), shot("08-two-clicks"), tap("bar-cancel"), check("not any more", () => Chat.reply.id === undefined),
+        ];
+    }
+
     // What the interface says, for the steps below.
     property var said: []
     Connections {
@@ -1358,7 +1529,6 @@ Item {
     function trouble() {
         const entry = () => tour.find("entry");
         const written = "¿Nos vemos a las nueve?";
-        const asleep = "the phone did not answer; it has to be online to send older messages";
         const fling = speed => [() => { tour.find("messages").flick(0, speed); }, 900];
         return [
             until(() => count("chat-row") >= 6),
@@ -1368,7 +1538,7 @@ Item {
             // Older messages that do not come are asked for again.
             [() => { Chat.loadOlder(true); }, 300],
             [() => { const view = tour.find("messages"); view.stuck = false; view.positionViewAtEnd(); }, 300],
-            check("it says why", () => saidLast(asleep)),
+            check("it says that it failed, over the messages", () => Chat.says === "failed" && count("chat-failed") === 1 && root.said.length === 0),
             check("and there may be more", () => Chat.more && tour.find("messages").count === 40), shot("81-history-failed"),
             until(() => !Chat.loading), [() => { Chat.loadOlder(true); }, 500], until(() => !Chat.loading), [() => { Chat.loadOlder(true); }, 500], until(() => !Chat.loading),
             check("every message is there", () => tour.find("messages").count === 104), shot("82-history"),
@@ -1378,10 +1548,11 @@ Item {
             // page is short, and the phone sleeps when it is asked for more.
             ...leaveChat(), tap("chat-row", 1), until(() => tour.find("messages").count === 40), wait(400), [() => { root.said = []; }, 10],
             fling(6000), until(() => tour.find("messages").count === 44), wait(300),
-            check("it says once why there is no more", () => root.said.length === 1 && saidLast(asleep)), shot("82b-short-history"),
+            [() => { const view = tour.find("messages"); view.cancelFlick(); view.stuck = false; view.positionViewAtEnd(); }, 300],
+            check("it says that there is no more, where it ends", () => root.said.length === 0 && Chat.says === "failed"), shot("82b-short-history"),
             until(() => !Chat.loading), check("but there may be", () => Chat.more),
             fling(-900), fling(6000), until(() => !Chat.more),
-            check("and scrolling asked again", () => root.said.length === 1), ...leaveChat(), tap("chat-row", 0), until(() => tour.find("messages").count === 40), wait(400),
+            check("and scrolling asked again", () => root.said.length === 0 && Chat.says === ""), ...leaveChat(), tap("chat-row", 0), until(() => tour.find("messages").count === 40), wait(400),
 
             // A text that is not taken is back in the entry, with its reply.
             ...hold("bubble", -1), tap("menu-entry", 0), type(written), key(Qt.Key_Return),
@@ -1417,7 +1588,7 @@ Item {
     // The settings of the appearance, in light and with colours.
     function looks() {
         return [
-            until(() => count("chat-row") >= 6), tap("chat-row", 0), until(() => count("bubble") > 3), wait(300),
+            until(() => count("chat-row") >= 6), tap("chat-row", 0), until(() => count("bubble") > 3), wait(300), tap("to-end"), wait(300),
             act("appearance"), tap("scheme", 1), shot("70-light"),
             tap("preset", 5), shot("71-rose"), closeAll(), shot("72-rose-chat"),
             act("appearance"), tap("preset", 1), closeAll(), shot("73-ocean-chat"),
@@ -1453,7 +1624,7 @@ Item {
         const scene = tour.option("SCENE");
         const motion = tour.option("MOTION");
         run([check("the motion asked for", () => !motion || Motion.choice === motion && Motion.on === (motion === "on")), scheme(tour.option("SCHEME") || "dark")]);
-        run(scene === "demo" ? demo() : scene === "calls" ? calls() : scene === "camera" ? camera() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "photos" ? photos() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "rows" ? list() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "trouble" ? trouble() : full());
+        run(scene === "demo" ? demo() : scene === "calls" ? calls() : scene === "camera" ? camera() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "conversation" ? conversation() : scene === "states" ? states() : scene === "photos" ? photos() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "rows" ? list() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "trouble" ? trouble() : full());
         run([[() => { tour.finish(0); }, 100]]);
         next.start();
     }

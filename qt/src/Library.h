@@ -5,6 +5,7 @@
 #include <QObject>
 #include <QStringList>
 #include <QUrl>
+#include <QVariantList>
 
 class Accounts;
 class Link;
@@ -28,6 +29,9 @@ class Library : public QObject
     Q_PROPERTY(int syncCopies READ syncCopies NOTIFY syncChanged)
     // What turning the sync on would do.
     Q_PROPERTY(QString syncPlan READ syncPlan NOTIFY syncChanged)
+    // [{id, path, animated}], the first favourites: to begin a conversation
+    // with one tap.
+    Q_PROPERTY(QVariantList greetings READ greetings NOTIFY changed)
 
 public:
     Library(Link *link, Accounts *accounts, QObject *parent = nullptr);
@@ -38,6 +42,7 @@ public:
     QString syncText() const;
     int syncCopies() const;
     QString syncPlan() const;
+    QVariantList greetings() const;
 
     Q_INVOKABLE void ensureLoaded();
     Q_INVOKABLE void readSync();

@@ -167,6 +167,24 @@ private Q_SLOTS:
         QCOMPARE(library_->syncText(), removing);
     }
 
+    // The first favourites, to begin a conversation with one tap.
+    void aConversationBeginsWithTheFavourites()
+    {
+        QJsonArray all;
+        for (const char *id : {"a", "b", "c", "d", "e"}) {
+            QJsonObject one = sticker(id, {});
+            one["favorite"] = QLatin1String(id) != QLatin1String("b");
+            all.append(one);
+        }
+        load(all);
+        QStringList offered;
+        for (const QVariant &one : library_->greetings())
+            offered.append(one.toMap().value("id").toString());
+        QCOMPARE(offered, QStringList({"a", "c", "d"}));
+        load({sticker("a", {})});
+        QVERIFY(library_->greetings().isEmpty());
+    }
+
     void importedStickersShowNextToASingleNetwork()
     {
         accounts_->replace({account("whatsapp", "online")});

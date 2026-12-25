@@ -135,6 +135,16 @@ Base.ApplicationWindow {
         enabled: (!window.narrow || !window.inChat) && !viewer.active
         onActivated: list.search()
     }
+    // The same from anywhere: a phone goes back to the list for it.
+    Shortcut {
+        sequence: "Ctrl+K"
+        enabled: !window.covered
+        onActivated: {
+            if (window.narrow && window.inChat)
+                window.leaveChat();
+            list.search();
+        }
+    }
     // The first one is the tab with everything.
     Repeater {
         model: 9

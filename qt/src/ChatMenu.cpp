@@ -290,6 +290,19 @@ std::optional<chatmenu::Question> chatmenu::question(Entry entry, const QJsonObj
     }
 }
 
+QStringList chatmenu::ofOpen(const QList<Entry> &chat, bool search, bool keep)
+{
+    QStringList out;
+    if (search)
+        out << QStringLiteral("search") << QStringLiteral("media");
+    for (const Entry entry : {Entry::Mute, Entry::Unmute})
+        if (chat.contains(entry))
+            out << name(entry);
+    if (keep)
+        out << QStringLiteral("keep-media");
+    return out << QStringLiteral("appearance");
+}
+
 ChatActs::ChatActs(Link *link, Accounts *accounts, ChatList *chats, QObject *parent)
     : QObject(parent)
     , link_(link)
@@ -329,6 +342,11 @@ QVariantList ChatActs::entriesOf(const QString &account, const QString &chat) co
         out.append(row);
     }
     return out;
+}
+
+QStringList ChatActs::ofOpen(const QString &account, const QString &chat) const
+{
+    return chatmenu::ofOpen(entries(chats_->find({account, chat})), link_->has(QStringLiteral("search")), link_->has(QStringLiteral("storage")));
 }
 
 QVariantMap ChatActs::questionOf(const QString &account, const QString &chat, const QString &entry) const

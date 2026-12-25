@@ -51,6 +51,24 @@ class ChatMenuTest : public QObject
     static QString text(const char *english) { return ::text(QString::fromUtf8(english)); }
 
 private Q_SLOTS:
+    // The menu of the open conversation.
+    void onlyWhatTheServiceCanDoIsInTheMenu()
+    {
+        const QStringList all{"search", "media", "mute", "keep-media", "appearance"};
+        QCOMPARE(chatmenu::ofOpen(of(chat("direct")), true, true), all);
+        QCOMPARE(chatmenu::ofOpen(of(with(chat("direct"), "muted", true)), true, true)[2], "unmute");
+        QCOMPARE(chatmenu::ofOpen({}, false, false), QStringList{"appearance"});
+        QCOMPARE(chatmenu::ofOpen(of(chat("group"), able(), {.mute = true}), false, false), QStringList({"mute", "appearance"}));
+
+        // Only what the daemon says it has.
+        Stage stage({"search", "mute"});
+        ChatActs acts(&stage.link, &stage.accounts, &stage.chats);
+        stage.peer.say({{"event", "account"}, {"account", able()}});
+        stage.peer.say({{"event", "chat"}, {"chat", chat("direct")}});
+        QTRY_VERIFY(!stage.accounts.empty() && stage.chats.contains({"a", "c"}));
+        QCOMPARE(acts.ofOpen("a", "c"), QStringList({"search", "media", "mute", "appearance"}));
+    }
+
     void theEntriesComeInTheirOrder()
     {
         QCOMPARE(of(chat("direct")), Entries({Unread, Pin, Mute, Archive, Clear, Block, Delete}));

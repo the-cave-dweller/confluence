@@ -35,6 +35,12 @@ bool menu::canReact(const QJsonObject &message)
     return !messages::isLocal(message) && kind != QLatin1String("deleted") && kind != QLatin1String("service");
 }
 
+// The same ones: those the network has, and that say something.
+bool menu::canReply(const QJsonObject &message)
+{
+    return canReact(message);
+}
+
 QList<menu::Entry> menu::entries(const QJsonObject &message, const Gates &may)
 {
     const QString kind = messages::kindOf(message);
@@ -49,7 +55,7 @@ QList<menu::Entry> menu::entries(const QJsonObject &message, const Gates &may)
     const std::pair<Entry, bool> all[] = {
         {Entry::Retry, retry},
         {Entry::AsAudio, retry && kind == QLatin1String("voice")},
-        {Entry::Reply, !local},
+        {Entry::Reply, canReply(message)},
         {Entry::Copy, free && !messages::textOf(message).isEmpty()},
         {Entry::Forward, may.forward && !local && !message["no_forward"].toBool() && (leaves || (free && text))},
         {Entry::Edit, may.edit && may.edits && message["outgoing"].toBool() && !local && text},

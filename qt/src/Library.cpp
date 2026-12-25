@@ -44,6 +44,15 @@ Library::Library(Link *link, Accounts *accounts, QObject *parent)
     });
 }
 
+QVariantList Library::greetings() const
+{
+    QVariantList out;
+    for (const Sticker &sticker : all_)
+        if (sticker.favorite && out.size() < 3)
+            out.append(QVariantMap{{"id", sticker.id}, {"path", sticker.path}, {"animated", sticker.animated}});
+    return out;
+}
+
 void Library::ensureLoaded()
 {
     if (!std::exchange(wanted_, true))

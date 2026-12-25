@@ -138,6 +138,8 @@ QVariant ChatList::data(const QModelIndex &index, int role) const
         return chatline::delivery(chat, Preview::of(chat));
     case TypingRole:
         return typing_.contains(keyOf(chat));
+    case DraftRole:
+        return drafts_.value(keyOf(chat));
     case NetworkRole:
         return networkOf(chat);
     case NetworkIconRole:
@@ -196,7 +198,7 @@ QHash<int, QByteArray> ChatList::roleNames() const
 {
     return {{AccountRole, "account"}, {ChatRole, "chat"}, {NameRole, "name"}, {AvatarRole, "avatar"}, {TimeRole, "time"}, {UnreadRole, "unread"},
         {MutedRole, "muted"}, {PinnedRole, "pinned"}, {ArchivedRole, "archived"}, {FlaggedRole, "flagged"}, {SenderRole, "sender"}, {SignRole, "sign"},
-        {PreviewRole, "preview"}, {DeletedRole, "deleted"}, {DeliveryRole, "delivery"}, {TypingRole, "typing"}, {NetworkRole, "network"},
+        {PreviewRole, "preview"}, {DeletedRole, "deleted"}, {DeliveryRole, "delivery"}, {TypingRole, "typing"}, {DraftRole, "draft"}, {NetworkRole, "network"},
         {NetworkIconRole, "networkIcon"}, {NetworkColorRole, "networkColor"}, {ViaRole, "via"}};
 }
 
@@ -361,6 +363,7 @@ void ChatList::replace(const QJsonArray &chats)
             tellRemoved(it.key());
     for (const QJsonObject &chat : std::as_const(all_))
         tell(chat);
+    Q_EMIT listed();
 }
 
 void ChatList::rebuild(bool other)
@@ -413,6 +416,18 @@ void ChatList::sayTyping(const ChatKey &key)
 {
     if (const int at = int(shown_.indexOf(key)); at >= 0)
         Q_EMIT dataChanged(index(at), index(at), {TypingRole});
+}
+
+void ChatList::setDraft(const ChatKey &key, const QString &line)
+{
+    if (line == drafts_.value(key))
+        return;
+    if (line.isEmpty())
+        drafts_.remove(key);
+    else
+        drafts_.insert(key, line);
+    if (const int at = int(shown_.indexOf(key)); at >= 0)
+        Q_EMIT dataChanged(index(at), index(at), {DraftRole});
 }
 
 void ChatList::setQuery(const QString &query)

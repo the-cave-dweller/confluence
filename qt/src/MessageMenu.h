@@ -41,6 +41,7 @@ struct Gates {
 // The entries of a message, in their order. None for one that has no menu.
 QList<Entry> entries(const QJsonObject &message, const Gates &may);
 bool canReact(const QJsonObject &message);
+bool canReply(const QJsonObject &message);
 // Whether a message is deleted at once: nobody else has one that did not leave.
 bool deletesAtOnce(const QJsonObject &message);
 
