@@ -3,6 +3,7 @@
 #include "QrCode.h"
 
 #include <QImage>
+#include <QPainterPath>
 #include <QQuickPaintedItem>
 
 class Calls;
@@ -40,6 +41,28 @@ Q_SIGNALS:
 
 private:
     qreal radius_ = 0;
+    QColor color_;
+};
+
+// The tail of a bubble, which goes on from its lowest corner towards who sent
+// it: to the right for the user's own.
+class TailItem : public QQuickPaintedItem
+{
+    Q_OBJECT
+    Q_PROPERTY(bool mine MEMBER mine_ NOTIFY repaint)
+    Q_PROPERTY(QColor color MEMBER color_ NOTIFY repaint)
+public:
+    // How far it reaches, which is what there is between a bubble and a face,
+    // and how high it is.
+    static constexpr int WIDTH = 6, HEIGHT = 13;
+    explicit TailItem(QQuickItem *parent = nullptr);
+    static QPainterPath shape(bool mine);
+    void paint(QPainter *painter) override;
+Q_SIGNALS:
+    void repaint();
+
+private:
+    bool mine_ = false;
     QColor color_;
 };
 

@@ -177,6 +177,9 @@ Conversation::Conversation(Link *link, Accounts *accounts, ChatList *chats, Tran
     });
     countdown_.setInterval(1000);
     connect(&countdown_, &QTimer::timeout, this, &Conversation::count);
+    midnight_.setSingleShot(true);
+    connect(&midnight_, &QTimer::timeout, this, &Conversation::refreshDays);
+    refreshDays();
     notice_.setInterval(NOTICE_MS);
     connect(&notice_, &QTimer::timeout, this, [this] {
         link_->send({{"method", "typing"}, {"account", recordingIn_.first}, {"chat", recordingIn_.second}, {"active", true}, {"voice", true}});
@@ -262,7 +265,8 @@ QHash<int, QByteArray> Conversation::roleNames() const
         {WaveformRole, "waveform"}, {CaptionRole, "caption"}, {WhoRole, "who"}, {UnheardRole, "unheard"}, {PlayedRole, "played"},
         {ProblemRole, "problem"}, {RetryRole, "retry"}, {WaitRole, "waits"}, {UploadRole, "goesUp"}, {StoppableRole, "stoppable"},
         {QualityRole, "quality"}, {PartsRole, "parts"}, {JoinedRole, "joined"}, {NewsRole, "news"}, {MenuRole, "hasMenu"}, {AnswerRole, "answers"},
-        {PlaceRole, "place"}, {FaceRole, "face"}, {SenderColorRole, "senderColor"}, {QuoteColorRole, "quoteColor"}, {CardRole, "card"}};
+        {PlaceRole, "place"}, {FaceRole, "face"}, {SenderColorRole, "senderColor"}, {QuoteColorRole, "quoteColor"}, {OddRole, "odd"},
+        {CardRole, "card"}};
 }
 
 QVariant Conversation::data(const QModelIndex &index, int role) const
@@ -273,12 +277,19 @@ QVariant Conversation::data(const QModelIndex &index, int role) const
     if (role == DayRole) {
         // The message that starts a day carries its name.
         const QDate day = messages::dayOf(items_[row].place.time);
-        return row + 1 == items_.size() || messages::dayOf(items_[row + 1].place.time) != day ? messages::dayText(day) : QString();
+        return row + 1 == items_.size() || messages::dayOf(items_[row + 1].place.time) != day ? messages::dayText(day, today()) : QString();
     }
     if (role == NewsRole)
-        return !marked_.isEmpty() && shownAt(marked_) == row;
+        return stripAt() == row;
     if (role == PlaceRole)
-        return senders::name(senders::placeOf(runOf(row), int(items_.size()), [this](int at) -> const QJsonObject & { return items_[at].message; }));
+        return senders::name(placeOf(runOf(row)));
+    if (role == OddRole) {
+        if (!items_[row].message["outgoing"].toBool())
+            return false;
+        const album::Run run = runOf(row);
+        const album::Run last = senders::lastOf(run, int(items_.size()), [this](int at) -> const QJsonObject & { return items_[at].message; }, stripAt());
+        return last != run && senders::shows(placeOf(run), false, statusOf(run), statusOf(last)).mark;
+    }
     if (!GROUP_ROLES.contains(role))
         return look(items_[row], role);
     const album::Run run = runOf(row);
@@ -313,6 +324,35 @@ QVariant Conversation::data(const QModelIndex &index, int role) const
 album::Run Conversation::runOf(int row) const
 {
     return album::around(row, int(items_.size()), [this](int at) -> const QJsonObject & { return items_[at].message; });
+}
+
+QString Conversation::dayAt(int row) const
+{
+    return row < 0 || row >= items_.size() ? QString() : messages::dayText(messages::dayOf(items_[row].place.time), today());
+}
+
+void Conversation::refreshDays()
+{
+    const QDate now = today();
+    if (std::exchange(told_, now) != now && !items_.isEmpty())
+        Q_EMIT dataChanged(index(0), index(int(items_.size()) - 1), {DayRole});
+    // A second later, for it may end a little early.
+    midnight_.start(int(std::clamp<qint64>(QDateTime::currentDateTime().msecsTo(QDate::currentDate().addDays(1).startOfDay()), 0, 25 * 3600 * 1000)) + 1000);
+}
+
+int Conversation::stripAt() const
+{
+    return marked_.isEmpty() ? -1 : shownAt(marked_);
+}
+
+senders::Place Conversation::placeOf(const album::Run &run) const
+{
+    return senders::placeOf(run, int(items_.size()), [this](int at) -> const QJsonObject & { return items_[at].message; }, stripAt());
+}
+
+QString Conversation::statusOf(const album::Run &run) const
+{
+    return run.size() > 1 ? album::worst(partsOf(run)) : items_[run.last].message["status"].toString();
 }
 
 QList<QJsonObject> Conversation::partsOf(const album::Run &run) const
@@ -663,10 +703,20 @@ void Conversation::regroup(int row)
         Q_EMIT dataChanged(index(run.first), index(run.last), GROUP_ROLES);
         at = run.last;
     }
+    placeAgain(row);
+}
+
+void Conversation::placeAgain(int row)
+{
     if (items_.isEmpty())
         return;
     const int end = int(items_.size()) - 1;
-    Q_EMIT dataChanged(index(runOf(std::clamp(row - 1, 0, end)).first), index(runOf(std::clamp(row + 1, 0, end)).last), {PlaceRole});
+    const int from = runOf(std::clamp(row - 1, 0, end)).first;
+    int to = runOf(std::clamp(row + 1, 0, end)).last;
+    // What the others of its group say depends on what became of the last one.
+    while (to < end && senders::goesOn(items_.at(to + 1).message, items_.at(to).message))
+        ++to;
+    Q_EMIT dataChanged(index(from), index(to), {PlaceRole, OddRole});
 }
 
 // How it stands with the file of a message changed.
@@ -1474,8 +1524,11 @@ void Conversation::setMark(const QString &id)
 {
     const QString before = std::exchange(marked_, id);
     for (const QString &one : {before, id})
-        if (const int row = one.isEmpty() ? -1 : shownAt(one); row >= 0)
+        if (const int row = one.isEmpty() ? -1 : shownAt(one); row >= 0) {
             Q_EMIT dataChanged(index(row), index(row), {NewsRole});
+            // It parts the ones above it from those beneath, whoever sent them.
+            placeAgain(row);
+        }
 }
 
 // What is new counts as seen.

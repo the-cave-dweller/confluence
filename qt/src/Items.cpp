@@ -24,6 +24,28 @@ void DashesItem::paint(QPainter *painter)
     painter->drawRoundedRect(QRectF(thickness / 2, thickness / 2, width() - thickness, height() - thickness), radius_, radius_);
 }
 
+TailItem::TailItem(QQuickItem *parent)
+    : QQuickPaintedItem(parent)
+{
+    setImplicitSize(WIDTH, HEIGHT);
+    connect(this, &TailItem::repaint, this, [this] { update(); });
+}
+
+QPainterPath TailItem::shape(bool mine)
+{
+    QPainterPath path(QPointF(WIDTH, 0));
+    path.cubicTo(WIDTH, HEIGHT * 0.55, WIDTH * 0.6, HEIGHT * 0.88, 0, HEIGHT);
+    path.lineTo(WIDTH, HEIGHT);
+    path.closeSubpath();
+    return mine ? QTransform(-1, 0, 0, 1, WIDTH, 0).map(path) : path;
+}
+
+void TailItem::paint(QPainter *painter)
+{
+    painter->setRenderHint(QPainter::Antialiasing);
+    painter->fillPath(shape(mine_), color_);
+}
+
 RingItem::RingItem(QQuickItem *parent)
     : QQuickPaintedItem(parent)
 {

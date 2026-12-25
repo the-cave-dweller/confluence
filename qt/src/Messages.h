@@ -25,7 +25,9 @@ QString summary(const QJsonObject &message);
 QString oneLine(const QString &text);
 
 QDate dayOf(qint64 time);
-QString dayText(const QDate &day);
+// How a day is told of as of `today`: the nearer it is, the shorter. In the last
+// week its name is enough, and in the same year there is no need to say which.
+QString dayText(const QDate &day, const QDate &today = QDate::currentDate());
 // 3 December 2026
 QString dateText(const QDate &day);
 // 09:41

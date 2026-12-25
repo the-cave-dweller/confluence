@@ -8,8 +8,9 @@ Row {
     id: note
     required property var message
     required property var holder
-    // Whether the time of its message stands in it.
+    // Whether the time of its message stands in it, and says anything.
     property bool stamped: true
+    readonly property bool ended: stamped && stamp.says
     // Whose time that is: its own, or its album.
     property var stampOf: message
     readonly property bool voice: message.kind === "voice"
@@ -143,9 +144,9 @@ Row {
         // The time goes under it where there is no room beside it.
         Item {
             readonly property real rest: width - (dot.visible ? dot.width + 6 : 0)
-            readonly property bool apart: note.stamped && Math.ceil(caption.implicitWidth) + 8 + stamp.width > rest
+            readonly property bool apart: note.ended && Math.ceil(caption.implicitWidth) + 8 + stamp.width > rest
             width: parent.width
-            height: apart ? caption.height + stamp.height : Math.max(caption.height, note.stamped ? stamp.height : 0)
+            height: apart ? caption.height + stamp.height : Math.max(caption.height, note.ended ? stamp.height : 0)
             Txt {
                 id: caption
                 objectName: "voice-line"
@@ -171,12 +172,13 @@ Row {
             }
             Stamp {
                 id: stamp
-                visible: note.stamped
+                visible: note.ended
                 anchors { right: parent.right; bottom: parent.bottom }
                 message: note.stampOf
                 px: note.holder.smallPx
                 dim: note.holder.dim
-                accent: note.holder.accent
+                arrived: note.holder.arrived
+                read: note.holder.wasRead
                 failed: note.holder.failed
             }
         }

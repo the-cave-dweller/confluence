@@ -27,26 +27,49 @@ class Theme : public QObject
     Q_PROPERTY(QColor onMine MEMBER onMine_ NOTIFY changed)
     Q_PROPERTY(QColor theirs MEMBER theirs_ NOTIFY changed)
     Q_PROPERTY(QColor onTheirs MEMBER onTheirs_ NOTIFY changed)
+    // The line around a bubble of the others, which can be as light as what is
+    // behind it.
+    Q_PROPERTY(QColor theirsEdge MEMBER theirsEdge_ NOTIFY changed)
     Q_PROPERTY(QColor background MEMBER background_ NOTIFY changed)
     // The accent as text inside a bubble of the user's own, inside one of the
     // others', and straight on the background, where stickers stand.
     Q_PROPERTY(QColor mineAccent MEMBER mineAccent_ NOTIFY changed)
     Q_PROPERTY(QColor theirsAccent MEMBER theirsAccent_ NOTIFY changed)
     Q_PROPERTY(QColor backgroundAccent MEMBER backgroundAccent_ NOTIFY changed)
+    // The time of a message, and what else is a little faint in a bubble.
+    Q_PROPERTY(QColor mineDim MEMBER mineDim_ NOTIFY changed)
+    Q_PROPERTY(QColor theirsDim MEMBER theirsDim_ NOTIFY changed)
+    // The signs for how far a message of the user got, on its bubble and on the
+    // plate that stands for it: one that only arrived, and one that was read.
+    Q_PROPERTY(QColor mineArrived MEMBER mineArrived_ NOTIFY changed)
+    Q_PROPERTY(QColor mineRead MEMBER mineRead_ NOTIFY changed)
+    Q_PROPERTY(QColor plateArrived MEMBER plateArrived_ NOTIFY changed)
+    Q_PROPERTY(QColor plateRead MEMBER plateRead_ NOTIFY changed)
     // What is written straight on the background.
     Q_PROPERTY(QColor onBackground MEMBER onBackground_ NOTIFY changed)
     // Under the lines that stand on it: the days, and what happened in a chat.
     Q_PROPERTY(QColor plate MEMBER plate_ NOTIFY changed)
     Q_PROPERTY(QColor onPlate MEMBER onPlate_ NOTIFY changed)
+    Q_PROPERTY(QColor plateDim MEMBER plateDim_ NOTIFY changed)
     Q_PROPERTY(QColor error MEMBER error_ NOTIFY changed)
     Q_PROPERTY(QColor success MEMBER success_ NOTIFY changed)
     Q_PROPERTY(QColor warning MEMBER warning_ NOTIFY changed)
     Q_PROPERTY(QString wallpaper READ wallpaper NOTIFY changed)
+    // The pattern that was chosen for the background: `none`, `dots` or
+    // `doodles`. The address of its tile, which is empty while none is seen, and
+    // the side of that.
+    Q_PROPERTY(QString pattern READ pattern NOTIFY changed)
+    Q_PROPERTY(QString tile READ tile NOTIFY changed)
+    Q_PROPERTY(int tileSide READ tileSide NOTIFY changed)
     // Factor of the text of messages.
     Q_PROPERTY(qreal messageScale READ messageScale NOTIFY changed)
     Q_PROPERTY(int radius READ radius NOTIFY changed)
-    // The corner a bubble has at the side of who speaks.
-    Q_PROPERTY(int tail READ tail NOTIFY changed)
+    // Whether the tail of a bubble is drawn outside of it, and is not only a
+    // corner.
+    Q_PROPERTY(bool drawnTails READ drawnTails NOTIFY changed)
+    // Whether every message has its time, and not only the last of those that
+    // one person sent in a row.
+    Q_PROPERTY(bool timeAlways READ timeAlways NOTIFY changed)
     // Whether the network of a chat is a strip of its colour at the side of
     // the row, and not a mark on its picture.
     Q_PROPERTY(bool networkEdge READ networkEdge NOTIFY changed)
@@ -58,7 +81,8 @@ class Theme : public QObject
     // How much of its text's colour a quote has over the bubble it is in.
     Q_PROPERTY(qreal quoteTint READ quoteTint CONSTANT)
     // The settings themselves, by the names of the file; unset ones are
-    // missing.
+    // missing. The colours are those of the ready-made theme, if there is one, as
+    // it is in the light or in the dark.
     Q_PROPERTY(QVariantMap look READ look NOTIFY changed)
     // [{name, title, accent}]
     Q_PROPERTY(QVariantList presets READ presets CONSTANT)
@@ -69,24 +93,34 @@ public:
     QString wallpaper() const { return look_["wallpaper"].toString(); }
     qreal messageScale() const;
     int radius() const;
-    int tail() const { return look_["radius"].isDouble() ? radius() : 4; }
+    QString pattern() const;
+    QString tile() const;
+    int tileSide() const;
+    bool drawnTails() const { return look_["tails"].toString() == QLatin1String("drawn"); }
     bool networkEdge() const { return look_["network_mark"].toString() == QLatin1String("edge"); }
     // Off for anything that is no answer to it.
     bool compact() const { return look_["compact"].toBool(); }
+    bool timeAlways() const { return look_["time_always"].toBool(); }
     static constexpr qreal quoteTint() { return 0.07; }
     QVariantMap look() const;
     QVariantList presets() const;
+
+    // How round the corners of a bubble are: the two above and the two below,
+    // from left to right. Between those that belong together they are less so at
+    // the side of who sent them, and the one at the last of them points there.
+    // What is `drawn` outside of that one needs a corner to go on from.
+    Q_INVOKABLE static QList<int> corners(int radius, bool drawn, bool begins, bool ends, bool mine);
+
+    // Those of a picture in it, which lies a little inside. `which`: the ones
+    // that are round, of `album::Corner`.
+    Q_INVOKABLE static QList<int> within(const QList<int> &corners, int which);
 
     // Changes a setting and saves; `undefined` or null goes back to the
     // default.
     Q_INVOKABLE void set(const QString &key, const QVariant &value);
     Q_INVOKABLE void applyPreset(const QString &name);
 
-    // The contrast of two solid colours, 1 to 21, as the guidelines for
-    // readable text measure it.
-    static qreal contrast(const QColor &a, const QColor &b);
-    // `color`, as little changed as possible, so that it reads as text on
-    // `on`: taken towards white on a dark ground, towards black on a light one.
+    // See `shades::readable`.
     Q_INVOKABLE static QColor readable(const QColor &color, const QColor &on);
     // One of the colours for the names of people, see `senders::colorOf`, as it
     // reads on the ground of a bubble, or in a quote on that.
@@ -99,13 +133,22 @@ protected:
     bool eventFilter(QObject *object, QEvent *event) override;
 
 private:
-    void load();
+    // The accent in use while none is chosen.
+    static QColor systemAccent();
+    // Whether a pattern is seen: not under a picture.
+    bool patterned() const;
+    // Reads the file; whether it says something else than what is in use.
+    bool load();
     void save();
     void apply();
 
     QFileSystemWatcher watcher_;
-    QJsonObject look_;
+    // As it is kept, and with the colours of its theme as they are now.
+    QJsonObject look_, worn_;
+    // Whether what was read has yet to be looked at for the theme it has.
+    bool unsettled_ = false;
     bool dark_ = false, applying_ = false;
-    QColor window_, card_, text_, dim_, line_, hover_, press_, accent_, onAccent_, accentText_, mine_, onMine_, theirs_, onTheirs_, mineAccent_, theirsAccent_, backgroundAccent_, background_, onBackground_, plate_, onPlate_, error_, success_, warning_;
+    QColor window_, card_, text_, dim_, line_, hover_, press_, accent_, onAccent_, accentText_, mine_, onMine_, theirs_, onTheirs_, theirsEdge_, mineAccent_, theirsAccent_, backgroundAccent_, mineDim_, theirsDim_, plateDim_,
+        mineArrived_, mineRead_, plateArrived_, plateRead_, background_, onBackground_, plate_, onPlate_, error_, success_, warning_;
     int fontSize_ = 15, small_ = 13;
 };

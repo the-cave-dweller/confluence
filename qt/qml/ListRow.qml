@@ -127,6 +127,7 @@ Base.AbstractButton {
                 spacing: 5
                 Delivery {
                     objectName: "chat-status"
+                    anchors.verticalCenter: parent.verticalCenter
                     status: row.status
                 }
                 Txt {

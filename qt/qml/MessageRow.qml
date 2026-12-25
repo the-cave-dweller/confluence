@@ -60,6 +60,8 @@ Item {
     required property string face
     required property int senderColor
     required property int quoteColor
+    // It says what became of it though it is not the last of those.
+    required property bool odd
     // What its first link leads to, if that is known.
     required property var card
     property int most: 760
@@ -77,8 +79,15 @@ Item {
     // last of those that belong together.
     readonly property bool faced: Chat.faces && !outgoing && !service && !joined
     readonly property int faceRoom: faced ? 32 + 6 : 0
+    // Whether it is the first of those that belong together, and the last. That
+    // one has the time for all of them, unless each has its own.
+    readonly property bool begins: place === "single" || place === "first"
+    readonly property bool ends: place === "single" || place === "last"
+    readonly property bool timed: Theme.timeAlways || ends
     // Between it and the one above.
-    readonly property int apart: 6
+    readonly property int apart: begins ? 8 : 2
+    // Where the middle is of the line with the day it starts, if it does.
+    readonly property real dayLine: day !== "" ? heading.y + heading.height / 2 : -1
     height: joined ? 0 : apart + (heading.visible ? heading.height + 10 : 0) + (strip.visible ? strip.height + 6 : 0) + (service ? line.height + 6 : bubble.height)
 
     // Whether something at a point of it is there to be clicked.
@@ -96,8 +105,9 @@ Item {
 
     component ServiceLine: Rectangle {
         property alias text: words.text
+        property alias weight: words.font.weight
         anchors.horizontalCenter: parent.horizontalCenter
-        width: words.width + 22
+        width: words.width + 24
         height: words.height + 8
         radius: Math.min(12, height / 2)
         color: Theme.plate
@@ -113,7 +123,7 @@ Item {
         }
     }
 
-    ServiceLine { id: heading; visible: row.day !== ""; y: row.apart + 4; text: row.day }
+    ServiceLine { id: heading; visible: row.day !== ""; y: row.apart + 4; text: row.day; weight: Font.Bold }
     // Over a picture as well there is something behind it.
     Rectangle {
         id: strip
@@ -146,7 +156,7 @@ Item {
     }
     Loader {
         objectName: "face-place"
-        active: row.faced && (row.place === "single" || row.place === "last")
+        active: row.faced && row.ends
         anchors.bottom: parent.bottom
         x: row.side
         transform: Translate { x: row.by }
@@ -165,7 +175,10 @@ Item {
             id: light
             anchors.fill: parent
             anchors.margins: -4
-            radius: parent.radius + 4
+            topLeftRadius: bubble.corners[0] + 4
+            topRightRadius: bubble.corners[1] + 4
+            bottomLeftRadius: bubble.corners[2] + 4
+            bottomRightRadius: bubble.corners[3] + 4
             color: "transparent"
             border.width: 3
             border.color: Theme.accentText

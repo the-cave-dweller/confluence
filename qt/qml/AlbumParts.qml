@@ -34,10 +34,13 @@ Column {
     readonly property color ink: holder.ink
     readonly property color accent: holder.accent
     readonly property color dim: holder.dim
+    readonly property color arrived: holder.arrived
+    readonly property color wasRead: holder.wasRead
     readonly property color failed: holder.failed
     readonly property int px: holder.px
     readonly property int smallPx: holder.smallPx
     readonly property int room: holder.inside
+    readonly property var corners: holder.corners
     readonly property var list: null
     function openMenu(position, part) { holder.openMenu(mapToItem(holder, position), part); }
     // The part at a point of it, if there is one.
@@ -80,7 +83,7 @@ Column {
         }
         StampPill {
             id: stamp
-            visible: album.holder.stampOnPicture
+            visible: album.holder.stampOnPicture && says
             anchors { right: parent.right; bottom: parent.bottom; margins: 6 }
             message: album.holder.message
             px: Math.min(album.smallPx, 15)

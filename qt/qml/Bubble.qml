@@ -33,9 +33,17 @@ Rectangle {
     // What it is written on, and the accent that reads there.
     readonly property color ground: bare ? Theme.background : mine ? Theme.mine : Theme.theirs
     readonly property color accent: bare ? Theme.backgroundAccent : mine ? Theme.mineAccent : Theme.theirsAccent
-    readonly property color dim: Qt.alpha(ink, 0.68)
-    readonly property color failed: Theme.readable(Theme.error, ground)
+    readonly property color dim: bare ? Theme.plateDim : mine ? Theme.mineDim : Theme.theirsDim
+    // Of the signs for how far it got.
+    readonly property color arrived: bare ? Theme.plateArrived : Theme.mineArrived
+    readonly property color wasRead: bare ? Theme.plateRead : Theme.mineRead
+    readonly property color failed: Theme.readable(Theme.error, bare ? Theme.plate : ground)
+    // How round it is, see `Theme.corners`.
+    readonly property var corners: Theme.corners(Theme.radius, Theme.drawnTails, message.begins, message.ends, mine)
     readonly property int pad: bare ? 4 : 12
+    // What there is around a line that has a plate under it.
+    readonly property int beside: bare ? 8 : 0
+    readonly property int above: bare ? 2 : 0
     // Around a picture. One that moves has square corners, which must not
     // stick out of the round ones of the bubble.
     readonly property int edge: !pictured ? pad : (album ? parts.some(part => part.animated) : message.animated) ? Math.max(3, Math.ceil(Theme.radius * 0.3)) : 3
@@ -51,12 +59,26 @@ Rectangle {
     readonly property int px: Math.round(Theme.fontSize * Theme.messageScale)
     readonly property int smallPx: Math.max(11, Math.round(Theme.small * Theme.messageScale))
 
-    width: Math.max(content.wanted, media ? (attachment.item?.wanted ?? 0) + 2 * edge : 0, 40 + 2 * pad)
+    // Whether the time goes under what is in it, and not on a picture or beside
+    // the length of a sound. It stands in the last line of what is written where
+    // nothing comes after that and there is room left.
+    readonly property bool stamped: stamp.says && !stampOnPicture && !stampInRow && !sound
+    readonly property real closing: words.last + 8 + Math.ceil(stamp.width)
+    readonly property real broad: Math.max(content.wanted, media ? (attachment.item?.wanted ?? 0) + 2 * edge : 0, 40 + 2 * pad)
+    readonly property bool trails: stamped && !bare && message.body !== "" && !message.card && message.reactions.length === 0
+        && words.effectiveHorizontalAlignment === Text.AlignLeft && closing <= Math.max(broad - 2 * pad, words.lineCount === 1 ? across : 0)
+
+    // Whole, so that the edges of those above one another are in one line.
+    width: Math.ceil(trails ? Math.max(broad, closing + 2 * pad) : broad)
     height: content.y + content.height + (bare ? 2 : stampOnPicture && !given.active && !waits.visible && !problem.visible ? edge : 7)
     color: bare ? "transparent" : mine ? Theme.mine : Theme.theirs
-    radius: Theme.radius
-    bottomLeftRadius: mine ? Theme.radius : Theme.tail
-    bottomRightRadius: mine ? Theme.tail : Theme.radius
+    topLeftRadius: corners[0]
+    topRightRadius: corners[1]
+    bottomLeftRadius: corners[2]
+    bottomRightRadius: corners[3]
+    // One of the others can be as light as what is behind it.
+    border.width: bare || mine ? 0 : 1
+    border.color: Theme.theirsEdge
     objectName: "bubble"
 
     // `part`: whose menu it is in an album. Without it, that of the one that is
@@ -74,6 +96,15 @@ Rectangle {
         });
     }
 
+    // What stands over and under a sticker covers the pattern behind it.
+    component Plate: Rectangle {
+        objectName: "plate"
+        radius: Math.min(12, height / 2)
+        color: Theme.plate
+        border.width: 1
+        border.color: Qt.alpha(Theme.onPlate, 0.13)
+    }
+
     TapHandler {
         acceptedButtons: Qt.LeftButton
         onLongPressed: bubble.openMenu(point.position)
@@ -85,8 +116,8 @@ Rectangle {
     Column {
         id: content
         readonly property real wanted: 2 * bubble.pad + Math.max(who.visible ? who.width : 0, quote.item?.width ?? 0,
-            words.visible ? words.width : 0, card.item?.width ?? 0, given.item?.width ?? 0, stamp.visible ? stamp.width : 0, problem.visible ? problem.width : 0,
-            waits.visible ? waits.width : 0)
+            words.visible ? words.width : 0, card.item?.width ?? 0, given.item?.width ?? 0, bubble.stamped ? stamp.width + 2 * bubble.beside : 0,
+            problem.visible ? problem.width : 0, waits.visible ? waits.width : 0)
         width: parent.width
         y: bubble.bare ? 2 : bubble.pictured && !who.visible && !quote.visible ? bubble.edge : 8
         spacing: 4
@@ -95,14 +126,20 @@ Rectangle {
             id: who
             visible: text !== ""
             x: bubble.pad
-            text: bubble.message.sender
+            // Only over the first of those that belong together.
+            text: bubble.message.begins ? bubble.message.sender : ""
             width: Math.min(implicitWidth, bubble.across)
+            leftPadding: bubble.beside
+            rightPadding: bubble.beside
+            topPadding: bubble.above
+            bottomPadding: bubble.above
             objectName: "sender"
-            color: Theme.senderColor(bubble.message.senderColor, bubble.ground)
+            color: Theme.senderColor(bubble.message.senderColor, bubble.bare ? Theme.plate : bubble.ground)
             font.pixelSize: bubble.smallPx
             font.weight: Font.Bold
             wrapMode: Text.NoWrap
             elide: Text.ElideRight
+            Plate { visible: bubble.bare; anchors.fill: parent; z: -1 }
         }
         Loader {
             id: quote
@@ -126,7 +163,9 @@ Rectangle {
                 containmentMask: Item { y: (answered.height - height) / 2; width: answered.width; height: Math.max(44, answered.height) }
                 background: Rectangle {
                     radius: 5
-                    color: Qt.alpha(bubble.ink, answered.pressed ? 0.16 : answered.hovered ? 0.1 : Theme.quoteTint)
+                    // Over a sticker nothing else covers the pattern behind it.
+                    readonly property color tint: Qt.alpha(bubble.ink, answered.pressed ? 0.16 : answered.hovered ? 0.1 : Theme.quoteTint)
+                    color: bubble.bare ? Qt.tint(bubble.ground, tint) : tint
                     border.width: answered.visualFocus ? 2 : 0
                     border.color: bubble.accent
                     Rectangle { objectName: "quote-bar"; width: 3; height: parent.height; radius: 1.5; color: answered.tone }
@@ -182,6 +221,9 @@ Rectangle {
         Written {
             id: words
             objectName: "words"
+            // Where its last line ends.
+            property real last: 0
+            onLineLaidOut: line => { if (line.isLast) last = Math.ceil(line.implicitWidth); }
             readonly property bool own: ["deleted", "unsupported"].indexOf(bubble.message.kind) < 0
             visible: text !== ""
             x: bubble.pad
@@ -207,16 +249,12 @@ Rectangle {
             visible: active
             sourceComponent: Reactions { holder: bubble }
         }
-        Stamp {
-            id: stamp
-            // Under a sound it stands beside its length.
-            visible: !bubble.stampOnPicture && !bubble.stampInRow && !bubble.sound
-            x: bubble.width - bubble.pad - width
-            message: bubble.message
-            px: bubble.smallPx
-            dim: bubble.dim
-            accent: bubble.accent
-            failed: bubble.failed
+        // Where the time goes when it has a line of its own.
+        Item {
+            id: under
+            visible: bubble.stamped && !bubble.trails
+            width: 1
+            height: stamp.height + 2 * bubble.above
         }
         // What it waits for.
         Txt {
@@ -226,9 +264,14 @@ Rectangle {
             x: bubble.width - bubble.pad - width
             text: bubble.message.waits
             width: Math.min(Math.ceil(implicitWidth), bubble.across)
+            leftPadding: bubble.beside
+            rightPadding: bubble.beside
+            topPadding: bubble.above
+            bottomPadding: bubble.above
             color: bubble.dim
             font.pixelSize: bubble.smallPx
             horizontalAlignment: Text.AlignRight
+            Plate { visible: bubble.bare; anchors.fill: parent; z: -1 }
         }
         // That it was not sent, and why. A tap sends it again, if it can be.
         Column {
@@ -236,6 +279,8 @@ Rectangle {
             visible: bubble.message.status === "failed" || why.text !== ""
             x: bubble.width - bubble.pad - width
             width: Math.max(unsent.visible ? unsent.width : 0, why.text !== "" ? why.width : 0)
+            topPadding: bubble.above
+            bottomPadding: bubble.above
             Base.AbstractButton {
                 id: unsent
                 objectName: "retry"
@@ -258,6 +303,8 @@ Rectangle {
                         anchors.verticalCenter: parent.verticalCenter
                         text: bubble.message.retry ? T.of("Not sent. Tap to retry") : T.of("Not sent")
                         width: Math.min(Math.ceil(implicitWidth), bubble.across)
+                        leftPadding: bubble.beside
+                        rightPadding: bubble.beside
                         color: bubble.failed
                         opacity: unsent.pressed ? 0.6 : 1
                         font.pixelSize: bubble.smallPx
@@ -274,10 +321,52 @@ Rectangle {
                 anchors.right: parent.right
                 text: bubble.message.problem
                 width: Math.min(Math.ceil(implicitWidth), bubble.across)
+                leftPadding: bubble.beside
+                rightPadding: bubble.beside
                 color: bubble.dim
                 font.pixelSize: bubble.smallPx
                 horizontalAlignment: Text.AlignRight
             }
         }
+    }
+    Plate {
+        objectName: "stamp-plate"
+        visible: bubble.bare && bubble.stamped
+        x: stamp.x - bubble.beside
+        y: stamp.y - bubble.above
+        width: stamp.width + 2 * bubble.beside
+        height: stamp.height + 2 * bubble.above
+    }
+    Stamp {
+        id: stamp
+        visible: bubble.stamped
+        x: Math.floor(bubble.width - bubble.pad - bubble.beside - width)
+        y: content.y + (bubble.trails ? words.y + words.height - height : under.y + bubble.above)
+        message: bubble.message
+        px: bubble.smallPx
+        dim: bubble.dim
+        arrived: bubble.arrived
+        read: bubble.wasRead
+        failed: bubble.failed
+    }
+    // One for all that is said of what was not sent, behind it.
+    Plate {
+        objectName: "problem-plate"
+        visible: bubble.bare && (bubble.message.status === "failed" || bubble.message.problem !== "")
+        z: -1
+        x: problem.x
+        y: content.y + problem.y
+        width: problem.width
+        height: problem.height
+    }
+    // The tail outside of it. It takes no room of its own: what lies around
+    // leaves enough. It covers the line around the bubble where they meet.
+    Tail {
+        objectName: "tail"
+        visible: Theme.drawnTails && bubble.message.ends && !bubble.bare
+        x: bubble.mine ? bubble.width : 1 - width
+        y: bubble.height - height
+        mine: bubble.mine
+        color: bubble.color
     }
 }

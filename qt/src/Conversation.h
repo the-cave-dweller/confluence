@@ -114,6 +114,9 @@ public:
         // the user. The same number of who wrote what it answers, as far as
         // that is known.
         PlaceRole, FaceRole, SenderColorRole, QuoteColorRole,
+        // Whether it says what became of it though it is not the last of those:
+        // it is something else than of that one.
+        OddRole,
         // {link, site, title, description, picture, width, height}: what the
         // first link in it leads to, once that is known and wanted.
         CardRole,
@@ -280,6 +283,14 @@ public:
     // Shows a message of the conversation, now or as soon as it is loaded:
     // `reached` tells where it is.
     Q_INVOKABLE void reach(const QString &message);
+    // The day of the message in a row, as the line over the first one of it says.
+    Q_INVOKABLE QString dayAt(int row) const;
+    // Which day it is, by which the others are told. Tests take another one.
+    static inline QDate (*today)() = &QDate::currentDate;
+    // Tells the days anew if it is another one than when they were told. That is
+    // done at midnight, and has to be when the user comes back: a phone that
+    // slept meanwhile did not count the hours.
+    void refreshDays();
     // {who, when, text}: what a viewer says about a message.
     QVariantMap about(const QJsonObject &message) const;
     // What a role says of a message of this conversation, loaded or not. The
@@ -486,6 +497,14 @@ private:
     // beside it, or have parted them. That goes for a bubble as well as for what
     // one person sent in a row.
     void regroup(int row);
+    // The bubbles around a row may have another place among those that belong
+    // together.
+    void placeAgain(int row);
+    // The row under the line that says where the new ones begin; -1 without one.
+    int stripAt() const;
+    senders::Place placeOf(const album::Run &run) const;
+    // What became of all that is in a bubble.
+    QString statusOf(const album::Run &run) const;
     void setLoading(bool loading);
     void lookFor();
     void page(const QJsonArray &messages);
@@ -584,6 +603,9 @@ private:
     int turn_ = 0;
     // Runs while a message on the list waits for some seconds to pass.
     QTimer countdown_;
+    // The day by which the others were told, and what runs until it ends.
+    QDate told_;
+    QTimer midnight_;
     // Where a voice message is being recorded, and what says it again: what the
     // other side shows of it goes by itself after a few seconds.
     ChatKey recordingIn_;

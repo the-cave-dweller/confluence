@@ -2652,6 +2652,96 @@ private Q_SLOTS:
         QVERIFY(!chat_->faces());
     }
 
+    // The last of those that belong together tells what became of all of them. One
+    // of the others only says so when it is something else, and it does as soon as
+    // that is known.
+    void oneThatWentAnotherWayThanTheLastSaysSo()
+    {
+        const auto own = [](const char *id, qint64 time, const char *status) {
+            QJsonObject out = message(id, time);
+            out["sender"] = "me";
+            out["outgoing"] = true;
+            out["status"] = status;
+            return out;
+        };
+        const auto odd = [this] {
+            QStringList out;
+            for (int row = chat_->rowCount() - 1; row >= 0; --row)
+                if (chat_->index(row).data(Conversation::OddRole).toBool())
+                    out.append(chat_->index(row).data(Conversation::IdRole).toString());
+            return out.join(' ');
+        };
+        store_ = {message("m0", 500), own("m1", 1000, "read"), own("m2", 2000, "read"), own("m3", 3000, "delivered"), message("m4", 4000)};
+        open();
+        QCOMPARE(odd(), "m1 m2");
+        QSignalSpy told(chat_.get(), &QAbstractItemModel::dataChanged);
+        const auto toldOf = [&](const char *id) {
+            return std::any_of(told.begin(), told.end(), [&](const QList<QVariant> &one) {
+                for (int row = one[0].toModelIndex().row(); row <= one[1].toModelIndex().row(); ++row)
+                    if (one[2].value<QList<int>>().contains(Conversation::OddRole) && chat_->index(row).data(Conversation::IdRole).toString() == QLatin1String(id))
+                        return true;
+                return false;
+            });
+        };
+        peer_->say(reported({own("m3", 3000, "read")}));
+        QTRY_COMPARE(odd(), "");
+        QVERIFY(toldOf("m1") && toldOf("m2"));
+        // One that did not leave says so whatever became of the others.
+        peer_->say(reported({own("m2", 2000, "failed")}));
+        QTRY_COMPARE(odd(), "m2");
+        peer_->say(reported({own("m3", 3000, "failed")}));
+        QTRY_COMPARE(odd(), "m1 m2");
+    }
+
+    void theDayOfARowIsKnown()
+    {
+        fill(3, [](int i) -> qint64 { return i * 1000; });
+        open();
+        QCOMPARE(chat_->dayAt(-1), "");
+        QCOMPARE(chat_->dayAt(chat_->rowCount()), "");
+        // That of the line over the first one of it, also where that is not.
+        const QString day = chat_->index(chat_->rowCount() - 1).data(Conversation::DayRole).toString();
+        QVERIFY(!day.isEmpty() && chat_->index(0).data(Conversation::DayRole).toString().isEmpty());
+        QCOMPARE(chat_->dayAt(0), day);
+    }
+
+    // The line over a day and what is told of it while the user scrolls say the
+    // same, also once it is another one.
+    void theDaysAreToldAnewWhenAnotherOneBegins()
+    {
+        const auto labels = [this] {
+            QStringList out;
+            for (int row = 0; row < chat_->rowCount(); ++row)
+                if (const QString day = chat_->index(row).data(Conversation::DayRole).toString(); !day.isEmpty())
+                    out.append(day);
+            return out;
+        };
+        const QDateTime noon(QDate::currentDate(), QTime(12, 0));
+        fill(3, [&](int i) -> qint64 { return noon.addDays(i - 2).toMSecsSinceEpoch(); });
+        open();
+        const QString weekday = labels().last();
+        QCOMPARE(labels(), QStringList({text("Today"), text("Yesterday"), weekday}));
+        QSignalSpy changed(chat_.get(), &Conversation::dataChanged);
+        chat_->refreshDays();
+        QCOMPARE(changed.size(), 0);
+        const auto restore = qScopeGuard([before = Conversation::today] { Conversation::today = before; });
+        Conversation::today = [] { return QDate::currentDate().addDays(1); };
+        chat_->refreshDays();
+        QCOMPARE(changed.size(), 1);
+        QCOMPARE(changed[0][0].toModelIndex().row(), 0);
+        QCOMPARE(changed[0][1].toModelIndex().row(), 2);
+        QCOMPARE(changed[0][2].value<QList<int>>(), QList<int>{Conversation::DayRole});
+        QCOMPARE(labels()[0], text("Yesterday"));
+        for (int row = 0; row < 3; ++row)
+            QCOMPARE(chat_->dayAt(row), labels()[row]);
+        // A weekday is not kept for longer than a week.
+        Conversation::today = [] { return QDate::currentDate().addDays(6); };
+        chat_->refreshDays();
+        QCOMPARE(changed.size(), 2);
+        QVERIFY(labels()[2] != weekday);
+        QCOMPARE(chat_->dayAt(2), labels()[2]);
+    }
+
     // The words of an album stand where they belong, and a tap on one of its
     // reactions is about the part that has it.
     void theWordsAndReactionsOfAnAlbumBelongToItsParts()

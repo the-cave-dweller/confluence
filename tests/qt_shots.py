@@ -7,7 +7,7 @@ there is no display, the bus address leads nowhere and HOME is a new folder.
 Nor does it reach a real camera, microphone or sound card: it fails if a
 program of the run holds one open.
 
-    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene absent|bubbles|calls|camera|conversation|demo|details|full|leave|limited|looks|media|messages|older|photos|replaced|rows|sends|settings|states|tabs|trouble|voice]...
+    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene absent|bubbles|calls|camera|conversation|demo|details|full|groups|leave|limited|looks|media|messages|older|photos|replaced|rows|sends|settings|states|tabs|trouble|voice]...
                               [--scheme dark|light] [--motion on|off] [--lang es_MX.UTF-8]
                               [--bin DIR] [--app BINARY] [--daemon BINARY] [--older-service]
 
@@ -16,7 +16,10 @@ account; the others use tests/qt_fake_daemon.py, which has more networks and
 contacts nothing. `bubbles` is what is inside one: who it is from, what it
 quotes, its files with their words, what others gave it, and where its links
 lead, which is only asked for once the user wants it; `sends` is the same with
-what the demo account has, and with what waits to be sent or did not leave.
+what the demo account has, and with what waits to be sent or did not leave. `groups`
+is what a conversation looks like as a whole, in light and in dark whatever
+--scheme says: the messages that belong together, every ready-made theme, the
+patterns, the tails, the ticks and the day that is told while it is scrolled.
 `conversation` goes from the header of one to its end: its menu, what waits to
 be sent, which is there again after the interface was killed, what is new and
 what has nothing; `states` is the same with networks that go away. In
@@ -69,8 +72,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 from daemon_smoke import Client, built, stage_sends, write_png  # noqa: E402
 
-SCENES = ["absent", "bubbles", "calls", "camera", "conversation", "demo", "details", "full", "leave", "limited", "looks", "media", "messages", "older", "photos", "replaced", "rows", "sends", "settings", "states", "tabs", "trouble", "voice"]
-SIZES = {scene: ["360x720", "1100x720"] for scene in ("bubbles", "calls", "camera", "conversation", "limited", "media", "messages", "photos", "rows", "sends", "settings", "states", "tabs", "voice")}
+SCENES = ["absent", "bubbles", "calls", "camera", "conversation", "demo", "details", "full", "groups", "leave", "limited", "looks", "media", "messages", "older", "photos", "replaced", "rows", "sends", "settings", "states", "tabs", "trouble", "voice"]
+SIZES = {scene: ["360x720", "1100x720"] for scene in ("bubbles", "calls", "camera", "conversation", "groups", "limited", "media", "messages", "photos", "rows", "sends", "settings", "states", "tabs", "voice")}
 SIZES["details"] = ["360x720", "1100x720", "1300x720"]
 # Those with the real daemon.
 REAL = ("conversation", "demo", "sends")
@@ -226,6 +229,8 @@ def run(options, scene, size):
             env["FAKE_PHOTOS"] = "1"
         if scene == "bubbles":
             env["FAKE_BUBBLES"] = "1"
+        if scene == "groups":
+            env["FAKE_GROUPS"] = "1"
         if scene == "limited":
             env["FAKE_WITHOUT"] = "switches,storage,caps,chat_actions"
         if scene in ("details", "limited"):
@@ -333,7 +338,7 @@ def run(options, scene, size):
             with open(look) as f:
                 saved = json.load(f)
             wanted = {"scheme": "dark", "accent": "#123456", "text_percent": 130, "radius": 4, "bubble_mine": None, "motion": "system", "media_motion": None,
-                      "network_mark": "badge", "compact": False, "other": "kept"}
+                      "network_mark": "badge", "compact": False, "preset": None, "pattern": "doodles", "tails": "drawn", "time_always": False, "other": "kept"}
             if any(saved.get(key, "missing") != value for key, value in wanted.items()):
                 print("the appearance file is not as expected:", saved)
                 code = 1

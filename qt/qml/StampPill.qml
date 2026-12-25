@@ -7,6 +7,8 @@ Rectangle {
     id: pill
     required property var message
     property int px: Theme.small
+    // Whether there is anything in it.
+    readonly property bool says: stamp.says
 
     width: stamp.width + 14
     height: stamp.height + 6
@@ -18,7 +20,8 @@ Rectangle {
         message: pill.message
         px: pill.px
         dim: "#ffffff"
-        accent: "#9fd0ff"
+        arrived: "#ffffff"
+        read: "#7cc7ff"
         failed: "#ffb4ab"
     }
 }

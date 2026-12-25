@@ -5,6 +5,7 @@
 #include "Texts.h"
 
 #include <QDateTime>
+#include <QLocale>
 #include <QTemporaryDir>
 
 // What is said of a message.
@@ -18,6 +19,44 @@ class MessagesTest : public QObject
     static QJsonObject words(const char *body) { return {{"id", "m"}, {"sender_name", "Ana"}, {"content", QJsonObject{{"type", "text"}, {"body", body}}}}; }
 
 private Q_SLOTS:
+    void aDayIsToldOfTheShorterTheNearerItIs()
+    {
+        const auto told = [](const QDate &day, const QDate &now) { return messages::dayText(day, now); };
+        const auto name = [](const QDate &day) {
+            const QString text = QLocale().dayName(day.dayOfWeek());
+            return text.left(1).toUpper() + text.mid(1);
+        };
+        const auto date = [](const QDate &day) { return text("%-d %B").replace("%-d", QString::number(day.day())).replace("%B", QLocale().monthName(day.month())); };
+        QDate now(2026, 1, 1);
+        QCOMPARE(told(now, now), text("Today"));
+        // The year before ended yesterday.
+        QCOMPARE(told({2025, 12, 31}, now), text("Yesterday"));
+        QCOMPARE(told({2025, 12, 30}, now), name({2025, 12, 30}));
+        QCOMPARE(told({2025, 12, 26}, now), name({2025, 12, 26}));
+        // A week ago it was a day of the same name.
+        QCOMPARE(told({2025, 12, 25}, now), messages::dateText({2025, 12, 25}));
+        QCOMPARE(told({2025, 1, 1}, now), messages::dateText({2025, 1, 1}));
+        now = {2026, 12, 31};
+        QCOMPARE(told({2026, 12, 25}, now), name({2026, 12, 25}));
+        QCOMPARE(told({2026, 12, 24}, now), date({2026, 12, 24}));
+        QCOMPARE(told({2026, 1, 1}, now), date({2026, 1, 1}));
+        QVERIFY(told({2025, 12, 31}, now).contains("2025"));
+        // A clock that is ahead somewhere else.
+        QCOMPARE(told({2027, 1, 1}, now), messages::dateText({2027, 1, 1}));
+        QCOMPARE(told({2027, 1, 2}, now), messages::dateText({2027, 1, 2}));
+        // After the last day of a February of 29.
+        QCOMPARE(told({2028, 2, 29}, {2028, 3, 1}), text("Yesterday"));
+    }
+
+    void aLabelBeginsWithACapital()
+    {
+        const QDate now(2026, 12, 31);
+        for (int ago = 0; ago < 400; ++ago) {
+            const QString label = messages::dayText(now.addDays(-ago), now);
+            QVERIFY2(!label.isEmpty() && !label.at(0).isLower(), qPrintable(label));
+        }
+    }
+
     void whatAWaitingMessageWaitsFor()
     {
         constexpr qint64 now = 1'766'500'000'000;

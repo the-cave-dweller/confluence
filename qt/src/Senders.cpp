@@ -18,6 +18,11 @@ bool isLine(const QJsonObject &message)
 
 } // namespace
 
+bool senders::begins(Place place)
+{
+    return place == Place::Single || place == Place::First;
+}
+
 bool senders::ends(Place place)
 {
     return place == Place::Single || place == Place::Last;
@@ -45,6 +50,12 @@ bool senders::goesOn(const QJsonObject &before, const QJsonObject &message)
     // What goes out may not say yet who sends it.
     return before["outgoing"].toBool() == mine && (mine || before["sender"] == message["sender"]) && !isLine(before) && !isLine(message)
         && std::llabs(now - then) < PAUSE && messages::dayOf(then) == messages::dayOf(now);
+}
+
+senders::Shows senders::shows(Place place, bool always, const QString &status, const QString &last)
+{
+    const bool time = always || ends(place);
+    return {time, time || status != last || status == QLatin1String("failed")};
 }
 
 int senders::colorOf(const QString &sender)

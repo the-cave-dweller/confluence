@@ -40,6 +40,8 @@ Item {
     readonly property color ink: Theme.text
     readonly property color accent: Theme.accentText
     readonly property color dim: Theme.dim
+    readonly property color arrived: Theme.dim
+    readonly property color wasRead: Theme.accentText
     readonly property color failed: Theme.error
     readonly property int px: Theme.fontSize
     readonly property int smallPx: Theme.small

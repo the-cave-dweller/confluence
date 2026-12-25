@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 #pragma once
-#include "Album.h"
-
+#include <QList>
 #include <QQuickImageProvider>
 #include <QSize>
 
@@ -16,14 +15,15 @@ QSize size(const QString &path);
 // its middle.
 QString address(const QString &path, int radius);
 // The same, filling `Image.sourceSize` whatever its shape: what does not fit is
-// cropped, and a small one is enlarged. `corners`: those that are round, of
-// `album::Corner`.
-QString coverAddress(const QString &path, int radius, int corners = album::Every);
+// cropped, and a small one is enlarged. `corners`: how round each one is, the two
+// above and the two below, from left to right.
+QString coverAddress(const QString &path, const QList<int> &corners);
 
 } // namespace pictures
 
-// image://picture/RADIUS/PATH-IN-HEX, or cover-RADIUS-CORNERS: decodes to the size
-// asked for, off the main thread, and rounds the corners there.
+// image://picture/RADIUS/PATH-IN-HEX, or cover-A-B-C-D with the radius of each
+// corner: decodes to the size asked for, off the main thread, and rounds the
+// corners there.
 class PictureProvider : public QQuickImageProvider
 {
 public:

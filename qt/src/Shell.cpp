@@ -85,8 +85,10 @@ void Shell::setWindow(QQuickWindow *window)
     window_ = window;
     connect(window, &QWindow::activeChanged, this, [this] {
         reportFocus();
-        if (window_->isActive())
-            chats_->refreshTimes();
+        if (!window_->isActive())
+            return;
+        chats_->refreshTimes();
+        chat_->refreshDays();
     });
     connect(window, &QWindow::visibilityChanged, this, &Shell::visibleChanged);
 }
@@ -302,9 +304,14 @@ QString Shell::picture(const QString &path, int radius) const
     return pictures::address(path, radius);
 }
 
-QString Shell::cover(const QString &path, int radius, int corners) const
+QString Shell::cover(const QString &path, int radius) const
 {
-    return pictures::coverAddress(path, radius, corners);
+    return pictures::coverAddress(path, {radius, radius, radius, radius});
+}
+
+QString Shell::shaped(const QString &path, const QList<int> &corners) const
+{
+    return pictures::coverAddress(path, corners);
 }
 
 QString Shell::clock(qint64 ms) const

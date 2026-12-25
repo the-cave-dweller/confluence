@@ -49,7 +49,9 @@ Flow {
             background: Rectangle {
                 anchors { fill: parent; topMargin: 2; bottomMargin: 2 }
                 radius: height / 2
-                color: pill.one.mine ? Qt.alpha(Theme.accent, pill.pressed ? 0.45 : pill.hovered ? 0.35 : 0.25) : Qt.alpha(pill.ink, pill.pressed ? 0.2 : pill.hovered ? 0.13 : 0.08)
+                // Under a sticker nothing else covers the pattern behind it.
+                readonly property color tint: pill.one.mine ? Qt.alpha(Theme.accent, pill.pressed ? 0.45 : pill.hovered ? 0.35 : 0.25) : Qt.alpha(pill.ink, pill.pressed ? 0.2 : pill.hovered ? 0.13 : 0.08)
+                color: all.holder.bare ? Qt.tint(all.holder.ground, tint) : tint
                 border.width: pill.visualFocus ? 2 : pill.one.mine ? 1 : 0
                 border.color: all.holder.accent
             }

@@ -141,7 +141,20 @@ can be marked.
   the text.
 - **Appearance** is `~/.config/confluence/appearance.json`, shared with the GTK
   interface; a change made by one shows in the other at once. On Plasma the
-  default accent is the highlight of the colour scheme.
+  default accent is the highlight of the colour scheme. `Presets` has the
+  ready-made themes, each with colours for a light and for a dark window: the
+  file keeps the name (`preset`) and the colours as they were chosen, and
+  `presets::worn` says what they are now. Picking one colour leaves the theme.
+  "Solid" has the accent itself for the bubbles of the user. A file is looked at
+  for the theme its colours are of (`presets::settled`) only when its name or its
+  colours changed: the system may have another accent by then. `Shades` is the
+  arithmetic of colours: what reads on what, a text that is a little faint, and
+  the two of the ticks.
+- **Behind the messages** is a little of the accent, unless the user chose a
+  colour or a picture, with a pattern over it (`pattern`: `dots`, `doodles` or
+  `none`). `Backdrop` draws one small tile of it, which an `Image` repeats: it is
+  drawn once and stays where it is while the messages move. The numbers and the
+  drawings are those of the GTK interface.
 - **Motion** decides whether things move: the user's choice in Appearance or
   else the system's (the settings portal, the speed of animations of Plasma
   and, from Qt 6.12, its accessibility hints).
@@ -188,7 +201,21 @@ can be marked.
   group the face of the sender is beside the last one, and comes from the
   members that `chat_details` tells of, or is their letters. `senders::colorOf`
   gives everybody one of eight colours by their id, and `Theme.senderColor` what
-  of it can be read on a bubble. It is that of the GTK interface.
+  of it can be read on a bubble. It is that of the GTK interface. The line
+  that says where the new ones begin parts them as well.
+- **Those that belong together** are 2 px from one another and 8 px from the
+  others. The first one has the name, and the last one the time and what became
+  of it, in the last line of its words where there is room; another one says what
+  became of it only if that is something else (`odd` of a message,
+  `senders::shows`). With `time_always` each has its own. `Theme.corners` says
+  how round each corner is and `Theme.within` those of a picture inside; with
+  `tails` as `drawn` the last one has a `Tail` outside of it, which takes no
+  room.
+- **How far a message got** is a `Delivery`: a clock, a tick, two, two in another
+  colour once it was read, or a warning, with their names for a screen reader.
+- **The day** is told of the shorter the nearer it is (`messages::dayText`), and
+  anew when another one begins (`Conversation::refreshDays`). While the user
+  scrolls, the one of the message at the top stands over the messages.
 - **An album** has the words of all of it at its end. When several of its parts
   have some, each file has its own under it (`album::captions`). A tap on one of
   its reactions is about the part that has it (`album::reacted`, and `of` in the
@@ -305,7 +332,11 @@ can be marked.
   place. The scene `media` of the screenshots checks it at 360 px.
 - An accent that is written or drawn on a bubble is `Theme.mineAccent` or
   `Theme.theirsAccent`, and any other colour goes through `Theme.readable`:
-  4.5 to 1 against what is under it, with any accent the user chooses.
+  4.5 to 1 against what is under it, with any accent the user chooses. What is a
+  little faint there is `Theme.mineDim` or `Theme.theirsDim`, never an opacity.
+- What stands between the bubbles has a ground of its own: a picture or a
+  pattern can be behind it. So has every line over and under a sticker (`Plate`
+  in `Bubble.qml`), and its colours are those that read on `Theme.plate`.
 - `visible` is false when that of a parent is: what decides about the parent
   must not read it from the child.
 - A property never starts with `on` and a capital: QML takes it for a handler.
@@ -353,7 +384,10 @@ about a person, about a group that the user runs, about one where they are one
 of its members and about a channel, at a third size too, where it is beside the
 conversation. `bubbles` has all that is inside of one, with a finger as well as
 with a mouse, and what is asked about links; `sends` has the link and the
-messages that wait or did not leave of the demo account. An error of QML in
+messages that wait or did not leave of the demo account. `groups` shows a
+conversation as a whole, in light and in dark: messages in a row from several
+people, every ready-made theme, the patterns, the tails, the ticks and the days.
+An error of QML in
 the log makes a scene fail, and so does a camera that is no pattern. With
 `--motion off` the pictures are of a program that does not move. Variables of the
 program that tests set:

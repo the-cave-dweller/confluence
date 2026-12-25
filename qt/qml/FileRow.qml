@@ -13,7 +13,9 @@ Base.AbstractButton {
     readonly property int beside: 44 + 12
     // The message whose time stands in it, if any: its own, or its album.
     property var stamped: null
-    readonly property real wanted: Math.min(most, beside + Math.ceil(Math.max(Math.min(name.implicitWidth, most - beside), line.implicitWidth + (stamped ? 8 + stamp.width : 0))))
+    // Whether that says anything.
+    readonly property bool ended: stamped !== null && stamp.says
+    readonly property real wanted: Math.min(most, beside + Math.ceil(Math.max(Math.min(name.implicitWidth, most - beside), line.implicitWidth + (ended ? 8 + stamp.width : 0))))
 
     objectName: "file-button"
     // From side to side of its bubble, which is as wide as this asks for at
@@ -87,10 +89,10 @@ Base.AbstractButton {
                 // `line.visible` would say no while the page is out of sight,
                 // and so keep the line, which is inside, there for good.
                 readonly property bool told: line.text !== ""
-                readonly property bool apart: row.stamped !== null && told && Math.ceil(line.implicitWidth) + 8 + stamp.width > width
-                visible: told || row.stamped !== null
+                readonly property bool apart: row.ended && told && Math.ceil(line.implicitWidth) + 8 + stamp.width > width
+                visible: told || row.ended
                 width: parent.width
-                height: apart ? line.height + stamp.height : Math.max(told ? line.height : 0, row.stamped ? stamp.height : 0)
+                height: apart ? line.height + stamp.height : Math.max(told ? line.height : 0, row.ended ? stamp.height : 0)
                 Txt {
                     id: line
                     objectName: "file-line"
@@ -104,12 +106,13 @@ Base.AbstractButton {
                 }
                 Stamp {
                     id: stamp
-                    visible: row.stamped !== null
+                    visible: row.ended
                     anchors { right: parent.right; bottom: parent.bottom }
                     message: row.stamped ?? row.message
                     px: row.holder.smallPx
                     dim: row.holder.dim
-                    accent: row.holder.accent
+                    arrived: row.holder.arrived
+                    read: row.holder.wasRead
                     failed: row.holder.failed
                 }
             }

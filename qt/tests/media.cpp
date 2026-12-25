@@ -172,20 +172,25 @@ private Q_SLOTS:
             QSize size;
             return provider.requestImage(QString(address).remove("image://picture/"), &size, {40, 60});
         };
-        QCOMPARE(drawn(pictures::coverAddress(path, 0)).size(), QSize(40, 60));
-        const QImage rounded = drawn(pictures::coverAddress(path, 10));
+        QCOMPARE(drawn(pictures::coverAddress(path, {})).size(), QSize(40, 60));
+        const QImage rounded = drawn(pictures::coverAddress(path, {10, 10, 10, 10}));
         QCOMPARE(rounded.size(), QSize(40, 60));
         QCOMPARE(qAlpha(rounded.pixel(0, 0)), 0);
         QCOMPARE(QColor(rounded.pixel(20, 30)), QColor(Qt::red));
-        // In an album only those of the whole are round.
-        const QImage part = drawn(pictures::coverAddress(path, 10, album::TopRight | album::BottomLeft));
+        // Each corner has its own.
+        const QImage part = drawn(pictures::coverAddress(path, {0, 10, 10, 0}));
         QCOMPARE(QColor(part.pixel(0, 0)), QColor(Qt::red));
         QCOMPARE(qAlpha(part.pixel(39, 0)), 0);
         QCOMPARE(qAlpha(part.pixel(0, 59)), 0);
         QCOMPARE(QColor(part.pixel(39, 59)), QColor(Qt::red));
-        QCOMPARE(QColor(drawn(pictures::coverAddress(path, 10, 0)).pixel(39, 0)), QColor(Qt::red));
+        const QImage little = drawn(pictures::coverAddress(path, {0, 3, 0, 14}));
+        QVERIFY(qAlpha(little.pixel(39, 0)) < 20);
+        QCOMPARE(QColor(little.pixel(36, 2)), QColor(Qt::red));
+        QCOMPARE(qAlpha(little.pixel(37, 57)), 0);
+        // One that is too large for it ends in the middle.
+        QCOMPARE(QColor(drawn(pictures::coverAddress(path, {90, 90, 90, 90})).pixel(20, 30)), QColor(Qt::red));
         QCOMPARE(drawn(pictures::address(path, 0)).size(), QSize(40, 20));
-        QCOMPARE(pictures::coverAddress({}, 3), "");
+        QCOMPARE(pictures::coverAddress({}, {3, 3, 3, 3}), "");
     }
 };
 

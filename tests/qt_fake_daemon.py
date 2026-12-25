@@ -106,6 +106,10 @@ network and one a text. "Avisos del refugio" is a channel. What a link leads to
 is told of those that say `lago` or `sendero`; of `solo` there is a site and
 nothing more, and nothing at all of the others.
 
+With FAKE_GROUPS=1 there is "Cena del viernes", where Ana, Bruno and the user
+write several messages in a row, some of them a year and some a few days ago,
+and where what became of those of the user is not always the same.
+
 With FAKE_PEOPLE=1 there are two groups more, with who is in each: "Huerto del
 barrio", which the user runs and where there are links, and "Vecinos del portal
 5", where they are one of five; and of the many of the channel three are told.
@@ -153,6 +157,7 @@ STORED = os.environ.get("FAKE_STORED") == "1"
 PHOTOS = os.environ.get("FAKE_PHOTOS") == "1"
 PEOPLE = os.environ.get("FAKE_PEOPLE") == "1"
 BUBBLES = os.environ.get("FAKE_BUBBLES") == "1"
+GROUPS = os.environ.get("FAKE_GROUPS") == "1"
 SLOW = float(os.environ.get("FAKE_SLOW", "0"))
 # What an older daemon does not know.
 SINCE = ("list_transfers", "cancel_transfer", "get_settings", "set_settings", "network_hint", "storage_usage", "clear_storage", "mark_played",
@@ -210,7 +215,7 @@ def pictures(data):
     draw.ellipse((350, 650, 850, 1150), outline=(250, 200, 90), width=14)
     tall.save(os.path.join(data, "tall.jpg"))
 
-    if PHOTOS or BUBBLES:
+    if PHOTOS or BUBBLES or GROUPS:
         # Each can be told from the others, whatever part of it is shown.
         for i, (size, sky, ground) in enumerate((((900, 600), (140, 190, 240), (70, 120, 60)), ((600, 900), (240, 170, 120), (90, 60, 80)), ((800, 800), (60, 70, 130), (30, 40, 60)),
                                                  ((1200, 500), (200, 220, 230), (190, 160, 110)), ((900, 600), (250, 210, 130), (150, 90, 50)), ((600, 800), (110, 160, 170), (40, 80, 90)),
@@ -329,6 +334,8 @@ class Fake:
                 self.chat("whatsapp-1", "lake", "Excursión al lago", "group", 0, MINUTE, "Ana: ¿A qué hora salimos?"),
                 self.chat("telegram-1", "refuge", "Avisos del refugio", "channel", 0, 3 * MINUTE, "Abierto todo el puente"),
             ]
+        if GROUPS:
+            self.chats.append(self.chat("whatsapp-1", "dinner", "Cena del viernes", "group", 0, MINUTE, "Ana: ¿A las nueve?"))
         # Who is in a chat and what it is about, where that is known.
         self.people = {}
         if PEOPLE:
@@ -361,6 +368,8 @@ class Fake:
         if BUBBLES:
             self.messages[("whatsapp-1", "lake")] = self.lake()
             self.messages[("telegram-1", "refuge")] = self.refuge()
+        if GROUPS:
+            self.messages[("whatsapp-1", "dinner")] = self.dinner()
         if PEOPLE:
             self.messages[("whatsapp-1", "garden")] = self.garden()
         if STORED:
@@ -474,6 +483,43 @@ class Fake:
         chat = next(c for c in self.chats if c["id"] == "refuge")
         return [self.message(chat, f"r{i}", body, chat["last_ts"] - (2 - i) * MINUTE, reactions=[{"emoji": "👍", "count": 40 + i, "mine": False}]) for i, body in enumerate((
             "Este fin de semana hay cena para todos.", "La fuente vuelve a tener agua.", "Abierto todo el puente. Más en https://example.org/lago"))]
+
+    def dinner(self):
+        """Some in a row from each of three, on several days."""
+        chat = next(c for c in self.chats if c["id"] == "dinner")
+        people = {"ana": "Ana", "bruno": "Bruno"}
+        self.people[("whatsapp-1", "dinner")] = {"topic": "", "members": [
+            {"id": "me", "name": "Lucía", "avatar": None, "admin": False, "me": True, "role": "member", "tag": None, "detail": None},
+            *({"id": id_, "name": name, "avatar": os.path.join(self.data, f"face-{id_}.png"), "admin": False, "me": False, "role": "member", "tag": None, "detail": None}
+              for id_, name in people.items())]}
+        voice = {"type": "media", "kind": "voice", "mime": "audio/ogg", "path": os.path.join(self.data, "voice.ogg"), "duration_ms": 3000, "waveform": WAVE}
+        sticker = {"type": "media", "kind": "sticker", "mime": "image/webp", "path": os.path.join(self.data, "sticker2.webp"), "width": 160, "height": 160}
+        read, there, sent = {"status": "read"}, {"status": "delivered"}, {"status": "sent"}
+        # {days ago, those of the day: {who, content, more}}
+        days = [
+            (400, [("ana", "El año que viene repetimos", {}), ("ana", "Pero con menos postre", {}), (None, "Hecho", read)]),
+            (9, [("bruno", "¿Hacemos la cena de siempre?", {}), ("bruno", "En mi casa cabemos todos", {}), ("bruno", self.view(0), {}), ("ana", "¡Sí!", {})]),
+            (3, [(None, "Yo llevo la ensalada", read), (None, "Y el pan, que hay una panadería buena al lado del trabajo y salgo pronto", {**read, "edited": True}), (None, "¿Falta algo?", read), ("bruno", "Hielo", {})]),
+            (1, [("ana", "He invitado a Elena", {}), ("ana", "Viene con su hermano", {"reactions": [{"emoji": "🎉", "count": 2, "mine": True}]}), ("bruno", voice, {}), (None, voice, {**read, "played": True}), (None, "Perfecto, así somos seis", read),
+                 ("bruno", sticker, {"reactions": [{"emoji": "😂", "count": 2, "mine": False}, {"emoji": "❤️", "count": 1, "mine": True}]}),
+                 (None, sticker, {"status": "failed", "error": "Connection lost", "send": {"phase": "failed", "attempts": 3, "code": "network", "retry": True}}),
+                 (None, sticker, {"status": "pending", "send": {"phase": "waiting", "attempts": 1, "code": "offline", "retry": True}})]),
+            (0, [("ana", "Buenos días", {}), ("ana", "Al final salgo a las ocho, así que llego un poco más tarde de lo que os dije ayer", {"edited": True}), ("ana", "Empezad sin mí", {}),
+                 ("bruno", "Vale", {}), ("bruno", "Hay sitio para aparcar detrás de la casa, junto a la fuente", {}),
+                 (None, "Voy andando", read), (None, "Desde el trabajo son diez minutos", read), (None, "Llevo también una tarta", there), ("bruno", "¡Qué bien!", {}),
+                 (None, sticker, there), (None, "Salgo ya", {"status": "failed"}), (None, "¿Abrís vosotros?", sent), ("ana", "שלום לכולם", {}), ("ana", "¿A las nueve?", {})]),
+        ]
+        out = []
+        for ago, rows in days:
+            # At noon, and today in the half an hour that ends now, or in what
+            # there is of the day.
+            now = time.localtime(NOW / 1000)
+            day = lambda hour: int(time.mktime((now.tm_year, now.tm_mon, now.tm_mday - ago, hour, 0, 0, 0, 0, -1)) * 1000)
+            start, end = (day(12), day(12) + (len(rows) - 1) * MINUTE) if ago else (max(day(0), NOW - 25 * MINUTE), chat["last_ts"])
+            for i, (who, content, more) in enumerate(rows):
+                at = start + max(0, end - start) * i // (len(rows) - 1)
+                out.append(self.message(chat, f"d{ago}-{i + 1}", content, at, mine=who is None, who=people.get(who, "Lucía"), **{"sender": who or "me", **more}))
+        return out
 
     def garden(self):
         """Messages with links, and some that only seem to have one."""

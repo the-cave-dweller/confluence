@@ -19,11 +19,12 @@ Base.AbstractButton {
     property bool lifted: false
     // How many come after it that have no place. They are behind it.
     readonly property int more: cell?.more ?? 0
-    readonly property int corners: cell?.corners ?? 15
+    // They follow those of the bubble. In an album only those of all of it are
+    // round.
+    readonly property var corners: Theme.within(holder.corners, cell?.corners ?? 15)
     readonly property bool here: message.fileState === "here"
     readonly property bool video: message.kind === "video"
     readonly property size box: Chat.box(message.pictureWidth, message.pictureHeight, !(Ui.host?.narrow ?? true))
-    readonly property int corner: Math.max(2, Math.min(14, Theme.radius - 3))
     // Of what lies on it, which has no more room when the text is large.
     readonly property int px: Math.min(holder.smallPx, 15)
     readonly property int up: lifted ? -Math.round(px * 0.55) : 0
@@ -63,10 +64,10 @@ Base.AbstractButton {
     }
 
     background: Rectangle {
-        topLeftRadius: tile.corners & 1 ? tile.corner : 0
-        topRightRadius: tile.corners & 2 ? tile.corner : 0
-        bottomLeftRadius: tile.corners & 4 ? tile.corner : 0
-        bottomRightRadius: tile.corners & 8 ? tile.corner : 0
+        topLeftRadius: tile.corners[0]
+        topRightRadius: tile.corners[1]
+        bottomLeftRadius: tile.corners[2]
+        bottomRightRadius: tile.corners[3]
         color: tile.video ? "#26262b" : Qt.alpha(tile.holder.ink, 0.12)
         border.width: tile.visualFocus ? 2 : 0
         border.color: Theme.accentText
@@ -81,7 +82,7 @@ Base.AbstractButton {
         Image {
             visible: !picture.active
             anchors.fill: parent
-            source: picture.active ? "" : App.cover(tile.shown, Math.round(tile.corner * Screen.devicePixelRatio), tile.corners)
+            source: picture.active ? "" : App.shaped(tile.shown, Array.from(tile.corners, radius => Math.round(radius * Screen.devicePixelRatio)))
             sourceSize: Qt.size(Math.ceil(width * Screen.devicePixelRatio), Math.ceil(height * Screen.devicePixelRatio))
             fillMode: Image.Stretch
             // The preview stays until the picture is read, and the usual copy
@@ -113,10 +114,10 @@ Base.AbstractButton {
         Rectangle {
             visible: tile.more > 0
             anchors.fill: parent
-            topLeftRadius: tile.corners & 1 ? tile.corner : 0
-            topRightRadius: tile.corners & 2 ? tile.corner : 0
-            bottomLeftRadius: tile.corners & 4 ? tile.corner : 0
-            bottomRightRadius: tile.corners & 8 ? tile.corner : 0
+            topLeftRadius: tile.corners[0]
+            topRightRadius: tile.corners[1]
+            bottomLeftRadius: tile.corners[2]
+            bottomRightRadius: tile.corners[3]
             color: "#80000000"
             Txt {
                 objectName: "album-more"
@@ -145,7 +146,7 @@ Base.AbstractButton {
             }
         }
         StampPill {
-            visible: tile.stamped
+            visible: tile.stamped && says
             anchors { right: parent.right; bottom: parent.bottom; margins: 6 }
             message: tile.message
             px: tile.px

@@ -3,6 +3,7 @@
 #include "Activation.h"
 #include "Adding.h"
 #include "Audio.h"
+#include "Backdrop.h"
 #include "Background.h"
 #include "Calls.h"
 #include "ChatList.h"
@@ -215,6 +216,7 @@ int main(int argc, char **argv)
     qmlRegisterType<SeekLine>(uri, 1, 0, "SeekLine");
     qmlRegisterType<DashesItem>(uri, 1, 0, "DashesItem");
     qmlRegisterType<RingItem>(uri, 1, 0, "RingItem");
+    qmlRegisterType<TailItem>(uri, 1, 0, "Tail");
     qmlRegisterType<FilmItem>(uri, 1, 0, "FilmItem");
     qmlRegisterType<QrItem>(uri, 1, 0, "QrItem");
     qmlRegisterType<VideoItem>(uri, 1, 0, "VideoItem");
@@ -222,6 +224,7 @@ int main(int argc, char **argv)
     QQmlApplicationEngine engine;
     engine.addImageProvider(QStringLiteral("picture"), new PictureProvider);
     engine.addImageProvider(QStringLiteral("icon"), new IconProvider);
+    engine.addImageProvider(QStringLiteral("pattern"), new PatternProvider);
     engine.loadFromModule("ConfluenceUi", "Main");
     auto *window = engine.rootObjects().isEmpty() ? nullptr : qobject_cast<QQuickWindow *>(engine.rootObjects().first());
     if (!window)

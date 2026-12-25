@@ -62,8 +62,10 @@ Item {
                 height: presets.height + 16
                 Flow {
                     id: presets
-                    // Whole columns, in the middle.
-                    readonly property int fits: Math.min(7, Math.floor((parent.width - 16) / 68))
+                    // Whole columns, in the middle: all in one row, or in rows
+                    // of four, so that none is left alone.
+                    readonly property int room: Math.floor((parent.width - 16) / 68)
+                    readonly property int fits: room >= Theme.presets.length ? Theme.presets.length : Math.min(4, room)
                     x: Math.round((parent.width - width) / 2)
                     y: 8
                     width: fits * 68
@@ -72,6 +74,9 @@ Item {
                         Base.AbstractButton {
                             id: preset
                             required property var modelData
+                            // The accent of one that goes with it is the one in use.
+                            readonly property bool own: modelData.name === "Solid"
+                            readonly property bool plain: modelData.accent === "" && !own
                             objectName: "preset"
                             width: 68
                             height: 74
@@ -84,10 +89,10 @@ Item {
                                     width: 36
                                     height: 36
                                     radius: 18
-                                    color: preset.modelData.accent || Theme.card
+                                    color: preset.own ? Theme.accent : preset.plain ? Theme.card : preset.modelData.accent
                                     border.width: 1
                                     border.color: Qt.alpha(Theme.text, 0.3)
-                                    Icon { visible: !preset.modelData.accent; anchors.centerIn: parent; name: "undo"; size: 18 }
+                                    Icon { visible: preset.plain; anchors.centerIn: parent; name: "undo"; size: 18 }
                                 }
                                 Txt {
                                     anchors { bottom: parent.bottom; bottomMargin: 6; horizontalCenter: parent.horizontalCenter }
@@ -111,13 +116,24 @@ Item {
             ActionRow {
                 title: T.of("Background picture")
                 subtitle: Theme.wallpaper ? App.fileName(Theme.wallpaper) : T.of("None")
-                last: true
                 IconButton { visible: Theme.wallpaper !== ""; name: "undo"; text: T.of("Back to the default"); onClicked: Theme.set("wallpaper", undefined) }
                 TextButton {
                     text: T.of("Choose…")
                     onClicked: Ui.files("open", { filters: [T.of("Pictures") + " (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.svg *.PNG *.JPG *.JPEG)"] },
                         files => Theme.set("wallpaper", App.localPath(files[0])))
                 }
+            }
+            ChoiceRow {
+                objectName: "pattern-row"
+                title: T.of("Pattern")
+                // The picture is over it.
+                greyed: Theme.wallpaper !== ""
+                subtitle: greyed ? T.of("Not used with a background picture") : ""
+                last: true
+                name: "pattern"
+                ways: [{ id: "none", title: T.of("No pattern") }, { id: "dots", title: T.of("Dots") }, { id: "doodles", title: T.of("Doodles") }]
+                current: Theme.pattern
+                onChosen: id => Theme.set("pattern", id)
             }
         }
         Group {
@@ -128,8 +144,29 @@ Item {
             }
             ActionRow {
                 title: T.of("Bubble corners")
-                last: true
                 Stepper { from: 0; to: 28; value: Theme.radius; onChosen: v => Theme.set("radius", v) }
+            }
+            ChoiceRow {
+                title: T.of("Bubble tails")
+                name: "tails"
+                ways: [{ id: "corner", title: T.of("Corner") }, { id: "drawn", title: T.of("Drawn") }]
+                current: Theme.drawnTails ? "drawn" : "corner"
+                onChosen: id => Theme.set("tails", id)
+            }
+            ActionRow {
+                objectName: "time-always"
+                title: T.of("Time on each message")
+                last: true
+                tappable: true
+                Accessible.role: Accessible.CheckBox
+                Accessible.checked: Theme.timeAlways
+                onClicked: Theme.set("time_always", !Theme.timeAlways)
+                Toggle {
+                    on: Theme.timeAlways
+                    focusPolicy: Qt.NoFocus
+                    Accessible.ignored: true
+                    onClicked: Theme.set("time_always", !Theme.timeAlways)
+                }
             }
         }
         Group {

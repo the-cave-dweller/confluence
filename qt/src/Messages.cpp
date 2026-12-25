@@ -9,6 +9,25 @@
 #include <QLocale>
 #include <algorithm>
 
+namespace {
+
+// `form` with the parts of a day in it. It has their order, and the words between
+// them.
+QString written(const QDate &day, QString form)
+{
+    return form.replace(QLatin1String("%-d"), QString::number(day.day())).replace(QLatin1String("%B"), QLocale().monthName(day.month()))
+        .replace(QLatin1String("%Y"), QString::number(day.year()));
+}
+
+// Some languages write the days of the week in small letters, and these stand on
+// their own.
+QString capital(const QString &text)
+{
+    return QLocale().toUpper(text.left(1)) + text.mid(1);
+}
+
+} // namespace
+
 QString messages::kindName(const QString &kind)
 {
     if (kind == QLatin1String("image"))
@@ -93,22 +112,21 @@ QDate messages::dayOf(qint64 time)
     return QDateTime::fromMSecsSinceEpoch(time).date();
 }
 
-QString messages::dayText(const QDate &day)
+QString messages::dayText(const QDate &day, const QDate &today)
 {
-    const QDate today = QDate::currentDate();
-    if (day == today)
+    const qint64 ago = day.daysTo(today);
+    if (ago == 0)
         return text("Today");
-    if (day == today.addDays(-1))
+    if (ago == 1)
         return text("Yesterday");
-    return dateText(day);
+    if (ago > 1 && ago < 7)
+        return capital(QLocale().dayName(day.dayOfWeek()));
+    return capital(day.year() == today.year() ? written(day, text("%-d %B")) : dateText(day));
 }
 
 QString messages::dateText(const QDate &day)
 {
-    // The table has the order of its parts, and the words between them.
-    const QLocale locale;
-    return text("%-d %B %Y").replace(QLatin1String("%-d"), QString::number(day.day())).replace(QLatin1String("%B"), locale.monthName(day.month()))
-        .replace(QLatin1String("%Y"), QString::number(day.year()));
+    return written(day, text("%-d %B %Y"));
 }
 
 QString messages::clock(qint64 time)

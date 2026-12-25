@@ -537,6 +537,7 @@ Item {
             required property bool joined
             required property var parts
             required property string place
+            required property string day
             required property string face
             required property int senderColor
             required property int quoteColor
@@ -1028,6 +1029,94 @@ Item {
             // In a channel nobody has a face.
             ...leaveChat(), [() => { App.openChat("telegram-1", "refuge"); }, 700], until(() => rowOf("r2") >= 0), check("no faces", () => !Chat.faces && count("face") === 0 && count("sender") > 0), wait(700), shot("ge-channel"),
             check("known from the other chat", () => asked("link_preview") === before + 1),
+        ];
+    }
+
+    // What a conversation looks like as a whole: which messages belong together,
+    // when they were sent and how far they got, and what is behind them.
+    function groups() {
+        const view = () => tour.find("messages"), chip = () => tour.find("day-chip");
+        const bubble = message => tour.find("bubble", nthOf("bubble", message));
+        const inside = (name, message) => { const n = nthOf(name, message); return n < 0 ? null : tour.find(name, n); };
+        const top = message => bubble(message).mapToItem(null, 0, 0).y;
+        const between = (above, below) => top(below) - top(above) - bubble(above).height;
+        const corners = message => { const one = bubble(message); return [one.topLeftRadius, one.topRightRadius, one.bottomLeftRadius, one.bottomRightRadius].join(" "); };
+        const places = ids => ids.map(id => messageOf(id).place).join(" ");
+        const sign = message => inside("delivery", message)?.Accessible.name ?? "";
+        const says = message => inside("stamp-text", message)?.text ?? "";
+        // Whether the time is in the last line of the words, and not on them.
+        const trails = message => {
+            const words = inside("words", message), stamp = inside("stamp-text", message);
+            const at = stamp.mapToItem(words, 0, 0);
+            return at.x >= words.last + 4 && at.y + stamp.height <= words.height + 1 && at.y >= words.height - 24;
+        };
+        const names = ["System", "Ocean", "Forest", "Sunset", "Grape", "Rose", "Sand", "Solid"];
+        const set = (key, value) => [() => { Theme.set(key, value); }, 250];
+        // Whether all of something is on a ground of its own.
+        const covered = (name, message, plate) => {
+            const one = inside(name, message), under = inside(plate, message), at = one.mapToItem(under, 0, 0);
+            return under.visible && Qt.colorEqual(under.color, Theme.plate) && at.x >= 0 && at.y >= 0 && at.x + one.width <= under.width && at.y + one.height <= under.height;
+        };
+        // Whether a day of so long ago is told with its year, which it is only
+        // when that is another one than now.
+        const dated = (message, ago) => {
+            const now = new Date(), then = new Date(now.getFullYear(), now.getMonth(), now.getDate() - ago);
+            return /20\d\d/.test(messageOf(message).day) === (then.getFullYear() !== now.getFullYear());
+        };
+        // Every theme on what has a bit of everything.
+        const themes = tone => names.reduce((all, name, i) => all.concat([[() => { Theme.applyPreset(name); }, 250], shot("n1-" + tone + "-" + (i + 1) + "-" + name.toLowerCase())]), [scheme(tone)])
+            .concat([[() => { Theme.applyPreset("System"); }, 250]]);
+        const today = ["d0-1", "d0-2", "d0-3", "d0-4", "d0-5", "d0-6", "d0-7", "d0-8", "d0-9"];
+        let tile = null, before = 0, wide = 0;
+        return [
+            until(() => count("chat-row") >= 8), pickChat("dinner"), until(() => rowOf("d400-1") >= 0), wait(400),
+            check("which belong together", () => places(today) === "first middle last first last first middle last single"),
+            ...goTo("d0-5"), check("closer than the others", () => between("d0-1", "d0-2") === 2 && between("d0-2", "d0-3") === 2 && between("d0-3", "d0-4") === 8 && between("d0-7", "d0-8") === 2),
+            check("whose they are, once", () => inside("sender", "d0-1") !== null && inside("sender", "d0-2") === null && inside("sender", "d0-4").text === "Bruno" && inside("sender", "d0-5") === null),
+            check("the corners between them", () => corners("d0-1") === "16 16 6 16" && corners("d0-2") === "6 16 6 16" && corners("d0-3") === "6 16 2 16" && corners("d0-7") === "16 6 16 6" && corners("d0-8") === "16 6 16 2" && corners("d0-9") === "16 16 2 16"),
+            check("only the last one has the time", () => says("d0-1") === "" && says("d0-3") !== "" && says("d0-6") === "" && says("d0-8") !== ""),
+            check("one that was changed says so all the same", () => says("d0-2") === T.of("edited")),
+            check("in the last line, where there is room", () => trails("d0-3") && trails("d0-9") && bubble("d0-3").height < 40),
+            check("nor on words that are read from the right", () => { const words = inside("words", "d0-13"); return words === null || words.effectiveHorizontalAlignment === Text.AlignRight; }),
+            check("what became of the last one is what became of all, unless it is not", () => sign("d0-6") === T.of("Read") && sign("d0-7") === T.of("Read") && sign("d0-8") === T.of("Delivered")),
+            check("the pattern", () => tour.find("chat-pattern").source.toString() === "image://pattern/dots/" + (Theme.dark ? "dark" : "light")),
+            scheme("dark"), shot("n0-dark"), scheme("light"), shot("n0-light"),
+            ...themes("light"), ...themes("dark"),
+
+            // The end, with all that can become of a message.
+            [() => { view().toEnd(); }, 400], check("each its own", () => sign("d0-10") === T.of("Delivered") && sign("d0-11") === T.of("Not sent") && sign("d0-12") === T.of("Sent")),
+            check("under a sticker it has a ground", () => tour.find("stamp-plate") !== null), shot("n2-end-dark"), scheme("light"), shot("n2-end-light"),
+            // And so has all that is told of one.
+            set("pattern", "doodles"), ...goTo("d1-7"), check("who it is from", () => covered("sender", "d1-6", "plate")), check("why it did not leave", () => covered("retry", "d1-7", "problem-plate") && covered("problem", "d1-7", "problem-plate")),
+            check("and what it waits for", () => covered("waits", "d1-8", "plate") && inside("problem-plate", "d1-8") === null), noOverflow("stickers"), shot("n2a-stickers-light"), scheme("dark"), shot("n2a-stickers-dark"),
+            set("background", "#ff6699"), shot("n2b-stickers-pink"), ...goTo("d1-6"), shot("n2c-sticker-of-another"), set("background", undefined), set("pattern", "dots"), scheme("light"),
+
+            // Of which day they are, as long as it is scrolled.
+            check("not before", () => chip() === null), ...goTo("d3-3"), wait(300),
+            [() => { before = tour.find("chat-pattern").mapToItem(null, 0, 0).y; tour.pull("messages", 0, 90); }, 260], check("while it is", () => chip()?.shown), shot("n3-day-light"), lift(),
+            check("and what is behind stays", () => tour.find("chat-pattern").mapToItem(null, 0, 0).y === before), wait(2200), check("gone again", () => chip() === null),
+            scheme("dark"), [() => { tour.pull("messages", 0, 60); }, 260], shot("n3-day-dark"), lift(), wait(2200),
+            ...goTo("d400-2"), wait(300), shot("n3a-days"), ...goTo("d9-2"), wait(300), shot("n3b-days"), ...goTo("d1-3"), wait(300), shot("n3c-days"),
+            check("what each is called", () => messageOf("d1-1").day === T.of("Yesterday") && messageOf("d0-1").day === T.of("Today") && dated("d9-1", 9) && dated("d400-1", 400) && !/\d/.test(messageOf("d3-1").day)),
+
+            // The choices, on their page.
+            ...goTo("d0-5"), act("appearance"), wait(200), shot("n4-appearance"), noOverflow("the page"), reveal("pattern"), shot("n4a-pattern"), tap("pattern", 2), check("others", () => Theme.pattern === "doodles"), closeAll(), shot("n5-doodles-dark"), scheme("light"), shot("n5-doodles-light"),
+            act("appearance"), reveal("pattern"), tap("pattern", 0), closeAll(), check("none", () => tour.find("chat-pattern") === null), shot("n5a-none-light"), scheme("dark"), shot("n5a-none-dark"), set("pattern", "dots"),
+            act("appearance"), reveal("time-always"), tap("tails", 1), check("drawn", () => Theme.drawnTails && Theme.pattern === "dots"), shot("n4b-messages"), closeAll(), check("one for a group", () => inside("tail", "d0-3") !== null && inside("tail", "d0-2") === null && corners("d0-3") === "6 16 0 16"), shot("n6-tails-dark"), scheme("light"), shot("n6-tails-light"),
+            ...goTo("d1-3"), shot("n6a-tails"), [() => { view().toEnd(); }, 400], shot("n6b-tails-end"), set("tails", undefined),
+            ...goTo("d0-5"), act("appearance"), reveal("time-always"), tap("time-always"), check("on", () => Theme.timeAlways), closeAll(), ...goTo("d0-5"), check("each has it", () => ["d0-1", "d0-2", "d0-6"].every(id => /\d:\d\d$/.test(says(id)))), shot("n7-time-light"), scheme("dark"), shot("n7-time-dark"), set("time_always", undefined),
+
+            // A picture instead of all that.
+            [() => { Theme.set("wallpaper", tour.option("PHOTO")); }, 400], ...goTo("d0-5"), check("no pattern over it", () => tour.find("chat-pattern") === null), shot("n8-picture-dark"), scheme("light"), shot("n8-picture-light"), [() => { view().toEnd(); }, 400], shot("n8a-picture-end"),
+            act("appearance"), reveal("pattern"), check("it says so", () => !tour.find("pattern-row").enabled), shot("n8b-row-that-waits"), closeAll(), set("wallpaper", undefined),
+
+            // Whatever the size of the words and the corners.
+            set("text_percent", 200), ...goTo("d0-5"), shot("n9-large"), noOverflow("large words"), ...goTo("d1-7"), shot("n9-large-stickers"), noOverflow("large words under a sticker"), set("text_percent", 80), ...goTo("d0-5"), shot("n9a-small"), set("text_percent", undefined),
+            set("radius", 28), ...goTo("d0-5"), shot("n9b-round"), ...goTo("d9-2"), shot("n9c-round-picture"), set("radius", 0), ...goTo("d0-5"), check("square", () => corners("d0-1") === "0 0 0 0"), shot("n9d-square"), set("radius", undefined),
+
+            // One that is sent goes on where the last one ended.
+            [() => { view().toEnd(); }, 300], say("Voy"), until(() => newest()?.body === "Voy"), say("Ya estoy"), until(() => newest()?.body === "Ya estoy"), wait(700),
+            check("they are two", () => messageOf(newest().message).place === "last" && every.objectAt(1).place === "first" && between(every.objectAt(1).message, newest().message) === 2), shot("na-sent"),
         ];
     }
 
@@ -1884,8 +1973,8 @@ Item {
             until(() => !Motion.on), act("appearance"), reveal("media-motion"), check("it says that the system has them off", () => tour.find("choice-subtitle") !== null), shot("79b-system-off"),
             tap("motion", 1), check("the user wins", () => Motion.on && Motion.quick === 120 && tour.find("choice-subtitle") === null), closeAll(),
             // The other interface saves the file while this one is open.
-            [() => { tour.write(tour.option("LOOK"), JSON.stringify({ scheme: "light", accent: "#123456", text_percent: 130, radius: 4, other: "kept" })); }, 500],
-            check("a change from outside", () => !Theme.dark && String(Theme.accent) === "#123456"),
+            [() => { tour.write(tour.option("LOOK"), JSON.stringify({ scheme: "light", accent: "#123456", text_percent: 130, radius: 4, pattern: "doodles", tails: "drawn", other: "kept" })); }, 500],
+            check("a change from outside", () => !Theme.dark && String(Theme.accent) === "#123456" && Theme.pattern === "doodles" && Theme.drawnTails), shot("79c-changed-outside"),
             scheme("dark"),
         ];
     }
@@ -1896,7 +1985,7 @@ Item {
         const scene = tour.option("SCENE");
         const motion = tour.option("MOTION");
         run([check("the motion asked for", () => !motion || Motion.choice === motion && Motion.on === (motion === "on")), scheme(tour.option("SCHEME") || "dark")]);
-        run(scene === "demo" ? demo() : scene === "calls" ? calls() : scene === "camera" ? camera() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "conversation" ? conversation() : scene === "states" ? states() : scene === "details" ? details() : scene === "photos" ? photos() : scene === "bubbles" ? bubbles() : scene === "sends" ? sends() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "rows" ? list() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "trouble" ? trouble() : full());
+        run(scene === "demo" ? demo() : scene === "calls" ? calls() : scene === "camera" ? camera() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "conversation" ? conversation() : scene === "states" ? states() : scene === "details" ? details() : scene === "photos" ? photos() : scene === "bubbles" ? bubbles() : scene === "groups" ? groups() : scene === "sends" ? sends() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "rows" ? list() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "trouble" ? trouble() : full());
         run([[() => { tour.finish(0); }, 100]]);
         next.start();
     }

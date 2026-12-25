@@ -29,15 +29,16 @@ class SendersTest : public QObject
         return message;
     }
     // Of each bubble, in the order they were sent. A conversation has the
-    // newest first.
-    static QString places(const QList<QJsonObject> &messages)
+    // newest first. `strip`: the message with the line over it that says where
+    // the new ones begin.
+    static QString places(const QList<QJsonObject> &messages, int strip = -1)
     {
         const int count = int(messages.size());
         const auto at = [&](int row) -> const QJsonObject & { return messages[count - 1 - row]; };
         QStringList out;
         for (int row = count - 1; row >= 0;) {
             const album::Run run = album::around(row, count, at);
-            out.append(senders::name(senders::placeOf(run, count, at)));
+            out.append(senders::name(senders::placeOf(run, count, at, strip < 0 ? -1 : count - 1 - strip)));
             row = run.first - 1;
         }
         return out.join(' ');
@@ -59,6 +60,53 @@ private Q_SLOTS:
         QCOMPARE(places({text("ana", t), text("ana", t), text("ana", t + MINUTE), text("ana", t + 5 * MINUTE)}), "first middle middle last");
         QVERIFY(senders::ends(Place::Single) && senders::ends(Place::Last));
         QVERIFY(!senders::ends(Place::First) && !senders::ends(Place::Middle));
+        QVERIFY(senders::begins(Place::Single) && senders::begins(Place::First));
+        QVERIFY(!senders::begins(Place::Middle) && !senders::begins(Place::Last));
+    }
+
+    void theFirstNewMessageBeginsAGroup()
+    {
+        const qint64 t = noon();
+        const QList<QJsonObject> all{text("ana", t), text("ana", t), text("ana", t), text("ana", t)};
+        QCOMPARE(places(all), "first middle middle last");
+        QCOMPARE(places(all, 0), "first middle middle last");
+        QCOMPARE(places(all, 1), "single first middle last");
+        QCOMPARE(places(all, 2), "first last first last");
+        QCOMPARE(places(all, 3), "first middle last single");
+        // Over an album it stands over all of it.
+        const QList<QJsonObject> album{text("ana", t), part("ana", t, "a"), part("ana", t, "a"), text("ana", t)};
+        QCOMPARE(places(album), "first middle last");
+        QCOMPARE(places(album, 1), "single first last");
+    }
+
+    void theLastOfAGroupTellsTheTime()
+    {
+        using senders::Shows;
+        for (const Place place : {Place::Single, Place::Last})
+            QCOMPARE(senders::shows(place, false, "sent", "sent"), (Shows{true, true}));
+        for (const Place place : {Place::First, Place::Middle}) {
+            QCOMPARE(senders::shows(place, false, "read", "read"), (Shows{false, false}));
+            // Something else became of it than of the last one.
+            QCOMPARE(senders::shows(place, false, "read", "delivered"), (Shows{false, true}));
+            QCOMPARE(senders::shows(place, false, "pending", "sent"), (Shows{false, true}));
+            // One that did not leave always says so.
+            QCOMPARE(senders::shows(place, false, "failed", "failed"), (Shows{false, true}));
+            QCOMPARE(senders::shows(place, true, "read", "read"), (Shows{true, true}));
+        }
+    }
+
+    void theLastOfAGroupIsFound()
+    {
+        const qint64 t = noon();
+        // The newest first.
+        const QList<QJsonObject> all{text("ana", t), part("ana", t, "a"), part("ana", t, "a"), text("ana", t), text("luis", t)};
+        const auto at = [&](int row) -> const QJsonObject & { return all[row]; };
+        const auto last = [&](int row, int strip) { return senders::lastOf(album::around(row, 5, at), 5, at, strip); };
+        QCOMPARE(last(3, -1), (album::Run{0, 0}));
+        QCOMPARE(last(0, -1), (album::Run{0, 0}));
+        QCOMPARE(last(4, -1), (album::Run{4, 4}));
+        QCOMPARE(last(3, 0), (album::Run{1, 2}));
+        QCOMPARE(last(3, 2), (album::Run{3, 3}));
     }
 
     void anotherSenderBeginsANewGroup()

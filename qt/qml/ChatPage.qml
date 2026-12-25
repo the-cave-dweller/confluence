@@ -82,6 +82,24 @@ Item {
         visible: Chat.open
         color: Theme.background
     }
+    // A pattern over that: one small tile that is repeated, with a pixel of its
+    // own for each one of the screen. Nothing of it is drawn again when the
+    // messages move.
+    Image {
+        objectName: "chat-pattern"
+        readonly property real dense: Screen.devicePixelRatio
+        visible: Chat.open && Theme.tile !== ""
+        anchors { top: header.bottom; left: parent.left }
+        width: Math.ceil(parent.width * dense)
+        height: Math.ceil((parent.height - header.height) * dense)
+        scale: 1 / dense
+        transformOrigin: Item.TopLeft
+        source: Theme.tile
+        sourceSize: Qt.size(Math.round(Theme.tileSide * dense), Math.round(Theme.tileSide * dense))
+        fillMode: Image.Tile
+        horizontalAlignment: Image.AlignLeft
+        verticalAlignment: Image.AlignTop
+    }
     Image {
         anchors { top: header.bottom; left: parent.left; right: parent.right; bottom: parent.bottom }
         visible: Chat.open
@@ -323,15 +341,17 @@ Item {
                 width: begins.width + 22
                 height: begins.height + 8
                 radius: Math.min(12, height / 2)
-                // A picture behind it could be of any colour.
-                color: Theme.wallpaper ? Theme.plate : "transparent"
+                // A picture behind it could be of any colour, and no line of a
+                // pattern is to run through the words.
+                readonly property bool covers: Theme.wallpaper !== "" || Theme.tile !== ""
+                color: covers ? Theme.plate : "transparent"
                 Txt {
                     id: begins
                     objectName: "chat-begins"
                     anchors.centerIn: parent
                     width: Math.min(Math.ceil(implicitWidth), view.width - 48)
                     text: T.of("This is where the chat begins")
-                    color: Theme.wallpaper ? Theme.onPlate : Qt.alpha(Theme.onBackground, 0.68)
+                    color: beginning.covers ? Theme.onPlate : Qt.alpha(Theme.onBackground, 0.68)
                     font.pixelSize: Theme.small
                     horizontalAlignment: Text.AlignHCenter
                 }
@@ -365,6 +385,9 @@ Item {
                 keep();
             wantOlder(moved);
             look();
+            // Only when it is the user who goes elsewhere.
+            if (moved && !stuck)
+                day.tell();
         }
         onCountChanged: {
             Qt.callLater(view.stay);
@@ -416,6 +439,13 @@ Item {
         onNearStartChanged: Qt.callLater(tellStart)
         Component.onCompleted: tellStart()
         function tellStart() { Chat.nearStart = nearStart; }
+
+        // The day of the message at the top, unless that is in sight as it is.
+        // `room`: what is taken up there by what says so.
+        function dayOnTop(room) {
+            const at = indexAt(width / 2, contentY + room), row = itemAtIndex(at);
+            return !row || (row.dayLine >= 0 && row.y + row.dayLine > contentY) ? "" : Chat.dayAt(at);
+        }
 
         // A message is answered by pulling its bubble to the right: the one
         // that is pulled, how far it is, and where the finger goes, which is
@@ -503,6 +533,7 @@ Item {
                 view.untouched = false;
             }
             function onOpened() {
+                day.told = false;
                 view.toEnd();
                 view.untouched = true;
                 view.look();
@@ -612,6 +643,41 @@ Item {
         width: greeting.width
         height: greeting.height
         Greeting { id: greeting; visible: parent.shown; most: page.width - 24 }
+    }
+
+    // Of which day those are at the top, while the user scrolls and for a moment
+    // after that. Nothing under it is kept from a finger.
+    Rectangle {
+        id: day
+        objectName: "day-chip"
+        property bool told: false
+        readonly property bool shown: told && Chat.open && page.over === "" && Chat.says === ""
+        function tell() {
+            const text = view.dayOnTop(44);
+            told = text !== "";
+            if (told)
+                of.text = text;
+            stays.restart();
+        }
+        anchors.horizontalCenter: view.horizontalCenter
+        y: view.y + 8
+        width: of.width + 24
+        height: of.height + 8
+        radius: Math.min(12, height / 2)
+        color: Theme.card
+        border.width: 1
+        border.color: Theme.line
+        visible: opacity > 0
+        opacity: shown ? 1 : 0
+        Behavior on opacity { NumberAnimation { duration: Motion.normal } }
+        Txt {
+            id: of
+            anchors.centerIn: parent
+            font.pixelSize: Theme.small
+            font.weight: Font.Bold
+            wrapMode: Text.NoWrap
+        }
+        Timer { id: stays; interval: 1500; onTriggered: day.told = false }
     }
 
     // The way back to the newest message, and how many came since it is out of
