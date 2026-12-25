@@ -15,6 +15,7 @@ use gtk::{gdk, gio, glib};
 use serde::{Deserialize, Deserializer, Serialize};
 use confluence_core::paths;
 
+use crate::backdrop::{self, Pattern};
 use crate::i18n::tr;
 use crate::motion::{self, MediaMotion, Motion};
 use crate::senders::COLORS;
@@ -50,6 +51,37 @@ impl<'de> Deserialize<'de> for NetworkMark {
     }
 }
 
+/// How a bubble points at who sent it.
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Tails {
+    /// With one corner that is hardly round.
+    #[default]
+    Corner,
+    /// With a tail outside of it.
+    Drawn,
+}
+
+impl<'de> Deserialize<'de> for Tails {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(match serde_json::Value::deserialize(d)?.as_str() {
+            Some("drawn") => Tails::Drawn,
+            _ => Tails::Corner,
+        })
+    }
+}
+
+/// What of the look is no matter of the style sheet, but of what a
+/// conversation is made of.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Manner {
+    /// Bubbles have a tail outside of them.
+    pub tails: bool,
+    /// Every message shows its time, and not only the last of those that belong
+    /// together.
+    pub times: bool,
+}
+
 /// A switch, off for anything that is no answer to it.
 fn read_switch<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     Ok(serde_json::Value::deserialize(d)?.as_bool().unwrap_or_default())
@@ -60,16 +92,26 @@ fn read_switch<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
 #[serde(default)]
 pub struct Appearance {
     pub scheme: Scheme,
+    /// The ready-made theme whose colours are used. The four below are then
+    /// those of it that were on show when it was chosen, for whoever does not
+    /// know the theme.
+    pub preset: Option<String>,
     pub accent: Option<String>,
     pub bubble_mine: Option<String>,
     pub bubble_theirs: Option<String>,
     pub background: Option<String>,
     /// Picture drawn behind the conversation.
     pub wallpaper: Option<String>,
+    /// What is behind it while there is no picture.
+    pub pattern: Pattern,
     /// Text size of messages, in percent; zero keeps the default.
     pub text_percent: u32,
     /// Corner radius of bubbles, in pixels.
     pub radius: Option<u32>,
+    pub tails: Tails,
+    /// Whether every message shows its time.
+    #[serde(deserialize_with = "read_switch")]
+    pub time_always: bool,
     /// Whether things move.
     pub motion: Motion,
     /// How animated stickers play; `None` follows `motion`.
@@ -85,17 +127,157 @@ pub struct Appearance {
     pub other: serde_json::Map<String, serde_json::Value>,
 }
 
-/// Ready-made combinations: name, accent, own bubble, others' bubble,
-/// background. The first one clears every colour.
-const PRESETS: [(&str, Option<[&str; 4]>); 7] = [
-    ("System", None),
-    ("Ocean", Some(["#1c71d8", "#1a5fb4", "#263a52", "#101a26"])),
-    ("Forest", Some(["#26a269", "#1f7a4f", "#24382d", "#0f1a14"])),
-    ("Sunset", Some(["#e66100", "#c64600", "#4a3026", "#1f1410"])),
-    ("Grape", Some(["#9141ac", "#813d9c", "#3d2b47", "#17101c"])),
-    ("Rose", Some(["#e01b6a", "#b5154f", "#fbe3ec", "#fff5f8"])),
-    ("Sand", Some(["#986a44", "#e8d5b5", "#ffffff", "#f3eadb"])),
+/// The colours of a ready-made theme.
+enum Colors {
+    /// Those of the system.
+    System,
+    /// Own bubbles have all of the accent, and the rest is the system's.
+    Solid,
+    /// An accent, and then own bubble, others' bubble and background: in a light
+    /// interface and in a dark one.
+    Sets { accent: &'static str, light: [&'static str; 3], dark: [&'static str; 3] },
+}
+
+/// The theme with the accent in own bubbles.
+const SOLID: &str = "Solid";
+
+/// The accents that the system offers.
+const ACCENTS: [(u8, u8, u8); 9] = [
+    (0x35, 0x84, 0xe4),
+    (0x21, 0x90, 0xa4),
+    (0x3a, 0x94, 0x4a),
+    (0xc8, 0x88, 0x00),
+    (0xed, 0x5b, 0x00),
+    (0xe6, 0x2d, 0x42),
+    (0xd5, 0x61, 0x99),
+    (0x91, 0x41, 0xac),
+    (0x6f, 0x83, 0x96),
 ];
+
+const PRESETS: [(&str, Colors); 8] = [
+    ("System", Colors::System),
+    (
+        "Ocean",
+        Colors::Sets { accent: "#1c71d8", light: ["#d0e3fa", "#ffffff", "#e8f0fa"], dark: ["#1a5fb4", "#263a52", "#101a26"] },
+    ),
+    (
+        "Forest",
+        Colors::Sets { accent: "#26a269", light: ["#cdeed9", "#ffffff", "#e9f4ed"], dark: ["#1f7a4f", "#24382d", "#0f1a14"] },
+    ),
+    (
+        "Sunset",
+        Colors::Sets { accent: "#e66100", light: ["#fde0c8", "#ffffff", "#fbf0e8"], dark: ["#c64600", "#4a3026", "#1f1410"] },
+    ),
+    (
+        "Grape",
+        Colors::Sets { accent: "#9141ac", light: ["#ecd9f3", "#ffffff", "#f5eef8"], dark: ["#813d9c", "#3d2b47", "#17101c"] },
+    ),
+    (
+        "Rose",
+        Colors::Sets { accent: "#e01b6a", light: ["#fbd0de", "#ffffff", "#fff5f8"], dark: ["#b5154f", "#43242f", "#1f1016"] },
+    ),
+    (
+        "Sand",
+        Colors::Sets { accent: "#986a44", light: ["#e8d5b5", "#ffffff", "#f3eadb"], dark: ["#6b4a2e", "#3a3026", "#1c1712"] },
+    ),
+    (SOLID, Colors::Solid),
+];
+
+/// What `Rose` was when a theme had one set of colours for light and dark. The
+/// others had one of the two they have now.
+const OLD_ROSE: [&str; 4] = ["#e01b6a", "#b5154f", "#fbe3ec", "#fff5f8"];
+
+impl Appearance {
+    /// The colours one can choose: accent, own bubble, others' bubble and
+    /// background.
+    fn colors(&self) -> [Option<&str>; 4] {
+        [&self.accent, &self.bubble_mine, &self.bubble_theirs, &self.background].map(Option::as_deref)
+    }
+
+    fn set_colors(&mut self, colors: [Option<String>; 4]) {
+        [self.accent, self.bubble_mine, self.bubble_theirs, self.background] = colors;
+    }
+
+    /// Whether the colours are those of a ready-made theme. `system_accent` is
+    /// the one in use while none is chosen.
+    fn is_of(&self, colors: &Colors, system_accent: (u8, u8, u8)) -> bool {
+        match colors {
+            Colors::System => self.colors() == [None; 4],
+            Colors::Solid => match self.colors() {
+                [accent, Some(mine), None, None] => match accent.and_then(parse) {
+                    Some(accent) => solid(accent) == mine,
+                    // The system may have had another one of its own then.
+                    None => ACCENTS.into_iter().chain([system_accent]).any(|accent| solid(accent) == mine),
+                },
+                _ => false,
+            },
+            Colors::Sets { accent, light, dark } => {
+                [light, dark].into_iter().any(|[mine, theirs, background]| self.colors() == [accent, mine, theirs, background].map(|c| Some(*c)))
+            }
+        }
+    }
+
+    /// The ready-made theme as the colours beside its name tell. Whoever does
+    /// not know of the name changes only them, and files from before have no
+    /// name. One that is not known here stays, and so do its colours.
+    fn settled(mut self, system_accent: (u8, u8, u8)) -> Appearance {
+        let named = self.preset.as_deref().map(|name| PRESETS.iter().find(|(known, _)| *known == name));
+        let stands = match named {
+            Some(Some((_, colors))) => self.is_of(colors, system_accent),
+            Some(None) => true,
+            None => false,
+        };
+        if !stands {
+            let sets = PRESETS.iter().filter(|(_, colors)| matches!(colors, Colors::Sets { .. }));
+            let old = (self.colors() == OLD_ROSE.map(Some)).then_some("Rose");
+            self.preset = sets.clone().find(|(_, colors)| self.is_of(colors, system_accent)).map(|(name, _)| *name).or(old).map(str::to_string);
+        }
+        self
+    }
+
+    /// These choices with the colours of their ready-made theme, as it is in a
+    /// light or a dark interface. `system_accent` is the one in use while none is
+    /// chosen.
+    fn worn(&self, dark: bool, system_accent: (u8, u8, u8)) -> Appearance {
+        let mut look = self.clone();
+        let Some((_, colors)) = PRESETS.iter().find(|(name, _)| self.preset.as_deref() == Some(*name)) else { return look };
+        look.set_colors(match colors {
+            Colors::System => [None, None, None, None],
+            Colors::Solid => {
+                let accent = self.accent.as_deref().and_then(parse).unwrap_or(system_accent);
+                [self.accent.clone(), Some(solid(accent)), None, None]
+            }
+            Colors::Sets { accent, light, dark: night } => {
+                let [mine, theirs, background] = if dark { night } else { light };
+                [accent, mine, theirs, background].map(|color| Some(color.to_string()))
+            }
+        });
+        look
+    }
+
+    /// The same choices in a ready-made theme.
+    fn dressed(&self, name: &str, dark: bool, system_accent: (u8, u8, u8)) -> Appearance {
+        let mut look = Appearance { preset: Some(name.to_string()), wallpaper: None, ..self.clone() };
+        look.accent = None;
+        look = look.worn(dark, system_accent);
+        look.preset = look.preset.filter(|name| name != "System");
+        look
+    }
+
+    /// The same choices with one colour changed. That is no ready-made theme
+    /// any more, and has the other colours of the one it was.
+    fn recolored(&self, dark: bool, system_accent: (u8, u8, u8), change: impl FnOnce(&mut Appearance)) -> Appearance {
+        let before = self.worn(dark, system_accent);
+        let mut look = before.clone();
+        change(&mut look);
+        // Except the one whose bubbles have the accent, whichever that is.
+        if self.preset.as_deref() == Some(SOLID) && look.accent != before.accent {
+            return look.worn(dark, system_accent);
+        }
+        look.preset = None;
+        look
+    }
+}
 
 fn parse(color: &str) -> Option<(u8, u8, u8)> {
     let hex = color.strip_prefix('#')?;
@@ -150,6 +332,12 @@ fn readable(color: (u8, u8, u8), on: (u8, u8, u8)) -> (u8, u8, u8) {
         .unwrap_or(ends[0])
 }
 
+/// The bubble that has all of an accent. White is what is written on it, so where
+/// that would not read it is the accent that gives way.
+fn solid(accent: (u8, u8, u8)) -> String {
+    hex(readable(accent, (255, 255, 255)))
+}
+
 /// What is written on: the user's own bubbles, the others' and what is behind
 /// both. Bubbles of the theme are not known here, only the toolkit's usual
 /// colours for them, which is near enough.
@@ -160,16 +348,35 @@ struct Grounds {
     behind: Option<(u8, u8, u8)>,
 }
 
+/// How much of the accent is in what is behind the conversation, as the style
+/// sheet has it.
+const TINT: f64 = 0.05;
+
+/// Whether what is behind the conversation is the program's own: it goes with
+/// the pattern, and gives way to a picture and to a colour chosen for it.
+fn is_tinted(look: &Appearance) -> bool {
+    look.wallpaper.is_none() && look.pattern != Pattern::None && look.background.as_deref().and_then(parse).is_none()
+}
+
 fn grounds(look: &Appearance, dark: bool, system_accent: (u8, u8, u8)) -> Grounds {
     let chosen = |color: &Option<String>| color.as_deref().and_then(parse);
     let accent = chosen(&look.accent).unwrap_or(system_accent);
     let window = if dark { (0x22, 0x22, 0x26) } else { (0xfa, 0xfa, 0xfb) };
     // A picture hides the colour.
     let ground = if look.wallpaper.is_some() { None } else { chosen(&look.background) };
+    let window = if is_tinted(look) { mix(window, accent, TINT) } else { window };
     let mine = chosen(&look.bubble_mine).unwrap_or(mix(ground.unwrap_or(window), accent, 0.24));
     let theirs = chosen(&look.bubble_theirs).or(ground.map(card_on));
     let theirs = theirs.unwrap_or(if dark { mix(window, (255, 255, 255), 0.08) } else { (255, 255, 255) });
     Grounds { mine, theirs, behind: look.wallpaper.is_none().then(|| ground.unwrap_or(window)) }
+}
+
+/// Whether the time of a message, which is a little faint, does not read on a
+/// bubble of this colour.
+fn is_faint_on(color: (u8, u8, u8)) -> bool {
+    // As the style sheet has it, and as `text_on` writes on that colour.
+    let (text, share) = if lightness(color) > 0.6 { ((0, 0, 0), 0.75 * 0.87) } else { ((255, 255, 255), 0.75) };
+    contrast(mix(color, text, share), color) < 4.5
 }
 
 /// The accent to write with inside the user's own bubbles and the others'.
@@ -203,6 +410,38 @@ const SENDERS: [[(u8, u8, u8); COLORS]; 2] = [
     ],
 ];
 
+/// Contrast that a sign needs to be made out. A text needs more.
+const SIGN: f64 = 3.0;
+
+/// The signs for how far a message got, on the user's own bubbles: how much of the
+/// text's colour they have, and the colour of the one that says that it was
+/// read. Both ticks look the same but for that, so the first are as faint as
+/// they can be, and the other reads as a text does.
+fn ticks(accent: (u8, u8, u8), on: (u8, u8, u8)) -> (f64, (u8, u8, u8)) {
+    let (white, dark) = ((255, 255, 255), lightness(on) <= 0.6);
+    let (ink, strength) = if dark { (white, 1.0) } else { ((0, 0, 0), 0.87) };
+    let faint = (30..100).map(|share| f64::from(share) / 100.0).find(|share| contrast(mix(on, ink, share * strength), on) >= SIGN);
+    // More than half white it is no accent any more, and all of it is the
+    // easier to tell from the others.
+    let washed = dark && contrast(white, on) >= 4.5 && contrast(mix(accent, white, 0.5), on) < 4.5;
+    (faint.unwrap_or(1.0), if washed { white } else { readable(accent, on) })
+}
+
+/// What tells a message that was read from one that only arrived.
+fn ticks_css(look: &Appearance, dark: bool, system_accent: (u8, u8, u8)) -> String {
+    let accent = look.accent.as_deref().and_then(parse).unwrap_or(system_accent);
+    let (share, read) = ticks(accent, grounds(look, dark, system_accent).mine);
+    // On a picture they have a ground of their own, and so they do with a sticker,
+    // but for one over the picture behind the conversation.
+    let bubble = if look.wallpaper.is_some() { ".bubble.mine" } else { ".bubble.mine:not(.sticker)" };
+    let stamp = format!("{bubble} .stamp:not(.media-pill)");
+    format!("{stamp} image.dim-label {{ opacity: {share}; }}\n{stamp} image.accent {{ color: {}; }}\n", hex(read))
+}
+
+/// How round a bubble is while nothing is chosen.
+pub const RADIUS: u32 = 16;
+/// How much of the text's colour a chip has over the background it stands on.
+const CHIP: f64 = 0.12;
 /// How much of the text's colour a quote has over the bubble it is in.
 const QUOTE_TINT: f64 = 0.07;
 
@@ -238,6 +477,74 @@ fn sender_css(look: &Appearance, dark: bool, system_accent: (u8, u8, u8)) -> Str
 /// cards are.
 fn card_on(ground: (u8, u8, u8)) -> (u8, u8, u8) {
     mix(ground, (255, 255, 255), if lightness(ground) > 0.6 { 0.6 } else { 0.1 })
+}
+
+/// How round the corners of a bubble are. Between two that belong together they
+/// are less so, and the one at the last of them points at who sent it. What is
+/// `drawn` outside of that one needs a corner to go on from.
+pub fn corners(radius: u32, drawn: bool) -> String {
+    let (joined, tail) = (radius.min(6), if drawn { 0 } else { radius.min(2) });
+    // A picture lies a little inside, and its corners go along.
+    let inner = |radius: u32| radius.saturating_sub(3);
+    let mut out = format!(
+        ".bubble {{ border-radius: {radius}px; }}\n\
+         .bubble .media-tile, .bubble .media-album {{ border-radius: {}px; }}\n",
+        inner(radius)
+    );
+    for (class, side) in [("theirs", "left"), ("mine", "right")] {
+        let places = [
+            (["middle", "last"], format!("border-top-{side}-radius"), joined),
+            (["first", "middle"], format!("border-bottom-{side}-radius"), joined),
+            (["single", "last"], format!("border-bottom-{side}-radius"), tail),
+        ];
+        for ([one, other], corner, radius) in places {
+            out += &format!(
+                ".bubble.{class}.{one}, .bubble.{class}.{other} {{ {corner}: {radius}px; }}\n\
+                 .{class}.{one} .media-tile, .{class}.{one} .media-album, .{class}.{other} .media-tile, .{class}.{other} .media-album {{ {corner}: {}px; }}\n",
+                inner(radius)
+            );
+        }
+    }
+    // In an album only the corners of all of it are round.
+    out + ".bubble .media-album .media-tile { border-radius: 0; }\n"
+}
+
+/// What is behind the conversation while there is no picture, and what follows
+/// from it. `tile` gives the address of the file with a pattern, drawn for a
+/// dark ground or for a light one.
+fn backdrop_css(look: &Appearance, dark: bool, system_accent: (u8, u8, u8), tile: impl Fn(Pattern, bool) -> Option<String>) -> String {
+    let mut out = String::new();
+    if dark {
+        // There a shadow is not seen.
+        out += ".bubble.theirs:not(.sticker) { box-shadow: 0 1px 1px alpha(black, 0.12), 0 0 0 1px alpha(white, 0.04); }\n";
+    }
+    let on = grounds(look, dark, system_accent);
+    let Some(behind) = on.behind else { return out };
+    if look.pattern == Pattern::None {
+        // Unless a colour was chosen, which is set with the others.
+        if look.background.as_deref().and_then(parse).is_none() {
+            out += ".chat-background { background-color: @window_bg_color; }\n";
+        }
+        return out;
+    }
+    if let Some(uri) = tile(look.pattern, lightness(behind) <= 0.6) {
+        let side = look.pattern.side();
+        out += &format!(".chat-background {{ background-image: url(\"{uri}\"); background-size: {side}px {side}px; }}\n");
+        // Some bubbles of the theme let what is behind them through, and no
+        // line of the pattern may run through the words.
+        for (class, chosen, fill) in [("mine", &look.bubble_mine, on.mine), ("theirs", &look.bubble_theirs, on.theirs)] {
+            if chosen.as_deref().and_then(parse).is_none() {
+                let fill = hex(fill);
+                out += &format!(".bubble.{class}:not(.sticker) {{ background-color: {fill}; }}\n.tail.{class} {{ color: {fill}; }}\n");
+            }
+        }
+    }
+    if look.colors().iter().all(|color| color.and_then(parse).is_none()) {
+        // The accent of the theme is for its own background.
+        let [mine, theirs] = bubble_accents(look, dark, system_accent).map(hex);
+        out += &format!("@define-color bubble_mine_accent {mine};\n@define-color bubble_theirs_accent {theirs};\n");
+    }
+    out
 }
 
 /// The style sheet for a set of choices. `dark` is whether the interface is
@@ -281,7 +588,10 @@ pub fn css(look: &Appearance, dark: bool, system_accent: (u8, u8, u8)) -> String
             // with the text of that colour, set below.
             (None, _) => continue,
         };
-        out += &format!("{} {{ background-color: {fill}; color: {text}; }}\n", bubble(class));
+        out += &format!("{} {{ background-color: {fill}; color: {text}; }}\n.tail.{class} {{ color: {fill}; }}\n", bubble(class));
+        if color.as_deref().and_then(parse).is_some_and(is_faint_on) {
+            out += &format!(".bubble.{class} .stamp label.dim-label {{ opacity: 1; }}\n");
+        }
     }
     // The accent inside a bubble. Left to the theme, both go together.
     if [&look.accent, &look.bubble_mine, &look.bubble_theirs, &look.background].iter().any(|c| c.as_deref().and_then(parse).is_some()) {
@@ -292,6 +602,7 @@ pub fn css(look: &Appearance, dark: bool, system_accent: (u8, u8, u8)) -> String
     // picture it has a bubble like any other.
     if wallpaper.is_some() {
         out += ".bubble.mine.sticker .accent { color: @bubble_mine_accent; }\n.bubble.theirs.sticker .accent { color: @bubble_theirs_accent; }\n";
+        out += ".tail.sticker { opacity: 1; }\n";
     } else if let Some(ground) = background {
         let accent = look.accent.as_deref().and_then(parse).unwrap_or(system_accent);
         out += &format!(".bubble.sticker .accent {{ color: {}; }}\n", hex(readable(accent, ground)));
@@ -300,7 +611,15 @@ pub fn css(look: &Appearance, dark: bool, system_accent: (u8, u8, u8)) -> String
         // What stands on the background itself (days, service lines, the
         // time under a sticker) takes a text that reads on it, whatever
         // the theme's own is.
-        out += &format!(".chat-background {{ background-color: {}; color: {}; }}\n", hex(color), text_on(color));
+        let light = lightness(color) > 0.6;
+        let chip = mix(color, if light { (0, 0, 0) } else { (255, 255, 255) }, CHIP);
+        out += &format!(
+            ".chat-background {{ background-color: {}; color: {text}; }}\n\
+             .chat-background .service-line, .bubble.sticker .bubble-footer {{ background-color: {}; color: {text}; }}\n",
+            hex(color),
+            hex(chip),
+            text = text_on(color)
+        );
     }
     if let Some(uri) = wallpaper {
         // The address goes inside a quoted string.
@@ -308,19 +627,16 @@ pub fn css(look: &Appearance, dark: bool, system_accent: (u8, u8, u8)) -> String
         out += &format!(
             ".chat-background {{ background-image: url(\"{uri}\"); background-size: cover; background-position: center; }}\n"
         );
-        // Lines that stand on the picture get a ground of their own.
+        // Lines that stand on the picture get a ground of their own, and the
+        // time of a sticker has that of its bubble.
         out += ".chat-background .service-line { background-color: @window_bg_color; color: @window_fg_color; }\n";
+        out += ".bubble.sticker .bubble-footer { background-color: transparent; color: inherit; }\n";
     }
     if look.text_percent > 0 && look.text_percent != 100 {
         out += &format!(".bubble {{ font-size: {}%; }}\n", look.text_percent.clamp(70, 200));
     }
-    if let Some(radius) = look.radius {
-        let radius = radius.min(28);
-        out += &format!(".bubble {{ border-radius: {radius}px; }}\n");
-        // A picture lies a little inside, and its corners go along. In an album
-        // only those of all of it are round.
-        out += &format!(".bubble .media-tile, .bubble .media-album {{ border-radius: {}px; }}\n", radius.saturating_sub(3));
-        out += ".bubble .media-album .media-tile { border-radius: 0; }\n";
+    if look.radius.is_some() || look.tails == Tails::Drawn {
+        out += &corners(look.radius.unwrap_or(RADIUS).min(28), look.tails == Tails::Drawn);
     }
     if look.network_mark == NetworkMark::Edge {
         // A row has both, and one of them is seen.
@@ -336,7 +652,8 @@ fn file() -> PathBuf {
 /// The saved choices. `None` when there are none, or they cannot be read:
 /// the file may be half written.
 fn read() -> Option<Appearance> {
-    serde_json::from_str(&std::fs::read_to_string(file()).ok()?).ok()
+    let look: Appearance = serde_json::from_str(&std::fs::read_to_string(file()).ok()?).ok()?;
+    Some(look.settled(seen().1))
 }
 
 /// The accent colour of the system. Only newer toolkits have one, so it is
@@ -349,6 +666,12 @@ fn system_accent(manager: &adw::StyleManager) -> (u8, u8, u8) {
         return usual;
     }
     manager.property_value(ACCENT).get::<gdk::RGBA>().map(bytes).unwrap_or(usual)
+}
+
+/// Whether the interface is dark right now, and the accent of the system.
+fn seen() -> (bool, (u8, u8, u8)) {
+    let manager = adw::StyleManager::default();
+    (manager.is_dark(), system_accent(&manager))
 }
 
 fn bytes(c: gdk::RGBA) -> (u8, u8, u8) {
@@ -391,6 +714,8 @@ impl Theme {
         manager.connect_dark_notify(move |_| {
             if let Some(theme) = weak.upgrade() {
                 theme.apply();
+                // A ready-made theme has other colours there.
+                theme.show_again();
             }
         });
         if manager.find_property(ACCENT).is_some() {
@@ -466,8 +791,11 @@ impl Theme {
             Scheme::Light => adw::ColorScheme::ForceLight,
             Scheme::Dark => adw::ColorScheme::ForceDark,
         });
-        let (dark, accent) = (manager.is_dark(), system_accent(&manager));
-        self.provider.load_from_string(&(css(&look, dark, accent) + &sender_css(&look, dark, accent)));
+        let (dark, accent) = seen();
+        let look = look.worn(dark, accent);
+        let behind = backdrop_css(&look, dark, accent, backdrop::tile);
+        let own = [css, sender_css, ticks_css].map(|sheet| sheet(&look, dark, accent)).concat();
+        self.provider.load_from_string(&(own + &behind));
         let changed = self.changed.borrow().clone();
         if let Some(changed) = changed {
             changed();
@@ -477,6 +805,18 @@ impl Theme {
     /// Whether the rows of the chat list are lower.
     pub fn is_compact(&self) -> bool {
         self.look.borrow().compact
+    }
+
+    /// How the bubbles of a conversation are made.
+    pub fn manner(&self) -> Manner {
+        let look = self.look.borrow();
+        Manner { tails: look.tails == Tails::Drawn, times: look.time_always }
+    }
+
+    /// The choices with the colours that are on show.
+    fn worn(&self) -> Appearance {
+        let (dark, accent) = seen();
+        self.look.borrow().worn(dark, accent)
     }
 
     /// Runs `f` after every change of the choices.
@@ -536,7 +876,7 @@ impl Theme {
             let (row, button, reset) = (row.downgrade(), button.downgrade(), reset.downgrade());
             Rc::new(move || {
                 let (Some(row), Some(button), Some(reset)) = (row.upgrade(), button.upgrade(), reset.upgrade()) else { return };
-                let value = get(&theme.look.borrow()).clone();
+                let value = get(&theme.worn()).clone();
                 theme.filling.set(true);
                 #[allow(deprecated)]
                 let shown = match value.as_deref().and_then(|c| gdk::RGBA::parse(c).ok()) {
@@ -559,14 +899,16 @@ impl Theme {
                 return;
             }
             let color = hex(bytes(b.rgba()));
-            theme.change(|look| set(look, Some(color)));
+            let (dark, accent) = seen();
+            theme.change(|look| *look = look.recolored(dark, accent, |look| set(look, Some(color))));
             if !theme.filling.get() {
                 shown();
             }
         });
         let (theme, shown) = (self.clone(), show.clone());
         reset.connect_clicked(move |_| {
-            theme.change(|look| set(look, None));
+            let (dark, accent) = seen();
+            theme.change(|look| *look = look.recolored(dark, accent, |look| set(look, None)));
             shown();
         });
         show();
@@ -729,14 +1071,20 @@ impl Theme {
         clear.add_css_class("flat");
         wallpaper.add_suffix(&clear);
         wallpaper.add_suffix(&choose);
+        let pattern = adw::ComboRow::new();
+        pattern.set_title(tr("Pattern"));
+        pattern.set_model(Some(&gtk::StringList::new(&[tr("No pattern"), tr("Dots"), tr("Doodles")])));
         let show_wallpaper: Rc<dyn Fn()> = {
-            let (theme, row, clear) = (self.clone(), wallpaper.downgrade(), clear.downgrade());
+            let (theme, row, clear, pattern) = (self.clone(), wallpaper.downgrade(), clear.downgrade(), pattern.downgrade());
             Rc::new(move || {
-                let (Some(row), Some(clear)) = (row.upgrade(), clear.upgrade()) else { return };
+                let (Some(row), Some(clear), Some(pattern)) = (row.upgrade(), clear.upgrade(), pattern.upgrade()) else { return };
                 let path = theme.look.borrow().wallpaper.clone();
                 clear.set_visible(path.is_some());
                 let name = path.as_deref().and_then(|p| std::path::Path::new(p).file_name()).map(|n| n.to_string_lossy().into_owned());
                 row.set_subtitle(name.as_deref().unwrap_or(tr("None")));
+                // The picture is over it.
+                pattern.set_sensitive(path.is_none());
+                pattern.set_subtitle(if path.is_some() { tr("Not used with a background picture") } else { "" });
             })
         };
         show_wallpaper();
@@ -764,30 +1112,40 @@ impl Theme {
             shown();
         });
         colors.add(&wallpaper);
+        let theme = self.clone();
+        pattern.connect_selected_notify(move |row| {
+            let chosen = match row.selected() {
+                0 => Pattern::None,
+                1 => Pattern::Dots,
+                _ => Pattern::Doodles,
+            };
+            theme.change(|look| look.pattern = chosen);
+        });
+        colors.add(&pattern);
 
         // Ready-made combinations.
         let presets = adw::PreferencesGroup::new();
         presets.set_title(tr("Ready-made themes"));
         let swatches = gtk::FlowBox::new();
         swatches.set_selection_mode(gtk::SelectionMode::None);
-        swatches.set_max_children_per_line(7);
+        swatches.set_max_children_per_line(4);
         swatches.set_min_children_per_line(3);
         swatches.set_homogeneous(true);
-        for (name, preset) in PRESETS {
+        for (name, preset) in &PRESETS {
             let button = gtk::Button::new();
             let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
             let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             dot.set_size_request(36, 36);
             dot.set_halign(gtk::Align::Center);
             dot.add_css_class("theme-swatch");
-            if let Some([accent, ..]) = preset {
+            if let Colors::Sets { accent, .. } = preset {
                 // Each swatch carries its own colour.
                 let own = gtk::CssProvider::new();
                 own.load_from_string(&format!(".theme-swatch {{ background-color: {accent}; }}"));
                 #[allow(deprecated)]
                 dot.style_context().add_provider(&own, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
             } else {
-                dot.add_css_class("system");
+                dot.add_css_class(if matches!(preset, Colors::Solid) { "solid" } else { "system" });
             }
             content.append(&dot);
             let label = gtk::Label::new(Some(tr(name)));
@@ -797,15 +1155,8 @@ impl Theme {
             button.add_css_class("flat");
             let (theme, refresh, shown) = (self.clone(), refresh.clone(), show_wallpaper.clone());
             button.connect_clicked(move |_| {
-                theme.change(|look| {
-                    let colors = preset.map(|c| c.map(|v| Some(v.to_string())));
-                    let [accent, mine, theirs, background] = colors.unwrap_or([None, None, None, None]);
-                    look.accent = accent;
-                    look.bubble_mine = mine;
-                    look.bubble_theirs = theirs;
-                    look.background = background;
-                    look.wallpaper = None;
-                });
+                let (dark, accent) = seen();
+                theme.change(|look| *look = look.dressed(name, dark, accent));
                 for show in &refresh {
                     show();
                 }
@@ -839,9 +1190,26 @@ impl Theme {
         let theme = self.clone();
         radius.connect_value_notify(move |row| {
             let value = row.value().round() as u32;
-            theme.change(|look| look.radius = if value == 16 { None } else { Some(value) });
+            theme.change(|look| look.radius = if value == RADIUS { None } else { Some(value) });
         });
         messages.add(&radius);
+        let tails = adw::ComboRow::new();
+        tails.set_title(tr("Bubble tails"));
+        tails.set_model(Some(&gtk::StringList::new(&[tr("Corner"), tr("Drawn")])));
+        let theme = self.clone();
+        tails.connect_selected_notify(move |row| {
+            let chosen = if row.selected() == 1 { Tails::Drawn } else { Tails::Corner };
+            theme.change(|look| look.tails = chosen);
+        });
+        messages.add(&tails);
+        let times = adw::SwitchRow::new();
+        times.set_title(tr("Time on each message"));
+        let theme = self.clone();
+        times.connect_active_notify(move |row| {
+            let chosen = row.is_active();
+            theme.change(|look| look.time_always = chosen);
+        });
+        messages.add(&times);
         let (chat_list, show_chat_list) = self.chat_list_group();
         let (motion, show_motion) = self.motion_group();
 
@@ -856,7 +1224,17 @@ impl Theme {
                 Scheme::Dark => 2,
             });
             text.set_value(if look.text_percent == 0 { 100.0 } else { look.text_percent as f64 });
-            radius.set_value(look.radius.unwrap_or(16) as f64);
+            radius.set_value(look.radius.unwrap_or(RADIUS) as f64);
+            tails.set_selected(match look.tails {
+                Tails::Corner => 0,
+                Tails::Drawn => 1,
+            });
+            times.set_active(look.time_always);
+            pattern.set_selected(match look.pattern {
+                Pattern::None => 0,
+                Pattern::Dots => 1,
+                Pattern::Doodles => 2,
+            });
             theme.filling.set(false);
             for show in &refresh {
                 show();
@@ -895,9 +1273,43 @@ fn percent(written: &str) -> Option<f64> {
 mod tests {
     use super::*;
 
-    /// With the toolkit's own accent.
+    /// The toolkit's own accent.
+    const BLUE: (u8, u8, u8) = (0x35, 0x84, 0xe4);
+
+    /// With that one.
     fn css(look: &Appearance, dark: bool) -> String {
-        super::css(look, dark, (0x35, 0x84, 0xe4))
+        super::css(look, dark, BLUE)
+    }
+
+    /// What it is called, whether the interface is dark, the accent of the system
+    /// and what is worn.
+    type Worn = (String, bool, (u8, u8, u8), Appearance);
+
+    /// Every ready-made theme as it is worn, in a dark interface and in a light
+    /// one, with every accent the system may have.
+    fn themes() -> Vec<Worn> {
+        let mut all = Vec::new();
+        for (name, _) in &PRESETS {
+            for dark in [true, false] {
+                for system in ACCENTS {
+                    let look = Appearance::default().dressed(name, dark, system).worn(dark, system);
+                    all.push((format!("{name}, dark {dark}, {}", hex(system)), dark, system, look));
+                }
+            }
+        }
+        all
+    }
+
+    /// The colour that a rule of a sheet sets.
+    fn written(sheet: &str, rule: &str) -> Option<(u8, u8, u8)> {
+        let from = sheet.rsplit(&format!("{rule} {{ ")).next().filter(|from| from.len() < sheet.len())?;
+        parse(from.split("color: ").nth(1)?.split(';').next()?)
+    }
+
+    /// What `text_on` writes looks like on a colour, at this much of its
+    /// strength.
+    fn ink(on: (u8, u8, u8), strength: f64) -> (u8, u8, u8) {
+        if text_on(on) == "#ffffff" { mix(on, (255, 255, 255), strength) } else { mix(on, (0, 0, 0), 0.87 * strength) }
     }
 
     #[test]
@@ -918,6 +1330,45 @@ mod tests {
     }
 
     #[test]
+    fn what_was_read_is_told_from_what_arrived() {
+        // Both ticks are of the same shape, so it is their colour that says it.
+        let apart = |accent, on, least: f64, of: &str| {
+            let (share, read) = ticks(accent, on);
+            let arrived = ink(on, share);
+            assert!(contrast(read, arrived) >= least, "{of}: {} and {} on {}", hex(read), hex(arrived), hex(on));
+            // One is seen as well as the other, as far as anything is there.
+            assert!(share == 1.0 || contrast(arrived, on) >= SIGN, "{of}");
+            assert!(contrast(read, on) >= 4.5, "{of}");
+        };
+        for (name, dark, system, look) in themes() {
+            let (accent, on) = (look.accent.as_deref().and_then(parse).unwrap_or(system), grounds(&look, dark, system).mine);
+            apart(accent, on, 1.45, &name);
+            let sheet = ticks_css(&look, dark, system);
+            let (share, read) = ticks(accent, on);
+            let stamp = ".bubble.mine:not(.sticker) .stamp:not(.media-pill)";
+            assert_eq!(written(&sheet, &format!("{stamp} image.accent")), Some(read), "{name}: {sheet}");
+            assert!(sheet.contains(&format!("{stamp} image.dim-label {{ opacity: {share}; }}")), "{name}: {sheet}");
+        }
+        // Whatever colours somebody chooses.
+        let level = |step: u8| step * 0x33;
+        let all: Vec<_> = (0..216u8).map(|i| (level(i / 36), level(i / 6 % 6), level(i % 6))).collect();
+        for on in &all {
+            all.iter().for_each(|accent| apart(*accent, *on, 1.4, "chosen"));
+        }
+        // An accent that has to be nearly white is white, and any other keeps its
+        // colour.
+        let ocean = |dark| Appearance::default().dressed("Ocean", dark, BLUE);
+        let read = |look: &Appearance, dark| ticks(look.accent.as_deref().and_then(parse).unwrap_or(BLUE), grounds(look, dark, BLUE).mine).1;
+        assert_eq!(read(&ocean(true), true), (255, 255, 255));
+        assert_eq!(read(&ocean(false), false), bubble_accents(&ocean(false), false, BLUE)[0]);
+        let own = Appearance::default();
+        assert_eq!([true, false].map(|dark| read(&own, dark)), [true, false].map(|dark| bubble_accents(&own, dark, BLUE)[0]));
+        // Over a picture a sticker has a bubble as well.
+        let look = Appearance { wallpaper: Some("/a.jpg".into()), ..own };
+        assert!(ticks_css(&look, true, BLUE).starts_with(".bubble.mine .stamp:not(.media-pill) image.dim-label {"));
+    }
+
+    #[test]
     fn contrast_is_that_of_the_guidelines() {
         assert!((contrast((0, 0, 0), (255, 255, 255)) - 21.0).abs() < 1e-9);
         assert!((contrast((9, 9, 9), (9, 9, 9)) - 1.0).abs() < 1e-9);
@@ -932,22 +1383,14 @@ mod tests {
             parse(from.split(';').next()?)
         };
         // Every ready-made theme, light and dark: ticks, names and quotes
-        // read on both bubbles.
-        for (name, colors) in PRESETS {
-            let Some([accent, mine, theirs, background]) = colors else { continue };
-            let look = Appearance {
-                accent: Some(accent.into()),
-                bubble_mine: Some(mine.into()),
-                bubble_theirs: Some(theirs.into()),
-                background: Some(background.into()),
-                ..Appearance::default()
-            };
-            for dark in [true, false] {
-                let sheet = css(&look, dark);
-                for (color, bubble) in [("bubble_mine_accent", mine), ("bubble_theirs_accent", theirs)] {
-                    let color = written(&sheet, color).unwrap_or_else(|| panic!("{name}: {sheet}"));
-                    assert!(contrast(color, parse(bubble).unwrap()) >= 4.5, "{name}: {sheet}");
-                }
+        // read on both bubbles. So they do on those of the theme, where nothing
+        // was chosen and what is behind them has some of the accent.
+        for (name, dark, system, look) in themes() {
+            let sheet = super::css(&look, dark, system) + &backdrop_css(&look, dark, system, |_, _| None);
+            let on = grounds(&look, dark, system);
+            for (color, bubble) in [("bubble_mine_accent", on.mine), ("bubble_theirs_accent", on.theirs)] {
+                let color = written(&sheet, color).unwrap_or_else(|| panic!("{name}: {sheet}"));
+                assert!(contrast(color, bubble) >= 4.5, "{name}: {sheet}");
             }
         }
         // One colour alone is enough for them to be worked out, and the
@@ -963,13 +1406,10 @@ mod tests {
     #[test]
     fn the_name_over_a_sticker_reads_on_the_background() {
         let on = |sheet: &str| parse(sheet.split(".bubble.sticker .accent { color: ").nth(1)?.split(';').next()?);
-        for (name, colors) in PRESETS {
-            let Some([accent, _, _, background]) = colors else { continue };
-            let look = Appearance { accent: Some(accent.into()), background: Some(background.into()), ..Appearance::default() };
-            for dark in [true, false] {
-                let sheet = css(&look, dark);
-                assert!(contrast(on(&sheet).unwrap(), parse(background).unwrap()) >= 4.5, "{name}: {sheet}");
-            }
+        for (name, dark, system, look) in themes().into_iter().filter(|(.., look)| look.background.is_some()) {
+            let look = Appearance { bubble_mine: None, bubble_theirs: None, ..look };
+            let sheet = super::css(&look, dark, system);
+            assert!(contrast(on(&sheet).unwrap(), look.background.as_deref().and_then(parse).unwrap()) >= 4.5, "{name}: {sheet}");
         }
         // Over a picture the sticker has a bubble, and its accent.
         let look = Appearance { wallpaper: Some("/a.jpg".into()), background: Some("#101a26".into()), ..Appearance::default() };
@@ -986,35 +1426,23 @@ mod tests {
 
     #[test]
     fn names_have_colours_that_read_wherever_they_stand() {
-        let chosen = |colors: &Option<[&str; 4]>| match colors {
-            Some([accent, mine, theirs, background]) => Appearance {
-                accent: Some(accent.to_string()),
-                bubble_mine: Some(mine.to_string()),
-                bubble_theirs: Some(theirs.to_string()),
-                background: Some(background.to_string()),
-                ..Appearance::default()
-            },
-            None => Appearance::default(),
-        };
         let written = |sheet: &str, rule: &str| {
             let from = sheet.split(&format!("{rule} {{ ")).nth(1)?;
             parse(from.split(": ").nth(1)?.split(';').next()?)
         };
-        for (name, colors) in PRESETS {
-            for dark in [true, false] {
-                for wallpaper in [None, Some("/a.jpg".to_string())] {
-                    let look = Appearance { wallpaper: wallpaper.clone(), ..chosen(&colors) };
-                    let sheet = sender_css(&look, dark, (0x35, 0x84, 0xe4));
-                    let on = grounds(&look, dark, (0x35, 0x84, 0xe4));
-                    for (class, ground) in [("mine", Some(on.mine)), ("theirs", Some(on.theirs)), ("sticker", on.behind)] {
-                        for n in 0..COLORS {
-                            let own = written(&sheet, &format!(".bubble.{class} label.sender-{n}"));
-                            let quoted = written(&sheet, &format!(".bubble.{class} .quote label.sender-{n}"));
-                            let bar = written(&sheet, &format!(".bubble.{class} .quote.sender-{n}"));
-                            assert_eq!((own.is_some(), quoted), (ground.is_some(), bar), "{name}: {sheet}");
-                            for (color, ground) in [own, quoted].into_iter().flatten().zip([ground; 2].into_iter().flatten()) {
-                                assert!(contrast(color, ground) >= 4.5, "{name}, {class} {n}: {sheet}");
-                            }
+        for (name, dark, system, look) in themes() {
+            for wallpaper in [None, Some("/a.jpg".to_string())] {
+                let look = Appearance { wallpaper: wallpaper.clone(), ..look.clone() };
+                let sheet = sender_css(&look, dark, system);
+                let on = grounds(&look, dark, system);
+                for (class, ground) in [("mine", Some(on.mine)), ("theirs", Some(on.theirs)), ("sticker", on.behind)] {
+                    for n in 0..COLORS {
+                        let own = written(&sheet, &format!(".bubble.{class} label.sender-{n}"));
+                        let quoted = written(&sheet, &format!(".bubble.{class} .quote label.sender-{n}"));
+                        let bar = written(&sheet, &format!(".bubble.{class} .quote.sender-{n}"));
+                        assert_eq!((own.is_some(), quoted), (ground.is_some(), bar), "{name}: {sheet}");
+                        for (color, ground) in [own, quoted].into_iter().flatten().zip([ground; 2].into_iter().flatten()) {
+                            assert!(contrast(color, ground) >= 4.5, "{name}, {class} {n}: {sheet}");
                         }
                     }
                 }
@@ -1022,7 +1450,7 @@ mod tests {
         }
         // On the plain bubbles they are what they were chosen to be.
         for (dark, colors) in [(false, SENDERS[0]), (true, SENDERS[1])] {
-            let sheet = sender_css(&Appearance::default(), dark, (0x35, 0x84, 0xe4));
+            let sheet = sender_css(&Appearance::default(), dark, BLUE);
             for (n, color) in colors.into_iter().enumerate() {
                 assert_eq!(written(&sheet, &format!(".bubble.theirs label.sender-{n}")), Some(color));
             }
@@ -1035,6 +1463,193 @@ mod tests {
         assert!(of(20).contains(".bubble .media-tile, .bubble .media-album { border-radius: 17px; }"));
         assert!(of(2).contains(".bubble .media-tile, .bubble .media-album { border-radius: 0px; }"));
         assert!(of(20).ends_with(".bubble .media-album .media-tile { border-radius: 0; }\n"));
+        // Where two bubbles meet, those of the picture or of the whole album
+        // are smaller as well.
+        for (class, side) in [("theirs", "left"), ("mine", "right")] {
+            let rule = |place: &str, corner: &str, radius: u32| {
+                let all = [".media-tile", ".media-album"].map(|what| format!(".{class}.{place} {what}"));
+                let rule = of(20).lines().any(|line| {
+                    all.iter().all(|one| line.contains(one)) && line.ends_with(&format!("{{ border-{corner}-{side}-radius: {radius}px; }}"))
+                });
+                assert!(rule, "{class} {place}: {}", of(20));
+            };
+            rule("middle", "top", 3);
+            rule("last", "top", 3);
+            rule("first", "bottom", 3);
+            rule("middle", "bottom", 3);
+            rule("last", "bottom", 0);
+            rule("single", "bottom", 0);
+        }
+    }
+
+    #[test]
+    fn a_chosen_corner_keeps_the_groups_and_the_tail() {
+        // The radius that a corner of a bubble has: of the last rule for it.
+        let of = |sheet: &str, class: &str, place: &str, corner: &str| -> u32 {
+            let own = format!(".bubble.{class}.{place}");
+            let mut last = sheet.lines().filter(|line| {
+                let (whom, what) = line.split_once(" { ").unwrap();
+                whom.split(", ").any(|one| one == own || one == ".bubble") && (what.starts_with("border-radius") || what.starts_with(&format!("border-{corner}-radius")))
+            });
+            last.next_back().unwrap().split(": ").nth(1).unwrap().split("px").next().unwrap().parse().unwrap()
+        };
+        for (radius, joined, tail) in [(28, 6, 2), (16, 6, 2), (8, 6, 2), (4, 4, 2), (1, 1, 1), (0, 0, 0)] {
+            let sheet = corners(radius, false);
+            for (class, near, far) in [("theirs", "left", "right"), ("mine", "right", "left")] {
+                let at = |place: &str| {
+                    let corner = |edge: &str, side: &str| of(&sheet, class, place, &format!("{edge}-{side}"));
+                    assert_eq!((corner("top", far), corner("bottom", far)), (radius, radius), "{class} {place}: {sheet}");
+                    (corner("top", near), corner("bottom", near))
+                };
+                assert_eq!(at("single"), (radius, tail));
+                assert_eq!(at("first"), (radius, joined));
+                assert_eq!(at("middle"), (joined, joined));
+                assert_eq!(at("last"), (joined, tail));
+            }
+        }
+        // A tail that is drawn goes on from a corner without any roundness.
+        let drawn = corners(16, true);
+        assert_eq!((of(&drawn, "mine", "last", "bottom-right"), of(&drawn, "mine", "first", "bottom-right")), (0, 6));
+        // Choosing either is enough for the sheet to have them.
+        for look in [
+            Appearance { radius: Some(8), ..Appearance::default() },
+            Appearance { tails: Tails::Drawn, ..Appearance::default() },
+            Appearance { radius: Some(8), tails: Tails::Drawn, ..Appearance::default() },
+        ] {
+            assert_eq!(css(&look, true), corners(look.radius.unwrap_or(16), look.tails == Tails::Drawn));
+        }
+    }
+
+    #[test]
+    fn a_ready_made_theme_follows_light_and_dark() {
+        let ocean = Appearance { radius: Some(8), wallpaper: Some("/a.jpg".into()), ..Appearance::default() }.dressed("Ocean", false, BLUE);
+        assert_eq!((ocean.preset.as_deref(), ocean.radius, &ocean.wallpaper), (Some("Ocean"), Some(8), &None));
+        assert_eq!(ocean.colors(), ["#1c71d8", "#d0e3fa", "#ffffff", "#e8f0fa"].map(Some));
+        assert_eq!(ocean.worn(true, BLUE).colors(), ["#1c71d8", "#1a5fb4", "#263a52", "#101a26"].map(Some));
+        assert_eq!(ocean.worn(true, BLUE).worn(false, BLUE).colors(), ocean.colors());
+        // Those of the system are no theme.
+        let system = ocean.dressed("System", true, BLUE);
+        assert_eq!((system.preset.as_deref(), system.colors()), (None, [None; 4]));
+    }
+
+    #[test]
+    fn a_colour_that_is_picked_leaves_the_theme() {
+        let ocean = Appearance::default().dressed("Ocean", false, BLUE);
+        // The others are those that were on show, in the dark here.
+        let look = ocean.recolored(true, BLUE, |look| look.bubble_theirs = Some("#445566".into()));
+        assert_eq!((look.preset.as_deref(), look.colors()), (None, ["#1c71d8", "#1a5fb4", "#445566", "#101a26"].map(Some)));
+        // Also one that goes back to the default.
+        let look = ocean.recolored(false, BLUE, |look| look.background = None);
+        assert_eq!((look.preset.as_deref(), look.colors()[3]), (None, None));
+        // Without a theme only that one changes.
+        let look = Appearance::default().recolored(false, BLUE, |look| look.accent = Some("#112233".into()));
+        assert_eq!(look, Appearance { accent: Some("#112233".into()), ..Appearance::default() });
+    }
+
+    #[test]
+    fn own_bubbles_can_have_the_whole_accent() {
+        let solid = Appearance { accent: Some("#112233".into()), ..Appearance::default() }.dressed("Solid", false, BLUE);
+        // It is that of the system, or a little less of it for white to read.
+        assert_eq!((solid.preset.as_deref(), solid.colors()), (Some("Solid"), [None, Some("#3077cd"), None, None]));
+        assert_eq!(solid.worn(true, (0x91, 0x41, 0xac)).bubble_mine.as_deref(), Some("#9141ac"));
+        for (name, dark, system, look) in themes().into_iter().filter(|(name, ..)| name.starts_with("Solid")) {
+            assert_eq!(text_on(look.bubble_mine.as_deref().and_then(parse).unwrap()), "#ffffff", "{name}, {system:?}");
+            assert!(super::css(&look, dark, system).contains("color: #ffffff; }"), "{name}");
+        }
+        // Another accent goes on with it, and any other colour does not.
+        let pink = solid.recolored(false, BLUE, |look| look.accent = Some("#a51d2d".into()));
+        assert_eq!((pink.preset.as_deref(), pink.bubble_mine.as_deref()), (Some("Solid"), Some("#a51d2d")));
+        assert_eq!(pink.recolored(false, BLUE, |look| look.accent = None), solid);
+        let look = solid.recolored(false, BLUE, |look| look.bubble_theirs = Some("#445566".into()));
+        assert_eq!((look.preset.as_deref(), look.bubble_mine.as_deref()), (None, Some("#3077cd")));
+    }
+
+    #[test]
+    fn a_theme_is_known_by_its_colours() {
+        let read = |text: &str| serde_json::from_str::<Appearance>(text).unwrap().settled(BLUE);
+        let of = |name: &str, [accent, mine, theirs, background]: [&str; 4]| {
+            read(&format!(
+                r#"{{"preset":{name},"accent":"{accent}","bubble_mine":"{mine}","bubble_theirs":"{theirs}","background":"{background}"}}"#
+            ))
+        };
+        let forest = ["#26a269", "#1f7a4f", "#24382d", "#0f1a14"];
+        // As a version wrote it that had no names, and the one that had other
+        // colours then.
+        assert_eq!(of("null", forest).preset.as_deref(), Some("Forest"));
+        assert_eq!(of("null", OLD_ROSE).preset.as_deref(), Some("Rose"));
+        // The name of another one was left there by who does not know of it.
+        assert_eq!(of(r#""Ocean""#, forest).preset.as_deref(), Some("Forest"));
+        let [accent, mine, theirs, _] = forest;
+        assert_eq!(of(r#""Forest""#, [accent, mine, theirs, "#123456"]).preset, None);
+        assert_eq!(read(r#"{"preset":"Ocean"}"#).preset, None);
+        // What the version after this one may have stays as it is.
+        let later = of(r#""Aurora""#, ["#111111", "#222222", "#333333", "#444444"]);
+        assert_eq!(later.preset.as_deref(), Some("Aurora"));
+        assert_eq!(later.worn(true, BLUE), later);
+        // An own bubble that was changed there has not the accent any more.
+        let solid = |accent: &str, mine: &str| {
+            read(&format!(r#"{{"preset":"Solid","accent":{accent},"bubble_mine":"{mine}"}}"#)).preset
+        };
+        assert_eq!(solid(r##""#a51d2d""##, "#a51d2d").as_deref(), Some("Solid"));
+        assert_eq!(solid("null", "#3077cd").as_deref(), Some("Solid"));
+        assert_eq!(solid(r##""#a51d2d""##, "#112233"), None);
+        // Nor has it that of the system, though none is chosen. That one may have
+        // changed since, and may be one that is not known here.
+        let red = r##"{"preset":"Solid","bubble_mine":"#c01c28"}"##;
+        assert_eq!((read(red).preset, read(red).worn(false, BLUE).bubble_mine.as_deref()), (None, Some("#c01c28")));
+        for accent in ACCENTS {
+            assert_eq!(solid("null", &super::solid(accent)).as_deref(), Some("Solid"));
+        }
+        let own = (0x3d, 0xae, 0xe9);
+        let look = Appearance::default().dressed("Solid", false, own);
+        assert_eq!((look.clone().settled(own).preset.as_deref(), look.settled(BLUE).preset), (Some("Solid"), None));
+        // Every one of them is known again as it was saved.
+        for (name, _) in &PRESETS {
+            for dark in [true, false] {
+                let look = Appearance::default().dressed(name, dark, BLUE);
+                let text = serde_json::to_string(&look).unwrap();
+                assert_eq!(serde_json::from_str::<Appearance>(&text).unwrap().settled(BLUE), look, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_behind_a_conversation_goes_with_the_choices() {
+        let tile = |pattern: Pattern, on_dark: bool| Some(format!("file:///{pattern:?}-{on_dark}"));
+        let of = |look: &Appearance, dark| backdrop_css(look, dark, BLUE, tile);
+        let own = Appearance::default();
+        assert!(of(&own, false).contains(".chat-background { background-image: url(\"file:///Dots-false\"); background-size: 22px 22px; }"));
+        assert!(of(&own, true).contains("url(\"file:///Dots-true\")"));
+        let doodles = Appearance { pattern: Pattern::Doodles, ..own.clone() };
+        assert!(of(&doodles, true).contains("url(\"file:///Doodles-true\"); background-size: 240px 240px;"));
+        // Without a pattern it is the window again, and without a colour of
+        // its own.
+        let none = Appearance { pattern: Pattern::None, ..own.clone() };
+        assert_eq!(of(&none, false), ".chat-background { background-color: @window_bg_color; }\n");
+        // A picture takes the place of both.
+        let picture = Appearance { wallpaper: Some("/a.jpg".into()), ..doodles.clone() };
+        assert_eq!(of(&picture, false), "");
+        // A colour that was chosen stays as it is, and the pattern is drawn for
+        // that and not for the interface.
+        let dark_ground = Appearance { background: Some("#101a26".into()), ..own.clone() };
+        assert!(of(&dark_ground, false).starts_with(".chat-background { background-image: url(\"file:///Dots-true\"); background-size: 22px 22px; }\n"));
+        assert!(!of(&dark_ground, false).contains(".chat-background { background-color"));
+        // It does not run through the words: over it every bubble is filled,
+        // with the colour it has without it.
+        for dark in [false, true] {
+            let (sheet, on) = (of(&own, dark), grounds(&own, dark, BLUE));
+            for (class, fill) in [("mine", on.mine), ("theirs", on.theirs)] {
+                assert_eq!(written(&sheet, &format!(".bubble.{class}:not(.sticker)")), Some(fill), "{sheet}");
+                assert_eq!(written(&sheet, &format!(".tail.{class}")), Some(fill), "{sheet}");
+            }
+        }
+        let filled = Appearance { bubble_mine: Some("#112233".into()), ..own.clone() };
+        assert!(!of(&filled, true).contains(".bubble.mine") && of(&filled, true).contains(".bubble.theirs:not(.sticker) { background-color"));
+        assert_eq!(of(&Appearance { pattern: Pattern::None, ..dark_ground.clone() }, false), "");
+        assert_eq!(grounds(&dark_ground, false, BLUE).behind, Some((0x10, 0x1a, 0x26)));
+        assert_ne!(grounds(&own, false, BLUE).behind, grounds(&none, false, BLUE).behind);
+        // Where the file could not be written there is none.
+        assert!(!backdrop_css(&own, false, BLUE, |_, _| None).contains("background-image"));
     }
 
     #[test]
@@ -1090,6 +1705,8 @@ mod tests {
         let look = Appearance { background: Some("#fff5f8".into()), ..Appearance::default() };
         let sheet = css(&look, true);
         assert!(sheet.contains(".chat-background { background-color: #fff5f8; color: rgba(0, 0, 0, 0.87); }"), "{sheet}");
+        // Lines on it, and the time of a sticker, have a shade of it.
+        assert!(sheet.contains(".service-line, .bubble.sticker .bubble-footer { background-color: #e0d8da; color: rgba(0, 0, 0, 0.87); }"), "{sheet}");
         // The others' bubbles are solid and readable on it; the tint of the
         // user's own is left to read with the background's text.
         assert!(sheet.contains(".bubble.theirs:not(.sticker) { background-color: #fffbfc; color: rgba(0, 0, 0, 0.87); }"), "{sheet}");
@@ -1128,20 +1745,26 @@ mod tests {
 
     #[test]
     fn every_ready_made_theme_reads_on_its_background() {
-        for (name, colors) in PRESETS {
-            let Some([_, mine, theirs, background]) = colors else { continue };
-            let look = Appearance {
-                bubble_mine: Some(mine.into()),
-                bubble_theirs: Some(theirs.into()),
-                background: Some(background.into()),
-                ..Appearance::default()
-            };
-            let ground = parse(background).unwrap();
-            let text = if lightness(ground) > 0.6 { "rgba(0, 0, 0, 0.87)" } else { "#ffffff" };
-            // Whatever the interface is, light or dark.
-            for dark in [true, false] {
-                let sheet = css(&look, dark);
-                assert!(sheet.contains(&format!(".chat-background {{ background-color: {background}; color: {text}; }}")), "{name}: {sheet}");
+        for (name, dark, system, look) in themes() {
+            let sheet = super::css(&look, dark, system);
+            let on = grounds(&look, dark, system);
+            if look.background.is_some() {
+                let ground = on.behind.unwrap();
+                assert!(sheet.contains(&format!(".chat-background {{ background-color: {}; color: {}; }}", hex(ground), text_on(ground))), "{name}: {sheet}");
+                assert!(contrast(ink(ground, 1.0), ground) >= 4.5, "{name}");
+                // The day has a chip there, which is a little nearer to it.
+                let chip = written(&sheet, ".chat-background .service-line, .bubble.sticker .bubble-footer").unwrap();
+                assert!(contrast(ink(ground, 1.0), chip) >= 4.5, "{name}: {sheet}");
+            }
+            for (class, color, ground) in [("mine", &look.bubble_mine, on.mine), ("theirs", &look.bubble_theirs, on.theirs)] {
+                if color.is_none() {
+                    continue;
+                }
+                assert!(sheet.contains(&format!(".bubble.{class}:not(.sticker) {{ background-color: {}; color: {}; }}", hex(ground), text_on(ground))), "{name}: {sheet}");
+                assert!(contrast(ink(ground, 1.0), ground) >= 4.5, "{name}, {class}");
+                // The time is a little faint, but where that would not read.
+                let full = sheet.contains(&format!(".bubble.{class} .stamp label.dim-label {{ opacity: 1; }}"));
+                assert!(contrast(ink(ground, if full { 1.0 } else { 0.75 }), ground) >= 4.5, "{name}, {class}: {sheet}");
             }
         }
     }
@@ -1179,15 +1802,21 @@ mod tests {
         assert_eq!((look.scheme, look.motion, look.media_motion), (Scheme::Dark, Motion::System, None));
         let look: Appearance = serde_json::from_str(r#"{"motion":"off","media_motion":"always"}"#).unwrap();
         assert_eq!((look.motion, look.media_motion), (Motion::Off, Some(MediaMotion::Always)));
+        let look: Appearance = serde_json::from_str(r#"{"radius":8,"tails":"wavy","time_always":"often","pattern":"stripes"}"#).unwrap();
+        assert_eq!(look, Appearance { radius: Some(8), ..Appearance::default() });
+        let look: Appearance = serde_json::from_str(r#"{"tails":"drawn","time_always":true,"pattern":"none"}"#).unwrap();
+        assert_eq!((look.tails, look.time_always, look.pattern), (Tails::Drawn, true, Pattern::None));
+        let text = serde_json::to_string(&look).unwrap();
+        assert!(text.contains(r#""tails":"drawn","time_always":true"#) && text.contains(r#""pattern":"none""#), "{text}");
     }
 
     #[test]
     fn what_another_interface_saved_is_written_back() {
-        let look: Appearance = serde_json::from_str(r#"{"radius":8,"pattern":"dots","tails":{"drawn":true}}"#).unwrap();
+        let look: Appearance = serde_json::from_str(r#"{"radius":8,"grain":"fine","edges":{"soft":true}}"#).unwrap();
         assert_eq!(look.radius, Some(8));
         let text = serde_json::to_string(&Appearance { radius: None, ..look }).unwrap();
         let back: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!((back["pattern"].as_str(), back["tails"]["drawn"].as_bool()), (Some("dots"), Some(true)));
+        assert_eq!((back["grain"].as_str(), back["edges"]["soft"].as_bool()), (Some("fine"), Some(true)));
         assert!(back["radius"].is_null());
     }
 }

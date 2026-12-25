@@ -3,20 +3,38 @@
 @define-color bubble_mine_accent @accent_color;
 @define-color bubble_theirs_accent @accent_color;
 
-/* Message bubbles */
+/* What is behind the messages: a little of the accent, and over that the
+ * pattern, whose file is named where the user's look is. */
+.chat-background {
+  background-color: mix(@window_bg_color, @accent_bg_color, 0.05);
+}
+
+/* Message bubbles. Their corners are made in appearance.rs. */
 .bubble {
   padding: 7px 11px;
-  border-radius: 16px;
 }
 .bubble.theirs {
   background-color: @card_bg_color;
   color: @card_fg_color;
-  border-bottom-left-radius: 4px;
-  box-shadow: 0 1px 2px alpha(black, 0.1);
+  box-shadow: 0 1px 1px alpha(black, 0.12);
 }
 .bubble.mine {
   background-color: alpha(@accent_bg_color, 0.24);
-  border-bottom-right-radius: 4px;
+}
+/* The tail outside of one has its colour. */
+.tail.theirs {
+  color: @card_bg_color;
+}
+.tail.mine {
+  color: alpha(@accent_bg_color, 0.24);
+}
+.tail.sticker {
+  opacity: 0;
+}
+/* The time and the marks of a message. Its text is not as faint as others: it
+ * has to be read on a bubble of any colour. */
+.stamp .dim-label {
+  opacity: 0.75;
 }
 .bubble.sticker {
   color: inherit;
@@ -48,27 +66,12 @@
   margin: 3px 5px;
 }
 .bubble.media .bubble-footer,
+.bubble.media .media-caption.ends,
 .bubble.media .reactions:last-child {
   margin-bottom: 3px;
 }
 .media-tile {
-  border-radius: 13px;
   background-color: alpha(currentColor, 0.12);
-}
-.media-album {
-  border-radius: 13px;
-}
-.bubble.mine .media-tile,
-.bubble.mine .media-album {
-  border-bottom-right-radius: 3px;
-}
-.bubble.theirs .media-tile,
-.bubble.theirs .media-album {
-  border-bottom-left-radius: 3px;
-}
-/* Only the album has round corners, and not each picture in it. */
-.bubble .media-album .media-tile {
-  border-radius: 0;
 }
 .album-more {
   font-size: 1.5em;
@@ -108,9 +111,6 @@
 }
 .media-pill .dim-label {
   opacity: 1;
-}
-.media-pill .accent {
-  color: #7cc7ff;
 }
 button.media-button {
   min-width: 44px;
@@ -264,6 +264,12 @@ button.viewer-side {
 }
 .bubble.theirs:not(.sticker) .accent {
   color: @bubble_theirs_accent;
+}
+/* On a picture it is dark behind them, in the light as well. */
+.media-pill .accent,
+.bubble.mine .media-pill .accent,
+.bubble.theirs .media-pill .accent {
+  color: #7cc7ff;
 }
 .bubble.mine link {
   color: @bubble_mine_accent;
@@ -481,12 +487,28 @@ button.media-cell .media-tile {
   margin: 3px 0;
 }
 
-/* Day headers, membership changes, call log lines */
+/* Day headers, membership changes, call log lines, and the time of a sticker,
+ * which has no bubble. They cover the pattern. */
+.service-line,
+.bubble.sticker .bubble-footer {
+  border-radius: 12px;
+  background-color: mix(mix(@window_bg_color, @accent_bg_color, 0.05), @window_fg_color, 0.1);
+}
 .service-line {
-  padding: 3px 10px;
+  padding: 4px 12px;
   margin: 4px 0;
-  border-radius: 10px;
-  background-color: alpha(currentColor, 0.08);
+}
+.bubble.sticker .bubble-footer {
+  padding: 2px 8px;
+}
+/* The day that stays over the messages while they are scrolled */
+.date-chip {
+  margin: 8px;
+  padding: 4px 12px;
+  border-radius: 12px;
+  color: @card_fg_color;
+  background-color: @popover_bg_color;
+  box-shadow: 0 1px 4px alpha(black, 0.25);
 }
 
 /* A page without anything in it */
@@ -843,6 +865,10 @@ button.call-back {
 .theme-swatch {
   border-radius: 18px;
   box-shadow: inset 0 0 0 1px alpha(currentColor, 0.15);
+}
+
+.theme-swatch.solid {
+  background-color: @accent_bg_color;
 }
 
 .theme-swatch.system {

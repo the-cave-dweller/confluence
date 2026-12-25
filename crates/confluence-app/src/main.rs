@@ -5,6 +5,7 @@ mod album;
 mod appearance;
 mod ask;
 mod audio;
+mod backdrop;
 mod bubbles;
 mod call;
 mod call_view;
@@ -52,6 +53,7 @@ mod sticker_panel;
 mod sticker_sync;
 mod tab_bar;
 mod tabs;
+mod tail;
 mod toasts;
 mod transfers;
 mod video;
@@ -109,7 +111,8 @@ fn main() -> glib::ExitCode {
     let holder = shared.clone();
     app.connect_startup(move |app| {
         let provider = gtk::CssProvider::new();
-        provider.load_from_string(&format!("{STYLE}{}", network::css()));
+        let corners = appearance::corners(appearance::RADIUS, false);
+        provider.load_from_string(&format!("{STYLE}{corners}{}", network::css()));
         if let Some(display) = gdk::Display::default() {
             gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         }

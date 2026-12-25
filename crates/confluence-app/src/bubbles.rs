@@ -2,7 +2,7 @@
 //! link, reactions, footer and what stands under it. Its media are built in
 //! `media_tile` and `voice_widget`, and its menu in `message_menu`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -13,10 +13,12 @@ use confluence_core::model::*;
 use crate::album;
 use crate::audio::Player;
 use crate::client::Client;
-use crate::fit::{Fit, Lies, Size, Snug, Wrap};
+use crate::fit::{Ended, Fit, Lies, Size, Snug, Wrap};
 use crate::i18n::{decimal_mark, tr, tr_dyn, trf};
 use crate::message_menu;
 use crate::previews::{self, Card, Previews};
+use crate::senders::Place;
+use crate::tail::Tailed;
 use crate::transfers::{self, Transfers};
 use crate::{links, media_tile, motion, pictures, senders, voice_widget};
 
@@ -78,6 +80,8 @@ pub struct Context {
     pub group: bool,
     /// Whether they have the face of who sent them beside them.
     pub faces: bool,
+    /// Whether bubbles have a tail outside of them.
+    pub tails: bool,
     /// The picture of somebody in the conversation, by what a message calls
     /// its sender, as far as the network tells.
     pub face_of: FaceOf,
@@ -113,19 +117,50 @@ pub fn day_of(ts: Timestamp) -> (i32, i32) {
     glib::DateTime::from_unix_local(ts / 1000).map(|d| (d.year(), d.day_of_year())).unwrap_or((0, 0))
 }
 
-pub fn day_label(ts: Timestamp) -> String {
-    let today = day_of(glib::real_time() / 1000);
-    let day = day_of(ts);
-    if day == today {
-        tr("Today").to_string()
-    } else if day.0 == today.0 && day.1 + 1 == today.1 {
-        tr("Yesterday").to_string()
-    } else {
-        glib::DateTime::from_unix_local(ts / 1000)
-            .and_then(|d| d.format(tr("%-d %B %Y")))
-            .map(|s| s.to_string())
-            .unwrap_or_default()
+/// How a day is told of, as of another one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Told {
+    Today,
+    Yesterday,
+    /// It is of this last week: its name is enough.
+    Weekday,
+    /// It is of the same year.
+    Date,
+    Year,
+}
+
+/// How the day of `when` is told of at the time `now`.
+fn told(when: &glib::DateTime, now: &glib::DateTime) -> Told {
+    let day = |of: &glib::DateTime| (of.year(), of.day_of_year());
+    let before = |days: i32| now.add_days(-days).is_ok_and(|then| day(&then) == day(when));
+    match (0..=6).find(|days| before(*days)) {
+        Some(0) => Told::Today,
+        Some(1) => Told::Yesterday,
+        Some(_) => Told::Weekday,
+        None if when.year() == now.year() => Told::Date,
+        None => Told::Year,
     }
+}
+
+pub fn day_label(ts: Timestamp) -> String {
+    let (Ok(when), Ok(now)) = (glib::DateTime::from_unix_local(ts / 1000), glib::DateTime::now_local()) else {
+        return String::new();
+    };
+    let format = match told(&when, &now) {
+        Told::Today => return tr("Today").to_string(),
+        Told::Yesterday => return tr("Yesterday").to_string(),
+        Told::Weekday => "%A",
+        Told::Date => tr("%-d %B"),
+        Told::Year => tr("%-d %B %Y"),
+    };
+    capital(&when.format(format).map(|s| s.to_string()).unwrap_or_default())
+}
+
+/// A text that stands on its own: some languages write the days of the week in
+/// small letters.
+fn capital(text: &str) -> String {
+    let mut letters = text.chars();
+    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
 }
 
 pub fn duration(ms: u64) -> String {
@@ -232,21 +267,34 @@ fn is_picture(media: &Media) -> bool {
     matches!(media.kind, MediaKind::Image | MediaKind::Video) && !media.path.as_deref().is_some_and(pictures::is_refused)
 }
 
+/// A text, with the time of its message at its end when that goes there.
+fn ended(text: gtk::Label, stamp: Option<&gtk::Widget>) -> gtk::Widget {
+    match stamp {
+        Some(stamp) => Ended::new(&text, stamp).upcast(),
+        None => text.upcast(),
+    }
+}
+
 /// Puts the caption of a message under its media. Under a picture it goes on
 /// in another line where that ends.
-fn with_caption(ctx: &Context, body: gtk::Widget, caption: &str, picture: bool) -> gtk::Widget {
+fn with_caption(ctx: &Context, body: gtk::Widget, caption: &str, picture: bool, stamp: Option<&gtk::Widget>) -> gtk::Widget {
     let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
     column.append(&body);
     let text = written(ctx, caption);
-    text.add_css_class("media-caption");
     if picture {
         text.set_max_width_chars(1);
+    }
+    let text = ended(text, stamp);
+    text.add_css_class("media-caption");
+    if stamp.is_some() {
+        text.add_css_class("ends");
     }
     column.append(&text);
     column.upcast()
 }
 
-fn media_widget(ctx: &Rc<Context>, m: &Message, media: &Media, stamp: &gtk::Widget) -> Body {
+/// `last` is whether nothing else goes under it but the time.
+fn media_widget(ctx: &Rc<Context>, m: &Message, media: &Media, stamp: &gtk::Widget, last: bool) -> Body {
     let caption = album::caption_of(m);
     let (body, stamped): (gtk::Widget, bool) = match media.kind {
         MediaKind::Voice | MediaKind::Audio => (voice_widget::build(ctx, m, media, Some(stamp)), true),
@@ -262,14 +310,17 @@ fn media_widget(ctx: &Rc<Context>, m: &Message, media: &Media, stamp: &gtk::Widg
         }
     };
     match caption {
-        Some(caption) => Body { widget: with_caption(ctx, body, caption, is_picture(media)), stamped },
+        Some(caption) => {
+            let end = (last && !stamped).then_some(stamp);
+            Body { widget: with_caption(ctx, body, caption, is_picture(media), end), stamped: stamped || end.is_some() }
+        }
         None => Body { widget: body, stamped },
     }
 }
 
 /// The parts of an album: its pictures side by side and its files one under
-/// the other.
-fn album_widget<'a>(ctx: &Rc<Context>, parts: &[&'a Message], stamp: &gtk::Widget) -> Body {
+/// the other. `ends` is whether nothing else goes under it but the time.
+fn album_widget<'a>(ctx: &Rc<Context>, parts: &[&'a Message], stamp: &gtk::Widget, ends: bool) -> Body {
     let with_media = parts.iter().filter_map(|m| match &m.content {
         Content::Media(media) => Some((*m, media)),
         _ => None,
@@ -294,14 +345,17 @@ fn album_widget<'a>(ctx: &Rc<Context>, parts: &[&'a Message], stamp: &gtk::Widge
             _ => media_tile::file(ctx, m, media, kind_name(media.kind), stamp),
         };
         let row = match own[at] {
-            Some(caption) => with_caption(ctx, row, caption, !pictures.is_empty()),
+            Some(caption) => with_caption(ctx, row, caption, !pictures.is_empty(), None),
             None => row,
         };
         column.append(&media_tile::as_part(row, m));
     }
     let stamped = bare.is_some();
     match caption {
-        Some(caption) => Body { widget: with_caption(ctx, column.upcast(), caption, !pictures.is_empty()), stamped },
+        Some(caption) => {
+            let end = (ends && !stamped).then_some(stamp);
+            Body { widget: with_caption(ctx, column.upcast(), caption, !pictures.is_empty(), end), stamped: stamped || end.is_some() }
+        }
         None => Body { widget: column.upcast(), stamped },
     }
 }
@@ -312,15 +366,51 @@ struct Body {
     stamped: bool,
 }
 
-impl From<gtk::Widget> for Body {
-    fn from(widget: gtk::Widget) -> Body {
-        Body { widget, stamped: false }
+/// What of the time and the marks of a message is shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Shows {
+    time: bool,
+    mark: bool,
+}
+
+/// Of the bubbles that belong together the last one shows the time for all of
+/// them, unless every one `always` does. The others say what became of them
+/// when it is something else than of the `last` one.
+pub fn shows(place: Place, always: bool, status: Delivery, last: Delivery) -> Shows {
+    let time = always || place.ends();
+    Shows { time, mark: time || status != last || status == Delivery::Failed }
+}
+
+/// The time of a message, and for one's own what became of it.
+struct Stamp {
+    whole: gtk::Widget,
+    edited: Option<gtk::Label>,
+    row: gtk::Box,
+    time: gtk::Label,
+    heard: bool,
+    mark: Option<gtk::Image>,
+}
+
+impl Stamp {
+    /// That it was edited, or heard, is told of any message.
+    fn show(&self, shows: Shows) {
+        self.time.set_visible(shows.time);
+        let mark = self.mark.as_ref().is_some_and(|_| shows.mark);
+        if let Some(sign) = &self.mark {
+            sign.set_visible(mark);
+        }
+        let row = shows.time || mark || self.heard;
+        self.row.set_visible(row);
+        if let Some(edited) = &self.edited {
+            let text = tr("edited");
+            edited.set_text(&if row { format!("{text} ·") } else { text.to_string() });
+        }
+        self.whole.set_visible(row || self.edited.is_some());
     }
 }
 
-/// The time of a message, and for one's own what became of it. That it was
-/// edited goes above that where there is little room.
-fn stamp(m: &Message) -> gtk::Widget {
+/// That it was edited goes above the rest where there is little room.
+fn stamp(m: &Message) -> Stamp {
     let small = |text: &str| {
         let label = gtk::Label::new(Some(text));
         label.add_css_class("caption");
@@ -328,23 +418,31 @@ fn stamp(m: &Message) -> gtk::Widget {
         label
     };
     let whole = Wrap::new(4, Lies::AtEnd);
-    if m.edited {
-        whole.append(&small(&format!("{} ·", tr("edited"))));
+    whole.add_css_class("stamp");
+    let edited = m.edited.then(|| small(&format!("{} ·", tr("edited"))));
+    if let Some(edited) = &edited {
+        whole.append(edited);
     }
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     whole.append(&row);
-    row.append(&small(&clock(m.ts)));
-    if m.outgoing && matches!(&m.content, Content::Media(media) if media.kind == MediaKind::Voice) {
+    let time = small(&clock(m.ts));
+    row.append(&time);
+    let heard = m.outgoing && matches!(&m.content, Content::Media(media) if media.kind == MediaKind::Voice);
+    if heard {
         // It lights up once the other side has listened.
         let heard = gtk::Image::from_icon_name("audio-input-microphone-symbolic");
         heard.set_pixel_size(14);
         heard.add_css_class(if m.played { "accent" } else { "dim-label" });
         row.append(&heard);
     }
-    if let Some(mark) = status_mark(m) {
+    let mark = m.outgoing.then(|| {
+        let mark = gtk::Image::new();
+        mark.set_pixel_size(14);
+        show_delivery(&mark, m.status);
         row.append(&mark);
-    }
-    whole.upcast()
+        mark
+    });
+    Stamp { whole: whole.upcast(), edited, row, time, heard, mark }
 }
 
 /// A small line under a bubble of one's own.
@@ -442,32 +540,31 @@ fn waiting(m: &Message) -> Option<gtk::Widget> {
     Some(label.upcast())
 }
 
-/// The sign for how far a message of the user's own got, and the class with
-/// its colour.
-pub fn delivery_mark(status: Delivery) -> (&'static str, Option<&'static str>) {
+/// The sign for how far a message of the user's own got, the class with its
+/// colour, and what it says.
+fn delivery_mark(status: Delivery) -> (&'static str, &'static str, &'static str) {
     match status {
-        Delivery::Pending => ("◷", None),
-        Delivery::Sent => ("✓", None),
-        Delivery::Delivered => ("✓✓", None),
-        Delivery::Read => ("✓✓", Some("accent")),
-        Delivery::Failed => ("⚠", Some("error")),
+        Delivery::Pending => ("confluence-clock-symbolic", "dim-label", "Sending"),
+        Delivery::Sent => ("confluence-check-symbolic", "dim-label", "Sent"),
+        Delivery::Delivered => ("confluence-checks-symbolic", "dim-label", "Delivered"),
+        Delivery::Read => ("confluence-checks-symbolic", "accent", "Read"),
+        Delivery::Failed => ("dialog-warning-symbolic", "error", "Not sent"),
     }
 }
 
-fn status_mark(m: &Message) -> Option<gtk::Label> {
-    if !m.outgoing {
-        return None;
+/// Has a picture show that sign, in place of the one it had.
+pub fn show_delivery(mark: &gtk::Image, status: Delivery) {
+    let (icon, class, says) = delivery_mark(status);
+    mark.set_icon_name(Some(icon));
+    for other in ["dim-label", "accent", "error"] {
+        if other == class {
+            mark.add_css_class(other);
+        } else {
+            mark.remove_css_class(other);
+        }
     }
-    let (text, class) = delivery_mark(m.status);
-    let label = gtk::Label::new(Some(text));
-    label.add_css_class("caption");
-    if let Some(class) = class {
-        label.add_css_class(class);
-    }
-    if m.status == Delivery::Failed {
-        label.set_tooltip_text(Some(tr("Not sent")));
-    }
-    Some(label)
+    mark.update_property(&[gtk::accessible::Property::Label(tr(says))]);
+    mark.set_tooltip_text((status == Delivery::Failed).then(|| tr(says)));
 }
 
 /// What a quote shows of the message that is answered.
@@ -784,6 +881,39 @@ fn link_card(ctx: &Context, link: &str, card: &Card) -> gtk::Widget {
     button.upcast()
 }
 
+/// What of a bubble depends on those around it.
+pub struct Grouped {
+    bubble: gtk::Box,
+    name: Option<gtk::Label>,
+    stamp: Stamp,
+    tail: Option<Tailed>,
+    /// What became of the message.
+    pub status: Delivery,
+    now: Cell<Option<(Place, Shows)>>,
+}
+
+impl Grouped {
+    /// Whether it is made for another place, and will have another height.
+    pub fn changes(&self, place: Place, shows: Shows) -> bool {
+        self.now.get() != Some((place, shows))
+    }
+
+    /// Has it look as it does in that place.
+    pub fn lie(&self, place: Place, shows: Shows) {
+        if let Some((before, _)) = self.now.replace(Some((place, shows))) {
+            self.bubble.remove_css_class(before.class());
+        }
+        self.bubble.add_css_class(place.class());
+        if let Some(name) = &self.name {
+            name.set_visible(place.begins());
+        }
+        if let Some(tail) = &self.tail {
+            tail.show_tail(place.ends());
+        }
+        self.stamp.show(shows);
+    }
+}
+
 /// What shows a message in its row.
 pub struct Shown {
     pub widget: gtk::Widget,
@@ -791,6 +921,8 @@ pub struct Shown {
     pub face: Option<adw::Bin>,
     /// The colour of what it quotes, if that has a name.
     pub quote: Option<QuoteColor>,
+    /// Unless it is a line without a bubble.
+    pub group: Option<Grouped>,
 }
 
 /// The face of somebody, for the place beside a bubble.
@@ -809,7 +941,7 @@ fn beside_face(bubble: gtk::Widget) -> Shown {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, FACE_GAP);
     row.append(&face);
     row.append(&bubble);
-    Shown { widget: row.upcast(), face: Some(face), quote: None }
+    Shown { widget: row.upcast(), face: Some(face), quote: None, group: None }
 }
 
 /// Builds what shows a message, or the album of several. `quoted` is the
@@ -847,13 +979,14 @@ pub fn build(parts: &[&Message], ctx: &Rc<Context>, quoted: &Quoted) -> Shown {
         label.add_css_class("service-line");
         label.add_css_class("caption");
         label.set_halign(gtk::Align::Center);
-        return Shown { widget: label.upcast(), face: None, quote: None };
+        return Shown { widget: label.upcast(), face: None, quote: None, group: None };
     }
 
     let bubble = gtk::Box::new(gtk::Orientation::Vertical, 4);
     bubble.add_css_class("bubble");
     let is = |is: fn(&Media) -> bool| parts.iter().any(|m| matches!(&m.content, Content::Media(media) if is(media)));
-    if is(|media| media.kind == MediaKind::Sticker) {
+    let sticker = is(|media| media.kind == MediaKind::Sticker);
+    if sticker {
         // A sticker stands on its own, without the bubble's background.
         bubble.add_css_class("sticker");
     } else if is(is_picture) {
@@ -861,8 +994,11 @@ pub fn build(parts: &[&Message], ctx: &Rc<Context>, quoted: &Quoted) -> Shown {
         bubble.add_css_class("media");
     }
     bubble.add_css_class(if m.outgoing { "mine" } else { "theirs" });
-    // What goes under a picture or a file has the width of that and no more.
-    let held: gtk::Widget = if is(|_| true) { Snug::new(&bubble).upcast() } else { bubble.clone().upcast() };
+    // It has its own width and no more, and is as high as it is then: with all
+    // of the row its text would need fewer lines, and be told to have them.
+    let held: gtk::Widget = Snug::new(&bubble).upcast();
+    let tail = ctx.tails.then(|| Tailed::new(&held, m.outgoing, sticker));
+    let held = tail.as_ref().map_or(held, |tail| tail.clone().upcast());
     held.set_halign(if m.outgoing { gtk::Align::End } else { gtk::Align::Start });
     let faced = ctx.faces && !m.outgoing;
     if m.outgoing {
@@ -871,7 +1007,7 @@ pub fn build(parts: &[&Message], ctx: &Rc<Context>, quoted: &Quoted) -> Shown {
         held.set_margin_end(if faced { 24 } else { 40 });
     }
 
-    if ctx.group && !m.outgoing && !m.sender_name.is_empty() {
+    let name = (ctx.group && !m.outgoing && !m.sender_name.is_empty()).then(|| {
         let name = gtk::Label::new(Some(&m.sender_name));
         name.set_xalign(0.0);
         name.set_ellipsize(pango::EllipsizeMode::End);
@@ -880,7 +1016,8 @@ pub fn build(parts: &[&Message], ctx: &Rc<Context>, quoted: &Quoted) -> Shown {
         name.add_css_class("caption-heading");
         name.add_css_class(&senders::class_of(&m.sender));
         bubble.append(&name);
-    }
+        name
+    });
 
     let quote = m.reply_to.as_ref().and_then(|id| {
         let (quote, color) = quote_box(ctx, m, id, quoted);
@@ -889,32 +1026,37 @@ pub fn build(parts: &[&Message], ctx: &Rc<Context>, quoted: &Quoted) -> Shown {
     });
 
     let stamp = stamp(m);
+    let card = previews::link_of(m).and_then(|link| Some(link_card(ctx, link, ctx.previews.borrow().card_of(m)?)));
+    // The time goes at the end of a text that nothing else comes after.
+    let last = card.is_none() && m.reactions.is_empty();
+    let text = |label: gtk::Label| Body { widget: ended(label, last.then_some(&stamp.whole)), stamped: last };
     let body: Body = match &m.content {
-        Content::Text { body } => written(ctx, body).upcast::<gtk::Widget>().into(),
-        Content::Media(_) if parts.len() > 1 => album_widget(ctx, parts, &stamp),
-        Content::Media(media) => media_widget(ctx, m, media, &stamp),
+        Content::Text { body } => text(written(ctx, body)),
+        Content::Media(_) if parts.len() > 1 => album_widget(ctx, parts, &stamp.whole, last),
+        Content::Media(media) => media_widget(ctx, m, media, &stamp.whole, last),
         Content::Deleted => {
             let label = dim_label(tr("Message deleted"));
             label.add_css_class("deleted");
-            label.upcast::<gtk::Widget>().into()
+            text(label)
         }
-        Content::Unsupported { description } => dim_label(&tr_dyn(description)).upcast::<gtk::Widget>().into(),
+        Content::Unsupported { description } => text(dim_label(&tr_dyn(description))),
         Content::Notice { .. } | Content::Call { .. } => unreachable!("service lines returned above"),
-        _ => dim_label(&m.content.preview()).upcast::<gtk::Widget>().into(),
+        _ => text(dim_label(&m.content.preview())),
     };
     bubble.append(&body.widget);
 
-    if let (Some(link), Some(card)) = (previews::link_of(m), ctx.previews.borrow().card_of(m)) {
-        bubble.append(&link_card(ctx, link, card));
+    if let Some(card) = card {
+        bubble.append(&card);
     }
     if !m.reactions.is_empty() {
         bubble.append(&reactions(ctx, parts, m));
     }
     if !body.stamped {
-        stamp.add_css_class("bubble-footer");
-        stamp.set_halign(gtk::Align::End);
-        bubble.append(&stamp);
+        stamp.whole.add_css_class("bubble-footer");
+        stamp.whole.set_halign(gtk::Align::End);
+        bubble.append(&stamp.whole);
     }
+    let group = Some(Grouped { bubble, name, stamp, tail, status: m.status, now: Cell::new(None) });
     let beneath = match m.status {
         Delivery::Failed if m.outgoing => Some(not_sent(ctx, parts)),
         _ => waiting(m),
@@ -924,10 +1066,10 @@ pub fn build(parts: &[&Message], ctx: &Rc<Context>, quoted: &Quoted) -> Shown {
             let column = gtk::Box::new(gtk::Orientation::Vertical, 2);
             column.append(&held);
             column.append(&beneath);
-            Shown { widget: column.upcast(), face: None, quote }
+            Shown { widget: column.upcast(), face: None, quote, group }
         }
-        None if faced => Shown { quote, ..beside_face(held) },
-        None => Shown { widget: held, face: None, quote },
+        None if faced => Shown { quote, group, ..beside_face(held) },
+        None => Shown { widget: held, face: None, quote, group },
     };
     if !matches!(m.content, Content::Deleted) {
         opens_menu(&all.widget, ctx, parts);
@@ -987,6 +1129,52 @@ mod tests {
             order: 0,
             replaces: None,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_day_is_told_of_the_shorter_the_nearer_it_is() {
+        // Whatever the zone of who runs this: days are counted there.
+        let at = |year, month, day, hour| glib::DateTime::from_local(year, month, day, hour, 30, 0.0).unwrap();
+        let now = at(2026, 1, 1, 0);
+        // The year before ended yesterday.
+        assert_eq!(told(&at(2026, 1, 1, 23), &now), Told::Today);
+        assert_eq!(told(&at(2025, 12, 31, 23), &now), Told::Yesterday);
+        assert_eq!(told(&at(2025, 12, 31, 0), &now), Told::Yesterday);
+        assert_eq!(told(&at(2025, 12, 30, 23), &now), Told::Weekday);
+        // A week ago it was a day of the same name.
+        assert_eq!(told(&at(2025, 12, 26, 0), &now), Told::Weekday);
+        assert_eq!(told(&at(2025, 12, 25, 23), &now), Told::Year);
+        assert_eq!(told(&at(2025, 1, 1, 12), &now), Told::Year);
+        let now = at(2026, 12, 31, 12);
+        assert_eq!([told(&at(2026, 12, 25, 12), &now), told(&at(2026, 12, 24, 12), &now)], [Told::Weekday, Told::Date]);
+        assert_eq!([told(&at(2026, 1, 1, 0), &now), told(&at(2025, 12, 31, 12), &now)], [Told::Date, Told::Year]);
+        // A clock that is ahead somewhere else.
+        assert_eq!([told(&at(2027, 1, 1, 0), &now), told(&at(2027, 1, 2, 0), &now)], [Told::Year, Told::Year]);
+        // After the last day of a February of 29.
+        assert_eq!(told(&at(2028, 2, 29, 12), &at(2028, 3, 1, 1)), Told::Yesterday);
+    }
+
+    #[test]
+    fn a_label_begins_with_a_capital() {
+        assert_eq!(["martes", "3 de diciembre", "época", ""].map(capital), ["Martes", "3 de diciembre", "Época", ""]);
+    }
+
+    #[test]
+    fn the_last_of_a_group_tells_the_time() {
+        use Delivery::*;
+        let all = |time, mark| Shows { time, mark };
+        for place in [Place::Single, Place::Last] {
+            assert_eq!(shows(place, false, Sent, Sent), all(true, true));
+        }
+        for place in [Place::First, Place::Middle] {
+            assert_eq!(shows(place, false, Read, Read), all(false, false));
+            // Something else became of it than of the last one.
+            assert_eq!(shows(place, false, Read, Delivered), all(false, true));
+            assert_eq!(shows(place, false, Pending, Sent), all(false, true));
+            // One that did not leave always says so.
+            assert_eq!(shows(place, false, Failed, Failed), all(false, true));
+            assert_eq!(shows(place, true, Read, Read), all(true, true));
         }
     }
 

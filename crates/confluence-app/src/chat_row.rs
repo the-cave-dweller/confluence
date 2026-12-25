@@ -262,9 +262,7 @@ pub struct ChatRow {
     muted: gtk::Image,
     /// Said of an archived chat in what a search found.
     tag: gtk::Label,
-    status: gtk::Label,
-    /// The class the status has for its colour.
-    status_class: Cell<Option<&'static str>>,
+    status: gtk::Image,
     time: gtk::Label,
     /// Through which account it comes, where that is not plain to see.
     via: gtk::Label,
@@ -295,7 +293,7 @@ impl ChatRow {
         title.append(&name);
         title.append(&muted);
         title.append(&tag);
-        let status = label(&["caption"]);
+        let status = small_icon(None, 14);
         let time = label(&["caption"]);
         let via = label(&["caption", "dim-label"]);
         via.set_ellipsize(pango::EllipsizeMode::End);
@@ -348,7 +346,6 @@ impl ChatRow {
             muted,
             tag,
             status,
-            status_class: Cell::new(None),
             time,
             via,
             sender,
@@ -388,14 +385,7 @@ impl ChatRow {
         let delivery = delivery(chat, &preview);
         self.status.set_visible(delivery.is_some());
         if let Some(delivery) = delivery {
-            let (sign, class) = bubbles::delivery_mark(delivery);
-            self.status.set_text(sign);
-            let class = class.unwrap_or("dim-label");
-            if let Some(before) = self.status_class.replace(Some(class)) {
-                self.status.remove_css_class(before);
-            }
-            self.status.add_css_class(class);
-            self.status.set_tooltip_text((delivery == Delivery::Failed).then(|| tr("Not sent")));
+            bubbles::show_delivery(&self.status, delivery);
         }
         *self.preview.borrow_mut() = preview;
         self.show_line();

@@ -80,12 +80,12 @@ SAMPLES = ("m-photo", "m-voice-1", "m-voice-2", "m-video", "m-song")
 # end of the conversation, and the place of the button or the picture then.
 PLACES = {
     "narrow": {
-        "m-photo": (12, 166, 330), "m-voice-1": (12, 46, 526), "m-video": (6, 166, 301), "m-song": (6, 46, 461),
-        "m-flaky": (0, 100, 404), "m-big": (0, 166, 544),
+        "m-photo": (12, 166, 377), "m-voice-1": (12, 46, 549), "m-video": (6, 166, 320), "m-song": (6, 46, 475),
+        "m-flaky": (0, 100, 408), "m-big": (0, 166, 544),
     },
     "wide": {
-        "m-photo": (12, 524, 200), "m-voice-1": (12, 394, 404), "m-video": (6, 524, 205), "m-song": (6, 394, 372),
-        "m-flaky": (0, 440, 349), "m-big": (0, 524, 497),
+        "m-photo": (12, 524, 246), "m-voice-1": (12, 394, 424), "m-video": (6, 524, 222), "m-song": (6, 394, 386),
+        "m-flaky": (0, 440, 352), "m-big": (0, 524, 496),
     },
 }
 # The bar of the player takes this height, and the button of the speed comes
@@ -94,19 +94,19 @@ PLAYER_BAR = 46
 SPEED = {"narrow": 270, "wide": 298}
 # What a new day in the middle of the samples takes: they are some hours old,
 # so that once a day midnight falls between them.
-DAY_ROW = 37
+DAY_ROW = 39
 # The middle of the sticker of the chat `family` while it is the last message:
 # from the left edge, at the same two sizes, and up from the bottom edge.
 STICKER = {"narrow": (115, 170), "wide": (463, 170)}
 # The quotes in two messages of the chat `ana` as it opens: the first one's
 # original is some pages up, the other's never comes.
 QUOTES = {
-    "narrow": {"I would go back there today": (210, 158), "And that evening we missed it": (120, 362)},
-    "wide": {"I would go back there today": (870, 118), "And that evening we missed it": (470, 320)},
+    "narrow": {"I would go back there today": (210, 268), "And that evening we missed it": (120, 443)},
+    "wide": {"I would go back there today": (870, 241), "And that evening we missed it": (470, 403)},
 }
 # The last message when it is a line of the other side, and the line of ours
 # above it: from the left edge, and up from the bottom edge.
-THEIRS = {"narrow": (60, 124), "wide": (400, 120)}
+THEIRS = {"narrow": (60, 103), "wide": (400, 103)}
 # The row of tabs of the chat list: how far up from the bottom edge it is, or
 # down from the top one, and where its buttons are. The toggles are where they
 # come to once the row is scrolled to its end. An account is in the row below.
@@ -114,7 +114,7 @@ TABS = {
     "narrow": {"row": -28, "whatsapp": 185, "unread": 276, "groups": 353, "accounts": -28, "second": 270, "show all": (190, 464)},
     "wide": {"row": 70, "whatsapp": 185, "unread": 171, "groups": 247, "accounts": 108, "second": 240, "show all": (145, 500)},
 }
-MINE = {"narrow": (340, 183), "wide": (990, 179)}
+MINE = {"narrow": (340, 143), "wide": (990, 143)}
 # The entries of the menu of the open conversation, and one of the page with for
 # how long.
 CHAT_MENU = {
@@ -150,8 +150,8 @@ RECORD = {"narrow": (372, 728), "wide": (1004, 688)}
 # its own, and the third picture of the album of four under it. Then the quote in
 # the answer to that one, at the end.
 PHOTOS = {
-    "narrow": {"turns": 6, "photo": (150, 220), "third": (80, 610), "quote": (330, 530)},
-    "wide": {"turns": 6, "photo": (524, 120), "third": (440, 510), "quote": (950, 490)},
+    "narrow": {"turns": 6, "photo": (150, 300), "third": (80, 645), "quote": (330, 575)},
+    "wide": {"turns": 6, "photo": (524, 140), "third": (440, 560), "quote": (950, 535)},
 }
 # The chat list: the middle of its first row and how far apart they are, and
 # the only result of a search. Then the tick of a question about a direct chat,
@@ -185,8 +185,32 @@ MPRIS = "org.mpris.MediaPlayer2.confluence"
 # that begins a text, the picture of its card, and the first reaction. And the
 # switch of the previews, from the upper one.
 BUBBLES = {
-    "narrow": {"link": (80, 144), "card": (120, 190), "reaction": (47, 129), "previews": (345, 480)},
-    "wide": {"link": (420, 124), "card": (460, 190), "reaction": (395, 128), "previews": (885, 405)},
+    "narrow": {"link": (80, 121), "card": (120, 190), "reaction": (47, 129), "previews": (345, 480)},
+    "wide": {"link": (420, 104), "card": (460, 190), "reaction": (395, 128), "previews": (885, 405)},
+}
+# The page about the look: two of its themes, and some turns of the wheel down
+# the rows for the pattern, the tails and the time, with what is chosen in them.
+LOOK = {
+    "narrow": {
+        "System": (62, 369), "Solid": (337, 440), "time": (341, 715),
+        "pattern": (250, 432), "doodles": (330, 549), "tails": (250, 660), "drawn": (330, 615),
+    },
+    "wide": {
+        "System": (478, 295), "Solid": (860, 367), "time": (886, 640),
+        "pattern": (670, 357), "doodles": (882, 474), "tails": (670, 585), "drawn": (888, 666),
+    },
+}
+# The ready-made themes as they are saved when they are chosen in the light: accent,
+# own bubbles, those of others and what is behind them. That of the last one is
+# all of the accent, as far as white can be read on it.
+THEMES = {
+    "Ocean": ("#1c71d8", "#d0e3fa", "#ffffff", "#e8f0fa"),
+    "Forest": ("#26a269", "#cdeed9", "#ffffff", "#e9f4ed"),
+    "Sunset": ("#e66100", "#fde0c8", "#ffffff", "#fbf0e8"),
+    "Grape": ("#9141ac", "#ecd9f3", "#ffffff", "#f5eef8"),
+    "Rose": ("#e01b6a", "#fbd0de", "#ffffff", "#fff5f8"),
+    "Sand": ("#986a44", "#e8d5b5", "#ffffff", "#f3eadb"),
+    "Solid": (None, "#3077cd", None, None),
 }
 # Another program where somebody copied a link, or, with the name of a file, a
 # picture of a web page: both come with their address, as a list of files and
@@ -503,6 +527,10 @@ def main():
         xwd2png.main(os.path.join(fbdir, "Xvfb_screen0"), os.path.join(out, f"{name}-{size}.png"))
         held = [path for p in procs if p.poll() is None for path in real_devices(p.pid)]
         assert not held, f"a real device is open: {held}"
+        # The toolkit says so of what gets less room than what is in it needs,
+        # which then goes on outside of it.
+        short = logged("Trying to measure .*") if os.path.exists(app_log) else []
+        assert not short, f"something is not as high as what it holds: {short}"
 
     def glance(name):
         """A picture of this very moment, of what does not last."""
@@ -1562,7 +1590,7 @@ def main():
             told = {**row, "id": "told-1", "status": "sent", "content": {"type": "text", "body": "Casi"}}
             relay.tell("messages", account=account, chat="luis", messages=[told])
             time.sleep(1)
-            pick(menu_of({"narrow": (360, 124), "wide": (990, 120)}), 2)
+            pick(menu_of({"narrow": (360, 103), "wide": (990, 103)}), 2)
             xdo("type", "--delay", "15", " todo")
             time.sleep(0.3)
             relay.tell("messages", account=account, chat="luis", messages=[{**told, "content": {"type": "deleted"}}])
@@ -2058,6 +2086,194 @@ def main():
                 xdo("windowsize", windows()[0], str(width), str(height))
                 time.sleep(1)
 
+        def text(body):
+            return {"type": "text", "body": body}
+
+        def tells(chat, rows):
+            relay.tell("messages", account=account, chat=chat, messages=rows)
+            time.sleep(1)
+
+        def takes_back(chat, rows):
+            for m in rows:
+                relay.tell("message_removed", account=account, chat=chat, message=m["id"])
+
+        def the_look():
+            """How a conversation looks as a whole: bubbles that belong together,
+            their tails and their time, what is behind them, the days, and every
+            ready-made theme, all of it in the light and in the dark."""
+            minute = 60_000
+            photos, media = held_by("wa-photos"), held_by("media")
+            view = lambda n, **more: {**photos[f"demo-view-{n}"]["content"], "caption": None, **more}
+            names = {"mum": "Mum", "carlos": "Carlos", "me": "Demo"}
+            start = int(time.time() * 1000) - 40 * minute
+            rows = []
+
+            def one(sender, content, at, status="read", **more):
+                mine = sender == "me"
+                rows.append(
+                    {
+                        "account": account, "chat": "family", "id": f"look-{len(rows)}", "sender": sender, "sender_name": names[sender],
+                        "outgoing": mine, "ts": start + at * minute + len(rows), "status": status if mine else "sent", "content": content, **more,
+                    }
+                )
+
+            one("mum", text("Hola a todos"), 0)
+            one("mum", text("¿Cenamos el sábado en casa de la abuela? Me ha dicho que pone ella la mesa"), 0)
+            one("mum", text("Yo llevo el postre"), 1)
+            one("me", text("Yo voy"), 6)
+            one("me", text("Salgo del trabajo a las ocho, así que llegaré un poco tarde"), 6)
+            one("me", text("¿A las nueve?"), 7, edited=True)
+            for i in range(3):
+                one("carlos", view(i + 1), 12, album="look", order=i + 1)
+            one("carlos", text("Así quedó la otra vez"), 12)
+            one("carlos", text("Yo pongo la mesa plegable, que si no, no cabemos todos en el comedor"), 13)
+            one("carlos", {"type": "notice", "body": "Carlos cambió la descripción del grupo"}, 14)
+            one("carlos", text("Ya está"), 14)
+            one("me", view(4), 20)
+            # One that was read, one that arrived and one that left, together.
+            one("me", text("Y esta es la de casa"), 20)
+            one("me", text("Me falta el pan"), 21, "delivered", reactions=[{"emoji": "👍", "count": 2, "mine": False}])
+            one("me", text("Lo compro yo"), 21, "sent")
+            open_chat("family")
+            tells("family", rows)
+
+            def both(name, up=0):
+                """The end of the conversation, or some turns further up, in the
+                light and in the dark."""
+                wheel("5", 60)
+                if up:
+                    wheel("4", up)
+                    time.sleep(1.8)  # the day over the messages goes
+                for scheme in ("light", "dark"):
+                    restyle(scheme=scheme)
+                    shot(f"{name}-{scheme}")
+                restyle(scheme="light")
+
+            further = 5 if narrow else 4
+            restyle(scheme="light")
+            both("92-groups")
+            both("92b-groups-above", further)
+            restyle(time_always=True)
+            both("92c-every-time")
+            restyle(time_always=False, tails="drawn")
+            both("92d-tails")
+            both("92e-tails-above", further)
+            restyle(radius=26)
+            both("92f-round-tails")
+            restyle(tails="corner")
+            both("92g-round")
+            restyle(radius=4)
+            both("92h-square")
+            restyle(radius=None, pattern="doodles")
+            both("93-doodles")
+            restyle(pattern="none")
+            both("93b-no-pattern")
+            wall = os.path.join(home, "wall.png")
+            write_png(wall, 64, 64, (214, 156, 78, 255))
+            restyle(pattern="dots", wallpaper=wall, tails="drawn")
+            both("93c-picture")
+            restyle(wallpaper=None, tails="corner")
+            for theme, colors in THEMES.items():
+                restyle(preset=theme, **dict(zip(("accent", "bubble_mine", "bubble_theirs", "background"), colors)))
+                both(f"94-{theme.lower()}")
+            restyle(preset=None, accent=None, bubble_mine=None, bubble_theirs=None, background=None, scheme="system")
+            takes_back("family", rows)
+
+        def the_texts():
+            """In a chat between two, each bubble holds all of its text, and the
+            time after it, however long the text and its lines are. In a group,
+            the first message that is new does not go on with the one above."""
+            words = "Mañana por la tarde vamos a casa de la abuela con los niños y después cenamos todos juntos en el jardín si no llueve".split()
+            lengths = [" ".join(words[:n]) for n in range(len(words) + 1)]
+            short = (
+                "Hola\nqué tal", "Leche\nPan\nHuevos", "Sí\nno", "Comprar:\nleche y pan de molde",
+                "Dirección:\nCalle Mayor 12, 3º B", "Un texto algo más largo que el otro\nfin",
+            )
+            open_chat("luis")
+            for name, texts in (("92m-lengths", [body for body in lengths if len(body) >= 45]), ("92n-short-lines", short)):
+                now = int(time.time() * 1000)
+                rows = [
+                    {
+                        "account": account, "chat": "luis", "id": f"look-text-{n}", "sender": "me" if n % 2 else "luis",
+                        "sender_name": "Demo" if n % 2 else "Luis", "outgoing": bool(n % 2), "ts": now + n,
+                        "status": "read" if n % 4 == 1 else "delivered", "content": text(body),
+                    }
+                    for n, body in enumerate(body for body in texts for _ in range(2))
+                ]
+                tells("luis", rows)
+                shot(name)
+                takes_back("luis", rows)
+                time.sleep(0.5)
+
+            held = [m for m in held_by("tg-stargazers").values()]
+            joined = lambda a, b: not b["outgoing"] and a["sender"] == b["sender"] and b["ts"] - a["ts"] < 5 * 60_000
+            at = next(n for n in range(1, len(held)) if joined(held[n - 1], held[n]))
+            unread = sum(not m["outgoing"] for m in held[at:])
+            relay.tell("chat", chat={**chat_now("tg-stargazers"), "unread": unread})
+            open_chat("tg-stargazers")
+            shot("92o-new-in-a-group")
+
+        def the_days():
+            """Of which day the messages are stays over them while they are
+            scrolled, and for a moment after that."""
+            open_chat("ana")
+            wheel("4", 12)
+            glance("92i-day")
+            time.sleep(2.2)
+            shot("92j-day-went")
+            # The nearer a day is, the less has to be said of it.
+            open_chat("luis")
+            wheel("4", 120)
+            days = [
+                {"account": account, "chat": "luis", "id": f"look-day-{n}", "sender": "luis", "sender_name": "Luis", "outgoing": False,
+                 "status": "sent", "ts": int(time.time() * 1000) - n * 86_400_000, "content": text(f"Hace {n} días")}
+                for n in (400, 40, 7, 6, 3)
+            ]
+            tells("luis", days)
+            wheel("4", 120)
+            shot("92k-days")
+            takes_back("luis", days)
+
+        def choose_a_look():
+            """The same choices as in the pictures of it, from their page."""
+            place = LOOK["narrow" if narrow else "wide"]
+
+            def saved(**what):
+                """Whether that is what was chosen, as it is kept."""
+                with open(os.path.join(env["XDG_CONFIG_HOME"], "confluence", "appearance.json")) as f:
+                    look = json.load(f)
+                return all(look.get(name) == value for name, value in what.items())
+
+            action("appearance")
+            click(*place["Solid"])
+            until("the theme was saved", lambda: saved(preset="Solid", accent=None, bubble_mine="#3077cd", bubble_theirs=None))
+            shot("14c-theme-chosen")
+            wheel("5", 6)
+            shot("14d-messages")
+            for row, before, after in (("pattern", "dots", "doodles"), ("tails", "corner", "drawn")):
+                assert saved(**{row: before}), f"the {row} is not what it was"
+                click(*place[row])
+                shot(f"14e-{row}")
+                click(*place[after])
+                until(f"the {row} was saved", lambda: saved(**{row: after}))
+            click(*place["time"])
+            until("the time was saved", lambda: saved(time_always=True, preset="Solid"))
+            shot("14f-all-chosen")
+            leave_settings()
+            open_chat("family")
+            shot("92l-all-chosen")
+            restyle(wallpaper=os.path.join(home, "wall.png"))
+            action("appearance")
+            wheel("5", 6)
+            shot("14g-with-a-picture")
+            leave_settings()
+            restyle(wallpaper=None)
+            action("appearance")
+            click(*place["System"])
+            until("the theme went", lambda: saved(preset=None, bubble_mine=None))
+            leave_settings()
+            restyle(pattern="dots", tails="corner", time_always=False)
+
         def the_bubbles():
             """What is in the bubbles: faces and names in their colours, what
             was reacted, quotes, links that open and what they look like, and
@@ -2065,17 +2281,8 @@ def main():
             place = BUBBLES["narrow" if narrow else "wide"]
             up = lambda name: (place[name][0], height - place[name][1])
             minute = 60_000
-            text = lambda body: {"type": "text", "body": body}
             photos, media = held_by("wa-photos"), held_by("media")
             view = lambda n, caption=None: {**photos[f"demo-view-{n}"]["content"], "caption": caption}
-
-            def tells(chat, rows):
-                relay.tell("messages", account=account, chat=chat, messages=rows)
-                time.sleep(1)
-
-            def takes_back(chat, rows):
-                for m in rows:
-                    relay.tell("message_removed", account=account, chat=chat, message=m["id"])
 
             # A group whose people have faces, with a bubble of every kind.
             faces = {}
@@ -2247,8 +2454,8 @@ def main():
             now = int(time.time() * 1000) + minute
             says = lambda id, at, body: {**row, "id": id, "ts": now + at, "content": text(body)}
             rows = [says("told-far", 0, "https://later.example/ es para luego")]
-            rows += [says(f"told-between-{n}", n + 1, f"Paso {n + 1}") for n in range(12)]
-            rows += [says("told-link", 20, "https://example.org/ es la web, y esto es texto")]
+            rows += [says(f"told-between-{n}", n + 1, f"Paso {n + 1}") for n in range(24)]
+            rows += [says("told-link", 40, "https://example.org/ es la web, y esto es texto")]
             open_chat("luis")
             tells("luis", rows)
             shot("98-link")
@@ -2291,7 +2498,7 @@ def main():
                         assert links_opened() == known, f"a link was opened, {way}"
                         assert not differ(on_screen(), before), f"the messages are not as they were, {way}"
 
-            stays(link=link, text=(link[0] + 150, link[1]), other=(link[0], link[1] - 57))
+            stays(link=link, text=(link[0] + 150, link[1]), other=(link[0], link[1] - 34))
             xdo("mousemove", *map(str, link), "mousedown", "1")
             time.sleep(0.8)
             xdo("mouseup", "1")
@@ -2365,7 +2572,7 @@ def main():
             wheel("5", 120)
             shot("98j-no-card")
             assert not differ(on_screen(), bare), "the messages are not as they were before the previews"
-            rows.append(says("told-more", 21, "Y https://more.example/ también"))
+            rows.append(says("told-more", 41, "Y https://more.example/ también"))
             tells("luis", rows[-1:])
             time.sleep(1)
             shot("98k-another-link")
@@ -3290,6 +3497,10 @@ def main():
             photos()
             renamed()
             the_conversation()
+            the_look()
+            the_texts()
+            the_days()
+            choose_a_look()
             the_bubbles()
             the_details()
 

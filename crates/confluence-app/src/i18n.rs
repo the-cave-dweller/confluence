@@ -847,6 +847,17 @@ const ES: &[(&str, &str)] = &[
     ("%-d %B %Y", "%-d de %B de %Y"),
     ("Preview links", "Vista previa de enlaces"),
     ("The site learns that the link was opened", "El sitio se entera de que se abrió el enlace"),
+    ("%-d %B", "%-d de %B"),
+    ("Pattern", "Motivo"),
+    ("No pattern", "Ninguno"),
+    ("Dots", "Puntos"),
+    ("Doodles", "Dibujos"),
+    ("Not used with a background picture", "No se usa con una imagen de fondo"),
+    ("Bubble tails", "Colas de las burbujas"),
+    ("Corner", "Esquina"),
+    ("Drawn", "Dibujada"),
+    ("Time on each message", "Hora en cada mensaje"),
+    ("Solid", "Sólido"),
 ];
 
 fn spanish() -> bool {

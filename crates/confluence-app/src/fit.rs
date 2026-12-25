@@ -1,12 +1,13 @@
 //! Containers for the conversation, which must never be wider than the window:
 //! a box of a size of its own that gives way where there is less room, a row
-//! that goes on in a second line, and the pictures of an album.
+//! that goes on in a second line, a text with something at its end, and the
+//! pictures of an album.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 
-use gtk::glib;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
+use gtk::{glib, pango};
 
 use crate::album;
 
@@ -178,8 +179,11 @@ mod imp {
             if orientation == gtk::Orientation::Horizontal {
                 return (least, own, -1, -1);
             }
-            let (least, own, ..) = child.measure(orientation, super::snug(least, own, for_size));
-            (least, own, -1, -1)
+            let (low, high, ..) = child.measure(orientation, super::snug(least, own, for_size));
+            // At no width in particular the least is that of any: a picture with
+            // less room is lower.
+            let low = if for_size < 0 { low.min(child.measure(orientation, -1).0) } else { low };
+            (low, high, -1, -1)
         }
 
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
@@ -288,7 +292,7 @@ mod imp {
                 let mut x = if self.lies.get() == Lies::AtEnd { spare } else { 0 };
                 for i in line {
                     let (child, _, height) = &sizes[i];
-                    if self.lies.get() == Lies::Apart && i + 1 == sizes.len() {
+                    if self.lies.get() == Lies::Apart && i > 0 && i + 1 == sizes.len() {
                         x += spare;
                     }
                     let place = gtk::Allocation::new(x, y + (tall - height) / 2, widths[i], *height);
@@ -297,6 +301,88 @@ mod imp {
                 }
                 y += tall + self.lines.get();
             }
+        }
+    }
+
+    #[derive(Default)]
+    pub struct Ended {
+        pub text: OnceCell<gtk::Label>,
+        pub end: OnceCell<gtk::Widget>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Ended {
+        const NAME: &'static str = "ConfluenceEnded";
+        type Type = super::Ended;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for Ended {
+        fn dispose(&self) {
+            while let Some(child) = self.obj().first_child() {
+                child.unparent();
+            }
+        }
+    }
+
+    /// The two of them at some width.
+    struct Lying {
+        text: i32,
+        /// Width and height of what stands at the end.
+        end: (i32, i32),
+        /// It has room in the last line of the text.
+        inside: bool,
+    }
+
+    impl Ended {
+        /// What stands at the end, unless it is hidden.
+        fn end(&self) -> Option<&gtk::Widget> {
+            self.end.get().filter(|end| end.should_layout())
+        }
+
+        fn lie(&self, text: &gtk::Label, end: &gtk::Widget, width: i32) -> Lying {
+            let needs = text.measure(gtk::Orientation::Horizontal, -1).0;
+            let height = text.measure(gtk::Orientation::Vertical, width.max(needs)).1;
+            let (least, own, ..) = end.measure(gtk::Orientation::Horizontal, -1);
+            let wide = own.min(width).max(least);
+            let high = end.measure(gtk::Orientation::Vertical, wide).1;
+            let inside = super::last_line(text, width).1 + super::BEFORE_END + own <= width;
+            Lying { text: height, end: (wide, high), inside }
+        }
+    }
+
+    impl WidgetImpl for Ended {
+        fn request_mode(&self) -> gtk::SizeRequestMode {
+            gtk::SizeRequestMode::HeightForWidth
+        }
+
+        fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
+            let Some(text) = self.text.get() else { return (0, 0, -1, -1) };
+            let Some(end) = self.end() else {
+                let (least, own, ..) = text.measure(orientation, for_size);
+                return (least, own, -1, -1);
+            };
+            let (needs, own, ..) = text.measure(gtk::Orientation::Horizontal, -1);
+            let (least, wide, ..) = end.measure(gtk::Orientation::Horizontal, -1);
+            // One line is as wide as both. More of them stay as they are, and
+            // have room at the end of the last one or not.
+            let (lines, last) = super::last_line(text, own);
+            let natural = own.max(wide).max(if lines == 1 { last + super::BEFORE_END + wide } else { 0 });
+            if orientation == gtk::Orientation::Horizontal {
+                return (needs.max(least), natural, -1, -1);
+            }
+            let lying = self.lie(text, end, if for_size < 0 { natural } else { for_size });
+            let height = if lying.inside { lying.text.max(lying.end.1) } else { lying.text + lying.end.1 };
+            (height, height, -1, -1)
+        }
+
+        fn size_allocate(&self, width: i32, height: i32, _baseline: i32) {
+            let Some(text) = self.text.get() else { return };
+            let Some(end) = self.end() else { return text.allocate(width, height, -1, None) };
+            let lying = self.lie(text, end, width);
+            text.size_allocate(&gtk::Allocation::new(0, 0, width, lying.text.max(if lying.inside { height } else { 0 })), -1);
+            let (wide, high) = lying.end;
+            end.size_allocate(&gtk::Allocation::new(width - wide, height - high, wide, high), -1);
         }
     }
 
@@ -398,6 +484,21 @@ fn lines(widths: &[i32], gap: i32, room: i32) -> Vec<std::ops::Range<usize>> {
     out
 }
 
+/// Room between a text and what stands at the end of its last line.
+const BEFORE_END: i32 = 8;
+
+/// How many lines a text has at a width, and where the last one ends.
+fn last_line(text: &gtk::Label, width: i32) -> (i32, i32) {
+    // The label's own is for the width that it has now.
+    let layout = text.layout().copy();
+    layout.set_width(width.saturating_mul(pango::SCALE));
+    let mut line = layout.iter();
+    while line.next_line() {}
+    let (_, place) = line.line_extents();
+    let end = place.x() + place.width();
+    (layout.line_count(), (end + pango::SCALE - 1) / pango::SCALE)
+}
+
 glib::wrapper! {
     /// Holds one widget at a size that does not depend on it.
     pub struct Fit(ObjectSubclass<imp::Fit>)
@@ -441,6 +542,25 @@ impl Snug {
         let snug: Snug = glib::Object::new();
         child.set_parent(&snug);
         snug
+    }
+}
+
+glib::wrapper! {
+    /// A text with something small after it: in its last line where that has
+    /// room left, and beneath it where not.
+    pub struct Ended(ObjectSubclass<imp::Ended>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl Ended {
+    pub fn new(text: &gtk::Label, end: &impl IsA<gtk::Widget>) -> Ended {
+        let ended: Ended = glib::Object::new();
+        text.set_parent(&ended);
+        end.set_parent(&ended);
+        let _ = ended.imp().text.set(text.clone());
+        let _ = ended.imp().end.set(end.as_ref().clone());
+        ended
     }
 }
 

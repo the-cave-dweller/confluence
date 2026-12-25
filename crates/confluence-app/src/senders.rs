@@ -24,9 +24,24 @@ pub enum Place {
 }
 
 impl Place {
+    /// Whether none that belongs with it comes before it.
+    pub fn begins(self) -> bool {
+        matches!(self, Place::Single | Place::First)
+    }
+
     /// Whether none that belongs with it comes after it.
     pub fn ends(self) -> bool {
         matches!(self, Place::Single | Place::Last)
+    }
+
+    /// The style class of a bubble there.
+    pub fn class(self) -> &'static str {
+        match self {
+            Place::Single => "single",
+            Place::First => "first",
+            Place::Middle => "middle",
+            Place::Last => "last",
+        }
     }
 }
 
@@ -44,9 +59,12 @@ fn goes_on(before: &Message, m: &Message) -> bool {
 }
 
 /// The place of each bubble of a list. `runs` are the messages that share one,
-/// as `album::runs` tells.
-pub fn places(messages: &[&Message], runs: &[Range<usize>]) -> Vec<Place> {
-    let goes_on: Vec<bool> = runs.windows(2).map(|two| goes_on(messages[two[0].end - 1], messages[two[1].start])).collect();
+/// as `album::runs` tells, and over the bubble of the one at `strip`, if any, it
+/// is said that the new ones begin.
+pub fn places(messages: &[&Message], runs: &[Range<usize>], strip: Option<usize>) -> Vec<Place> {
+    let parted = |run: &Range<usize>| strip.is_some_and(|at| run.contains(&at));
+    let goes_on: Vec<bool> =
+        runs.windows(2).map(|two| !parted(&two[1]) && goes_on(messages[two[0].end - 1], messages[two[1].start])).collect();
     (0..runs.len())
         .map(|at| match (at > 0 && goes_on[at - 1], goes_on.get(at) == Some(&true)) {
             (false, false) => Place::Single,
@@ -87,8 +105,12 @@ mod tests {
     }
 
     fn places_of(messages: &[Message]) -> Vec<Place> {
+        places_with(messages, None)
+    }
+
+    fn places_with(messages: &[Message], strip: Option<usize>) -> Vec<Place> {
         let all: Vec<&Message> = messages.iter().collect();
-        places(&all, &album::runs(&all))
+        places(&all, &album::runs(&all), strip)
     }
 
     /// Where some day begins, wherever this runs.
@@ -109,6 +131,7 @@ mod tests {
         assert_eq!(places_of(&[text("ana", t), text("ana", t + MINUTE)]), [First, Last]);
         assert_eq!(places_of(&[text("ana", t), text("ana", t), text("ana", t + MINUTE), text("ana", t + 5 * MINUTE)]), [First, Middle, Middle, Last]);
         assert_eq!([Single, First, Middle, Last].map(Place::ends), [true, false, false, true]);
+        assert_eq!([Single, First, Middle, Last].map(Place::begins), [true, true, false, false]);
     }
 
     #[test]
@@ -150,6 +173,22 @@ mod tests {
         let list = [text("ana", t), text("ana", t), notice.clone(), text("ana", t), text("ana", t)];
         assert_eq!(places_of(&list), [First, Last, Single, First, Last]);
         assert_eq!(places_of(&[notice.clone(), notice]), [Single, Single]);
+    }
+
+    #[test]
+    fn the_first_new_message_begins_a_group() {
+        use Place::*;
+        let t = noon();
+        let list: Vec<Message> = (0..4).map(|n| text("ana", t + n)).collect();
+        assert_eq!(places_with(&list, Some(2)), [First, Last, First, Last]);
+        assert_eq!(places_with(&list, Some(1)), [Single, First, Middle, Last]);
+        assert_eq!(places_with(&list, Some(3)), [First, Middle, Last, Single]);
+        // Over the first of all there is nothing to part.
+        assert_eq!(places_with(&list, Some(0)), places_of(&list));
+        // In an album it stands over all of it, whichever picture is new.
+        let list = [text("ana", t), part("ana", t, "a"), part("ana", t, "a"), text("ana", t)];
+        assert_eq!(places_with(&list, Some(1)), [Single, First, Last]);
+        assert_eq!(places_with(&list, Some(2)), [Single, First, Last]);
     }
 
     #[test]

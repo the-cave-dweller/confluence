@@ -26,8 +26,9 @@ use confluence_core::model::*;
 use confluence_core::paths::state_dir;
 
 use crate::album;
+use crate::appearance::Manner;
 use crate::audio::{self, Player, Queue, Recorder, Recording, Track};
-use crate::bubbles::{self, Action, QuoteColor, Quoted};
+use crate::bubbles::{self, Action, Grouped, QuoteColor, Quoted};
 use crate::chat_menu::{self, Span};
 use crate::chat_search::ChatSearch;
 use crate::client::Client;
@@ -103,6 +104,8 @@ struct Bubble {
     face: Option<adw::Bin>,
     /// The colour of what it quotes.
     quote: Option<QuoteColor>,
+    /// What of it depends on those around it, unless it is a line.
+    group: Option<Grouped>,
 }
 
 /// What the daemon reported while the first page of a chat was on its way.
@@ -179,6 +182,12 @@ impl State {
 
     fn messages(&self) -> Vec<&Message> {
         self.items.iter().map(|i| &i.msg).collect()
+    }
+
+    /// Where the message is that the strip goes over, if it is here.
+    fn marked_at(&self) -> Option<usize> {
+        let id = self.marked.as_ref()?;
+        self.items.iter().position(|item| item.msg.id == *id)
     }
 
     /// The id that a chat has now, given one it had.
@@ -340,6 +349,8 @@ pub struct ChatView {
     /// were to be looked at.
     previews: Rc<RefCell<Previews>>,
     looks: Cell<u64>,
+    /// How the user wants the bubbles.
+    manner: Cell<Manner>,
     /// Lets the user choose where to forward a message.
     on_forward: RefCell<Option<ToForward>>,
     /// Told when what waits to be sent in a chat is another.
@@ -426,7 +437,8 @@ impl ChatView {
         header.pack_end(&call_voice);
         header.pack_end(&call_video);
 
-        let list = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        // Each row has the room above it that goes with who sent it.
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let places = Places::new();
         let whole = gtk::Box::new(gtk::Orientation::Vertical, 0);
         whole.set_margin_top(8);
@@ -689,6 +701,7 @@ impl ChatView {
             faces: RefCell::default(),
             previews: Rc::default(),
             looks: Cell::new(0),
+            manner: Cell::default(),
             on_forward: RefCell::new(None),
             on_draft: RefCell::new(None),
             on_choice: RefCell::new(None),
@@ -881,6 +894,10 @@ impl ChatView {
                 this.stick.set(is_at_end(adj));
             }
             this.look_at_end();
+            // Only when it is the user who goes elsewhere.
+            if this.moving.get() == 0 && !this.stick.get() {
+                this.show_date();
+            }
             // Only a list taller than the view can be scrolled towards its start.
             if adj.value() < NEAR_START && adj.upper() > adj.page_size() {
                 this.load_older(true);
@@ -962,6 +979,7 @@ impl ChatView {
             group: kind.is_some_and(|kind| kind != ChatKind::Direct),
             // In a channel all comes from the same one, which the header shows.
             faces: kind == Some(ChatKind::Group),
+            tails: self.manner.get().tails,
             face_of: Rc::new(move |sender| looks.upgrade()?.picture_of(sender)),
             previews: self.previews.clone(),
             accounts: self.state.borrow().accounts.clone(),
@@ -1075,6 +1093,7 @@ impl ChatView {
             album::runs(&st.messages()).into_iter().filter(|run| !st.is_drawn(run)).collect()
         };
         if runs.is_empty() {
+            self.fix_groups();
             self.fix_faces();
             self.fix_quotes();
             return self.fix_strip();
@@ -1094,7 +1113,7 @@ impl ChatView {
             self.hold_above(&self.state.borrow().items[first].row);
             let mut st = self.state.borrow_mut();
             let parts = st.items[run.clone()].iter().map(|i| i.msg.id.clone()).collect();
-            let bubbles::Shown { widget, face, quote } = bubble;
+            let bubbles::Shown { widget, face, quote, group } = bubble;
             for (at, item) in st.items[run].iter_mut().enumerate() {
                 if let Some(old) = item.bubble.take() {
                     item.row.remove(&old.widget);
@@ -1104,8 +1123,9 @@ impl ChatView {
                 item.stale = false;
             }
             st.items[first].row.append(&widget);
-            st.items[first].bubble = Some(Bubble { widget, parts, face, quote });
+            st.items[first].bubble = Some(Bubble { widget, parts, face, quote, group });
         }
+        self.fix_groups();
         self.fix_faces();
         self.fix_quotes();
         self.fix_strip();
@@ -1173,6 +1193,21 @@ impl ChatView {
         for item in &mut self.state.borrow_mut().items {
             let lost = item.has_file && !bubbles::has_file(&item.msg);
             item.stale |= lost && !self.player.holds(&transfers::key_of(&item.msg));
+        }
+        self.draw();
+    }
+
+    /// The user wants the bubbles in another way.
+    pub fn set_manner(&self, manner: Manner) {
+        let before = self.manner.replace(manner);
+        if before == manner {
+            return;
+        }
+        if before.tails != manner.tails {
+            // One that plays has another form once it is over.
+            for item in &mut self.state.borrow_mut().items {
+                item.stale |= !self.player.holds(&transfers::key_of(&item.msg));
+            }
         }
         self.draw();
     }
@@ -1795,7 +1830,7 @@ impl ChatView {
             (true, None) => {
                 let label = gtk::Label::new(Some(&bubbles::day_label(item.msg.ts)));
                 label.add_css_class("service-line");
-                label.add_css_class("caption");
+                label.add_css_class("caption-heading");
                 label.set_halign(gtk::Align::Center);
                 item.row.prepend(&label);
                 item.header = Some(label);

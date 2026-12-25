@@ -1,5 +1,6 @@
 //! What the conversation shows around its messages: where the new ones begin,
-//! the way back to the end, and that it is loading, failed or has nothing.
+//! of which day those are that are scrolled through, the way back to the end,
+//! and that it is loading, failed or has nothing.
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -12,7 +13,7 @@ use confluence_core::model::Sticker;
 use super::{ChatView, is_at_end, rows};
 use crate::chat_row::count_text;
 use crate::i18n::tr;
-use crate::{album, motion, pictures};
+use crate::{album, bubbles, motion, pictures};
 
 /// How far under the top the conversation opens at what is new.
 const ABOVE_NEW: f64 = 80.0;
@@ -27,6 +28,10 @@ const MOST_NEW: u32 = 200;
 /// Those before it that are shown with it.
 const BEFORE_NEW: u32 = 10;
 const GREETING: u32 = 72;
+/// How long the day stays over the messages once they stand still.
+const DATE_STAYS: Duration = Duration::from_millis(1500);
+/// The room it takes there at the top.
+const DATE_ROOM: f64 = 44.0;
 
 /// How many messages a chat opens with.
 pub fn first_page(unread: u32) -> u32 {
@@ -96,6 +101,10 @@ pub struct Places {
     came: Cell<u32>,
     /// Shows where the messages begin that are new.
     pub strip: gtk::Label,
+    /// The day of the messages at the top, and counts the times it was shown.
+    date: gtk::Revealer,
+    day: gtk::Label,
+    dated: Cell<u32>,
 }
 
 impl Places {
@@ -162,11 +171,24 @@ impl Places {
         strip.add_css_class("caption-heading");
         strip.add_css_class("unread-strip");
         strip.set_hexpand(true);
-        Places { loading, failed, greeting, greetings, begins, to_end, button, badge, came: Cell::new(0), strip }
+
+        let day = gtk::Label::new(None);
+        day.add_css_class("caption-heading");
+        day.add_css_class("date-chip");
+        let date = gtk::Revealer::new();
+        date.set_transition_type(gtk::RevealerTransitionType::Crossfade);
+        date.set_transition_duration(motion::NORMAL);
+        date.set_halign(gtk::Align::Center);
+        date.set_valign(gtk::Align::Start);
+        date.set_child(Some(&day));
+        date.set_can_target(false);
+        let came = Cell::new(0);
+        Places { loading, failed, greeting, greetings, begins, to_end, button, badge, came, strip, date, day, dated: Cell::new(0) }
     }
 
     /// Puts them over the messages.
     pub fn lie_over(&self, messages: &gtk::Overlay) {
+        messages.add_overlay(&self.date);
         messages.add_overlay(&self.loading);
         messages.add_overlay(&self.failed);
         messages.add_overlay(&self.greeting);
@@ -264,6 +286,50 @@ impl ChatView {
         }
     }
 
+    /// Says over the messages of which day they are, while they are scrolled
+    /// and for a moment after that.
+    pub(super) fn show_date(&self) {
+        let places = &self.places;
+        let day = self.day_on_top();
+        if let Some(day) = &day {
+            places.day.set_text(day);
+        }
+        places.date.set_reveal_child(day.is_some());
+        let turn = places.dated.get().wrapping_add(1);
+        places.dated.set(turn);
+        let weak = self.me.clone();
+        glib::timeout_add_local_once(DATE_STAYS, move || {
+            if let Some(this) = weak.upgrade().filter(|this| this.places.dated.get() == turn) {
+                this.places.date.set_reveal_child(false);
+            }
+        });
+    }
+
+    /// The day of the message at the top, unless that is in view as it is, or
+    /// something else is said there.
+    fn day_on_top(&self) -> Option<String> {
+        if self.places.loading.get_visible() || self.places.failed.get_visible() || self.canvas.opacity() < 1.0 {
+            return None;
+        }
+        let st = self.state.borrow();
+        let top = self.scroller.vadjustment().value();
+        // A message in the bubble of another one has that one's place.
+        let begins = |at: usize| st.items[..=at].iter().rev().find_map(|item| self.place_in(&item.row)).map(|place| f64::from(place.y()));
+        let (mut from, mut to) = (0, st.items.len());
+        while from < to {
+            let middle = (from + to) / 2;
+            if begins(middle).is_none_or(|y| y <= top + DATE_ROOM) {
+                from = middle + 1;
+            } else {
+                to = middle;
+            }
+        }
+        let item = &st.items[from.checked_sub(1)?];
+        let header = item.header.as_ref().and_then(|header| self.place_in(header));
+        let seen = header.is_some_and(|place| f64::from(place.y() + place.height() / 2.0) > top);
+        (!seen).then(|| bubbles::day_label(item.msg.ts))
+    }
+
     /// The favourite stickers, to begin a conversation with one tap.
     fn offer_greetings(&self) {
         let row = &self.places.greetings;
@@ -352,8 +418,16 @@ impl ChatView {
                 st.unread = missing;
             }
         }
-        self.fix_strip();
+        self.part_at_strip();
         self.places.strip.parent().is_some()
+    }
+
+    /// The strip goes over another message, or away. It parts the bubbles above
+    /// it from those beneath, whoever sent them.
+    fn part_at_strip(&self) {
+        self.fix_groups();
+        self.fix_faces();
+        self.fix_strip();
     }
 
     /// Has the strip in the row of its message, which may be another one than
@@ -362,8 +436,7 @@ impl ChatView {
         let strip = &self.places.strip;
         let row = {
             let st = self.state.borrow();
-            let at = st.marked.as_ref().and_then(|id| st.items.iter().position(|item| item.msg.id == *id));
-            at.map(|at| {
+            st.marked_at().map(|at| {
                 let item = &st.items[album::first_of(&st.messages(), at)];
                 (item.row.clone(), item.header.clone())
             })
@@ -388,7 +461,7 @@ impl ChatView {
             st.unread = 0;
             st.marked = None;
         }
-        self.fix_strip();
+        self.part_at_strip();
     }
 
     /// Brings the strip near the top, as soon as the messages have their

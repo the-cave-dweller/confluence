@@ -700,8 +700,10 @@ impl MainWindow {
         this.theme.on_changed(move || {
             if let Some(this) = weak.upgrade() {
                 this.fit_rows();
+                this.chat_view.set_manner(this.theme.manner());
             }
         });
+        this.chat_view.set_manner(this.theme.manner());
         let weak = this.me.clone();
         show_all.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
