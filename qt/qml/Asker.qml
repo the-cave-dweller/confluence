@@ -17,7 +17,8 @@ Base.Popup {
         question = what;
         answered = false;
         ticked = false;
-        entry.clear();
+        entry.text = what.first ?? "";
+        entry.selectAll();
         open();
         if (what.label)
             entry.forceActiveFocus();

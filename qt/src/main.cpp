@@ -132,7 +132,7 @@ int main(int argc, char **argv)
     Everywhere everywhere(&link, &accounts, &chats);
     NewChat newChat(&link, &accounts, &chats, &settings);
     Outgoing outgoing(&chat, &settings, &link);
-    Library library(&link, &accounts);
+    Library library(&link, &accounts, &settings);
     SignIn signIn(&link);
     Calls calls(&link, &accounts, &chats, &settings);
     Recorder recorder(&chats, &chat, &calls);
@@ -212,6 +212,7 @@ int main(int argc, char **argv)
     qmlRegisterUncreatableType<MediaList>(uri, 1, 0, "MediaList", QStringLiteral("Shared has them"));
     qmlRegisterUncreatableType<MemberList>(uri, 1, 0, "MemberList", QStringLiteral("ChatInfo has them"));
     qmlRegisterUncreatableType<People>(uri, 1, 0, "People", QStringLiteral("NewChat has them"));
+    qmlRegisterUncreatableType<Rows>(uri, 1, 0, "KeyedRows", QStringLiteral("StickerView has them"));
     qmlRegisterType<StickerView>(uri, 1, 0, "StickerView");
     qmlRegisterType<EmojiView>(uri, 1, 0, "EmojiView");
     qmlRegisterType<DropSpot>(uri, 1, 0, "DropSpot");

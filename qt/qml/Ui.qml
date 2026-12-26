@@ -37,9 +37,10 @@ QtObject {
     function warn(question, yes) {
         host.asker.start(Object.assign({ destructive: true, yes: yes }, question));
     }
-    // The same with a line to write in, given to `yes`.
-    function prompt(title, text, label, secret, action, yes) {
-        host.asker.start({ title: title, text: text, action: action, label: label, secret: secret, yes: yes });
+    // The same with a line to write in, given to `yes`. `first` stands in it
+    // already.
+    function prompt(title, text, label, secret, action, yes, first) {
+        host.asker.start({ title: title, text: text, action: action, label: label, secret: secret, yes: yes, first: first });
     }
     // The same with something to choose in it. `content` makes an item with an
     // `answer`, given to `yes`, and says in `ready` whether there is one.

@@ -30,6 +30,7 @@ Used by tests/qt_shots.py. Words that make it do things, sent as a text:
     late          the messages that are asked for next take three seconds
     lose ID       the same, and nobody is told
     recording     the other side records a voice message for some seconds
+    copies N      as many copies of stickers as that are being made
     fail          what is sent next, whatever it is, does not leave
     refuse        what is sent next is not even taken
     slow          a file that is sent next takes four seconds to go up
@@ -116,6 +117,15 @@ barrio", which the user runs and where there are links, and "Vecinos del portal
 What is done to the first one is done. Vera can only be invited to it, Nadie not
 even that, and Bruno stays what he is there; a group is not renamed to "fail".
 
+With FAKE_PACKS=1 the stickers are those of packs in every state: two that are
+all here, one of which nothing is, one that is being copied, one a network does
+not take, one that was put away, one that was taken off, the user's own, of
+emoji, of masks and imported, in every folder there is and in one of the user's,
+which has another one with nothing in it. A pack is downloaded in less than a
+second; "Aves perdidas" fails the first time. What is put on a network is there
+after a moment and what is taken off is not, but WhatsApp never takes "Olas".
+The sync takes some seconds, both ways.
+
 With FAKE_STORED=1 a document was downloaded in every chat, of another size in
 each. FAKE_WITHOUT names what it cannot do of what it says otherwise, as in
 `switches,storage`.
@@ -148,7 +158,7 @@ with open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8") as manifest:
 # What it implements of the optional parts of the protocol, by their names in
 # `ipc::feature`.
 FEATURES = [name for name in ("settings", "transfers", "storage", "played", "voice_guard", "resend", "edit", "forward", "search", "recording", "replaces", "switches", "caps",
-                         "mute", "chats", "chat_actions", "contacts", "identity", "details", "link_previews")
+                         "mute", "chats", "chat_actions", "contacts", "identity", "details", "link_previews", "packs")
             if name not in os.environ.get("FAKE_WITHOUT", "").split(",")]
 OLDER = os.environ.get("FAKE_OLDER") == "1"
 TROUBLE = os.environ.get("FAKE_TROUBLE") == "1"
@@ -158,12 +168,15 @@ PHOTOS = os.environ.get("FAKE_PHOTOS") == "1"
 PEOPLE = os.environ.get("FAKE_PEOPLE") == "1"
 BUBBLES = os.environ.get("FAKE_BUBBLES") == "1"
 GROUPS = os.environ.get("FAKE_GROUPS") == "1"
+PACKS = os.environ.get("FAKE_PACKS") == "1"
 SLOW = float(os.environ.get("FAKE_SLOW", "0"))
 # What an older daemon does not know.
 SINCE = ("list_transfers", "cancel_transfer", "get_settings", "set_settings", "network_hint", "storage_usage", "clear_storage", "mark_played",
          "drop_media", "set_chat_keep_media", "resend", "forward", "search_messages", "list_media", "reconnect_account", "set_chat_unread", "set_chat_pinned",
          "set_chat_muted", "set_chat_archived", "clear_chat", "set_blocked", "leave_chat", "delete_chat", "list_contacts", "start_chat", "create_group", "chat_details",
-         "administer", "link_preview")
+         "administer", "link_preview", "list_sticker_packs", "fetch_pack", "set_pack_network", "set_pack_folder", "edit_sticker_folder")
+# The folders that are always the same, in their order.
+FOLDERS = ("favourites", "recent", "installed", "mine", "premium", "archived", "emoji", "masks", "imported", "loose")
 # What the made-up networks can do, and what the last one cannot.
 ABLE = {"edit": True, "delete": True, "reply_media": True, "upload_progress": True, "recording": True, "pin": True, "archive": True, "mute": True,
         "delete_chat": True, "contacts": True, "new_group": True, "details": True}
@@ -249,6 +262,19 @@ def pictures(data):
         head = face(tuple(min(255, part + 70) for part in color))
         whole.paste(head, (0, 0), head)
         whole.save(os.path.join(data, f"face-{name}.png"))
+    if PACKS:
+        # Each pack has a color, and each sticker of it a number of dots.
+        for name, color, many in (("cats", (245, 170, 80), 24), ("dogs", (150, 120, 220), 30), ("office", (90, 170, 230), 4), ("mine", (240, 120, 160), 4), ("waves", (70, 190, 200), 3),
+                                  ("birds", (130, 190, 90), 9), ("old", (170, 160, 150), 4), ("tiny", (250, 210, 80), 6), ("masks", (120, 130, 170), 2), ("signs", (220, 90, 80), 6), ("alone", (200, 200, 90), 3), ("off", (90, 200, 160), 3)):
+            for i in range(many):
+                image = Image.new("RGBA", (160, 160), (0, 0, 0, 0))
+                draw = ImageDraw.Draw(image)
+                shade = tuple(max(0, part - 4 * i) for part in color)
+                draw.rounded_rectangle((8, 8, 152, 152), radius=(72, 40, 20)[len(name) % 3], fill=shade + (255,))
+                for dot in range(i + 1):
+                    x, y = 34 + 20 * (dot % 5), 34 + 18 * (dot // 5)
+                    draw.ellipse((x, y, x + 13, y + 13), fill=(255, 255, 255, 255))
+                image.save(os.path.join(data, f"{name}{i}.webp"), lossless=True)
     frames = [face((250, 120 + 12 * i, 90), turn=i * 3) for i in range(8)]
     frames[0].save(os.path.join(data, "moving.webp"), save_all=True, append_images=frames[1:], duration=90, loop=0, lossless=True)
     subprocess.run(
@@ -303,7 +329,7 @@ class Fake:
         self.login = None
         self.calls = {}
         self.placed = 0
-        self.sync = {"enabled": False, "running": False, "copied": 0, "failed": 0,
+        self.sync = {"enabled": False, "running": False, "copied": 0, "failed": 0, "removing": False, "asked": 0,
                      "pending": [{"network": "telegram", "count": 6}, {"network": "matrix", "count": 8}]}
         self.accounts = [
             self.account("whatsapp-1", "whatsapp", "+34 600 000 001", "Lucía", calls=True, features=ABLE),
@@ -375,16 +401,82 @@ class Fake:
             self.messages[("whatsapp-1", "garden")] = self.garden()
         if STORED:
             self.store_some()
+        # Those that failed to come once, and how many come at the same time.
+        self.missed, self.coming = set(), 0
+        if PACKS:
+            self.many_packs()
+            return
         packs = [("Caritas", ["whatsapp"]), ("Caritas", ["whatsapp", "telegram"]), ("Colores", ["telegram"]), ("Colores", ["telegram"]),
                  ("Colores", ["whatsapp"]), (None, []), (None, ["matrix"]), ("Un paquete de nombre largo", [])]
         words = [["😂", "risa"], ["❤️", "amor"], ["👍"], ["😢"], ["😡"], [], ["🎉"], ["😴"]]
+        ids = {"Caritas": "telegram:caritas", "Colores": "telegram:colores", "Un paquete de nombre largo": "local:largo", None: None}
         self.stickers = [
             {"id": f"s{i}", "path": os.path.join(data, f"sticker{i}.webp"), "favorite": i in (0, 3), "last_used": NOW - i * MINUTE if i < 5 else 0,
-             "pack": pack, "animated": False, "keywords": words[i], "networks": networks, "mirrored": [], "excluded": []}
+             "pack": pack, "pack_id": ids[pack], "position": i, "animated": False, "keywords": words[i], "networks": networks, "mirrored": [], "excluded": []}
             for i, (pack, networks) in enumerate(packs)
         ]
-        self.stickers.insert(0, {"id": "moving", "path": os.path.join(data, "moving.webp"), "favorite": True, "last_used": NOW, "pack": "Caritas",
-                                 "animated": True, "keywords": ["👋", "hola"], "networks": ["whatsapp"], "mirrored": [], "excluded": []})
+        self.stickers.insert(0, {"id": "moving", "path": os.path.join(data, "moving.webp"), "favorite": True, "last_used": NOW, "pack": "Caritas", "pack_id": "telegram:caritas",
+                                 "position": 9, "animated": True, "keywords": ["👋", "hola"], "networks": ["whatsapp"], "mirrored": [], "excluded": []})
+        self.packs = [
+            self.pack("telegram:caritas", "Caritas", "installed", 3, telegram="native", whatsapp="copied"),
+            self.pack("telegram:colores", "Colores", "installed", 3, telegram="native"),
+            self.pack("local:largo", "Un paquete de nombre largo", "imported", 1),
+        ]
+        self.own_folders = []
+
+    def pack(self, id_, title, folder, count, have=None, short=None, icon=None, **on):
+        """A pack; what is said of a network is its state, or that and a reason."""
+        states = {network: (state, None) if isinstance(state, str) else state for network, state in on.items()}
+        have = count if have is None else have
+        return {"id": id_, "title": title, "short_name": short, "origin": None if id_.startswith("local:") else id_.partition(":")[0], "folder": folder, "home": folder,
+                "position": 0, "count": count, "have": have, "icon": icon and os.path.join(self.data, icon), "animated": False,
+                "kind": folder if folder in ("emoji", "masks") else "stickers", "owned": folder == "mine", "archived": folder == "archived",
+                "on": [{"network": network, "state": states.get(network, ("absent",))[0], "count": have if states.get(network, ("absent",))[0] in ("native", "copied") else 0,
+                        "reason": states.get(network, ("", None))[1]} for network in ("whatsapp", "telegram", "matrix")]}
+
+    def many_packs(self):
+        self.packs = [
+            self.pack("telegram:cats", "Gatos", "installed", 24, short="GatosDelBarrio", icon="cats0.webp", telegram="native", whatsapp="copied"),
+            self.pack("telegram:dogs", "Perros de todas las razas y de ninguna", "installed", 30, have=0, short="Perros", icon="dogs0.webp", telegram="native"),
+            self.pack("telegram:office", "Oficina", "user:1", 4, icon="office0.webp", telegram="native", whatsapp="copied"),
+            self.pack("telegram:mine", "Mis garabatos", "mine", 4, telegram="native", whatsapp="working"),
+            self.pack("telegram:waves", "Olas", "premium", 3, telegram="native", whatsapp=("refused", "WhatsApp does not take stickers this long")),
+            self.pack("telegram:birds", "Aves perdidas", "installed", 9, have=2, telegram="native"),
+            self.pack("telegram:old", "Del verano pasado", "archived", 4, telegram="native"),
+            self.pack("telegram:tiny", "Caras pequeñas", "emoji", 6, short="CarasPeq", telegram="native"),
+            self.pack("telegram:masks", "Antifaces", "masks", 2, telegram="native"),
+            self.pack("local:signs", "Señales", "user:1", 6, telegram="excluded"),
+            self.pack("telegram:off", "De otra época", "loose", 3, telegram="excluded"),
+        ]
+        self.own_folders = [{"id": "user:1", "name": "Trabajo"}, {"id": "user:2", "name": "Para después"}]
+        self.stickers = []
+        for pack in self.packs:
+            self.bring(pack, pack["have"])
+        for i in range(3):
+            self.stickers.append(self.sticker("alone", i, None, i, [["matrix"], [], ["whatsapp"]][i]))
+        # The last used ones come first.
+        for ago, id_ in enumerate(("cats2", "alone0", "office1", "cats5", "signs0", "waves1")):
+            sticker = next(s for s in self.stickers if s["id"] == id_)
+            sticker["last_used"] = NOW - ago * MINUTE
+            self.stickers.remove(sticker)
+            self.stickers.insert(ago, sticker)
+        for id_, words in (("cats2", ["😂"]), ("office1", ["👍", "vale"]), ("cats7", ["❤️"]), ("signs1", ["❤️", "ojo"]), ("alone1", ["👋"]), ("mine0", ["😢"])):
+            next(s for s in self.stickers if s["id"] == id_).update(keywords=words, favorite=id_ in ("cats2", "cats7", "mine0"))
+
+    def sticker(self, name, i, pack, position, networks):
+        return {"id": f"{name}{i}", "path": os.path.join(self.data, f"{name}{i}.webp"), "favorite": False, "last_used": 0, "pack": pack and pack["title"], "pack_id": pack and pack["id"],
+                "position": position, "animated": False, "keywords": [], "networks": networks, "mirrored": [], "excluded": []}
+
+    def bring(self, pack, many):
+        """The first ones of a pack are here now."""
+        there = {s["id"] for s in self.stickers}
+        name = pack["id"].partition(":")[2]
+        networks = [on["network"] for on in pack["on"] if on["state"] in ("native", "copied")]
+        self.stickers += [self.sticker(name, i, pack, i, list(networks)) for i in range(many) if f"{name}{i}" not in there]
+        pack["have"] = many
+        for on in pack["on"]:
+            if on["state"] in ("native", "copied"):
+                on["count"] = many
 
     def more_networks(self):
         """An account with bridges and another one of a network there is."""
@@ -1453,6 +1545,8 @@ class Fake:
             answer = self.sent(body, word)
             self.next = word
             return answer
+        elif word.startswith("copies "):
+            self.later(0.1, self.asked, int(word.partition(" ")[2]))
         elif word == "clean":
             self.later(0.1, self.on_clear_storage, {"classes": list(CLASSES.values())})
         elif word in ("offline", "online"):
@@ -1554,6 +1648,83 @@ class Fake:
                 message["reactions"] = [r for r in left if r["count"] > 0]
                 self.later(0.05, self.emit, "messages", account=body["account"], chat=body["chat"], messages=[message])
 
+    def on_list_sticker_packs(self, _=None):
+        fixed = {pack["folder"] for pack in self.packs}
+        fixed |= {name for name, some in (("favourites", any(s["favorite"] for s in self.stickers)), ("recent", any(s["last_used"] for s in self.stickers)),
+                                          ("loose", any(s["pack_id"] is None for s in self.stickers))) if some}
+        folders = [{"id": id_, "name": None, "position": i, "fixed": True} for i, id_ in enumerate(FOLDERS) if id_ in fixed]
+        folders += [{**folder, "position": i, "fixed": False} for i, folder in enumerate(self.own_folders)]
+        return {"reply": "sticker_packs", "packs": [{k: v for k, v in pack.items() if k != "home"} for pack in self.packs], "folders": folders, "next": None}
+
+    def packs_changed(self):
+        self.emit("sticker_packs")
+        self.emit("stickers")
+
+    def on_fetch_pack(self, body):
+        pack = next((p for p in self.packs if p["id"] == body["pack"]), None)
+        if pack is None:
+            return {"reply": "error", "message": "no such pack"}
+        self.coming += 1
+        print("a pack is asked for:", pack["id"], self.coming, flush=True)
+        fails = pack["id"] == "telegram:birds" and pack["id"] not in self.missed
+
+        def over():
+            self.coming -= 1
+            if fails:
+                self.missed.add(pack["id"])
+            else:
+                self.bring(pack, pack["count"])
+                self.packs_changed()
+
+        self.later(0.8, over)
+        return self.takes(0.9, {"reply": "error", "message": "Its stickers are not here, and no account that has them is connected"} if fails else {"reply": "ok"})
+
+    def on_set_pack_network(self, body):
+        network, present = body["network"], body["present"]
+        for pack in self.packs:
+            on = next(on for on in pack["on"] if on["network"] == network)
+            if (pack["id"] != body.get("pack") and pack["folder"] != body.get("folder")) or pack["kind"] != "stickers" or present == (on["state"] in ("native", "copied")):
+                continue
+            before = dict(on)
+            on.update(state="working", reason=None)
+            self.later(1.2, self.settles, pack, on, before, present)
+        return self.on_list_sticker_packs()
+
+    def settles(self, pack, on, before, present):
+        """What was asked of a pack on a network is done, or it is not possible."""
+        if present and before["state"] == "refused":
+            on.update(before)
+        elif present:
+            on.update(state="native" if pack["origin"] == on["network"] else "copied", count=pack["have"])
+        else:
+            on.update(state="absent" if before["state"] == "native" else "excluded", count=0)
+        for sticker in self.stickers:
+            if sticker["pack_id"] == pack["id"] and before["state"] != "refused":
+                sticker["networks"] = [n for n in sticker["networks"] if n != on["network"]] + ([on["network"]] if present else [])
+        self.packs_changed()
+
+    def on_set_pack_folder(self, body):
+        for pack in self.packs:
+            if pack["id"] == body["pack"]:
+                pack["folder"] = body["folder"] or pack["home"]
+        self.later(0.05, self.emit, "sticker_packs")
+
+    def on_edit_sticker_folder(self, body):
+        if body["name"] is None:
+            self.own_folders = [f for f in self.own_folders if f["id"] != body["id"]]
+            for pack in self.packs:
+                if pack["folder"] == body["id"]:
+                    pack["folder"] = pack["home"]
+        elif body["name"] == "fail":
+            return {"reply": "error", "message": "There is a folder with that name"}
+        elif body["id"]:
+            next(f for f in self.own_folders if f["id"] == body["id"])["name"] = body["name"]
+        else:
+            last = max([int(f["id"].partition(":")[2]) for f in self.own_folders], default=0)
+            self.own_folders.append({"id": f"user:{last + 1}", "name": body["name"]})
+        self.later(0.05, self.emit, "sticker_packs")
+        return self.on_list_sticker_packs()
+
     def on_import_stickers(self, _):
         return {"reply": "imported", "count": 0}
 
@@ -1586,20 +1757,34 @@ class Fake:
         return {"reply": "sticker_sync", "status": self.sync}
 
     def on_set_sticker_sync(self, body):
+        # Off, it still ends the copy that is under way.
         self.sync = {**self.sync, "enabled": body["enabled"]}
-        if body["enabled"]:
-            self.sync = {**self.sync, "copied": 14, "pending": []}
+        if body["enabled"] and not self.sync["running"]:
+            lacks = [lack["count"] for lack in self.sync["pending"]]
+            self.sync = {**self.sync, "running": True}
+            for step in (1, 2, 3):
+                self.later(0.7 * step, self.copying, [round(count * (3 - step) / 3) for count in lacks], sum(lacks))
         return {"reply": "sticker_sync", "status": self.sync}
+
+    def copying(self, left, of):
+        self.sync = {**self.sync, "copied": of - sum(left), "running": any(left),
+                     "pending": [{"network": lack["network"], "count": count} for lack, count in zip(self.sync["pending"], left) if any(left)]}
+        self.emit("sticker_sync", status=self.sync)
 
     def on_undo_sticker_sync(self, _):
         # It takes a while, and says how it goes.
         for seconds, copied in ((0, self.sync["copied"]), (1.5, 5), (3, 0)):
             self.later(seconds, self.removing, copied)
-        self.sync = {**self.sync, "enabled": False, "running": True}
+        self.sync = {**self.sync, "enabled": False, "running": True, "removing": True}
         return {"reply": "sticker_sync", "status": self.sync}
 
     def removing(self, copied):
-        self.sync = {**self.sync, "copied": copied, "running": copied > 0, "pending": [{"network": "telegram", "count": 6}]}
+        self.sync = {**self.sync, "copied": copied, "running": copied > 0, "removing": copied > 0, "pending": [{"network": "telegram", "count": 6}]}
+        self.emit("sticker_sync", status=self.sync)
+
+    def asked(self, left):
+        """What the user asked for is copied, whatever the sync does."""
+        self.sync = {**self.sync, "asked": left, "running": left > 0}
         self.emit("sticker_sync", status=self.sync)
 
     # Signing in.

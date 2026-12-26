@@ -24,4 +24,21 @@ ActionRow {
         Accessible.ignored: true
         onClicked: row.clicked()
     }
+    // How far it is.
+    Rectangle {
+        objectName: "sync-bar"
+        parent: row
+        visible: Library.syncDone >= 0
+        anchors { left: parent.left; right: parent.right; bottom: parent.bottom; leftMargin: 14; rightMargin: 14; bottomMargin: 3 }
+        height: 3
+        radius: 1.5
+        color: Theme.press
+        Rectangle {
+            width: parent.width * Math.max(0, Library.syncDone)
+            height: parent.height
+            radius: parent.radius
+            color: Theme.accent
+            Behavior on width { NumberAnimation { duration: Motion.normal } }
+        }
+    }
 }

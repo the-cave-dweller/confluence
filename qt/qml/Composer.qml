@@ -58,6 +58,17 @@ Rectangle {
         if (!narrow)
             entry.forceActiveFocus();
     }
+    readonly property alias panelShown: panel.shown
+    // What is looked for in the panel is left before the panel is.
+    function leavePanel() {
+        if (panel.searched) {
+            panel.forget();
+            return;
+        }
+        panel.shown = false;
+        // On a phone the entry would bring its keyboard.
+        (narrow ? stickers : entry).forceActiveFocus();
+    }
     // Something else takes the place of the conversation: nothing on screen
     // would say that the microphone is open.
     function rest() {

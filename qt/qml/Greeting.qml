@@ -9,7 +9,7 @@ Column {
     id: greeting
     property real most: 320
     spacing: 12
-    onVisibleChanged: if (visible) Library.ensureLoaded()
+    onVisibleChanged: Library.look(greeting, visible)
 
     Rectangle {
         anchors.horizontalCenter: parent.horizontalCenter

@@ -46,8 +46,13 @@ Item {
         under = "";
         over = "";
     }
+    // Something over the conversation, or the panel under it, is left before
+    // the conversation is.
+    readonly property bool goesBack: over !== "" || composer.panelShown
     function stepBack() {
-        if (under !== "")
+        if (over === "")
+            composer.leavePanel();
+        else if (under !== "")
             cover(under);
         else
             uncover();
@@ -102,7 +107,7 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             name: "back"
             text: T.of("Back")
-            onClicked: page.over ? page.stepBack() : page.back()
+            onClicked: page.goesBack ? page.stepBack() : page.back()
         }
         SearchField {
             id: field

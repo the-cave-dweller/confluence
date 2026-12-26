@@ -3,46 +3,64 @@ import QtQuick
 import QtQuick.Templates as Base
 import Confluence
 
-// The panel under the composer, with emoji and stickers: the network these come
-// from on the first line, the category or the search on the second, and what
-// there is of it.
+// The panel under the composer, with emoji and stickers: a search and how they
+// are grouped on the first line, what there is of them on the second, and the
+// stickers under it by sections.
 Item {
     id: panel
     property bool shown: false
-    readonly property bool writing: stickers.tab === "emoji"
+    readonly property bool narrow: Ui.host?.narrow ?? false
+    // Whether something in it is left before it is.
+    readonly property bool searched: field.length > 0
     signal emoji(string sign)
-    readonly property int cell: Math.floor(grid.width / Math.max(4, Math.floor(grid.width / 68)))
+
+    // As the keyboard it takes the place of, but the conversation stays in
+    // sight.
+    readonly property int tall: Math.min(narrow ? 320 : 260, Math.max(200, (Ui.host?.height ?? 720) - 200))
+    readonly property var ways: [{ id: "pack", title: T.of("By pack"), icon: "list" }, { id: "folder", title: T.of("By folder"), icon: "folder" },
+        { id: "all", title: T.of("All together"), icon: "grid" }]
+
+    function forget() { field.clear(); }
 
     visible: height > 0
-    height: shown ? 44 + 44 + 176 : 0
+    height: shown ? tall : 0
     clip: true
     Behavior on height { NumberAnimation { duration: Motion.normal; easing.type: Easing.OutCubic } }
-    onShownChanged: {
-        if (shown)
-            Library.ensureLoaded();
-        else
-            looking.checked = false;
-    }
+    onShownChanged: if (!shown) forget()
 
-    StickerView { id: stickers; query: looking.checked ? field.text : "" }
-
-    SourceRow {
-        id: sources
-        anchors { left: parent.left; right: looking.left }
-        view: stickers
+    SearchField {
+        id: field
+        objectName: "sticker-field"
+        anchors { left: parent.left; right: grouping.left; rightMargin: 4 }
+        hint: T.of("Emoji, pack or word")
     }
-    IconButton {
-        id: looking
-        objectName: "sticker-search"
+    Loader {
+        id: grouping
+        readonly property var view: shelf.view
+        active: view.groupable
         anchors.right: add.left
-        checkable: true
-        name: "search"
-        text: panel.writing ? T.of("Search emoji") : T.of("Search stickers")
-        onCheckedChanged: {
-            if (checked)
-                field.forceActiveFocus();
-            else
-                field.clear();
+        width: !active ? 0 : panel.narrow ? 44 : 3 * 48
+        height: 44
+        sourceComponent: panel.narrow ? one : three
+        Component {
+            id: one
+            IconButton {
+                id: way
+                objectName: "sticker-grouping"
+                readonly property var current: panel.ways.find(way => way.id === shelf.view.grouping) ?? panel.ways[0]
+                name: current.icon
+                text: T.of("Group the stickers") + ": " + current.title
+                onClicked: Ui.menu(way, panel.ways.map(way => ({ text: way.title, icon: way.icon, checked: way.id === shelf.view.grouping, run: () => shelf.view.grouping = way.id })))
+            }
+        }
+        Component {
+            id: three
+            Choices {
+                name: "sticker-grouping"
+                ways: panel.ways
+                current: shelf.view.grouping
+                onChosen: way => shelf.view.grouping = way
+            }
         }
     }
     IconButton {
@@ -51,130 +69,150 @@ Item {
         anchors.right: parent.right
         name: "plus"
         text: T.of("Add stickers")
-        onClicked: Ui.menu(add, [
-            { text: T.of("Import pictures or packs…"), icon: "import",
-                run: () => Ui.files("several", { filters: Pack.filters }, files => Library.importFrom(files)) },
-            { text: T.of("Import a folder…"), icon: "folder", run: () => Ui.files("folder", {}, files => Library.importFrom(files)) },
-        ])
+        onClicked: Ui.menu(add, Pack.ways)
     }
 
     ListView {
-        id: tabs
+        id: strip
+        objectName: "sticker-strip"
         y: 44
         width: parent.width
         height: 44
-        visible: !looking.checked
         orientation: ListView.Horizontal
         boundsBehavior: Flickable.StopAtBounds
         clip: true
-        spacing: 2
-        model: stickers.tabs
+        model: shelf.view.strip
+        function reveal() {
+            for (let i = 0; i < count; ++i)
+                if (itemAtIndex(i)?.tab === shelf.view.current)
+                    positionViewAtIndex(i, ListView.Contain);
+        }
+        Connections {
+            target: shelf.view
+            function onCurrentChanged() { Qt.callLater(strip.reveal); }
+        }
+        // A mouse has one wheel, and this only goes sideways.
+        WheelHandler {
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+            enabled: strip.contentWidth > strip.width
+            onWheel: event => strip.contentX = Math.max(0, Math.min(strip.contentWidth - strip.width, strip.contentX - (event.pixelDelta.y || event.angleDelta.y / 2)))
+        }
         delegate: Base.AbstractButton {
-            id: tab
-            required property var modelData
-            readonly property bool current: stickers.tab === modelData.id
+            id: button
+            required property string tab
+            required property string sign
+            required property string picture
+            required property string label
+            required property string title
+            readonly property bool current: shelf.view.current === tab
+            readonly property bool chosen: shelf.view.chosen === tab
             objectName: "sticker-tab"
+            width: 44
             height: 44
-            width: Math.max(44, name.visible ? name.width + 24 : 0)
-            Accessible.name: modelData.title
+            text: title
+            Accessible.name: title
+            Accessible.role: Accessible.PageTab
+            Accessible.selected: current || chosen
             background: Item {
                 Rectangle {
-                    anchors { fill: parent; margins: 3 }
+                    anchors { fill: parent; margins: 2 }
                     radius: 10
-                    color: tab.current ? Qt.alpha(Theme.accent, 0.26) : tab.pressed ? Theme.press : tab.hovered ? Theme.hover : "transparent"
+                    color: button.chosen ? Qt.alpha(Theme.accent, 0.25) : button.pressed ? Theme.press : button.hovered || button.visualFocus ? Theme.hover : "transparent"
+                }
+                Rectangle {
+                    visible: button.current
+                    anchors { left: parent.left; right: parent.right; bottom: parent.bottom; leftMargin: 4; rightMargin: 4 }
+                    height: 3
+                    radius: 1.5
+                    color: Theme.accent
                 }
             }
             contentItem: Item {
-                Icon { anchors.centerIn: parent; visible: !name.visible; name: tab.modelData.icon ?? ""; size: 20; color: tab.current ? Theme.accentText : Theme.text }
-                Txt {
-                    id: name
+                Icon { anchors.centerIn: parent; visible: button.sign !== "" && button.picture === ""; name: button.sign; size: 20; color: button.current ? Theme.accentText : Theme.text }
+                Image {
                     anchors.centerIn: parent
-                    visible: text !== ""
-                    width: Math.min(implicitWidth, 160)
-                    text: tab.modelData.label ?? ""
-                    wrapMode: Text.NoWrap
-                    elide: Text.ElideRight
+                    width: 32
+                    height: 32
+                    source: button.picture ? App.picture(button.picture, 0) : ""
+                    sourceSize: Qt.size(32 * Screen.devicePixelRatio, 32 * Screen.devicePixelRatio)
+                    fillMode: Image.PreserveAspectFit
                 }
+                Text { anchors.centerIn: parent; text: button.label; color: Theme.text; font.pixelSize: 20 }
             }
-            onClicked: stickers.tab = modelData.id
+            onClicked: {
+                // What else is written is no longer looked for.
+                if (tab !== "emoji")
+                    panel.forget();
+                shelf.view.turnTo(tab);
+            }
+            Loader {
+                active: button.hovered
+                sourceComponent: Tip { parent: button; text: button.title; visible: true }
+            }
         }
-    }
-    SearchField {
-        id: field
-        objectName: "sticker-field"
-        y: 44
-        width: parent.width
-        visible: looking.checked
-        hint: panel.writing ? T.of("Search emoji") : T.of("Emoji, pack or word")
-        Keys.onEscapePressed: looking.checked = false
     }
 
     Loader {
-        anchors { left: parent.left; right: parent.right; top: parent.top; topMargin: 88 }
-        height: 176
-        active: panel.height > 0 && panel.writing
+        anchors { left: parent.left; right: parent.right; top: parent.top; topMargin: 92 }
+        height: panel.tall - 92
+        active: panel.height > 0 && shelf.view.emoji
         sourceComponent: EmojiGrid {
             own: false
             query: field.text
             onPicked: sign => {
                 // Where the user is, whatever stickers come.
-                stickers.tab = "emoji";
+                shelf.view.emoji = true;
                 panel.emoji(sign);
             }
         }
     }
-    GridView {
-        id: grid
-        visible: !panel.writing
-        anchors { top: parent.top; topMargin: 92 }
+    StickerShelf {
+        id: shelf
+        visible: !view.emoji
+        y: 90
         width: parent.width
-        height: 172
-        clip: true
-        boundsBehavior: Flickable.StopAtBounds
-        cellWidth: panel.cell
-        cellHeight: panel.cell
-        model: panel.shown ? stickers : null
-        Base.ScrollBar.vertical: Bar {}
-        delegate: MouseArea {
-            id: cell
-            required property string sticker
-            required property string path
-            required property var icons
-            objectName: "sticker-cell"
-            width: grid.cellWidth
-            height: grid.cellHeight
-            acceptedButtons: Qt.LeftButton | Qt.RightButton
-            Accessible.role: Accessible.Button
-            Accessible.name: T.of("Send sticker")
-            Rectangle { anchors { fill: parent; margins: 1 } radius: 8; color: cell.pressed ? Theme.press : "transparent" }
-            Image {
-                anchors { fill: parent; margins: 4 }
-                source: App.picture(cell.path, 0)
-                sourceSize: Qt.size(64 * Screen.devicePixelRatio, 64 * Screen.devicePixelRatio)
-                fillMode: Image.PreserveAspectFit
+        height: panel.tall - 90
+        side: panel.narrow ? 84 : 72
+        looked: panel.shown
+        query: field.text
+        onTapped: sticker => Chat.sendSticker(sticker)
+        onHeld: sticker => preview.show(sticker)
+
+        // The network these come from.
+        Base.AbstractButton {
+            id: source
+            readonly property var face: shelf.view.sourceFace
+            objectName: "sticker-source"
+            visible: shelf.view.sources.length > 0
+            width: row.width + 16
+            height: parent.height
+            text: face.title ?? ""
+            Accessible.name: text
+            Accessible.role: Accessible.ComboBox
+            background: Item {
+                Rectangle {
+                    anchors { fill: parent; topMargin: 2; bottomMargin: 2 }
+                    radius: 10
+                    color: source.pressed ? Theme.press : source.hovered || source.visualFocus ? Theme.hover : "transparent"
+                }
             }
-            // Where it comes from only needs telling among several networks.
-            Rectangle {
-                visible: stickers.source === "all" && stickers.sources.length > 0 && cell.icons.length > 0
-                anchors { right: parent.right; bottom: parent.bottom; margins: 2 }
-                width: 18
-                height: 18
-                radius: 9
-                color: Qt.alpha(Theme.window, 0.85)
-                Icon { anchors.centerIn: parent; size: 12; name: cell.icons[0] ?? "" }
+            contentItem: Item {
+                Row {
+                    id: row
+                    anchors.centerIn: parent
+                    spacing: 6
+                    Icon { anchors.verticalCenter: parent.verticalCenter; name: source.face.icon ?? ""; size: 18 }
+                    Txt { visible: !panel.narrow; anchors.verticalCenter: parent.verticalCenter; text: source.text; font.weight: Font.DemiBold; wrapMode: Text.NoWrap }
+                    Icon { anchors.verticalCenter: parent.verticalCenter; name: "down"; size: 14 }
+                }
             }
-            onClicked: event => event.button === Qt.RightButton ? preview.show(sticker) : Chat.sendSticker(sticker)
-            onPressAndHold: event => { if (event.button === Qt.LeftButton) preview.show(sticker); }
+            onClicked: Ui.menu(source, shelf.view.sources.map(one => ({ text: one.title, icon: one.icon, checked: one.id === shelf.view.source, run: () => shelf.view.source = one.id })))
+            Loader {
+                active: source.hovered && panel.narrow
+                sourceComponent: Tip { parent: source; text: source.text; visible: true }
+            }
         }
     }
-    Txt {
-        anchors.centerIn: grid
-        width: Math.min(parent.width - 48, 420)
-        visible: panel.shown && !panel.writing && grid.count === 0
-        text: stickers.emptyText
-        color: Theme.dim
-        horizontalAlignment: Text.AlignHCenter
-    }
 
-    StickerPreview { id: preview; view: stickers }
+    StickerPreview { id: preview; view: shelf.view; sends: true }
 }

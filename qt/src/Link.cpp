@@ -21,7 +21,7 @@ constexpr int PROTOCOL = 1;
 const QStringList UNDERSTOOD{QStringLiteral("transfers"), QStringLiteral("settings"), QStringLiteral("storage"), QStringLiteral("played"),
     QStringLiteral("resend"), QStringLiteral("edit"), QStringLiteral("forward"), QStringLiteral("search"), QStringLiteral("recording"),
     QStringLiteral("replaces"), QStringLiteral("switches"), QStringLiteral("mute"), QStringLiteral("chats"), QStringLiteral("contacts"),
-    QStringLiteral("identity"), QStringLiteral("details"), QStringLiteral("link_previews")};
+    QStringLiteral("identity"), QStringLiteral("details"), QStringLiteral("link_previews"), QStringLiteral("packs")};
 
 // The kind of reply of every request whose reply is read. One of another kind
 // would pass for an empty list or a zero.
@@ -43,6 +43,9 @@ const QHash<QString, QString> &answers()
         {"sticker_sync_status", "sticker_sync"},
         {"set_sticker_sync", "sticker_sync"},
         {"undo_sticker_sync", "sticker_sync"},
+        {"list_sticker_packs", "sticker_packs"},
+        {"set_pack_network", "sticker_packs"},
+        {"edit_sticker_folder", "sticker_packs"},
         {"list_transfers", "transfers"},
         {"get_settings", "settings"},
         {"set_settings", "settings"},

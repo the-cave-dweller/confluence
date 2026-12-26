@@ -5,6 +5,7 @@
 #include "Link.h"
 #include "Log.h"
 #include "Networks.h"
+#include "Settings.h"
 #include "Texts.h"
 
 #include <QJsonArray>
@@ -17,45 +18,121 @@ QString path(const QUrl &url)
     return url.isLocalFile() ? url.toLocalFile() : QString();
 }
 
+QList<StickerPack> packsOf(const QJsonObject &reply)
+{
+    QList<StickerPack> packs;
+    const QJsonArray told = reply["packs"].toArray();
+    for (const QJsonValue &p : told) {
+        StickerPack pack{p["id"].toString(), p["title"].toString(), p["short_name"].toString(), p["origin"].toString(), p["folder"].toString(), p["kind"].toString(),
+            p["icon"].toString(), p["count"].toInt(), p["have"].toInt(), p["archived"].toBool()};
+        const QJsonArray on = p["on"].toArray();
+        for (const QJsonValue &o : on)
+            pack.on.append({o["network"].toString(), o["state"].toString(), o["reason"].toString(), o["count"].toInt()});
+        packs.append(pack);
+    }
+    return packs;
+}
+
+QList<StickerFolder> foldersOf(const QJsonObject &reply)
+{
+    QList<StickerFolder> folders;
+    const QJsonArray told = reply["folders"].toArray();
+    for (const QJsonValue &f : told)
+        folders.append({f["id"].toString(), f["name"].toString(), f["position"].toInt(), f["fixed"].toBool()});
+    return folders;
+}
+
+// How long it waits before it asks again for what changed while it was
+// answered: while stickers are copied something changes all the time.
+constexpr int PAUSE = 500;
+
 } // namespace
 
-Library::Library(Link *link, Accounts *accounts, QObject *parent)
+Library::Library(Link *link, Accounts *accounts, Settings *settings, QObject *parent)
     : QObject(parent)
     , link_(link)
     , accounts_(accounts)
+    , settings_(settings)
 {
     connect(link, &Link::event, this, [this](const QJsonObject &event) {
         const QString kind = event["event"].toString();
-        if (kind == QLatin1String("stickers") && wanted_) {
-            reload();
-        } else if (kind == QLatin1String("sticker_sync")) {
+        if (kind == QLatin1String("stickers") || kind == QLatin1String("sticker_packs"))
+            renew();
+        else if (kind == QLatin1String("sticker_sync"))
             setStatus(event["status"].toObject());
-        }
     });
-    connect(link, &Link::upChanged, this, [this](bool up) {
+    connect(link, &Link::upChanged, this, [this] {
         reloading_ = stale_ = false;
-        if (up && wanted_)
-            reload();
+        pause_.stop();
+    });
+    // What changes from here on may not be in the next answer.
+    pause_.setSingleShot(true);
+    pause_.setInterval(PAUSE);
+    connect(&pause_, &QTimer::timeout, this, [this] {
+        reloading_ = stale_ = false;
+        renew();
+    });
+    // Only now it is known whether there are packs.
+    connect(link, &Link::greeted, this, [this] {
+        groupable_ = link_->has(QStringLiteral("packs")) && link_->has(QStringLiteral("settings"));
+        Q_EMIT groupingChanged();
+        Q_EMIT cameBack();
+        renew();
     });
     connect(accounts, &Accounts::changed, this, [this] {
         if (wanted_)
             Q_EMIT changed();
         Q_EMIT syncChanged();
     });
+    connect(settings, &Settings::changed, this, &Library::follow);
+    follow();
+}
+
+// The grouping may be chosen somewhere else. Out of reach of the daemon it is
+// the one there was.
+void Library::follow()
+{
+    const QString now = settings_->value(QStringLiteral("stickers.grouping")).toString();
+    if (now.isEmpty() || now == grouping_)
+        return;
+    grouping_ = now;
+    Q_EMIT groupingChanged();
+}
+
+void Library::setGrouping(const QString &grouping)
+{
+    // It shows at once, and goes back by itself if the daemon does not take it.
+    settings_->set(QStringLiteral("stickers.grouping"), grouping);
 }
 
 QVariantList Library::greetings() const
 {
     QVariantList out;
-    for (const Sticker &sticker : all_)
+    for (const Sticker &sticker : all())
         if (sticker.favorite && out.size() < 3)
             out.append(QVariantMap{{"id", sticker.id}, {"path", sticker.path}, {"animated", sticker.animated}});
     return out;
 }
 
-void Library::ensureLoaded()
+void Library::look(QObject *who, bool looks)
 {
-    if (!std::exchange(wanted_, true))
+    if (!looks) {
+        lookers_.remove(who);
+        disconnect(who, &QObject::destroyed, this, nullptr);
+        return;
+    }
+    if (!lookers_.contains(who)) {
+        lookers_.insert(who);
+        connect(who, &QObject::destroyed, this, [this, who] { lookers_.remove(who); });
+    }
+    if (!std::exchange(wanted_, true) || dirty_)
+        reload();
+}
+
+void Library::renew()
+{
+    dirty_ = true;
+    if (wanted_ && !lookers_.isEmpty())
         reload();
 }
 
@@ -66,24 +143,55 @@ void Library::reload()
         stale_ = true;
         return;
     }
+    // Not before it is known what the daemon can do.
+    if (!link_->features()) {
+        dirty_ = true;
+        return;
+    }
+    dirty_ = false;
     reloading_ = true;
-    link_->request({{"method", "list_stickers"}}, this, [this](const QJsonObject &reply, const QString &error) {
-        reloading_ = false;
-        if (std::exchange(stale_, false)) {
-            reload();
-            return;
-        }
-        if (!error.isEmpty()) {
-            Q_EMIT toast(daemonText(error));
-            return;
-        }
-        all_.clear();
-        const QJsonArray stickers = reply["stickers"].toArray();
-        for (const QJsonValue &s : stickers)
-            all_.append({s["id"].toString(), s["path"].toString(), s["pack"].toString(), s["favorite"].toBool(), s["animated"].toBool(),
-                s["last_used"].toInteger(), s["keywords"].toVariant().toStringList(), s["networks"].toVariant().toStringList()});
-        Q_EMIT changed();
+    const auto stickers = [this](std::optional<QList<StickerPack>> packs, QList<StickerFolder> folders) {
+        link_->request({{"method", "list_stickers"}}, this, [this, packs = std::move(packs), folders = std::move(folders)](const QJsonObject &reply, const QString &error) {
+            if (!error.isEmpty()) {
+                took(error);
+                return;
+            }
+            // Also when it is no longer the last word: that may take long to
+            // come.
+            stock_ = {{}, packs, folders, true};
+            const QJsonArray told = reply["stickers"].toArray();
+            for (const QJsonValue &s : told)
+                stock_.stickers.append({s["id"].toString(), s["path"].toString(), s["pack"].toString(), s["favorite"].toBool(), s["animated"].toBool(), s["last_used"].toInteger(),
+                    s["keywords"].toVariant().toStringList(), s["networks"].toVariant().toStringList(), s["pack_id"].toString(), s["position"].toInt()});
+            took({});
+            Q_EMIT changed();
+        });
+    };
+    if (!link_->has(QStringLiteral("packs"))) {
+        stickers(std::nullopt, {});
+        return;
+    }
+    // The packs first: a sticker that comes in between is in one that is known.
+    link_->request({{"method", "list_sticker_packs"}}, this, [this, stickers](const QJsonObject &reply, const QString &error) {
+        if (!error.isEmpty())
+            took(error);
+        else
+            stickers(packsOf(reply), foldersOf(reply));
     });
+}
+
+// A round is over, for better or worse.
+void Library::took(const QString &error)
+{
+    if (stale_) {
+        pause_.start();
+        return;
+    }
+    reloading_ = false;
+    if (!error.isEmpty()) {
+        dirty_ = true;
+        Q_EMIT toast(daemonText(error));
+    }
 }
 
 void Library::readSync()
@@ -103,29 +211,17 @@ void Library::sync(const QJsonObject &request)
 void Library::setStatus(const QJsonObject &status)
 {
     sync_ = status;
-    if (!status["running"].toBool())
-        stopping_ = false;
+    progress_ = progress_.after(shelf::syncLeft(status));
     Q_EMIT syncChanged();
-}
-
-// The sync works with the switch off in two cases: while it removes the
-// copies, also while that waits its turn, and while it ends the copy it was
-// making when the switch was turned off.
-bool Library::removing() const
-{
-    return sync_["running"].toBool() && !syncOn() && !stopping_;
 }
 
 void Library::setSync(bool on)
 {
-    if (!on && sync_["running"].toBool())
-        stopping_ = true;
     sync({{"method", "set_sticker_sync"}, {"enabled", on}});
 }
 
 void Library::undoSync()
 {
-    stopping_ = false;
     sync({{"method", "undo_sticker_sync"}});
 }
 
@@ -136,28 +232,7 @@ int Library::syncCopies() const
 
 QString Library::syncText() const
 {
-    int left = 0;
-    QStringList missing;
-    const QJsonArray pending = sync_["pending"].toArray();
-    for (const QJsonValue &p : pending) {
-        if (const int count = p["count"].toInt(); count > 0) {
-            left += count;
-            missing.append(QStringLiteral("%1 %2").arg(networks::nameFor(p["network"].toString(), accounts_->raw())).arg(count));
-        }
-    }
-    QString out;
-    if (removing())
-        // The copies still in place are the ones left to remove.
-        out = textWith("Removing the copies… {} left", QString::number(sync_["copied"].toInt()));
-    else if (sync_["running"].toBool())
-        out = textWith("Copying… {} left", QString::number(left));
-    else if (left == 0)
-        out = syncOn() ? text("Up to date") : text("Every network already has every sticker");
-    else
-        out = textWith("Missing: {}", missing.join(QStringLiteral(", ")));
-    if (const int failed = sync_["failed"].toInt(); failed > 0)
-        out += QStringLiteral(" · ") + textWith("{} could not be copied", QString::number(failed));
-    return out;
+    return shelf::syncSentence(sync_, accounts_->raw());
 }
 
 QString Library::syncPlan() const
@@ -175,19 +250,92 @@ QString Library::syncPlan() const
         + text("From then on new stickers are copied on their own, each only once. On networks without packs of your own the copies show among your favourites.");
 }
 
+// Asks for something, and tells only when it cannot be.
+void Library::ask(const QJsonObject &request)
+{
+    link_->request(request, this, [this](const QJsonObject &, const QString &error) {
+        if (!error.isEmpty())
+            Q_EMIT toast(daemonText(error));
+    });
+}
+
 void Library::setFavorite(const QString &sticker, bool favorite)
 {
-    link_->send({{"method", "set_sticker_favorite"}, {"sticker", sticker}, {"favorite", favorite}});
+    ask({{"method", "set_sticker_favorite"}, {"sticker", sticker}, {"favorite", favorite}});
 }
 
 void Library::saveIn(const QString &sticker, const QString &network)
 {
-    link_->send({{"method", "file_sticker"}, {"sticker", sticker}, {"network", network}, {"favorite", true}});
+    if (!shelf::reachable(accounts_->raw(), network)) {
+        Q_EMIT toast(text("No account of that network is connected"));
+        return;
+    }
+    link_->request({{"method", "file_sticker"}, {"sticker", sticker}, {"network", network}, {"favorite", true}}, this,
+        [this](const QJsonObject &, const QString &error) { Q_EMIT toast(error.isEmpty() ? text("Sticker saved") : daemonText(error)); });
 }
 
 void Library::remove(const QString &sticker)
 {
-    link_->send({{"method", "remove_sticker"}, {"sticker", sticker}});
+    ask({{"method", "remove_sticker"}, {"sticker", sticker}});
+}
+
+void Library::setOnNetwork(const QString &key, const QString &network, bool present, bool undoable)
+{
+    QJsonObject request{{"method", "set_pack_network"}, {"network", network}, {"present", present}};
+    if (key.startsWith(QLatin1String("pack:")))
+        request["pack"] = key.mid(5);
+    else if (key.startsWith(QLatin1String("folder:")))
+        request["folder"] = key.mid(7);
+    else
+        return;
+    link_->request(request, this, [=, this](const QJsonObject &reply, const QString &error) {
+        if (!error.isEmpty()) {
+            Q_EMIT toast(daemonText(error));
+            return;
+        }
+        // It says at once which packs it is at.
+        if (stock_.packs) {
+            stock_.packs = packsOf(reply);
+            stock_.folders = foldersOf(reply);
+            Q_EMIT changed();
+        }
+        if (undoable && !present)
+            Q_EMIT tookOff(textWith("Removed from {}", networks::nameFor(network, accounts_->raw())), key, network);
+    });
+}
+
+void Library::fetchPack(const QString &pack, QObject *context, std::function<void(const QString &failed)> over)
+{
+    link_->request({{"method", "fetch_pack"}, {"pack", pack}}, context,
+        [over = std::move(over)](const QJsonObject &, const QString &error) { over(error.isEmpty() ? QString() : daemonText(error)); });
+}
+
+void Library::movePack(const QString &pack, const QString &folder)
+{
+    ask({{"method", "set_pack_folder"}, {"pack", pack}, {"folder", folder}});
+}
+
+void Library::makeFolder(const QString &name, const QString &pack)
+{
+    QStringList known;
+    for (const StickerFolder &folder : std::as_const(stock_.folders))
+        known.append(folder.id);
+    link_->request({{"method", "edit_sticker_folder"}, {"id", ""}, {"name", name}}, this, [=, this](const QJsonObject &reply, const QString &error) {
+        if (!error.isEmpty())
+            Q_EMIT toast(daemonText(error));
+        else if (const QString made = shelf::newAmong(foldersOf(reply), known); !made.isEmpty())
+            movePack(pack, made);
+    });
+}
+
+void Library::renameFolder(const QString &folder, const QString &name)
+{
+    ask({{"method", "edit_sticker_folder"}, {"id", folder}, {"name", name}});
+}
+
+void Library::deleteFolder(const QString &folder)
+{
+    ask({{"method", "edit_sticker_folder"}, {"id", folder}, {"name", QJsonValue::Null}});
 }
 
 void Library::importFrom(const QList<QUrl> &places)
@@ -232,18 +380,13 @@ void Library::exportTo(const QStringList &stickers, const QUrl &file)
 
 bool Library::addTo(const QStringList &stickers, const QString &network)
 {
-    // The daemon answers that it will copy and copies afterwards, without a
-    // word when that fails: a copy that cannot even start is told here.
     const QJsonArray &accounts = accounts_->raw();
-    const bool reachable = std::any_of(accounts.begin(), accounts.end(), [&](const QJsonValue &a) {
-        return a["protocol"].toString() == network && a["state"]["state"].toString() == QLatin1String("online");
-    });
-    if (!reachable) {
+    if (!shelf::reachable(accounts, network)) {
         Q_EMIT toast(textWith("{} is not connected: the stickers were not added", networks::nameFor(network, accounts)));
         return false;
     }
     QStringList missing;
-    for (const Sticker &s : std::as_const(all_))
+    for (const Sticker &s : all())
         if (stickers.contains(s.id) && !s.networks.contains(network))
             missing.append(s.id);
     applyToAll(missing, QStringLiteral("file_sticker"), network);
@@ -274,7 +417,7 @@ void Library::applyToAll(const QStringList &stickers, const QString &method, con
                 return;
             if (tally->failed > 0)
                 Q_EMIT toast(textCount("{} sticker could not be changed", "{} stickers could not be changed", tally->failed));
-            reload();
+            renew();
             readSync();
         });
     }

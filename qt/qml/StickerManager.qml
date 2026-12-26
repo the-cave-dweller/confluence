@@ -3,209 +3,167 @@ import QtQuick
 import QtQuick.Templates as Base
 import Confluence
 
-// The whole library, by network and pack, to add stickers to a network, take
-// them out of one, delete them and keep every network alike.
+// The whole library, by packs or folders and by network, to put packs and
+// stickers on a network or take them out, delete them and keep every network
+// alike.
 AppDialog {
     id: manager
+    readonly property var view: shelf.view
     title: T.of("Sticker manager")
-    wide: 620
-    tall: 680
+    wide: 560
+    tall: 640
     foot: bar.height
-    onOpened: {
-        Library.ensureLoaded();
-        Library.readSync();
+    // The arrow and the keys leave the selection first.
+    canGoBack: narrow && view.selecting
+    onGoBack: view.selecting = false
+    closePolicy: view.selecting ? Base.Popup.NoAutoClose : Base.Popup.CloseOnEscape
+    onOpened: Library.readSync()
+    onAboutToHide: view.selecting = false
+
+    Shortcut {
+        sequences: ["Back", "Esc"]
+        enabled: manager.opened && manager.view.selecting
+        // Later: from then on the same key closes the dialog.
+        onActivated: Qt.callLater(() => { manager.view.selecting = false; })
     }
 
     function apply(method, network) {
-        const chosen = stickers.picked;
-        stickers.unpick();
+        const chosen = view.picked;
+        view.selecting = false;
         Library.applyToAll(chosen, method, network ?? "");
     }
     function places(button, add) {
-        Ui.menu(button, stickers.targets(add).map(place => ({
+        Ui.menu(button, view.targets(add).map(place => ({
             text: place.title, icon: place.icon, run: () => {
                 if (!add)
                     manager.apply("unfile_sticker", place.id);
                 // The selection stays, to try again once the network is connected.
-                else if (Library.addTo(stickers.picked, place.id))
-                    stickers.unpick();
+                else if (Library.addTo(view.picked, place.id))
+                    view.selecting = false;
             },
         })));
+    }
+    // The selection, or everything shown when nothing is selected.
+    function exportThem() {
+        const chosen = view.picked.length > 0 ? view.picked : view.shown();
+        const name = view.source === "all" ? "stickers.zip" : "stickers-" + view.source + ".zip";
+        Ui.files("save", { name: name }, files => Library.exportTo(chosen, files[0]));
     }
 
     actions: Row {
         IconButton {
-            name: "import"
-            text: T.of("Import pictures or packs…")
-            onClicked: Ui.files("several", { filters: Pack.filters }, files => Library.importFrom(files))
+            id: add
+            objectName: "manager-add"
+            name: "plus"
+            text: T.of("Add stickers")
+            onClicked: Ui.menu(add, Pack.ways)
         }
         IconButton {
-            name: "export"
-            text: T.of("Export to a file…")
-            // The selection, or everything shown when nothing is selected.
-            onClicked: {
-                const chosen = stickers.picked.length > 0 ? stickers.picked : stickers.shown();
-                if (chosen.length === 0) {
-                    App.toast(T.of("No stickers here"));
-                    return;
-                }
-                const name = stickers.source === "all" ? "stickers.zip" : "stickers-" + stickers.source + ".zip";
-                Ui.files("save", { name: name }, files => Library.exportTo(chosen, files[0]));
-            }
+            id: more
+            readonly property var entries: (manager.view.empty ? [] : [
+                { text: T.of("Export to a file…"), icon: "export", run: () => manager.exportThem() },
+                { text: T.of("Select all shown"), icon: "select-all", run: () => manager.view.pickShown() },
+            ]).concat(Library.syncCopies > 0 ? [{ text: T.of("Remove the copies"), icon: "undo", run: () => Pack.takeBack() }] : [])
+            objectName: "manager-more"
+            visible: entries.length > 0
+            name: "more"
+            text: T.of("Menu")
+            onClicked: Ui.menu(more, entries)
         }
     }
-
-    StickerView { id: stickers; managing: true }
 
     Group {
         id: alike
         anchors { top: parent.top; left: parent.left; right: parent.right; margins: 12; topMargin: 4 }
         SyncRow {}
-        SyncUndoRow {}
     }
-
     Item {
-        id: filters
-        anchors { top: alike.bottom; topMargin: 8; left: parent.left; right: parent.right; leftMargin: 12; rightMargin: 12 }
-        // The networks get a line of their own when they do not fit.
-        readonly property bool split: width < 44 * stickers.sources.length + packs.implicitWidth + 56
-        height: split ? 90 : 44
+        id: networks
+        anchors { top: alike.bottom; topMargin: 6; left: parent.left; right: parent.right; leftMargin: 12; rightMargin: 12 }
+        visible: !manager.view.empty || manager.view.sources.length > 0
+        height: visible ? 44 : 0
         SourceRow {
-            anchors { left: parent.left; right: filters.split ? parent.right : packs.left; rightMargin: filters.split ? 0 : 6 }
-            view: stickers
+            anchors { left: parent.left; right: select.left; rightMargin: 6 }
+            view: manager.view
         }
         TextButton {
-            id: packs
-            objectName: "pack-filter"
-            readonly property bool one: stickers.tab.startsWith("pack:")
-            anchors { right: all.left; bottom: parent.bottom }
-            width: Math.min(implicitWidth, filters.width - 50)
-            name: "down"
-            text: one ? stickers.tab.slice(5) : T.of("All packs")
-            onClicked: Ui.menu(packs, [{ text: T.of("All packs"), checked: !one, run: () => stickers.tab = "everything" }].concat(
-                stickers.packs.map(pack => ({ text: pack, checked: stickers.tab === "pack:" + pack, run: () => stickers.tab = "pack:" + pack }))))
+            id: select
+            objectName: "manager-select"
+            anchors.right: parent.right
+            visible: !manager.view.empty
+            text: T.of("Select")
+            suggested: manager.view.selecting
+            Accessible.role: Accessible.CheckBox
+            Accessible.checked: suggested
+            onClicked: manager.view.selecting = !manager.view.selecting
         }
-        IconButton {
-            id: all
-            objectName: "pick-all"
-            anchors { right: parent.right; bottom: parent.bottom }
-            name: "select-all"
-            text: T.of("Select all shown")
-            onClicked: stickers.pickShown()
-        }
+    }
+    Choices {
+        id: grouping
+        name: "manager-grouping"
+        anchors { top: networks.bottom; topMargin: visible ? 6 : 0; left: parent.left; right: parent.right; leftMargin: 12; rightMargin: 12 }
+        visible: manager.view.groupable
+        height: visible ? 44 : 0
+        ways: [{ id: "pack", title: T.of("By pack") }, { id: "folder", title: T.of("By folder") }, { id: "all", title: T.of("All together") }]
+        current: manager.view.grouping
+        onChosen: way => manager.view.grouping = way
     }
 
-    GridView {
-        id: grid
-        anchors { top: filters.bottom; topMargin: 6; left: parent.left; right: parent.right; bottom: bar.top; leftMargin: 12; rightMargin: 12 }
-        clip: true
-        boundsBehavior: Flickable.StopAtBounds
-        cellWidth: Math.floor(width / Math.max(3, Math.floor(width / 84)))
-        cellHeight: 98
-        model: stickers
-        Base.ScrollBar.vertical: Bar {}
-        delegate: Base.AbstractButton {
-            id: cell
-            required property string sticker
-            required property string path
-            required property bool favorite
-            required property var icons
-            required property bool isPicked
-            objectName: "manager-cell"
-            width: grid.cellWidth
-            height: grid.cellHeight
-            Accessible.role: Accessible.CheckBox
-            Accessible.checked: isPicked
-            Accessible.name: T.of("Sticker")
-            onClicked: stickers.pick(sticker)
-            background: Item {
-                Rectangle {
-                    anchors { fill: parent; margins: 2 }
-                    radius: 10
-                    color: cell.isPicked ? Qt.alpha(Theme.accent, 0.32) : cell.pressed ? Theme.press : cell.hovered ? Theme.hover : "transparent"
-                    border.width: cell.isPicked ? 2 : 0
-                    border.color: Theme.accent
-                }
-            }
-            contentItem: Item {
-                Image {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    y: 7
-                    width: 66
-                    height: 66
-                    source: App.picture(cell.path, 0)
-                    sourceSize: Qt.size(66 * Screen.devicePixelRatio, 66 * Screen.devicePixelRatio)
-                    fillMode: Image.PreserveAspectFit
-                }
-                // The networks that hold it.
-                Row {
-                    anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: 7 }
-                    spacing: 3
-                    Repeater {
-                        model: (cell.icons.length > 0 ? cell.icons : ["pictures"]).concat(cell.favorite ? ["star"] : [])
-                        Icon { required property string modelData; name: modelData; size: 13; color: Theme.dim }
-                    }
-                }
-                Rectangle {
-                    visible: cell.isPicked
-                    anchors { right: parent.right; top: parent.top; margins: 6 }
-                    width: 20
-                    height: 20
-                    radius: 10
-                    color: Theme.accent
-                    Icon { anchors.centerIn: parent; name: "check"; size: 14; color: Theme.onAccent }
-                }
-            }
-        }
-    }
-    Column {
-        visible: stickers.count === 0
-        anchors.centerIn: grid
-        width: Math.min(parent.width - 48, 360)
-        spacing: 10
-        Icon { anchors.horizontalCenter: parent.horizontalCenter; name: "confluence-sticker-symbolic"; size: 56; color: Theme.dim }
-        Txt { width: parent.width; horizontalAlignment: Text.AlignHCenter; font.weight: Font.Bold; text: T.of("No stickers here") }
-        Txt {
-            width: parent.width
-            horizontalAlignment: Text.AlignHCenter
-            color: Theme.dim
-            text: T.of("Save the ones you receive, or import pictures and packs from the sticker panel.")
-        }
+    StickerShelf {
+        id: shelf
+        anchors { top: grouping.bottom; topMargin: 4; left: parent.left; right: parent.right; bottom: bar.top; leftMargin: 12; rightMargin: 12 }
+        managing: true
+        side: 96
+        looked: manager.visible
+        onTapped: sticker => view.selecting ? view.pick(sticker) : preview.show(sticker)
+        onHeld: sticker => view.pick(sticker)
     }
 
     // What can be done with the selection.
     Rectangle {
         id: bar
-        anchors { left: parent.left; right: parent.right; bottom: parent.bottom; margins: 1 }
-        height: stickers.picked.length > 0 ? tools.height + 16 : 0
+        readonly property int many: manager.view.picked.length
+        anchors { left: parent.left; right: parent.right; bottom: parent.bottom; margins: manager.narrow ? 0 : 1 }
+        height: many > 0 ? (manager.narrow ? 92 : 64) : 0
         visible: height > 0
         clip: true
         color: Theme.card
-        radius: manager.narrow ? 0 : 13
-        Flow {
+        bottomLeftRadius: manager.narrow ? 0 : 13
+        bottomRightRadius: bottomLeftRadius
+        Rectangle { width: parent.width; height: 1; color: Theme.line }
+        Txt {
+            objectName: "picked-count"
+            x: manager.narrow ? 0 : 16
+            y: manager.narrow ? 6 : 0
+            width: manager.narrow ? parent.width : tools.x - x
+            height: manager.narrow ? 24 : parent.height
+            horizontalAlignment: manager.narrow ? Text.AlignHCenter : Text.AlignLeft
+            verticalAlignment: Text.AlignVCenter
+            wrapMode: Text.NoWrap
+            text: T.fill("{} selected", bar.many)
+        }
+        Row {
             id: tools
-            anchors { left: parent.left; right: parent.right; margins: 8; verticalCenter: parent.verticalCenter }
-            spacing: 4
-            Txt {
-                height: 44
-                verticalAlignment: Text.AlignVCenter
-                leftPadding: 4
-                rightPadding: 2
-                wrapMode: Text.NoWrap
-                text: T.fill("{} selected", stickers.picked.length)
-            }
-            TextButton { id: addTo; objectName: "add-to"; width: implicitWidth - 12; text: T.of("Add to…"); onClicked: manager.places(addTo, true) }
-            TextButton { id: takeOut; objectName: "take-out"; width: implicitWidth - 12; text: T.of("Take out of…"); onClicked: manager.places(takeOut, false) }
-            IconButton {
+            readonly property real each: manager.narrow ? Math.min(150, (parent.width - 16) / 3) : 104
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: 4
+            x: manager.narrow ? (parent.width - width) / 2 : parent.width - width - 8
+            CaptionButton { id: addTo; objectName: "add-to"; width: tools.each; name: "plus"; text: T.of("Add to…"); onClicked: manager.places(addTo, true) }
+            CaptionButton { id: takeOut; objectName: "take-out"; width: tools.each; name: "minus"; text: T.of("Take out of…"); onClicked: manager.places(takeOut, false) }
+            CaptionButton {
                 objectName: "delete-picked"
+                width: tools.each
                 name: "trash"
-                color: Theme.error
+                ink: Theme.error
                 text: T.of("Delete from the library")
+                caption: T.of("Delete")
                 onClicked: Ui.ask(T.of("Delete the stickers?"),
                     T.count("{} sticker will be deleted from the library and from the networks where it can be removed.",
-                        "{} stickers will be deleted from the library and from the networks where they can be removed.", stickers.picked.length),
+                        "{} stickers will be deleted from the library and from the networks where they can be removed.", bar.many),
                     T.of("Delete"), true, () => manager.apply("remove_sticker"))
             }
         }
     }
+
+    StickerPreview { id: preview; view: manager.view }
 }

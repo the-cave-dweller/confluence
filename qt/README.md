@@ -90,6 +90,17 @@ loaded, for the media keys and the lock screen. `Background` hides the window
 instead of closing it while something plays, and ends the program after it;
 paused, it waits ten minutes.
 
+`Library` holds the stickers, the packs and their folders, as the daemon last
+told them, and asks for what is done to them. They are read when the first
+screen shows them, and again only while one does. `Shelf` has the rules in plain
+functions, with no window: the sections of each grouping, what the mark of a
+network says and does, what a menu offers, which packs are downloaded for a
+view, and the sentence of the sync. `StickerView` lays that out for the panel
+and for the manager, the same way for both: it says where each heading and each
+sticker is, and only those near what is in sight are made (`StickerShelf.qml`).
+Its lists are `Rows`, which tell what came, went, moved or changed by their
+keys, so that nothing is made anew without need.
+
 `Calls` is the call on screen, `CallState` its rules in plain functions: how
 long it still says why it ended, and when it can be placed again. One that comes
 during another waits for its turn and is not declined. Its screen can be left,
@@ -169,6 +180,15 @@ can be marked.
 - **Animated stickers** use the WebP plugin of Qt (`AnimatedImage`), and stop
   while the window is not visible. `Picture` plays them always, three times
   after a tap, or never, as `Motion.media` says.
+- **Stickers** are grouped as `stickers.grouping` says, in the panel and in the
+  manager alike. A pack that is not here has its places in grey and is
+  downloaded once it is less than a window away, two at a time; one that fails
+  waits for the user. What has happened above does not move what is in sight.
+  A daemon without `packs` has neither the choice nor the marks, and the
+  stickers lie by the name of their pack. The heading on top is that of what is
+  under it; the tab is that of the section gone to, also when it is too near the
+  end to get there. Whether the sync copies or removes, and how many the user
+  asked for, is what the daemon says: nothing of it is guessed.
 - **Menus** have only what can be done: an entry is there when the daemon has
   the request (`Link::has`), the account can do it (`features` of the account)
   and the message allows it. The one of a message is at the foot of a narrow
@@ -389,7 +409,10 @@ of `demo` sends back what three cameras gave. The scene `voice` has
 voice messages in every state, the player and its bar, and `messages` has the
 menu, what is sent, what does not leave and what is looked for. `writing` has
 the place where one is written: what the Enter key does, emoji, a recording that
-is held, given up, locked, paused and heard, and the page about the look. The
+is held, given up, locked, paused and heard, and the page about the look.
+`stickers` has the panel, the preview and the manager, with packs in every state
+on every network; it checks that no word of them is cut at 360 px but the title
+of a pack. In `limited` they are without packs. The
 scene `conversation` goes from the header of one to its end with the demo account, and
 the program is killed on the way to see what it finds again; `states` does the
 same with networks and a daemon that go away. The scene `details` has the page

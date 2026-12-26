@@ -247,12 +247,12 @@ Item {
             // A look at a file first.
             [() => { Outgoing.offer(Outgoing.here(), [App.fileUrl(photo)], false); }, 700], tap("send-words"), type("Otra vez"), shot("12e-preview"), tap("send-files-go"), until(() => saying("Otra vez") !== null), until(() => ["sent", "delivered", "read"].includes(saying("Otra vez").status) && !saying("Otra vez").message.startsWith("local-")), wait(300), check("one row", () => rows("Otra vez") === 1), shot("12f-sent"),
             tap("stickers"), until(() => tour.find("sticker-cell")), wait(400), shot("13-stickers"),
-            ...hold("sticker-cell"), shot("14-hold"), key(Qt.Key_Escape),
+            ...holdSticker(), shot("14-hold"), key(Qt.Key_Escape),
             [() => { root.sentBefore = count("bubble"); }, 10],
-            tap("sticker-cell"), wait(500), shot("15-sticker-sent"), tap("stickers"),
+            tapSticker(), wait(500), shot("15-sticker-sent"), tap("stickers"),
             tap("send"), wait(1300), check("recording", () => Recorder.active), shot("16-recording"),
             tap("send"), wait(1200), shot("17-voice-sent"),
-            act("stickers"), wait(300), tap("manager-cell", 1), tap("manager-cell", 2), shot("18-manager"), closeDialog(),
+            act("stickers"), wait(300), tap("manager-select"), tapSticker(1), tapSticker(2), shot("18-manager"), closeAll(),
             tap("call-voice"), wait(400), shot("19-call-dialing"), wait(2500), shot("20-call-active"),
             tap("call-hangup"), wait(500), check("call over", () => !Calls.active),
             ...callsOfTheDemo(),
@@ -380,8 +380,9 @@ Item {
             tap("auto_download.metered"), wait(300), shot("s4c-metered"), tap("auto_download.metered"), wait(300), reveal("sync-toggle"), shot("s4d-stickers"),
             tap("stickers.import"), wait(200), wants("stickers.import", false), tap("playback.continue_next"), wait(200), wants("playback.continue_next", false),
             // The same as in the sticker manager.
-            tap("sync-toggle"), shot("s4e-sync"), tap("ask-accept"), wait(300), check("on", () => Library.syncOn && Library.syncCopies === 14), reveal("sync-undo"), shot("s4f-synced"),
-            closeAll(), act("stickers"), check("there too", () => count("sync-undo") === 1 && Library.syncOn), closeDialog(),
+            tap("sync-toggle"), shot("s4e-sync"), tap("ask-accept"), wait(300), check("on, and nothing to take back while it copies", () => Library.syncOn && count("sync-undo") === 0 && tour.find("sync-bar") !== null), shot("s4ea-copying"),
+            closeAll(), act("stickers"), check("there too", () => Library.syncOn && tour.find("sync-bar") !== null), until(() => Library.syncCopies === 14), tap("manager-more"), check("and it can be undone", () => entries().includes(T.of("Remove the copies"))), key(Qt.Key_Escape), closeDialog(),
+            act("settings"), ...turnTo("media"), reveal("sync-undo"), shot("s4f-synced"), closeAll(),
             // What was installed since is found when they are opened again.
             ...talk("ffmpeg"), check("nobody was told", () => !Settings.status.voice_converter), act("settings-page", "media"), check("straight to the page", () => tour.find("converter") !== null), until(() => shownSubtitle("converter") === "ffmpeg"), shot("s4g-converter"), reveal("sync-toggle"), tap("sync-undo"), tap("ask-accept"), until(() => Library.syncCopies === 0 && !Library.syncOn),
 
@@ -448,6 +449,9 @@ Item {
             ...turnTo("accounts"), shot("t3-accounts"), tap("account"), wait(300), shot("t4-account"), check("it can be removed", () => count("remove-account") === 1 && count("reconnect") === 0), closeAll(),
             act("settings-page", "storage"), check("a page that is not there leads to the list", () => count("page-media") === 1), closeAll(),
 
+            // The stickers lie by the name of their pack, and that is all.
+            [() => { App.openChat("whatsapp-1", "marta"); }, 700], ...withoutPacks(),
+
             // What is not said to be allowed in a group is not there, on the
             // page about it either.
             [() => { App.openChat("whatsapp-1", "garden"); }, 700], tap("chat-about"), until(() => count("member") > 3), wait(200), shot("t5-group"),
@@ -483,22 +487,15 @@ Item {
             key(Qt.Key_Escape),
             ...hold("bubble", -1), tap("menu-entry", 0), type("Claro que sí\u2026 a las nueve"), shot("39-replying"), enter(), wait(600), shot("40-replied"),
             tap("stickers"), until(() => tour.find("sticker-cell")), wait(300), shot("41-panel-all"),
-            tap("sticker-source", 2), shot("42-panel-network"), tap("sticker-source", 0), tap("sticker-tab", 3), shot("43-panel-everything"),
-            tap("sticker-tab", 4), shot("44-panel-mood"),
-            tap("sticker-search"), tap("sticker-field"), type("amor"), shot("45-panel-search"), tap("sticker-search"),
-            ...hold("sticker-cell"), shot("46-hold"), key(Qt.Key_Escape), tap("sticker-add"), shot("47-import"), key(Qt.Key_Escape), tap("stickers"),
-            act("stickers"), shot("48-manager"), tap("pack-filter"), shot("49-packs"), key(Qt.Key_Escape),
-            tap("pick-all"), shot("50-picked"), tap("add-to"), shot("51-add-to"), key(Qt.Key_Escape),
-            // A network without a connection takes none, and says so.
-            [() => { Chat.sendText("offline"); }, 500], tap("add-to"), tap("menu-entry", 2), shot("51b-not-connected"),
-            check("above what can be done", () => tour.find("toast").mapToItem(null, 0, 0).y + tour.find("toast").height < tour.find("add-to").mapToItem(null, 0, 0).y),
-            check("it says what is not connected", () => root.said[root.said.length - 1] === T.fill("{} is not connected: the stickers were not added", "Matrix")),
-            check("the selection stays to try again", () => tour.find("delete-picked") !== null), [() => { Chat.sendText("online"); }, 300],
-            tap("delete-picked"), shot("52-delete"), tap("ask-cancel"),
-            tap("sync-toggle"), shot("53-sync"), tap("ask-accept"), wait(300), shot("54-synced"),
-            tap("sync-undo"), shot("54b-undo"), tap("ask-accept"), wait(200),
+            tap("sticker-source"), pick("WhatsApp"), shot("42-panel-network"), tap("sticker-source"), pick("All networks"), ...tapTab("loose"), shot("43-panel-loose"),
+            ...tapTab("only:mood:"), shot("44-panel-mood"),
+            tap("sticker-field"), type("amor"), shot("45-panel-search"), key(Qt.Key_Escape),
+            ...holdSticker(), shot("46-hold"), key(Qt.Key_Escape), tap("sticker-add"), shot("47-import"), key(Qt.Key_Escape), tap("stickers"),
+            act("stickers"), shot("48-manager"), ...holdSticker(), tap("manager-more"), pick("Select all shown"), shot("50-picked"), tap("delete-picked"), shot("52-delete"), tap("ask-cancel"), tap("manager-select"),
+            tap("sync-toggle"), shot("53-sync"), tap("ask-accept"), until(() => Library.syncCopies === 14), shot("54-synced"),
+            tap("manager-more"), pick("Remove the copies"), shot("54b-undo"), tap("ask-accept"), wait(200),
             check("the copies are being removed", () => Library.syncText === T.fill("Removing the copies… {} left", 14)), shot("54c-removing"),
-            until(() => Library.syncText === T.fill("Missing: {}", "Telegram 6")), check("nothing is left to undo", () => Library.syncCopies === 0), closeDialog(),
+            until(() => Library.syncText === T.fill2("{} is missing {} stickers", "Telegram", 6)), check("nothing is left to undo", () => Library.syncCopies === 0), closeAll(),
             act("add-account"), tap("net-telegram"), wait(200), shot("55-telegram-api"), tap("tg-qr"), wait(700), shot("56-telegram-qr"),
             tap("dialog-back"), tap("dialog-back"), tap("net-whatsapp"), tap("wa-qr"), wait(700), shot("57-whatsapp-qr"),
             tap("dialog-back"), tap("wa-phone"), tap("wa-number"), type("34600000001"), shot("58-phone"), tap("wa-get"), wait(700), shot("59-code"),
@@ -689,7 +686,7 @@ Item {
 
             // Anything can answer a message, and is one row in the end.
             ...menuOf("m3"), pick("Reply"), check("the bar", () => tour.find("bar") !== null), shot("m09-reply"),
-            tap("stickers"), until(() => tour.find("sticker-cell")), wait(300), [() => { before = view().count; }, 10], tap("sticker-cell"), wait(700), tap("stickers"),
+            tap("stickers"), until(() => tour.find("sticker-cell")), wait(300), [() => { before = view().count; }, 10], tapSticker(), wait(700), tap("stickers"),
             check("the sticker answers it", () => view().count === before + 1 && newest().quoteLeads === "m3" && newest().status === "read" && tour.find("bar") === null), shot("m10-sticker-answers"),
             ...menuOf("m13"), pick("Reply"), offer("photo.jpg"), check("the look before sending", () => tour.find("send-files") !== null), wait(300), shot("m11-preview"), check("the keyboard does not cover it", () => tour.find("send-words").activeFocus === !root.narrow), tap("send-words"), type("Aquí la tienes"), shot("m12-caption"), key(Qt.Key_Return), wait(900),
             check("the picture answers it, with its words", () => view().count === before + 2 && newest().quoteLeads === "m13" && newest().body === "Aquí la tienes" && tour.find("bar") === null), shot("m13-picture-answers"),
@@ -768,7 +765,7 @@ Item {
 
             // A network whose files answer nothing: the bar goes, and says so
             // by going.
-            open("room", "matrix-1"), ...menuOf("a"), pick("Reply"), check("the bar", () => tour.find("bar") !== null), tap("stickers"), until(() => tour.find("sticker-cell")), wait(300), tap("sticker-cell"), wait(700),
+            open("room", "matrix-1"), ...menuOf("a"), pick("Reply"), check("the bar", () => tour.find("bar") !== null), tap("stickers"), until(() => tour.find("sticker-cell")), wait(300), tapSticker(), wait(700),
             check("without a quote", () => newest().kind === "sticker" && newest().quoteLeads === "" && !tour.find("bar")),
         ];
     }
@@ -1685,7 +1682,7 @@ Item {
             check("nothing was asked for", () => asked("fetch_media") === 0), tap("file-button"), until(() => last().fileState === "here"), wait(300), shot("97-files-back"),
 
             // Its sticker is deleted elsewhere while it is seen large.
-            tap("stickers"), until(() => tour.find("sticker-cell")), wait(300), ...hold("sticker-cell"),
+            tap("stickers"), until(() => tour.find("sticker-cell")), wait(300), ...holdSticker(),
             [() => { Library.applyToAll(["moving"], "remove_sticker"); }, 700], check("it is still there to look at", () => tour.find("preview-send") !== null),
             shot("98-seen-while-deleted"), key(Qt.Key_Escape), wait(200), check("and closes", () => tour.find("preview-send") === null), shot("99-deleted"),
         ];
@@ -2083,7 +2080,7 @@ Item {
             tap("stickers"), until(() => tour.find("sticker-cell")), wait(400), check("the way back to the keyboard", () => tour.find("stickers").name === "keyboard" && !entry().activeFocus), shot("w20-stickers"),
             tap("sticker-tab", 0), check("emoji", () => count("emoji-cell") > 20 && tour.find("sticker-cell") === null), shot("w21-emoji"), [() => { entry().text = "ab"; entry().cursorPosition = 1; }, 50],
             tap("emoji-cell", 2), tap("emoji-group", 3), tap("emoji-cell", 0), check("in their place", () => entry().text.length === 6 && entry().text.startsWith("a") && entry().text.endsWith("b") && !entry().activeFocus), shot("w22-emoji-written"),
-            tap("sticker-search"), type("gato"), wait(200), check("found by a word", () => count("emoji-cell") > 3 && count("emoji-cell") < 20), shot("w23-emoji-found"), tap("sticker-search"), tap("sticker-source", 0), check("its stickers", () => tour.find("sticker-cell") !== null && tour.find("emoji-cell") === null),
+            tap("sticker-field"), type("gato"), wait(200), check("found by a word", () => count("emoji-cell") > 3 && count("emoji-cell") < 20), shot("w23-emoji-found"), key(Qt.Key_Escape), tap("sticker-tab", 1), check("its stickers", () => tour.find("sticker-cell") !== null && tour.find("emoji-cell") === null),
             tap("stickers"), wait(300), check("back to the entry", () => entry().activeFocus && tour.find("stickers").name === "confluence-sticker-symbolic"), [() => { entry().clear(); }, 50],
 
             // The setting.
@@ -2104,13 +2101,214 @@ Item {
         ];
     }
 
+    // What the stickers on screen are shown from: those of the panel, or of the
+    // manager, whichever is open.
+    function stock() { return tour.find("sticker-shelf")?.parent.view ?? null; }
+    // The stickers that are in sight, as they lie.
+    function stickerAt(nth) {
+        const shelf = tour.find("sticker-shelf"), seen = [];
+        for (let n = 0, item; (item = tour.find("sticker-cell", n)); ++n) {
+            const y = item.mapToItem(shelf, 0, item.height / 2).y;
+            if (y > 0 && y < shelf.height)
+                seen.push({ n: n, item: item });
+        }
+        seen.sort((a, b) => a.item.y - b.item.y || a.item.x - b.item.x);
+        return seen[nth ?? 0]?.n ?? -1;
+    }
+    function tapSticker(nth) { return [() => { tour.tap("sticker-cell", stickerAt(nth)); }, 450]; }
+    function holdSticker(nth) { return [[() => { tour.press("sticker-cell", stickerAt(nth)); }, 1000], [() => { tour.release(); }, 250]]; }
+    // The nth item of a name that is in the heading of a section: the one on
+    // top, or one that is in sight under it.
+    function inHead(name, section, network) {
+        const shelf = tour.find("sticker-shelf");
+        for (let n = 0, item; (item = tour.find(name, n)); ++n) {
+            let head = item;
+            while (head && head.section?.key === undefined)
+                head = head.parent;
+            const y = head?.mapToItem(shelf, 0, head.height / 2).y;
+            if (head?.section.key === section && (head.objectName === "section-head" || y > 0 && y < shelf.height) && (!network || item.mark.network === network))
+                return n;
+        }
+        return -1;
+    }
+    function markOf(section, network) { return tour.find("network-mark", inHead("network-mark", section, network))?.mark ?? null; }
+    function tapMark(section, network) { return [() => { tour.tap("network-mark", inHead("network-mark", section, network)); }, 450]; }
+    function goToSection(section) { return [() => { stock().turnTo(section); }, 400]; }
+    // Along the line of packs, to one of them.
+    function tapTab(starts) {
+        const nth = () => {
+            for (let n = 0, item; (item = tour.find("sticker-tab", n)); ++n)
+                if (item.tab.startsWith(starts))
+                    return n;
+            return -1;
+        };
+        return [[() => {
+            const strip = tour.find("sticker-strip");
+            for (let row = 0; row < strip.count; ++row) {
+                strip.positionViewAtIndex(row, ListView.Contain);
+                if (strip.itemAtIndex(row).tab.startsWith(starts))
+                    return;
+            }
+            return false;
+        }, 100], [() => { tour.tap("sticker-tab", nth()); }, 450]];
+    }
+    // Of the panel or the manager, every text but the titles of the packs.
+    function nothingCut(where) {
+        const names = ["section-head", "section-line", "pack-failure", "sticker-grouping", "sticker-add", "manager-grouping", "manager-select", "picked-count", "add-to", "take-out", "delete-picked", "sync-toggle",
+            "sticker-preview", "ask-accept", "toast"];
+        const cut = (item, found) => {
+            for (const child of item.children) {
+                if (!child.visible)
+                    continue;
+                if (child.truncated && child.objectName !== "section-title")
+                    found.push("cut: " + child.text);
+                cut(child, found);
+            }
+            return found;
+        };
+        return check("nothing is cut: " + where, () => {
+            let found = [];
+            for (const name of names)
+                for (let n = 0, item; (item = tour.find(name, n)); ++n) {
+                    const wide = tour.overflow(name, n);
+                    found = cut(item, wide === "" ? found : found.concat(wide));
+                }
+            if (found.length > 0)
+                console.warn("[tour]", found.join("\n"));
+            return found.length === 0;
+        });
+    }
+    // Where there are only stickers with the name of their pack.
+    function withoutPacks() {
+        return [
+            tap("stickers"), until(() => tour.find("sticker-cell")), wait(300), check("no choice and no marks", () => count("sticker-grouping") + count("network-mark") === 0 && stock().keys().includes("pack:Caritas")), nothingCut("the panel"), shot("n23-panel-without-packs"),
+            ...holdSticker(), shot("n23-preview-without-packs"), key(Qt.Key_Escape), tap("stickers"),
+            act("stickers"), wait(300), check("nor there", () => count("manager-grouping") + count("network-mark") === 0), nothingCut("the manager"), shot("n23-manager-without-packs"),
+            goToSection("pack:Caritas"), [() => { tour.tap("section-more", inHead("section-more", "pack:Caritas")); }, 450], offers("nowhere to move it to", ["Select all of this pack"]), key(Qt.Key_Escape), closeDialog(),
+        ];
+    }
+
+    // Packs and folders of stickers: the panel, the preview and the manager.
+    function stickers() {
+        const marta = [() => { App.openChat("whatsapp-1", "marta"); }, 700];
+        const keys = () => stock().keys().join();
+        const times = text => tour.read(tour.option("LOG")).split(text).length - 1;
+        // How many were on their way at the same time, at the most.
+        const together = () => Math.max(0, ...tour.read(tour.option("LOG")).split("\n").filter(line => line.startsWith("a pack is asked for:")).map(line => Number(line.split(" ").pop())));
+        const looks = (section, telegram, whatsapp) => () => (!telegram || markOf(section, "telegram")?.look === telegram) && (!whatsapp || markOf(section, "whatsapp")?.look === whatsapp);
+        const gaps = () => { let some = 0; for (let n = 0, item; (item = tour.find("sticker-cell", n)); ++n) some += item.gap; return some; };
+        const here = section => stock().about(section).stickers.length;
+        const way = (name, id) => narrow && name === "sticker-grouping"
+            ? [tap(name), [() => { tour.tap("menu-entry", ["pack", "folder", "all"].indexOf(id)); }, 500]] : [[() => { tour.tap(name, ["pack", "folder", "all"].indexOf(id)); }, 450]];
+        const grouped = (name, id) => [...way(name, id), until(() => stock().grouping === id && Settings.value("stickers.grouping") === id), wait(200)];
+        // Its menu: held under a finger, or with the other button of a mouse.
+        const menuOfHead = () => narrow ? [[() => { tour.press("section-title", inHead("section-title", stock().head.key)); }, 1000], [() => { tour.release(); }, 400]] : [[() => { tour.tapOther("section-title", inHead("section-title", stock().head.key)); }, 500]];
+        const more = section => [() => { tour.tap("section-more", inHead("section-more", section)); }, 450];
+        const eachItsMark = check("each its mark", () => looks("pack:telegram:office", "full", "ring")() && looks("pack:telegram:mine", "full", "busy")() && looks("pack:telegram:waves", "full", "refused")());
+        let before = 0;
+        return [
+            until(() => count("chat-row") >= 6), marta,
+            tap("stickers"), until(() => tour.find("sticker-cell")), wait(500), shot("n23-panel-by-pack"), check("a section for each pack and one for the rest", () => keys() ===
+                "recent,favorites,pack:telegram:cats,pack:telegram:dogs,pack:telegram:office,pack:telegram:mine,pack:telegram:waves,pack:telegram:birds,pack:telegram:old,pack:telegram:tiny,pack:telegram:masks,pack:local:signs,pack:telegram:off,loose"),
+            check("as tall as it says", () => tour.find("sticker-shelf").parent.height === (narrow ? 230 : 170) && tour.find("sticker-cell").side === (narrow ? 84 : 72) && tour.find("sticker-cell").width >= tour.find("sticker-cell").side), check("large enough", () => !narrow || ["sticker-tab", "sticker-grouping", "sticker-add", "sticker-source"].every(fingers)), nothingCut("by pack"),
+
+            // What is not here has its place, and comes when it is near.
+            check("nobody asked for it", () => times("telegram:dogs") === 0), ...tapTab("pack:telegram:dogs"), check("it is the one in sight", () => stock().head.key === "pack:telegram:dogs" && stock().current === "pack:telegram:dogs" && here("pack:telegram:dogs") === 0),
+            check("grey places", () => gaps() >= 8), shot("n23-panel-placeholders"), nothingCut("a long title"), until(() => here("pack:telegram:dogs") === 30), wait(300), check("nothing moved", () => stock().head.key === "pack:telegram:dogs"), shot("n23-panel-downloaded"),
+            ...tapTab("pack:telegram:birds"), until(() => tour.find("pack-failure")), check("it is not told twice", () => tour.find("toast") === null), nothingCut("one that failed"), shot("n23-panel-failed"),
+            tap("pack-failure"), check("again", () => tour.find("pack-failure") === null), until(() => here("pack:telegram:birds") === 9), wait(200), shot("n23-panel-tried-again"), check("two at a time at the most", () => together() > 0 && together() <= 2),
+
+            // One of the account and copied, one that works, and one that is
+            // not possible.
+            ...(narrow ? [goToSection("pack:telegram:office"), [() => { tour.find("sticker-shelf").contentY += 90; }, 300], eachItsMark, check("large enough", () => fingers("network-mark")), nothingCut("the marks"), shot("n23-heading-states")] : []),
+            goToSection("pack:telegram:office"), tapMark("pack:telegram:office", "telegram"), check("it asks", () => questionSays().startsWith(T.fill("Remove this pack from your {} account?", "Telegram"))), nothingCut("the question"), shot("n23-remove-native-ask"), tap("ask-cancel"), check("nothing was asked for", () => asked("set_pack_network") === 0),
+            tapMark("pack:telegram:office", "whatsapp"), until(() => tour.find("toast-undo")), check("at once", () => lastAsked("set_pack_network").present === false && looks("pack:telegram:office", "full", "busy")()), nothingCut("the note"), shot("n23-taken-off"),
+            until(looks("pack:telegram:office", "full", "out")), shot("n23-taken-out"), tap("toast-undo"), check("back again", () => lastAsked("set_pack_network").present === true && lastAsked("set_pack_network").pack === "telegram:office"), until(looks("pack:telegram:office", "full", "ring")),
+            // Two in a row leave the same words: what is taken back is the last.
+            goToSection("pack:telegram:cats"), tapMark("pack:telegram:cats", "whatsapp"), until(() => tour.find("toast-undo")),
+            goToSection("pack:telegram:office"), tapMark("pack:telegram:office", "whatsapp"), until(looks("pack:telegram:office", "full", "out")), check("both were", () => lastAsked("set_pack_network").present === false && lastAsked("set_pack_network").pack === "telegram:office" && tour.find("toast-undo") !== null),
+            tap("toast-undo"), check("the last one", () => lastAsked("set_pack_network").present === true && lastAsked("set_pack_network").pack === "telegram:office"), until(looks("pack:telegram:office", "full", "ring")), check("no other note", () => tour.find("toast") === null),
+            goToSection("pack:telegram:cats"), check("the first one stays off", looks("pack:telegram:cats", "full", "out")), tapMark("pack:telegram:cats", "whatsapp"), until(looks("pack:telegram:cats", "full", "ring")),
+            goToSection("pack:telegram:waves"), [() => { root.said = []; before = asked("set_pack_network"); }, 10], tapMark("pack:telegram:waves", "whatsapp"), check("why not", () => root.said.join() === "WhatsApp does not take stickers this long" && asked("set_pack_network") === before), nothingCut("why not"), shot("n23-refused"),
+            tapMark("pack:telegram:waves", "whatsapp"), check("then it is tried", () => asked("set_pack_network") === before + 1), until(looks("pack:telegram:waves", "full", "refused")), wait(3500),
+
+            // Only what stands for one thing.
+            ...tapTab("only:mood:"), check("the packs that have some", () => stock().chosen.startsWith("only:mood:") && stock().keys().length < 14), shot("n23-panel-a-mood"), ...tapTab("only:mood:"), check("all of them", () => stock().chosen === "" && stock().keys().length === 14),
+
+            // By folders, and all of them together.
+            ...(narrow ? [tap("sticker-grouping"), offers("three ways", ["By pack", "By folder", "All together"]), shot("n23-panel-grouping-menu"), key(Qt.Key_Escape)] : []),
+            ...grouped("sticker-grouping", "folder"), check("the fixed ones first", () => keys() === "favorites,recent,folder:installed,folder:mine,folder:premium,folder:archived,folder:emoji,folder:masks,loose,folder:user:1"), nothingCut("by folder"), shot("n23-panel-by-folder"),
+            goToSection("loose"), check("a pack that is nowhere is with them, after them", () => stock().about("loose", 1).title === "De otra época" && stock().about("loose", 0).title === ""), nothingCut("the loose ones"), shot("n23-panel-loose-packs"),
+            goToSection("folder:user:1"), check("some of it is there", looks("folder:user:1", "half", "half")), nothingCut("a folder"), shot(narrow ? "n23-folder-half" : "n23-panel-folder-half"),
+            tapMark("folder:user:1", "telegram"), check("the rest too", () => lastAsked("set_pack_network").present && lastAsked("set_pack_network").folder === "user:1"), until(looks("folder:user:1", "full")), shot("n23-folder-whole"),
+            tapMark("folder:user:1", "telegram"), check("it asks once", () => questionSays().startsWith(T.fill2("Remove {} packs from your {} account?", "2", "Telegram"))), shot("n23-folder-ask"), tap("ask-cancel"),
+            ...menuOfHead(), offers("what can be done with one's own", ["Rename…", "Delete folder"]), shot("n23-folder-menu"), key(Qt.Key_Escape),
+            ...grouped("sticker-grouping", "all"), check("one grid", () => keys() === "recent,everything"), goToSection("everything"), nothingCut("all together"), shot("n23-panel-all"), ...grouped("sticker-grouping", "pack"),
+
+            // Escape and Back leave what is looked for, then the panel, and
+            // only then the chat.
+            tap("sticker-field"), type("perros"), wait(200), check("found by the name of the pack", () => keys() === "found" && stock().shown().length === 30), shot("n23-panel-search"), key(Qt.Key_Escape), check("not looked for", () => stock().query === "" && stock().keys().length === 14),
+            type("nada de eso"), wait(200), check("nothing", () => stock().empty), shot("n23-panel-nothing"), key(Qt.Key_Back), key(Qt.Key_Back), check("the panel went", () => tour.find("sticker-shelf") === null && App.chatShown), ...(narrow ? [key(Qt.Key_Back), check("and then the chat", () => !App.chatShown), marta] : []),
+            tap("stickers"), until(() => tour.find("sticker-cell")), wait(300),
+
+            // Of one network.
+            tap("sticker-source"), shot("n23-panel-networks"), check("one line for each", () => entries().length === stock().sources.length && entries()[0] === T.of("All networks")), pick("WhatsApp"), check("only its stickers", () => stock().source === "whatsapp" && !keys().includes("birds")), nothingCut("one network"), shot("n23-panel-one-network"),
+            tap("sticker-source"), [() => { tour.tap("menu-entry", 0); }, 450],
+
+            // One of them seen large.
+            goToSection("pack:telegram:office"), ...holdSticker(), check("what can be done", () => ["preview-send", "preview-favorite", "preview-save", "preview-delete"].every(fingers)), nothingCut("the preview"), shot("n23-preview"),
+            tap("preview-favorite"), wait(200), check("it is one", () => lastAsked("set_sticker_favorite").favorite && tour.find("preview-favorite").name === "star"), shot("n23-preview-favourite"), tap("preview-favorite"),
+            tap("preview-save"), shot("n23-preview-save"), check("where it is not yet", () => entries().join() === "Matrix"), [() => { root.said = []; }, 10], pick("Matrix"), until(() => root.said.length > 0), check("saved", () => saidLast("Sticker saved") && lastAsked("file_sticker").network === "matrix"),
+            tap("preview-delete"), check("it asks first", () => questionSays().startsWith(T.of("Delete the sticker?"))), nothingCut("the question about it"), shot("n23-preview-delete"), tap("ask-cancel"), check("still there", () => tour.find("sticker-preview") !== null && asked("remove_sticker") === 0),
+            [() => { before = count("bubble"); }, 10], tap("preview-send"), wait(500), check("sent, and the panel stays", () => asked("send_sticker") === 1 && tour.find("sticker-preview") === null && tour.find("sticker-shelf") !== null), shot("n23-sent"), tap("stickers"), wait(300),
+
+            // The manager.
+            act("stickers"), wait(400), check("the same sections", () => stock().keys().length === 14 && stock().managing), nothingCut("the manager"), shot("n23-manager-by-pack"), check("large enough", () => !narrow || ["manager-add", "manager-more", "manager-select", "manager-grouping", "section-more", "network-mark"].every(fingers)),
+            tapSticker(), check("a tap shows it", () => tour.find("sticker-preview") !== null && tour.find("preview-send") === null), nothingCut("the preview there"), shot("n23-manager-preview"), key(Qt.Key_Escape), check("back to it", () => tour.find("sticker-preview") === null && stock()?.managing),
+            ...(narrow ? [] : [goToSection("pack:telegram:office"), eachItsMark, shot("n23-heading-states")]),
+            tap("manager-add"), shot("n23-manager-add"), key(Qt.Key_Escape), tap("manager-more"), offers("nothing to take back yet", ["Export to a file…", "Select all shown"]), shot("n23-manager-menu"), key(Qt.Key_Escape),
+
+            // What is selected, and what can be done with it.
+            tap("manager-select"), check("a tap selects from now on", () => stock().selecting && tour.find("picked-count") === null), shot("n23-manager-nothing-selected"), tap("manager-select"), check("it was left", () => !stock().selecting),
+            ...holdSticker(), check("one", () => stock().picked.length === 1), tapSticker(1), check("two", () => stock().picked.length === 2 && tour.find("picked-count").text === T.fill("{} selected", 2)), check("three buttons", () => ["add-to", "take-out", "delete-picked"].every(fingers)), nothingCut("the selection"), shot("n23-manager-selected"),
+            tap("add-to"), check("the three networks", () => entries().length === 3), shot("n23-manager-add-to"), key(Qt.Key_Escape), check("still selected", () => stock().picked.length === 2),
+            [() => { Chat.sendText("offline"); root.said = []; }, 500], tap("add-to"), pick("Matrix"), check("it says what is not connected", () => saidLast(T.fill("{} is not connected: the stickers were not added", "Matrix")) && stock().picked.length === 2), check("above what can be done", () => tour.find("toast").mapToItem(null, 0, 0).y + tour.find("toast").height < tour.find("add-to").mapToItem(null, 0, 0).y), shot("n23-manager-not-connected"), [() => { Chat.sendText("online"); }, 3300],
+            tap("take-out"), shot("n23-manager-take-out"), key(Qt.Key_Escape), tap("delete-picked"), check("it asks", () => questionSays().startsWith(T.of("Delete the stickers?"))), nothingCut("the question about them"), shot("n23-manager-delete"), key(Qt.Key_Escape), check("only the question went", () => questionSays() === "" && stock().picked.length === 2),
+            key(Qt.Key_Escape), check("Escape leaves the selection first", () => stock()?.managing && !stock().selecting && stock().picked.length === 0),
+
+            ...grouped("manager-grouping", "folder"), goToSection("folder:user:1"), check("some of it is there", looks("folder:user:1", "full", "half")), shot(narrow ? "n23-manager-folder-half" : "n23-folder-half"), ...grouped("manager-grouping", "pack"),
+
+            // A pack goes to a folder, also to one that is made for it.
+            goToSection("pack:telegram:office"), more("pack:telegram:office"), offers("of a pack", ["Move to folder…", "Select all of this pack"]), shot("n23-manager-heading-menu"), pick("Move to folder…"), offers("where to", ["Trabajo", "Para después", "New folder…", "No folder"]), shot("n23-manager-move-to-folder"),
+            pick("Para después"), until(() => asked("set_pack_folder") === 1), check("there", () => lastAsked("set_pack_folder").pack === "telegram:office" && lastAsked("set_pack_folder").folder === "user:2"),
+            goToSection("pack:telegram:cats"), more("pack:telegram:cats"), pick("Move to folder…"), offers("it is in none", ["Trabajo", "Para después", "New folder…"]), pick("New folder…"), type("Los que ronronean"), shot("n23-manager-new-folder"), tap("ask-accept"), until(() => asked("set_pack_folder") === 2), check("it is in it", () => lastAsked("set_pack_folder").folder === "user:3"),
+            more("pack:telegram:cats"), pick("Copy link"), check("copied", () => saidLast("Link copied")), more("pack:telegram:cats"), pick("Select all of this pack"), check("all of it", () => stock().picked.length === 24), nothingCut("many"), shot("n23-manager-a-pack-selected"), key(Qt.Key_Escape),
+            ...grouped("manager-grouping", "folder"), check("the new one is the last", () => keys().endsWith("folder:user:1,folder:user:2,folder:user:3")), nothingCut("its folders"), shot("n23-manager-by-folder"), goToSection("folder:user:3"), wait(200), shot("n23-manager-own-folders"),
+            more("folder:user:3"), pick("Rename…"), check("as it is", () => questionSays().startsWith(T.of("Rename the folder"))), shot("n23-manager-rename"), key(Qt.Key_A, Qt.ControlModifier), type("Gatos"), tap("ask-accept"), until(() => stock().head.title === "Gatos"),
+            more("folder:user:3"), pick("Delete folder"), check("it says where they go", () => questionSays() === [T.of("Delete this folder?"), T.of("The packs go back to their own folder")].join("\n")), shot("n23-manager-delete-folder"), tap("ask-accept"), until(() => !keys().includes("user:3")),
+            goToSection("folder:user:1"), tapMark("folder:user:1", "telegram"), until(() => looks("folder:user:1", "out")() || looks("folder:user:1", "dim")()), wait(200), shot("n23-manager-folder-marks"),
+            ...grouped("manager-grouping", "all"), nothingCut("all of them"), shot("n23-manager-all"), ...grouped("manager-grouping", "pack"), check("nothing is over the window", () => tour.find("ask-accept") === null),
+
+            // What the user asked for is copied with the sync off.
+            [() => { Chat.sendText("copies 3"); }, 400], check("it says so", () => !Library.syncOn && Library.syncText === T.fill("Copying… {} left", 3) && tour.find("sync-bar") !== null), nothingCut("copying"), shot("n23-manager-asked"), [() => { Chat.sendText("copies 0"); }, 400], check("it is over", () => Library.syncText !== "" && tour.find("sync-bar") === null),
+            // Every network alike, and all of that taken back.
+            tap("sync-toggle"), nothingCut("the question about the sync"), shot("n23-manager-sync-ask"), tap("ask-accept"), wait(500), check("copying", () => Library.syncOn && Library.syncText.startsWith(T.of("Copying… {} left").split("{}")[0]) && tour.find("sync-bar") !== null), shot("n23-manager-copying"),
+            until(() => Library.syncText === T.of("Up to date")), check("the bar went", () => tour.find("sync-bar") === null), shot("n23-manager-alike"), tap("manager-more"), offers("now there are copies", ["Export to a file…", "Select all shown", "Remove the copies"]), shot("n23-manager-copies"),
+            pick("Remove the copies"), tap("ask-accept"), check("the switch went off too", () => !Library.syncOn && Library.syncText === T.fill("Removing the copies… {} left", 14) && Library.syncCopies === 0), nothingCut("removing"), shot("n23-manager-removing"), until(() => tour.find("sync-bar") === null), closeDialog(),
+            ...(narrow ? [
+                [() => { tour.resize(300, 640); }, 500], tap("stickers"), until(() => tour.find("sticker-cell")), wait(300), nothingCut("the narrowest panel"), check("what is shown is what it says", () => stock().about(stock().head.key).stickers.includes(tour.find("sticker-cell", stickerAt()).sticker)), shot("n23-narrowest-panel"), tap("stickers"),
+                act("stickers"), wait(300), nothingCut("the narrowest manager"), ...holdSticker(), nothingCut("the narrowest selection"), shot("n23-narrowest-manager"), key(Qt.Key_Escape), closeDialog(),
+            ] : []),
+        ];
+    }
+
     function run(list) { steps = steps.concat(list); }
     Component.onCompleted: {
         tour.resize(parseInt(tour.option("WIDTH")), parseInt(tour.option("HEIGHT")));
         const scene = tour.option("SCENE");
         const motion = tour.option("MOTION");
         run([check("the motion asked for", () => !motion || Motion.choice === motion && Motion.on === (motion === "on")), scheme(tour.option("SCHEME") || "dark")]);
-        run(scene === "demo" ? demo() : scene === "calls" ? calls() : scene === "camera" ? camera() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "writing" ? writing() : scene === "conversation" ? conversation() : scene === "states" ? states() : scene === "details" ? details() : scene === "photos" ? photos() : scene === "bubbles" ? bubbles() : scene === "groups" ? groups() : scene === "sends" ? sends() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "rows" ? list() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "trouble" ? trouble() : full());
+        run(scene === "demo" ? demo() : scene === "calls" ? calls() : scene === "camera" ? camera() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "writing" ? writing() : scene === "stickers" ? stickers() : scene === "conversation" ? conversation() : scene === "states" ? states() : scene === "details" ? details() : scene === "photos" ? photos() : scene === "bubbles" ? bubbles() : scene === "groups" ? groups() : scene === "sends" ? sends() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "rows" ? list() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "trouble" ? trouble() : full());
         run([[() => { tour.finish(0); }, 100]]);
         next.start();
     }
@@ -2121,7 +2319,15 @@ Item {
             if (root.at >= root.steps.length)
                 return;
             const step = root.steps[root.at];
-            if (step[0]() === false) {
+            let done;
+            try {
+                done = step[0]();
+            } catch (error) {
+                console.warn("[tour] step", root.at, "failed:", error, error.stack);
+                tour.finish(1);
+                return;
+            }
+            if (done === false) {
                 if (++root.tries > 60) {
                     console.warn("[tour] step", root.at, "never came true:", step[0]);
                     tour.shot("failed");

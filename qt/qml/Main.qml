@@ -94,6 +94,10 @@ Base.ApplicationWindow {
         function onChatWanted() { window.inChat = true; }
     }
     Connections {
+        target: Library
+        function onTookOff(text, key, network) { toaster.show(text, false, () => Library.setOnNetwork(key, network, true)); }
+    }
+    Connections {
         target: Chat
         function onClosed() { window.inChat = false; }
         // What was asked for a while ago opens only if nothing else did.
@@ -120,8 +124,8 @@ Base.ApplicationWindow {
     // to the list.
     Shortcut {
         sequences: ["Back", "Esc"]
-        enabled: ((window.narrow && window.inChat) || conversation.over !== "") && !viewer.active
-        onActivated: conversation.over !== "" ? conversation.stepBack() : window.leaveChat()
+        enabled: ((window.narrow && window.inChat) || conversation.goesBack) && !viewer.active
+        onActivated: conversation.goesBack ? conversation.stepBack() : window.leaveChat()
     }
     Shortcut { sequences: [StandardKey.Quit]; onActivated: App.act("quit") }
     Shortcut {

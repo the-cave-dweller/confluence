@@ -7,7 +7,7 @@ there is no display, the bus address leads nowhere and HOME is a new folder.
 Nor does it reach a real camera, microphone or sound card: it fails if a
 program of the run holds one open.
 
-    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene absent|bubbles|calls|camera|conversation|demo|details|full|groups|leave|limited|looks|media|messages|older|photos|replaced|rows|sends|settings|states|tabs|trouble|voice|writing]...
+    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene absent|bubbles|calls|camera|conversation|demo|details|full|groups|leave|limited|looks|media|messages|older|photos|replaced|rows|sends|settings|states|stickers|tabs|trouble|voice|writing]...
                               [--scheme dark|light] [--motion on|off] [--lang es_MX.UTF-8]
                               [--bin DIR] [--app BINARY] [--daemon BINARY] [--older-service]
 
@@ -29,7 +29,10 @@ and messages that are too wide, and is as narrow as a phone gets, and so is
 `voice`, with voice messages in every state and the bar of the player; `messages`
 is what can be done with one, what is sent and looked for; `writing` is the place
 where one is written, with what the Enter key does, emoji and a recording that is
-held, locked, paused and heard, and the page about the look; `photos` has albums
+held, locked, paused and heard, and the page about the look; `stickers` is their
+panel, the preview and the manager, by packs, by folders and all together, with
+packs in every state on every network and some that are downloaded on the way; it
+fails if any of their words is cut but the title of a pack. `photos` has albums
 and better copies, and its chat gets another id; `older` has a daemon made before downloads were its business, and in `replaced` the
 interface puts the real one in its place. `tabs` is the list of chats with
 accounts of many networks, and then with one; in `absent` there is no daemon
@@ -40,7 +43,7 @@ about a chat, in the three places it has by the width of the window: people,
 groups the user runs and others, what is done to them, and the links. `settings`
 goes through every page of the settings and changes what is on them; in
 `limited` the daemon has settings but neither the switches nor the storage, does
-not say what a chat allows, and there is no camera. `calls` is a phone with two
+not say what a chat allows, knows no packs of stickers, and there is no camera. `calls` is a phone with two
 cameras: calls that come and go, one more during another, and how they end. In
 `camera` there is one. In `demo` there are three. All of them are patterns: it
 fails if anything else was opened, or the system was asked for its cameras.
@@ -74,8 +77,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 from daemon_smoke import Client, built, stage_sends, write_png  # noqa: E402
 
-SCENES = ["absent", "bubbles", "calls", "camera", "conversation", "demo", "details", "full", "groups", "leave", "limited", "looks", "media", "messages", "older", "photos", "replaced", "rows", "sends", "settings", "states", "tabs", "trouble", "voice", "writing"]
-SIZES = {scene: ["360x720", "1100x720"] for scene in ("bubbles", "calls", "camera", "conversation", "groups", "limited", "media", "messages", "photos", "rows", "sends", "settings", "states", "tabs", "voice", "writing")}
+SCENES = ["absent", "bubbles", "calls", "camera", "conversation", "demo", "details", "full", "groups", "leave", "limited", "looks", "media", "messages", "older", "photos", "replaced", "rows", "sends", "settings", "states", "stickers", "tabs", "trouble", "voice", "writing"]
+SIZES = {scene: ["360x720", "1100x720"] for scene in ("bubbles", "calls", "camera", "conversation", "groups", "limited", "media", "messages", "photos", "rows", "sends", "settings", "states", "stickers", "tabs", "voice", "writing")}
 SIZES["details"] = ["360x720", "1100x720", "1300x720"]
 # Those with the real daemon.
 REAL = ("conversation", "demo", "sends")
@@ -233,8 +236,10 @@ def run(options, scene, size):
             env["FAKE_BUBBLES"] = "1"
         if scene == "groups":
             env["FAKE_GROUPS"] = "1"
+        if scene == "stickers":
+            env["FAKE_PACKS"] = "1"
         if scene == "limited":
-            env["FAKE_WITHOUT"] = "switches,storage,caps,chat_actions"
+            env["FAKE_WITHOUT"] = "switches,storage,caps,chat_actions,packs"
         if scene in ("details", "limited"):
             env["FAKE_PEOPLE"] = "1"
         if scene == "absent":

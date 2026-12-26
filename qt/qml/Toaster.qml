@@ -11,16 +11,25 @@ Base.Popup {
     objectName: "toaster"
     property var waiting: []
     property string text
+    // Takes back what the note tells; null when nothing does.
+    property var undo: null
 
-    // `brief`: for what the user already knows and only wants confirmed.
-    function show(note, brief) {
-        if (opened || visible) {
-            if (note !== text && !waiting.some(other => other.note === note))
-                waiting.push({ note: note, brief: brief });
+    // `brief`: for what the user already knows and only wants confirmed. `back`
+    // takes back what the note tells, and only the last one with it is there:
+    // two may say the same of different things, and what is taken back has to be
+    // what was done last.
+    function show(note, brief, back) {
+        if ((opened || visible) && !(back && undo)) {
+            if (back)
+                waiting = waiting.filter(other => !other.back);
+            else if ((!undo && note === text) || waiting.some(other => !other.back && other.note === note))
+                return;
+            waiting.push({ note: note, brief: brief, back: back });
             return;
         }
         text = note;
-        timer.interval = brief ? 2000 : 3000;
+        undo = back ?? null;
+        timer.interval = undo ? 5000 : brief ? 2000 : 3000;
         open();
         timer.restart();
     }
@@ -32,8 +41,9 @@ Base.Popup {
     focus: false
     closePolicy: Base.Popup.NoAutoClose
     padding: 0
-    width: Math.min(label.implicitWidth + 36, (parent?.width ?? 0) - 32)
-    height: label.height + 24
+    readonly property real beside: undo ? takeBack.width + 4 : 18
+    width: Math.min(label.implicitWidth + 18 + beside, (parent?.width ?? 0) - 32)
+    height: Math.max(label.height + 24, undo ? 48 : 0)
     x: Math.round(((parent?.width ?? 0) - width) / 2)
     y: (parent?.height ?? 0) - height - 14 - (parent?.foot ?? 0)
     enter: Transition { NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Motion.quick } }
@@ -41,7 +51,7 @@ Base.Popup {
     onClosed: {
         if (waiting.length > 0) {
             const next = waiting.shift();
-            show(next.note, next.brief);
+            show(next.note, next.brief, next.back);
         }
     }
     Timer { id: timer; onTriggered: toaster.close() }
@@ -50,11 +60,43 @@ Base.Popup {
         objectName: "toast"
         Txt {
             id: label
-            anchors.centerIn: parent
-            width: Math.min(implicitWidth, toaster.width - 36)
+            anchors { left: parent.left; leftMargin: 18; verticalCenter: parent.verticalCenter }
+            width: Math.min(implicitWidth, toaster.width - 18 - toaster.beside)
             text: toaster.text
             color: Theme.dark ? "#1e1e22" : "#ffffff"
             horizontalAlignment: Text.AlignHCenter
+        }
+        Base.AbstractButton {
+            id: takeBack
+            objectName: "toast-undo"
+            visible: toaster.undo !== null
+            anchors { right: parent.right; rightMargin: 4; verticalCenter: parent.verticalCenter }
+            width: Math.max(64, undoing.implicitWidth)
+            height: 44
+            text: T.of("Undo")
+            Accessible.name: text
+            background: Rectangle {
+                radius: 20
+                visible: takeBack.pressed || takeBack.hovered || takeBack.visualFocus
+                color: Qt.alpha(label.color, takeBack.pressed ? 0.25 : 0.12)
+            }
+            contentItem: Txt {
+                id: undoing
+                leftPadding: 14
+                rightPadding: 14
+                text: takeBack.text
+                // On the color of the note, which is that of the other look.
+                color: Theme.readable(Theme.accent, toaster.background.color)
+                font.weight: Font.DemiBold
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
+                wrapMode: Text.NoWrap
+            }
+            onClicked: {
+                const back = toaster.undo;
+                toaster.close();
+                back();
+            }
         }
     }
 }
