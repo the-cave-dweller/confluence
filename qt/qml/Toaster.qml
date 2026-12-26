@@ -11,25 +11,26 @@ Base.Popup {
     objectName: "toaster"
     property var waiting: []
     property string text
-    // Takes back what the note tells; null when nothing does.
-    property var undo: null
+    // What can be done about it, {text, run}: to take it back, or to try once
+    // more. Null when nothing can.
+    property var offer: null
 
-    // `brief`: for what the user already knows and only wants confirmed. `back`
-    // takes back what the note tells, and only the last one with it is there:
-    // two may say the same of different things, and what is taken back has to be
-    // what was done last.
-    function show(note, brief, back) {
-        if ((opened || visible) && !(back && undo)) {
-            if (back)
-                waiting = waiting.filter(other => !other.back);
-            else if ((!undo && note === text) || waiting.some(other => !other.back && other.note === note))
+    // `brief`: for what the user already knows and only wants confirmed.
+    // `about`: what can be done about it, and only the last one with that is
+    // there: two may say the same of different things, and what is done has to
+    // be about what happened last.
+    function show(note, brief, about) {
+        if ((opened || visible) && !(about && offer)) {
+            if (about)
+                waiting = waiting.filter(other => !other.about);
+            else if ((!offer && note === text) || waiting.some(other => !other.about && other.note === note))
                 return;
-            waiting.push({ note: note, brief: brief, back: back });
+            waiting.push({ note: note, brief: brief, about: about });
             return;
         }
         text = note;
-        undo = back ?? null;
-        timer.interval = undo ? 5000 : brief ? 2000 : 3000;
+        offer = about ?? null;
+        timer.interval = offer ? 5000 : brief ? 2000 : 3000;
         open();
         timer.restart();
     }
@@ -41,9 +42,9 @@ Base.Popup {
     focus: false
     closePolicy: Base.Popup.NoAutoClose
     padding: 0
-    readonly property real beside: undo ? takeBack.width + 4 : 18
+    readonly property real beside: offer ? act.width + 4 : 18
     width: Math.min(label.implicitWidth + 18 + beside, (parent?.width ?? 0) - 32)
-    height: Math.max(label.height + 24, undo ? 48 : 0)
+    height: Math.max(label.height + 24, offer ? 48 : 0)
     x: Math.round(((parent?.width ?? 0) - width) / 2)
     y: (parent?.height ?? 0) - height - 14 - (parent?.foot ?? 0)
     enter: Transition { NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Motion.quick } }
@@ -51,7 +52,7 @@ Base.Popup {
     onClosed: {
         if (waiting.length > 0) {
             const next = waiting.shift();
-            show(next.note, next.brief, next.back);
+            show(next.note, next.brief, next.about);
         }
     }
     Timer { id: timer; onTriggered: toaster.close() }
@@ -67,24 +68,24 @@ Base.Popup {
             horizontalAlignment: Text.AlignHCenter
         }
         Base.AbstractButton {
-            id: takeBack
-            objectName: "toast-undo"
-            visible: toaster.undo !== null
+            id: act
+            objectName: "toast-act"
+            visible: toaster.offer !== null
             anchors { right: parent.right; rightMargin: 4; verticalCenter: parent.verticalCenter }
-            width: Math.max(64, undoing.implicitWidth)
+            width: Math.max(64, words.implicitWidth)
             height: 44
-            text: T.of("Undo")
+            text: toaster.offer?.text ?? ""
             Accessible.name: text
             background: Rectangle {
                 radius: 20
-                visible: takeBack.pressed || takeBack.hovered || takeBack.visualFocus
-                color: Qt.alpha(label.color, takeBack.pressed ? 0.25 : 0.12)
+                visible: act.pressed || act.hovered || act.visualFocus
+                color: Qt.alpha(label.color, act.pressed ? 0.25 : 0.12)
             }
             contentItem: Txt {
-                id: undoing
+                id: words
                 leftPadding: 14
                 rightPadding: 14
-                text: takeBack.text
+                text: act.text
                 // On the color of the note, which is that of the other look.
                 color: Theme.readable(Theme.accent, toaster.background.color)
                 font.weight: Font.DemiBold
@@ -93,9 +94,9 @@ Base.Popup {
                 wrapMode: Text.NoWrap
             }
             onClicked: {
-                const back = toaster.undo;
+                const run = toaster.offer.run;
                 toaster.close();
-                back();
+                run();
             }
         }
     }

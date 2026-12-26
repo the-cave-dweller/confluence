@@ -22,6 +22,8 @@ PAIR = re.compile(r"\(\s*" + STRING + r"\s*,\s*" + STRING + r"\s*,?\s*\)", re.S)
 USED = re.compile(r"\b(?:T\.of|T\.fill2?|text|textWith2?|QT_TR_NOOP)\(\s*" + STRING)
 # A text that counts has two wordings.
 COUNTED = re.compile(r"\b(?:T\.count|textCount)\(\s*" + STRING + r"\s*,\s*" + STRING)
+# What was not done, after the error that kept it from being done.
+EXPLAINED = re.compile(r"\bexplain\([^,\"]*,\s*" + STRING)
 
 
 def unescape(raw):
@@ -49,7 +51,7 @@ def used_in(folder):
         if name.endswith((".qml", ".cpp", ".h")):
             with open(os.path.join(folder, name), encoding="utf-8") as f:
                 source = f.read()
-            for raw in USED.findall(source) + [wording for both in COUNTED.findall(source) for wording in both]:
+            for raw in USED.findall(source) + EXPLAINED.findall(source) + [wording for both in COUNTED.findall(source) for wording in both]:
                 yield name, unescape(raw)
 
 

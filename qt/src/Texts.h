@@ -2,6 +2,7 @@
 #pragma once
 #include <QObject>
 #include <QString>
+#include <optional>
 
 // Interface texts: English in the source, Spanish from the generated table.
 QString text(const QString &english);
@@ -17,6 +18,10 @@ QString textCount(const QString &one, const QString &many, qsizetype count);
 // the cause of an error after it, or several sentences in a row. What someone
 // wrote inside such a text (a name, a title, a caption) is never translated.
 QString daemonText(const QString &english);
+// The part of an error of the daemon or of a network that the user can be told,
+// in their language: all of it, its beginning, or a cause it ends with. Nothing
+// of what nobody knows.
+std::optional<QString> knownText(const QString &error);
 // What stands between the units and the decimals of a number.
 QChar decimalMark();
 

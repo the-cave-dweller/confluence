@@ -353,7 +353,7 @@ private Q_SLOTS:
         page.stage.chat.show(page.stage.chats.find({"a", "d"}));
         QCOMPARE(page.info.sections(), QStringList({"media", "mute", "keep", "search", "danger"}));
         QCOMPARE(page.info.members()->rowCount(), 0);
-        QTRY_COMPARE(page.toasts, QStringList{"Not now"});
+        QTRY_COMPARE(page.toasts, QStringList{text("Could not load the list")});
     }
 
     // Only what was asked for last says how it is.
@@ -398,7 +398,7 @@ private Q_SLOTS:
         page.info.describe("");
         QVERIFY(page.info.describing());
         QCOMPARE(page.info.topic(), QString());
-        QTRY_COMPARE(page.toasts, QStringList{"Not now"});
+        QTRY_COMPARE(page.toasts, QStringList{text("Could not change the chat")});
         QCOMPARE(page.info.topic(), "Dinners");
         QCOMPARE(page.asked().last(), QJsonObject({{"do", "describe"}, {"text", ""}}));
     }

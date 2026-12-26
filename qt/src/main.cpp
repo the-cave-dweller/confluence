@@ -16,6 +16,7 @@
 #include "Film.h"
 #include "Found.h"
 #include "Gallery.h"
+#include "Hover.h"
 #include "Items.h"
 #include "Library.h"
 #include "Link.h"
@@ -25,6 +26,7 @@
 #include "NewChat.h"
 #include "Outgoing.h"
 #include "Paths.h"
+#include "PhoneNumber.h"
 #include "Pictures.h"
 #include "Player.h"
 #include "Preferences.h"
@@ -40,6 +42,7 @@
 #include "Theme.h"
 #include "Tour.h"
 #include "Transfers.h"
+#include "WindowFile.h"
 
 #include <QApplication>
 #include <QIcon>
@@ -133,7 +136,7 @@ int main(int argc, char **argv)
     NewChat newChat(&link, &accounts, &chats, &settings);
     Outgoing outgoing(&chat, &settings, &link);
     Library library(&link, &accounts, &settings);
-    SignIn signIn(&link);
+    SignIn signIn(&link, &accounts);
     Calls calls(&link, &accounts, &chats, &settings);
     Recorder recorder(&chats, &chat, &calls);
     Player player(&link, &chat, &settings, &calls, &recorder);
@@ -141,6 +144,8 @@ int main(int argc, char **argv)
     Storage storage(&link, &accounts, &chats);
     Preferences preferences(&link, &accounts, &settings, &storage);
     Swipe swipe;
+    PhoneNumber phoneNumber;
+    Hover hover;
     // Each interface has a file of its own: a draft is what one window was
     // writing.
     chat.keepDraftsIn(paths::stateDir() + QStringLiteral("/drafts-qt.json"));
@@ -152,6 +157,7 @@ int main(int argc, char **argv)
     const auto say = [&shell](const QString &text) { Q_EMIT shell.toast(text); };
     QObject::connect(&accounts, &Accounts::complaint, &shell, say);
     QObject::connect(&chat, &Conversation::toast, &shell, say);
+    QObject::connect(&chat, &Conversation::failed, &shell, &Shell::tell);
     QObject::connect(&library, &Library::toast, &shell, say);
     QObject::connect(&calls, &Calls::toast, &shell, &Shell::toast);
     QObject::connect(&signIn, &SignIn::toast, &shell, say);
@@ -163,7 +169,7 @@ int main(int argc, char **argv)
     QObject::connect(&player, &Player::toast, &shell, say);
     QObject::connect(&shared, &Shared::toast, &shell, say);
     QObject::connect(&found, &Found::toast, &shell, say);
-    QObject::connect(&chatActs, &ChatActs::toast, &shell, say);
+    QObject::connect(&chatActs, &ChatActs::failed, &shell, &Shell::tell);
     QObject::connect(&chatDetails, &ChatDetails::toast, &shell, say);
     QObject::connect(&adding, &Adding::toast, &shell, say);
     QObject::connect(&everywhere, &Everywhere::toast, &shell, say);
@@ -205,6 +211,8 @@ int main(int argc, char **argv)
     bridge("Everywhere", &everywhere);
     bridge("NewChat", &newChat);
     bridge("Swipe", &swipe);
+    bridge("PhoneNumber", &phoneNumber);
+    bridge("Hover", &hover);
     StickerView::setLibrary(&library);
     VideoItem::setCalls(&calls);
     DropSpot::setOutgoing(&outgoing);
@@ -234,6 +242,8 @@ int main(int argc, char **argv)
     if (!window)
         return 1;
     shell.setWindow(window);
+    WindowKeeper keeper(window, WindowSize::file());
+    QObject::connect(&app, &QApplication::aboutToQuit, &keeper, &WindowKeeper::keep);
 
     const auto present = [&shell](const QString &token) {
         // Read by the window when it asks to be active.
@@ -250,6 +260,7 @@ int main(int argc, char **argv)
     QObject::connect(&mpris, &Mpris::raised, &shell, &Shell::present);
     const Background background(window, &player, &calls);
     QObject::connect(&background, &Background::hidden, &recorder, &Recorder::keep);
+    QObject::connect(&background, &Background::hidden, &keeper, &WindowKeeper::keep);
     QObject::connect(&background, &Background::over, &app, &QApplication::quit, Qt::QueuedConnection);
 
     if (!options.chat.isEmpty())
@@ -260,7 +271,7 @@ int main(int argc, char **argv)
                 QApplication::quit();
         });
     else
-        window->show();
+        keeper.show();
     watchMetered(settings);
     link.start();
 

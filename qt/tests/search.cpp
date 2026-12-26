@@ -170,7 +170,7 @@ private Q_SLOTS:
         QCOMPARE(roles(found, Everywhere::ArchivedRole), QStringList({"false", "true", "false", "true"}));
         QCOMPARE(roles(found, Everywhere::TextRole).first(), "the &lt;<b>sea</b>&gt; is calm");
         QCOMPARE(roles(found, Everywhere::NetworkColorRole).first(), roles(found, Everywhere::NetworkColorRole).at(2));
-        QCOMPARE(toasts, QStringList{daemonText("no connection")});
+        QCOMPARE(toasts, QStringList{text("Could not search") + ": " + text("no connection")});
 
         // What was found stays until there is something else.
         stage.chats.setQuery("seal");

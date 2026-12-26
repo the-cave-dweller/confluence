@@ -24,6 +24,8 @@ public:
     // The visible item with this objectName, the `nth` of them.
     Q_INVOKABLE QQuickItem *find(const QString &name, int nth = 0) const;
     Q_INVOKABLE bool tap(const QString &name, int nth = 0);
+    // The mouse is over it, and no button is down.
+    Q_INVOKABLE bool hover(const QString &name, int nth = 0);
     // The next press goes so far from the middle of its item.
     Q_INVOKABLE void off(int x, int y) { off_ = QPointF(x, y); }
     // With the other button of the mouse.

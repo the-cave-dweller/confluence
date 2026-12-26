@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 #include "MediaList.h"
 
+#include "Explain.h"
 #include "Link.h"
 #include "Links.h"
-#include "Log.h"
 #include "Messages.h"
-#include "Texts.h"
 #include "Transfers.h"
 
 #include <algorithm>
@@ -89,9 +88,8 @@ void MediaList::more()
         if (turn != turn_)
             return;
         if (!error.isEmpty()) {
-            qCWarning(LOG) << "[media] asking for the media of a conversation:" << error;
             back_.failed();
-            Q_EMIT toast(daemonText(error));
+            Q_EMIT toast(explain(error, "Could not load the list"));
             Q_EMIT stateChanged();
             return;
         }
@@ -237,7 +235,7 @@ void MediaList::touch(const QString &message)
             if (expected_ == message)
                 expected_.clear();
             if (!media::isSilent(error))
-                Q_EMIT toast(daemonText(error));
+                Q_EMIT toast(explain(error, "Could not download"));
         });
     }
 }

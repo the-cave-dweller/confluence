@@ -64,7 +64,7 @@ Item {
     required property bool odd
     // What its first link leads to, if that is known.
     required property var card
-    property int most: 760
+    property int most: 860
     // How far its bubble is pulled to the side.
     property real by: 0
     readonly property alias bubble: bubble

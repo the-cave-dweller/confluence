@@ -76,7 +76,8 @@ Q_SIGNALS:
 
 private:
     void refresh();
-    void act(const QJsonObject &request, const std::function<void()> &done = {});
+    // `action`: the sentence for what was not done, see `explain`.
+    void act(const QJsonObject &request, const QString &action, const std::function<void()> &done = {});
 
     Link *link_;
     QJsonArray accounts_;

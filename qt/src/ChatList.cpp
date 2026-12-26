@@ -632,6 +632,14 @@ void ChatList::goBeside(bool forward)
         setTab(overview_.beside(choice_.tab, forward));
 }
 
+QVariantMap ChatList::beside(const QString &account, const QString &chat, bool forward) const
+{
+    const qsizetype open = shown_.indexOf(ChatKey(account, chat)), row = open < 0 ? 0 : forward ? open + 1 : open - 1;
+    if (row < 0 || row >= shown_.size())
+        return {};
+    return {{"row", int(row)}, {"account", shown_[row].first}, {"chat", shown_[row].second}};
+}
+
 void ChatList::reveal(const ChatKey &key)
 {
     const auto chat = all_.constFind(key);

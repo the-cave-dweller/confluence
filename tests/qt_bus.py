@@ -16,6 +16,7 @@ tests/qt_shots.py needs.
 """
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -124,8 +125,11 @@ Item {
         repeat: true
         onTriggered: {
             if (step === 0 && App.visible) {
-                App.openChat("whatsapp-1", "marta");
-                step = Chat.chat === "marta" && tour.find("call-voice") && tour.tap("call-voice") ? 1 : 0;
+                // Its buttons have their place by the next turn.
+                if (Chat.chat !== "marta")
+                    App.openChat("whatsapp-1", "marta");
+                else if (tour.find("call-voice") && tour.tap("call-voice"))
+                    step = 1;
             } else if (step === 1 && Calls.shown) {
                 next("no loudspeaker " + !Calls.hasSpeaker + " " + !tour.find("call-speaker"));
                 Calls.hangUp();
@@ -334,11 +338,19 @@ def play_on(app, env, home, processes, log):
     subprocess.run(["gdbus", "call", "--session", "--dest", NAME, "--object-path", "/app/confluence/Confluence", "--method", "org.freedesktop.Application.ActivateAction", "quit", "[]", "{}"],
                    env=env, check=True, stdout=subprocess.DEVNULL, timeout=10)
     assert playing.wait(timeout=10) == 0
-    print("raised, it stays when nothing plays any more")
+    with open(window_file(home)) as f:
+        assert json.load(f)["maximized"] is True
+    print("raised, it stays when nothing plays any more, and it is kept that the window filled the screen")
+
+
+def window_file(home):
+    return os.path.join(home, ".local", "state", "confluence", "window-qt.json")
 
 
 def loudspeaker(app, env, home, processes, out):
     """The sound of a call goes where the user wants it, on a phone that can."""
+    # One that fills the screen here is wider than that.
+    os.remove(window_file(home))
     out = os.path.abspath(out or os.path.join(home, "pictures"))
     os.makedirs(out, exist_ok=True)
     script, wanted, log = (os.path.join(home, name) for name in ("caller.qml", "speaker-wanted", "caller.log"))

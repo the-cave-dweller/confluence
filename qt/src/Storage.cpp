@@ -2,6 +2,7 @@
 #include "Storage.h"
 
 #include "Accounts.h"
+#include "Explain.h"
 #include "Link.h"
 #include "Log.h"
 #include "Media.h"
@@ -229,7 +230,7 @@ void Storage::clear(const QStringList &kinds, int days)
 {
     const QJsonObject request{{"method", "clear_storage"}, {"classes", QJsonArray::fromStringList(kinds)}, {"older_than_days", days}, {"account", QJsonValue::Null}};
     link_->request(request, this, [this](const QJsonObject &reply, const QString &error) {
-        Q_EMIT toast(error.isEmpty() ? usage::freedText(reply["freed"].toInteger()) : daemonText(error));
+        Q_EMIT toast(error.isEmpty() ? usage::freedText(reply["freed"].toInteger()) : explain(error, "Could not free the space"));
         if (error.isEmpty())
             take(reply["usage"].toObject());
     });
@@ -240,7 +241,7 @@ void Storage::keep(const QString &account, const QString &chat, bool on)
     const QJsonObject request{{"method", "set_chat_keep_media"}, {"account", account}, {"chat", chat}, {"keep", on}};
     link_->request(request, this, [this](const QJsonObject &, const QString &error) {
         if (!error.isEmpty())
-            Q_EMIT toast(daemonText(error));
+            Q_EMIT toast(explain(error, "Could not change the chat"));
     });
 }
 
@@ -314,12 +315,12 @@ void Storage::emptied(const ChatKey &key)
     link_->request({{"method", "storage_usage"}}, this, [this, key](const QJsonObject &reply, const QString &error) {
         const Emptying done = emptying_.take(key);
         if (!error.isEmpty()) {
-            Q_EMIT toast(daemonText(error));
+            Q_EMIT toast(explain(error, "Could not load the list"));
             Q_EMIT changed();
             return;
         }
         take(reply["usage"].toObject());
         const qint64 freed = done.before - takenBy(key);
-        Q_EMIT toast(freed <= 0 && !done.refused.isEmpty() ? daemonText(done.refused) : usage::freedText(freed));
+        Q_EMIT toast(freed <= 0 && !done.refused.isEmpty() ? explain(done.refused, "Could not delete the file") : usage::freedText(freed));
     });
 }

@@ -24,6 +24,11 @@ bool EnterKey::sends(const QString &choice, bool wide, Qt::KeyboardModifiers hel
     return choice == QLatin1String("on") || (choice != QLatin1String("off") && wide);
 }
 
+bool EnterKey::leavesUp(Qt::KeyboardModifiers held, const QString &written)
+{
+    return written.isEmpty() && !(held & (Qt::ControlModifier | Qt::ShiftModifier | Qt::AltModifier | Qt::MetaModifier));
+}
+
 EnterKey::EnterKey(QObject *parent)
     : QObject(parent)
 {
@@ -57,6 +62,11 @@ bool EnterKey::eventFilter(QObject *object, QEvent *event)
         return false;
     if (event->type() == QEvent::KeyPress) {
         const auto *key = static_cast<QKeyEvent *>(event);
+        if (key->key() == Qt::Key_Up && leavesUp(key->modifiers(), field_->property("text").toString() + field_->property("preeditText").toString())) {
+            event->accept();
+            Q_EMIT wentUp();
+            return true;
+        }
         if ((key->key() != Qt::Key_Return && key->key() != Qt::Key_Enter) || !sends(choice_, wide_, key->modifiers()))
             return false;
         event->accept();

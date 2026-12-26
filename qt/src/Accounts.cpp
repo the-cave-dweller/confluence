@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 #include "Accounts.h"
 
+#include "Explain.h"
 #include "Link.h"
 #include "Networks.h"
 #include "Texts.h"
@@ -121,7 +122,7 @@ void Accounts::refresh()
         if (locked.isEmpty() && a["needs_verification"].toBool())
             locked = a["id"].toString();
         if (error.isEmpty() && state["state"].toString() == QLatin1String("error"))
-            error = daemonText(state["message"].toString());
+            error = networks::shortName(a.toObject(), accounts_);
     }
     // What is known of the accounts is of when the daemon was there.
     trouble_ = link_->up() ? Trouble::of(accounts_) : Trouble();
@@ -137,17 +138,18 @@ void Accounts::refresh()
         noticeAction_ = text("Unlock");
         noticeLocked_ = locked;
     } else if (!error.isEmpty()) {
-        notice_ = error;
+        // What it is stands on its page.
+        notice_ = textWith("Problem with {}", error);
         noticeAction_ = text("Accounts");
     }
     Q_EMIT changed();
 }
 
-void Accounts::act(const QJsonObject &request, const std::function<void()> &done)
+void Accounts::act(const QJsonObject &request, const QString &action, const std::function<void()> &done)
 {
-    link_->request(request, this, [this, done](const QJsonObject &, const QString &error) {
+    link_->request(request, this, [this, action, done](const QJsonObject &, const QString &error) {
         if (!error.isEmpty())
-            Q_EMIT complaint(daemonText(error));
+            Q_EMIT complaint(explain(error, action));
         if (done)
             done();
     });
@@ -159,7 +161,7 @@ void Accounts::remove(const QString &id)
         return;
     leaving_.append(id);
     Q_EMIT changed();
-    act({{"method", "remove_account"}, {"account", id}}, [this, id] {
+    act({{"method", "remove_account"}, {"account", id}}, QT_TR_NOOP("Could not remove the account"), [this, id] {
         leaving_.removeAll(id);
         Q_EMIT changed();
     });
@@ -167,11 +169,11 @@ void Accounts::remove(const QString &id)
 
 void Accounts::reconnect(const QString &id)
 {
-    act({{"method", "reconnect_account"}, {"account", id}});
+    act({{"method", "reconnect_account"}, {"account", id}}, QT_TR_NOOP("Could not connect the account"));
 }
 
 void Accounts::unlock(const QString &id, const QString &recoveryKey)
 {
     if (const QString key = recoveryKey.trimmed(); !key.isEmpty())
-        act({{"method", "verify"}, {"account", id}, {"recovery_key", key}});
+        act({{"method", "verify"}, {"account", id}, {"recovery_key", key}}, QT_TR_NOOP("Could not unlock the messages"));
 }

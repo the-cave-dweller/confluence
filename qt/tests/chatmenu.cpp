@@ -262,7 +262,11 @@ private Q_SLOTS:
         Stage stage({"mute", "chats", "chat_actions"});
         ChatActs acts(&stage.link, &stage.accounts, &stage.chats);
         QStringList toasts;
-        connect(&acts, &ChatActs::toast, this, [&toasts](const QString &text) { toasts.append(text); });
+        QList<Again> again;
+        connect(&acts, &ChatActs::failed, this, [&](const QString &text, const Again &once) {
+            toasts.append(text);
+            again.append(once);
+        });
         stage.accounts.replace({able()});
         stage.chats.replace({chat("direct")});
         stage.peer.answer = [](const QString &method, const QJsonObject &) {
@@ -296,7 +300,11 @@ private Q_SLOTS:
 
         // A refusal is told, in the language of the interface.
         acts.run("a", "c", "pin");
-        QTRY_COMPARE(toasts, QStringList{daemonText("no connection")});
+        QTRY_COMPARE(toasts, QStringList{text("Could not change the chat") + ": " + text("no connection")});
+        // That may pass, and it can be asked for once more.
+        QVERIFY(again.first());
+        again.first()();
+        QTRY_COMPARE(stage.peer.asked("set_chat_pinned").size(), 2);
 
         // What is no longer offered is not done, and neither is anything with a
         // chat that is gone.

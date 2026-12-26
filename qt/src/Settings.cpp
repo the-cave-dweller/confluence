@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 #include "Settings.h"
 
+#include "Explain.h"
 #include "Link.h"
 #include "Log.h"
-#include "Texts.h"
 
 namespace {
 
@@ -140,14 +140,14 @@ void Settings::next()
         if (error.isEmpty()) {
             take(reply);
         } else {
-            qCWarning(LOG) << "[settings] changing them:" << error;
             // One word about it is enough.
             if (!link_->up())
                 waiting_.clear();
             // What there was is still in force: the controls go back to it.
             show();
+            const QString told = explain(error, "Could not save the settings");
             if (!change.quietly)
-                Q_EMIT toast(daemonText(error));
+                Q_EMIT toast(told);
         }
         next();
     });

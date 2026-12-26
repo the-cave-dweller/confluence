@@ -370,7 +370,7 @@ private Q_SLOTS:
     {
         instead_["list_stickers"] = {{"reply", "error"}, {"message", "No route"}};
         library_->look(&looker_, true);
-        QTRY_COMPARE(toasts_, QStringList{"No route"});
+        QTRY_COMPARE(toasts_, QStringList{text("Could not load the stickers")});
         QVERIFY(!library_->stock().known);
         instead_.clear();
         library_->look(&looker_, false);
@@ -464,7 +464,7 @@ private Q_SLOTS:
         QTRY_COMPARE(peer_->asked("fetch_pack").size(), 4);
         QCOMPARE(peer_->asked("fetch_pack").last()["pack"].toString(), "c");
         peer_->reply(peer_->idOf("fetch_pack"), {{"reply", "error"}, {"message", "No route"}});
-        QTRY_COMPARE(toasts_, QStringList{"No route"});
+        QTRY_COMPARE(toasts_, QStringList{text("Could not load the stickers")});
     }
 
     // What is shown and what is said to be shown are the same thing.
@@ -556,7 +556,7 @@ private Q_SLOTS:
         // It could not be done.
         instead_["set_pack_network"] = {{"reply", "error"}, {"message", "No route"}};
         library_->setOnNetwork("folder:mine", "whatsapp", false, true);
-        QTRY_COMPARE(toasts_.last(), "No route");
+        QTRY_COMPARE(toasts_.last(), text("Could not change the stickers"));
         QCOMPARE(peer_->asked("set_pack_network").last()["folder"].toString(), "mine");
         QCOMPARE(off.size(), 1);
     }

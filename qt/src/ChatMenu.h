@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 #pragma once
+#include "Explain.h"
+
 #include <QJsonObject>
 #include <QList>
 #include <QObject>
@@ -114,7 +116,8 @@ public:
     Q_INVOKABLE void mute(const QString &account, const QString &chat, int span);
 
 Q_SIGNALS:
-    void toast(const QString &text);
+    // `again` asks for it once more, and is nothing when that would not help.
+    void failed(const QString &text, const Again &again);
 
 private:
     chatmenu::Gates gates() const;

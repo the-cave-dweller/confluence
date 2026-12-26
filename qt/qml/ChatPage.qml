@@ -7,7 +7,7 @@ import Confluence
 Item {
     id: page
     property bool canGoBack: false
-    readonly property int most: 760
+    readonly property int most: 860
     // What is in the place of the messages: `search`, `media`, `details` or
     // nothing.
     property string over
@@ -550,6 +550,25 @@ Item {
             // A page that did not fill the view asks for the next one.
             function onPaged(asked) { Qt.callLater(view.wantOlder, asked); }
         }
+    }
+
+    HoverBar {
+        id: hover
+        objectName: "hover-bar"
+        messages: view
+        // A bubble that is pulled aside goes under it.
+        allowed: !(Ui.host?.narrow ?? true) && view.visible && view.enabled && view.pulled === ""
+    }
+    HoverHandler {
+        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+        onPointChanged: {
+            const at = page.mapToItem(view, point.position.x, point.position.y);
+            if (hovered && at.y >= 0 && at.y < view.height)
+                hover.pointAt(at.x, at.y);
+            else
+                hover.hide();
+        }
+        onHoveredChanged: if (!hovered) hover.hide()
     }
 
     // By then the entry and all that is around the messages has its place.

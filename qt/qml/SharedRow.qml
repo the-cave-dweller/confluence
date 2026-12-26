@@ -34,7 +34,7 @@ Item {
     required property var links
     required property string besides
     property MediaList list
-    property int most: 760
+    property int most: 860
 
     // What the parts of a bubble ask of theirs.
     readonly property color ink: Theme.text

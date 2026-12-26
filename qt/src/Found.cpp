@@ -2,10 +2,9 @@
 #include "Found.h"
 
 #include "Conversation.h"
+#include "Explain.h"
 #include "Link.h"
-#include "Log.h"
 #include "Messages.h"
-#include "Texts.h"
 
 #include <algorithm>
 
@@ -105,9 +104,8 @@ void Found::more()
         if (turn != turn_)
             return;
         if (!error.isEmpty()) {
-            qCWarning(LOG) << "[chat] searching:" << error;
             back_.failed();
-            Q_EMIT toast(daemonText(error));
+            Q_EMIT toast(explain(error, "Could not search"));
             Q_EMIT stateChanged();
             return;
         }

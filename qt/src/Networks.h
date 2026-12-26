@@ -24,6 +24,9 @@ QString signInPage(const QJsonObject &account);
 // What to call an account beside others: its address, or "Beeper" when that
 // says which one it is.
 QString shortLabel(const QJsonObject &account, const QJsonArray &accounts);
+// What to call one whose network says which it is: by that, or by its address
+// when there are several.
+QString shortName(const QJsonObject &account, const QJsonArray &accounts);
 
 // The id a bridge reports, as the one of the table. One that is not in it
 // comes back in lower case.
@@ -36,8 +39,11 @@ QString of(const QString &protocol, const QJsonObject &chat);
 bool isBridged(const QString &protocol, const QJsonObject &chat);
 
 // What is shown of a network by its id, also of one that is only bridged: one
-// that is not in the table is named after its id.
+// that is not in the table is named after its id. Beeper is no network and is
+// not in it, but it has a mark of its own, by the id `beeper`.
 QString displayName(const QString &network);
+// Whether a word is the name of one of the table.
+bool isName(const QString &word);
 QString iconOf(const QString &network);
 QString colorOf(const QString &network);
 // Whether the tab of `a` goes before the one of `b`.

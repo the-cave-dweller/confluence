@@ -1170,12 +1170,12 @@ void Conversation::loaded(const QString &error, bool few, Load why)
     // One that is being opened begins with whatever comes next.
     behind_ = failed_ && why != Load::Open;
     if (failed_) {
-        qCWarning(LOG) << "[chat] loading messages:" << error;
         endHunt();
         // What is there may not be the newest any more. An empty list says so
         // itself.
+        const QString told = explain(error, "Could not load the messages");
         if (!items_.isEmpty())
-            Q_EMIT toast(daemonText(error));
+            Q_EMIT toast(told);
     }
     opening_ = false;
     const auto early = std::exchange(early_, {});
@@ -1406,12 +1406,12 @@ void Conversation::loadOlder(bool asked)
         if (failed_) {
             // The account may be connecting, or the phone asleep, so there may
             // be more all the same. The list says that it failed.
-            qCWarning(LOG) << "[chat] loading history:" << error;
+            const QString told = explain(error, "Could not load the messages");
             const Paging::Rest pause = paging_.failed(asked_);
             if (hunting()) {
                 // What the user wanted to go to cannot be reached now.
                 endHunt();
-                Q_EMIT toast(daemonText(error));
+                Q_EMIT toast(told);
             }
             rest(pause.ms, false, pause.again);
             say();
@@ -1659,6 +1659,18 @@ void Conversation::edit(const QString &message)
     startEdit(edited, bodyOf(edited));
 }
 
+void Conversation::editLast()
+{
+    // The newest one is the first.
+    for (const Item &item : std::as_const(items_)) {
+        const QJsonObject &message = item.message;
+        if (message["outgoing"].toBool() && menu::entries(message, gatesOf(message)).contains(menu::Entry::Edit)) {
+            edit(message["id"].toString());
+            return;
+        }
+    }
+}
+
 void Conversation::startEdit(const QJsonObject &message, const QString &text)
 {
     reply_.clear();
@@ -1716,8 +1728,7 @@ void Conversation::sendEdit(const QString &body)
     link_->request(request, this, [this, key = key(), message, body](const QJsonObject &, const QString &error) {
         if (error.isEmpty())
             return;
-        qCWarning(LOG) << "[chat] changing a message:" << error;
-        Q_EMIT toast(daemonText(error));
+        Q_EMIT toast(explain(error, "Could not change the message"));
         // The new text exists nowhere else: the user can try once more, or has
         // it with what is written by now. The message may have been deleted
         // meanwhile.
@@ -2001,7 +2012,7 @@ void Conversation::sendText(const QString &body)
     deliver(request, [this, key = key(), unsent](const QString &error) {
         if (error.isEmpty())
             return;
-        Q_EMIT toast(daemonText(error));
+        Q_EMIT toast(explain(error, "Could not send the message"));
         giveBack(key, {unsent});
     });
 }
@@ -2091,10 +2102,7 @@ void Conversation::call(bool video)
     if (!isOpen())
         return;
     const QJsonObject action{{"action", "start"}, {"chat", chat()}, {"video", video}};
-    link_->request({{"method", "call"}, {"account", account()}, {"action", action}}, this, [this](const QJsonObject &, const QString &error) {
-        if (!error.isEmpty())
-            Q_EMIT toast(daemonText(error));
-    });
+    act({{"method", "call"}, {"account", account()}, {"action", action}}, QT_TR_NOOP("Could not start the call"));
 }
 
 void Conversation::touch(const QString &message)
@@ -2153,7 +2161,7 @@ void Conversation::ask(const QString &message, bool said)
         return;
     bring(key(), message, [this, said](const QString &error) {
         if (said && !error.isEmpty() && !media::isSilent(error))
-            Q_EMIT toast(daemonText(error));
+            Q_EMIT toast(explain(error, "Could not download"));
     });
 }
 
@@ -2257,11 +2265,11 @@ QVariantMap Conversation::about(const QJsonObject &message) const
     return {{"who", who.isEmpty() ? name() : who}, {"when", messages::stamp(message["ts"].toInteger())}, {"text", bodyOf(message)}};
 }
 
-void Conversation::act(const QJsonObject &request)
+void Conversation::act(const QJsonObject &request, const QString &action)
 {
-    link_->request(request, this, [this](const QJsonObject &, const QString &error) {
+    link_->request(request, this, [this, request, action](const QJsonObject &, const QString &error) {
         if (!error.isEmpty())
-            Q_EMIT toast(daemonText(error));
+            Q_EMIT failed(explain(error, action), mayPass(error) ? Again([this, request, action] { act(request, action); }) : Again());
     });
 }
 
@@ -2275,7 +2283,7 @@ void Conversation::react(const QString &message, const QString &emoji)
     QJsonObject request = requestOf("react");
     request["message"] = nameNow(message);
     request["emoji"] = given ? QString() : emoji;
-    act(request);
+    act(request, QT_TR_NOOP("Could not react"));
 }
 
 void Conversation::resend(const QString &message, bool asFile)
@@ -2283,7 +2291,7 @@ void Conversation::resend(const QString &message, bool asFile)
     QJsonObject request = requestOf("resend");
     request["message"] = nameNow(message);
     request["as_file"] = asFile;
-    act(request);
+    act(request, QT_TR_NOOP("Could not send the message"));
 }
 
 void Conversation::remove(const QString &message, bool forEveryone)
@@ -2291,7 +2299,7 @@ void Conversation::remove(const QString &message, bool forEveryone)
     QJsonObject request = requestOf("delete_message");
     request["message"] = nameNow(message);
     request["for_everyone"] = forEveryone;
-    act(request);
+    act(request, QT_TR_NOOP("Could not delete the message"));
 }
 
 void Conversation::dropFile(const QString &message)
@@ -2300,7 +2308,7 @@ void Conversation::dropFile(const QString &message)
     request["message"] = message;
     link_->request(request, this, [this, message](const QJsonObject &, const QString &error) {
         if (!error.isEmpty()) {
-            Q_EMIT toast(daemonText(error));
+            Q_EMIT toast(explain(error, "Could not delete the file"));
             return;
         }
         // It is reported without a name, and may not have been yet.
@@ -2329,7 +2337,7 @@ void Conversation::forward(const QString &account, const QString &chat, const QS
     const ChatKey from = calledNow({account, chat}), to = calledNow({toAccount, toChat});
     const QJsonObject request{{"method", "forward"}, {"account", from.first}, {"chat", from.second}, {"message", message}, {"to_account", to.first}, {"to_chat", to.second}};
     link_->request(request, this, [this](const QJsonObject &, const QString &error) {
-        Q_EMIT toast(error.isEmpty() ? text("Sent") : daemonText(error));
+        Q_EMIT toast(error.isEmpty() ? text("Sent") : explain(error, "Could not forward the message"));
     });
 }
 
@@ -2337,7 +2345,7 @@ void Conversation::setKeepMedia(bool keep)
 {
     QJsonObject request = requestOf("set_chat_keep_media");
     request["keep"] = keep;
-    act(request);
+    act(request, QT_TR_NOOP("Could not change the chat"));
 }
 
 void Conversation::saveSticker(const QString &message, const QString &network)
@@ -2358,15 +2366,19 @@ QVariantMap Conversation::menuOf(const QString &message) const
     return at < 0 ? QVariantMap() : menuOf(items_[at].message);
 }
 
+menu::Gates Conversation::gatesOf(const QJsonObject &message) const
+{
+    return {link_->has(QStringLiteral("resend")), link_->has(QStringLiteral("edit")), link_->has(QStringLiteral("forward")),
+        link_->has(QStringLiteral("storage")), features(account())["edit"].toBool(), messages::isMedia(message) && hasFile(message), onefile::isOurs(message["content"]["path"].toString()),
+        !accounts_->empty(), writes()};
+}
+
 QVariantMap Conversation::menuOf(const QJsonObject &message) const
 {
     const QString path = message["content"]["path"].toString();
     const QStringList linked = networks::linked(accounts_->raw());
-    const menu::Gates may{link_->has(QStringLiteral("resend")), link_->has(QStringLiteral("edit")), link_->has(QStringLiteral("forward")),
-        link_->has(QStringLiteral("storage")), features(account())["edit"].toBool(), messages::isMedia(message) && hasFile(message), onefile::isOurs(path),
-        !linked.isEmpty(), writes()};
     QVariantList entries, details, keep;
-    const QList<menu::Entry> offered = menu::entries(message, may);
+    const QList<menu::Entry> offered = menu::entries(message, gatesOf(message));
     for (const menu::Entry entry : offered) {
         entries.append(QVariantMap{{"name", menu::name(entry)}, {"text", menu::label(entry)}, {"icon", menu::icon(entry)}});
         if (entry == menu::Entry::Keep)

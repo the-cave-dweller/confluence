@@ -5,7 +5,6 @@
 #include "ChatList.h"
 #include "Details.h"
 #include "Link.h"
-#include "Log.h"
 #include "Networks.h"
 #include "Rights.h"
 #include "Tabs.h"
@@ -413,10 +412,9 @@ void ChatActs::ask(const QJsonObject &request)
 {
     if (request.isEmpty())
         return;
-    link_->request(request, this, [this, method = request["method"].toString()](const QJsonObject &, const QString &error) {
+    link_->request(request, this, [this, request](const QJsonObject &, const QString &error) {
         if (error.isEmpty())
             return;
-        qCWarning(LOG) << "[chats]" << method << "failed:" << error;
-        Q_EMIT toast(daemonText(error));
+        Q_EMIT failed(explain(error, "Could not change the chat"), mayPass(error) ? Again([this, request] { ask(request); }) : Again());
     });
 }

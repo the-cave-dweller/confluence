@@ -41,6 +41,7 @@ Used by tests/qt_shots.py. Words that make it do things, sent as a text:
     others        in every other chat somebody writes for some seconds
     broken        the Matrix account fails, and says why
     signed out    it has to be linked again
+    unlocked      its encrypted history can be read
     ffmpeg        is installed, which nobody is told of until the settings are
                   asked for again
     hd            somebody sends a photo, and two seconds later there is a
@@ -130,6 +131,12 @@ With FAKE_STORED=1 a document was downloaded in every chat, of another size in
 each. FAKE_WITHOUT names what it cannot do of what it says otherwise, as in
 `switches,storage`.
 
+With FAKE_NOBODY=1 there is no account yet. An account is linked in some
+seconds, whatever the way: a code that is scanned fails the first time, as does
+a number that ends in 0; the code for one that ends in 9 is good for no more
+than a second, and only one that ends in 1 is ever typed on that phone. No
+homeserver with "fail" in its name answers, and the password "wrong" is wrong.
+
 With FAKE_OLDER=1 it is a daemon from before the optional parts of the
 protocol: it names none, fetches nothing by itself, and knows no transfers,
 settings or storage.
@@ -169,7 +176,12 @@ PEOPLE = os.environ.get("FAKE_PEOPLE") == "1"
 BUBBLES = os.environ.get("FAKE_BUBBLES") == "1"
 GROUPS = os.environ.get("FAKE_GROUPS") == "1"
 PACKS = os.environ.get("FAKE_PACKS") == "1"
+NOBODY = os.environ.get("FAKE_NOBODY") == "1"
 SLOW = float(os.environ.get("FAKE_SLOW", "0"))
+# What the networks ask for, in their words.
+TELEGRAM_CODE = "Enter the code Telegram sent to your other devices"
+TELEGRAM_PASSWORD = "Enter your two-step verification password (hint: the cat)"
+BEEPER_CODE = "Enter the code Beeper sent to your e-mail"
 # What an older daemon does not know.
 SINCE = ("list_transfers", "cancel_transfer", "get_settings", "set_settings", "network_hint", "storage_usage", "clear_storage", "mark_played",
          "drop_media", "set_chat_keep_media", "resend", "forward", "search_messages", "list_media", "reconnect_account", "set_chat_unread", "set_chat_pinned",
@@ -327,6 +339,8 @@ class Fake:
         self.locals = 0
         self.flow = 0
         self.login = None
+        # The ways to sign in that were begun once.
+        self.tried = set()
         self.calls = {}
         self.placed = 0
         self.sync = {"enabled": False, "running": False, "copied": 0, "failed": 0, "removing": False, "asked": 0,
@@ -397,6 +411,8 @@ class Fake:
             self.messages[("telegram-1", "refuge")] = self.refuge()
         if GROUPS:
             self.messages[("whatsapp-1", "dinner")] = self.dinner()
+        if NOBODY:
+            self.accounts, self.chats = [], []
         if PEOPLE:
             self.messages[("whatsapp-1", "garden")] = self.garden()
         if STORED:
@@ -1555,6 +1571,9 @@ class Fake:
         elif word in ("broken", "signed out"):
             self.accounts[2]["state"] = {"state": "error", "message": "Connection lost"} if word == "broken" else {"state": "needs_login"}
             self.later(0.1, self.emit, "account", account=self.accounts[2])
+        elif word == "unlocked":
+            self.accounts[2]["needs_verification"] = False
+            self.later(0.1, self.emit, "account", account=self.accounts[2])
         elif word == "ffmpeg":
             self.status = {**self.status, "voice_converter": word}
         elif word in ("bridges down", "bridges up"):
@@ -1787,28 +1806,104 @@ class Fake:
         self.sync = {**self.sync, "asked": left, "running": left > 0}
         self.emit("sticker_sync", status=self.sync)
 
-    # Signing in.
+    # Signing in. A flow that is over, or given up, says nothing more.
 
-    def step(self, step, **more):
-        self.emit("login", flow=self.flow, step={"step": step, **more})
+    def tells(self, seconds, step, **more):
+        self.later(seconds, self.step, self.flow, step, **more)
+
+    def step(self, flow, step, **more):
+        with self.lock:
+            if flow != self.flow or self.login is None:
+                return
+            if step in ("done", "failed"):
+                self.login = None
+        self.emit("login", flow=flow, step={"step": step, **more})
 
     def on_login(self, body):
         self.flow += 1
-        self.login = body["start"]
-        kind = self.login["kind"]
-        self.later(0.2, self.step, "working", message="Connecting…")
+        self.login = dict(body["start"])
+        kind, flow = self.login["kind"], self.flow
+        again = kind in self.tried
+        self.tried.add(kind)
+        self.tells(0.2, "working", message="Connecting…")
         if kind in ("whatsapp_qr", "telegram_qr"):
-            data = "tg://login?token=" + "A1b2C3d4" * 6 if kind == "telegram_qr" else "2@" + "x9Yz0Kq7" * 24
-            self.later(0.6, self.step, "show_qr", data=data)
+            telegram = kind == "telegram_qr"
+            self.tells(0.6, "show_qr", data="tg://login?token=" + "A1b2C3d4" * 6 if telegram else "2@" + "x9Yz0Kq7" * 24)
+            if again:
+                self.later(4, self.linked, flow)
+            else:
+                self.tells(3, "failed", message="the time to scan the code ran out" if telegram else "update WhatsApp on the phone and try again")
         elif kind == "whatsapp_code":
-            self.later(0.6, self.step, "show_pair_code", code="ABCD-2345")
+            number = self.login["phone"]
+            if number.endswith("0"):
+                self.tells(0.6, "failed", message="This number is not on WhatsApp")
+                return {"reply": "flow", "flow": flow}
+            self.tells(0.6, "show_pair_code", code="ABCD2345", valid_ms=1500 if number.endswith("9") else 60_000)
+            if number.endswith("1"):
+                self.later(4, self.linked, flow)
         elif kind == "matrix_sso":
-            self.later(0.6, self.step, "open_url", url="https://login.example.org/_matrix/client/v3/login/sso/redirect?redirectUrl=http%3A%2F%2Flocalhost")
+            if "fail" in self.login["homeserver"]:
+                self.tells(0.6, "failed", message="could not find a Matrix server with that address: error sending request for url (https://fail.example.org/.well-known/matrix/client)")
+                return {"reply": "flow", "flow": flow}
+            self.tells(0.6, "open_url", url="https://login.example.org/_matrix/client/v3/login/sso/redirect?redirectUrl=http%3A%2F%2Flocalhost")
+            self.tells(3, "working", message="Signing in…")
+            self.later(4, self.linked, flow)
         elif kind == "matrix_password":
-            self.later(0.6, self.step, "failed", message="Wrong user or password")
+            if self.login["password"] == "wrong":
+                self.tells(0.6, "failed", message="the server rejected the user name or password")
+            else:
+                self.later(1, self.linked, flow)
         else:
-            self.later(0.6, self.step, "need_input", prompt="Code")
-        return {"reply": "flow", "flow": self.flow}
+            self.asks(BEEPER_CODE if kind == "beeper" else TELEGRAM_CODE)
+        return {"reply": "flow", "flow": flow}
+
+    def asks(self, prompt):
+        self.login["prompt"] = prompt
+        self.tells(0.6, "need_input", prompt=prompt)
+
+    def on_login_input(self, body):
+        """The code is 12345, and that of Beeper 123456. 99999 fails, and with
+        77777 the daemon goes away for two seconds. Telegram asks for a password
+        after it, which is any but "wrong"."""
+        if self.login is None or body["flow"] != self.flow:
+            return
+        kind, prompt, text = self.login["kind"], self.login["prompt"], body["text"]
+        if text == "99999":
+            self.tells(0.4, "failed", message="too many attempts; wait a few minutes")
+        elif text == "77777":
+            self.login = None
+            self.later(0.3, self.go_away)
+        elif "password" in prompt:
+            if text == "wrong":
+                self.asks("That password is not right. " + TELEGRAM_PASSWORD)
+            else:
+                self.later(0.6, self.linked, self.flow)
+        elif text != ("123456" if kind == "beeper" else "12345"):
+            self.asks("That code is not right. " + (BEEPER_CODE if kind == "beeper" else TELEGRAM_CODE))
+        elif kind == "telegram":
+            self.asks(TELEGRAM_PASSWORD)
+        else:
+            self.later(0.6, self.linked, self.flow)
+
+    def on_login_cancel(self, body):
+        if body["flow"] == self.flow:
+            self.login = None
+
+    def linked(self, flow):
+        """The account is there before that is said."""
+        if flow != self.flow or self.login is None:
+            return
+        kind, number = self.login["kind"], self.login.get("phone", "+34 600 000 077")
+        if kind.startswith("matrix"):
+            made = ("matrix", "@nora:example.org", None)
+        elif kind == "beeper":
+            made = ("matrix", "@nora:beeper.com", "Nora")
+        else:
+            made = (kind.split("_")[0], number if number.startswith("+") else "+" + number, "Nora")
+        account = self.account(f"new-{flow}", *made, features=ABLE, needs_verification=kind == "beeper")
+        self.accounts.append(account)
+        self.emit("account", account=dict(account))
+        self.step(flow, "done", account=account["id"])
 
     # Calls.
 

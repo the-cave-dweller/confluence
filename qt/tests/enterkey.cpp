@@ -48,6 +48,14 @@ class EnterKeyTest : public QObject
     }
 
 private Q_SLOTS:
+    void goingUpLeadsToTheLastMessageFromAnEmptyField()
+    {
+        QVERIFY(EnterKey::leavesUp(Qt::NoModifier, "") && EnterKey::leavesUp(Qt::KeypadModifier, ""));
+        // In a text it goes a line up, and with another key it is a shortcut.
+        QVERIFY(!EnterKey::leavesUp(Qt::NoModifier, "a") && !EnterKey::leavesUp(Qt::NoModifier, " ") && !EnterKey::leavesUp(Qt::NoModifier, "\n"));
+        QVERIFY(!EnterKey::leavesUp(Qt::AltModifier, "") && !EnterKey::leavesUp(Qt::ShiftModifier, ""));
+    }
+
     void enterDoesWhatWasChosen()
     {
         for (const bool wide : {true, false}) {

@@ -4,6 +4,7 @@
 #include "Accounts.h"
 #include "CallState.h"
 #include "ChatList.h"
+#include "Explain.h"
 #include "Link.h"
 #include "Log.h"
 #include "Networks.h"
@@ -284,7 +285,7 @@ void Calls::place()
         // Unless the screen is of another call by now.
         if (turn == turn_)
             dismiss();
-        Q_EMIT toast(daemonText(error), false);
+        Q_EMIT toast(explain(error, "Could not start the call"), false);
     });
 }
 
@@ -315,7 +316,7 @@ void Calls::endUnwanted(const QString &account, const QString &id)
             return;
         // It goes on, and needs its screen to be ended from.
         unwanted_.removeIf([&](const Unwanted &one) { return one.id == id; });
-        Q_EMIT toast(daemonText(error), false);
+        Q_EMIT toast(explain(error, "Could not end the call"), false);
     });
 }
 
@@ -324,7 +325,7 @@ void Calls::act(const QJsonObject &call, QJsonObject action)
     action["call"] = call["id"];
     link_->request({{"method", "call"}, {"account", call["account"]}, {"action", action}}, this, [this](const QJsonObject &, const QString &error) {
         if (!error.isEmpty())
-            Q_EMIT toast(daemonText(error), false);
+            Q_EMIT toast(explain(error, "Could not change the call"), false);
     });
 }
 

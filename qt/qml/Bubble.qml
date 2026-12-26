@@ -81,13 +81,15 @@ Rectangle {
     border.color: Theme.theirsEdge
     objectName: "bubble"
 
+    // The message it is, and of an album the one with the words.
+    readonly property string spoken: album ? (parts.find(one => one.body !== "") ?? parts[0]).message : message.message
     // `part`: whose menu it is in an album. Without it, that of the one that is
     // there, or else of the one with the words.
     function openMenu(position, part) {
         if (!message.hasMenu)
             return;
         const id = !album ? message.message
-            : part || attachment.item?.partAt(mapToItem(attachment.item, position)) || (parts.find(one => one.body !== "") ?? parts[0]).message;
+            : part || attachment.item?.partAt(mapToItem(attachment.item, position)) || spoken;
         const about = Chat.menuOf(id);
         Ui.menu(bubble, Acts.entriesOf(Chat, id), position, {
             sheet: true,

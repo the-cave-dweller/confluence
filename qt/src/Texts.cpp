@@ -6,7 +6,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <algorithm>
-#include <optional>
+#include <utility>
 
 namespace {
 
@@ -155,6 +155,24 @@ QString spanishOf(const QString &english)
     return changed ? said.join(QLatin1Char(' ')) : english;
 }
 
+// What is known of an error, in English and in Spanish.
+std::optional<std::pair<QString, QString>> knownOf(const QString &error)
+{
+    if (const std::optional<QString> whole = direct(error))
+        return std::pair(error, *whole);
+    const QLatin1String colon(": ");
+    for (qsizetype at = error.lastIndexOf(colon); at >= 0; at = at > 0 ? error.lastIndexOf(colon, at - 1) : -1) {
+        const QString beginning = error.left(at);
+        const std::optional<QString> said = direct(beginning);
+        if (!said)
+            continue;
+        const auto cause = knownOf(error.mid(at + colon.size()));
+        return cause ? std::pair(beginning + colon + cause->first, *said + colon + cause->second) : std::pair(beginning, *said);
+    }
+    const qsizetype first = error.indexOf(colon);
+    return first < 0 ? std::nullopt : knownOf(error.mid(first + colon.size()));
+}
+
 } // namespace
 
 QString text(const QString &english)
@@ -189,4 +207,10 @@ QString textCount(const QString &one, const QString &many, qsizetype count)
 QString daemonText(const QString &english)
 {
     return spanish() ? spanishOf(english) : english;
+}
+
+std::optional<QString> knownText(const QString &error)
+{
+    const auto known = knownOf(error);
+    return known ? std::optional(spanish() ? known->second : known->first) : std::nullopt;
 }

@@ -8,12 +8,17 @@ Base.TextField {
     id: field
     property string label
     property bool secret: false
+    // It takes digits.
+    property bool digits: false
+    // What stands before what is typed.
+    property string prefix
     property bool last: false
-    readonly property bool raised: length > 0 || activeFocus
+    // The label makes room for what is typed, or for what stands before it.
+    readonly property bool raised: length > 0 || activeFocus || prefix !== ""
 
     width: parent ? parent.width : 0
     implicitHeight: 60
-    leftPadding: 14
+    leftPadding: prefix ? before.x + Math.max(14, before.width) + 6 : 14
     rightPadding: 14
     topPadding: 24
     bottomPadding: 8
@@ -23,12 +28,22 @@ Base.TextField {
     font.pixelSize: Theme.fontSize
     verticalAlignment: TextInput.AlignVCenter
     echoMode: secret ? TextInput.Password : TextInput.Normal
-    inputMethodHints: secret ? Qt.ImhSensitiveData | Qt.ImhNoPredictiveText | Qt.ImhNoAutoUppercase : Qt.ImhNone
+    inputMethodHints: secret ? Qt.ImhSensitiveData | Qt.ImhNoPredictiveText | Qt.ImhNoAutoUppercase : digits ? Qt.ImhDigitsOnly : Qt.ImhNone
     selectByMouse: true
     Accessible.name: label
     onPressAndHold: event => edit.openAt(Qt.point(event.x, event.y))
     EditMenu { id: edit; editor: field; secret: field.secret }
     background: Item {
+        Txt {
+            id: before
+            objectName: "field-prefix"
+            x: 14
+            // Beside what is typed.
+            y: field.topPadding + (parent.height - field.topPadding - field.bottomPadding - height) / 2
+            text: field.prefix
+            color: Theme.dim
+            wrapMode: Text.NoWrap
+        }
         Txt {
             x: 14
             y: field.raised ? 6 : (parent.height - height) / 2

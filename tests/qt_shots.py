@@ -7,12 +7,12 @@ there is no display, the bus address leads nowhere and HOME is a new folder.
 Nor does it reach a real camera, microphone or sound card: it fails if a
 program of the run holds one open.
 
-    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene absent|bubbles|calls|camera|conversation|demo|details|full|groups|leave|limited|looks|media|messages|older|photos|replaced|rows|sends|settings|states|stickers|tabs|trouble|voice|writing]...
+    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene absent|bubbles|calls|camera|conversation|demo|details|full|groups|leave|limited|linking|looks|media|messages|older|photos|replaced|rows|sends|settings|signin|states|stickers|tabs|trouble|voice|window|writing]...
                               [--scheme dark|light] [--motion on|off] [--lang es_MX.UTF-8]
                               [--bin DIR] [--app BINARY] [--daemon BINARY] [--older-service]
 
-Scenes: `demo`, `conversation` and `sends` use the real daemon with its demo
-account; the others use tests/qt_fake_daemon.py, which has more networks and
+Scenes: `demo`, `conversation`, `linking` and `sends` use the real daemon with its
+demo account; the others use tests/qt_fake_daemon.py, which has more networks and
 contacts nothing. `bubbles` is what is inside one: who it is from, what it
 quotes, its files with their words, what others gave it, and where its links
 lead, which is only asked for once the user wants it; `sends` is the same with
@@ -38,7 +38,12 @@ interface puts the real one in its place. `tabs` is the list of chats with
 accounts of many networks, and then with one; in `absent` there is no daemon
 until the user tries again, and then it takes its time. `rows` is what the rows
 of that list say and what their menu does, the archive, the search over all the
-chats, and the conversations and groups that begin there. `details` is the page
+chats, and the conversations and groups that begin there. `linking` begins with
+no account and goes through every way to link one, which the daemon plays by
+itself; in `signin` more goes wrong on the way, and WhatsApp for Android is on the
+same device. `window` is about the window: its size, which is there again the next
+time, the width of the list, the keys, what appears under the pointer, and what
+is said when something fails. `details` is the page
 about a chat, in the three places it has by the width of the window: people,
 groups the user runs and others, what is done to them, and the links. `settings`
 goes through every page of the settings and changes what is on them; in
@@ -77,11 +82,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 from daemon_smoke import Client, built, stage_sends, write_png  # noqa: E402
 
-SCENES = ["absent", "bubbles", "calls", "camera", "conversation", "demo", "details", "full", "groups", "leave", "limited", "looks", "media", "messages", "older", "photos", "replaced", "rows", "sends", "settings", "states", "stickers", "tabs", "trouble", "voice", "writing"]
-SIZES = {scene: ["360x720", "1100x720"] for scene in ("bubbles", "calls", "camera", "conversation", "groups", "limited", "media", "messages", "photos", "rows", "sends", "settings", "states", "stickers", "tabs", "voice", "writing")}
+SCENES = ["absent", "bubbles", "calls", "camera", "conversation", "demo", "details", "full", "groups", "leave", "limited", "linking", "looks", "media", "messages", "older", "photos", "replaced", "rows", "sends", "settings", "signin", "states", "stickers", "tabs", "trouble", "voice", "window", "writing"]
+SIZES = {scene: ["360x720", "1100x720"] for scene in ("bubbles", "calls", "camera", "conversation", "groups", "limited", "linking", "media", "messages", "photos", "rows", "sends", "settings", "signin", "states", "stickers", "tabs", "voice", "window", "writing")}
 SIZES["details"] = ["360x720", "1100x720", "1300x720"]
 # Those with the real daemon.
-REAL = ("conversation", "demo", "sends")
+REAL = ("conversation", "demo", "linking", "sends")
 
 
 # The cameras of a phone, each with a pattern of its own.
@@ -197,6 +202,20 @@ def leave_sends(socket_path):
     stage_sends(client, 240)
 
 
+def android(home, app):
+    """A copy of the interface beside a helper that only writes down what it is
+    told, on a device that has Android in it as far as this path goes."""
+    folder = os.path.join(home, "with-android")
+    os.makedirs(folder)
+    said = os.path.join(folder, "said")
+    for name, line in (("waydroid", "exit 1"), ("andromeda", "exit 1"), ("pkexec", 'exec "$@"'), ("confluence-android-link", f'echo "$@" >> "{said}"; [ "$1" != type ] || sleep 0.6')):
+        path = os.path.join(folder, name)
+        with open(path, "w") as f:
+            f.write(f"#!/bin/sh\n{line}\n")
+        os.chmod(path, 0o755)
+    return shutil.copy(app, os.path.join(folder, "confluence-qt")), folder, said
+
+
 def fill_library(socket_path, home):
     """Gives the demo account a few stickers."""
     client = when_linked(socket_path)
@@ -226,7 +245,7 @@ def run(options, scene, size):
             env["FAKE_TROUBLE"] = "1"
         if scene in ("older", "replaced"):
             env["FAKE_OLDER"] = "1"
-        if scene in ("absent", "rows", "settings", "states", "tabs"):
+        if scene in ("absent", "rows", "settings", "states", "tabs", "window"):
             env["FAKE_NETWORKS"] = "1"
         if scene == "settings":
             env["FAKE_STORED"] = "1"
@@ -242,6 +261,13 @@ def run(options, scene, size):
             env["FAKE_WITHOUT"] = "switches,storage,caps,chat_actions,packs"
         if scene in ("details", "limited"):
             env["FAKE_PEOPLE"] = "1"
+        if scene == "signin":
+            env["FAKE_NOBODY"] = "1"
+        if scene == "window" and int(width) >= 700:
+            # Off screen no button knows that the pointer is over it.
+            env["QT_QUICK_CONTROLS_HOVER_ENABLED"] = "1"
+        if scene == "linking":
+            env["CONFLUENCE_DEMO_LINKING"] = "1"
         if scene == "absent":
             env.update(FAKE_KEPT="signal", FAKE_SLOW="1.5")
         if scene == "replaced":
@@ -257,6 +283,8 @@ def run(options, scene, size):
         wanted = os.path.join(home, "daemon-wanted")
         # And this one to be killed, once: a second round goes on after it.
         end = os.path.join(home, "kill-wanted")
+        # The same after an end of its own.
+        again = os.path.join(home, "again-wanted")
 
         def start_daemon():
             with open(os.path.join(out, "daemon.log"), "w") as log:
@@ -271,7 +299,9 @@ def run(options, scene, size):
             time.sleep(0.1)
         if scene in REAL:
             fills, given = (leave_sends, (socket_path,)) if scene == "sends" else (fill_library, (socket_path, home))
-            threading.Thread(target=fills, args=given, daemon=True).start()
+            # Here the accounts are not those with the chats that are filled.
+            if scene != "linking":
+                threading.Thread(target=fills, args=given, daemon=True).start()
             if "transfers" in features(socket_path) and not options.older_service:
                 del env["CONFLUENCE_KEEP_SERVICE"]
 
@@ -302,26 +332,32 @@ def run(options, scene, size):
             "CONFLUENCE_QT_TOUR_SAID": os.path.join(out, "app.log"),
             "CONFLUENCE_QT_TOUR_WANTED": wanted,
             "CONFLUENCE_QT_TOUR_KILL": end,
+            "CONFLUENCE_QT_TOUR_AGAIN": again,
             "CONFLUENCE_QT_TOUR_DRAFTS": os.path.join(home, ".local", "state", "confluence", "drafts-qt.json"),
             "CONFLUENCE_QT_TOUR_ROUND": "1",
         }
 
+        program = options.app
+        if scene == "signin":
+            program, folder, app_env["CONFLUENCE_QT_TOUR_ANDROID"] = android(home, options.app)
+            app_env["PATH"] = folder + os.pathsep + app_env["PATH"]
+
         def start_app():
             with open(os.path.join(out, "app.log"), "a") as log:
-                processes.append(subprocess.Popen([options.app], env=app_env, stdout=log, stderr=log, stdin=subprocess.DEVNULL))
+                processes.append(subprocess.Popen([program], env=app_env, stdout=log, stderr=log, stdin=subprocess.DEVNULL))
             return processes[-1]
 
         app = start_app()
         # The demo account takes its time to call and to answer.
         deadline = time.time() + (300 if scene in REAL else 180)
         held = set()
-        while app.poll() is None:
+        while app.poll() is None or (app.returncode == 0 and app_env["CONFLUENCE_QT_TOUR_ROUND"] == "1" and os.path.exists(again)):
             if time.time() > deadline:
                 raise TimeoutError("the interface did not end, see " + out + "/app.log")
             held |= devices(home)
             if scene == "absent" and len(processes) == 1 and os.path.exists(wanted):
                 start_daemon()
-            if app_env["CONFLUENCE_QT_TOUR_ROUND"] == "1" and os.path.exists(end):
+            if app_env["CONFLUENCE_QT_TOUR_ROUND"] == "1" and (os.path.exists(end) or (app.poll() is not None and os.path.exists(again))):
                 app.kill()
                 app.wait()
                 app_env["CONFLUENCE_QT_TOUR_ROUND"] = "2"

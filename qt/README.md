@@ -101,6 +101,22 @@ sticker is, and only those near what is in sight are made (`StickerShelf.qml`).
 Its lists are `Rows`, which tell what came, went, moved or changed by their
 keys, so that nothing is made anew without need.
 
+`SignIn` is an account on its way: how it was begun, the step the daemon is at
+and the words for it. `Steps` has the rules in plain functions: the steps of each
+way to link an account and which one the user is at, what a question asks for, a
+code that is sent as soon as it is whole, and how long one is still good.
+`PhoneNumber` is what one looks like while it is written. A dialog that is closed
+gives the account up; until then what was typed, but for a password, is there for
+a user who comes back to a page. One under way ends with the daemon, which is said
+like any other failure.
+
+`Explain` says what did not work and why (`explain(error, action)`), only why for
+a page that says the rest itself (`why(error)`), and whether to ask for it once
+more is of use. `Shell::tell` shows it as a note, with a button for that where
+there is one more try in it. `WindowFile` keeps the size of the window in
+`~/.local/state/confluence/window-qt.json`, and `Hover` says where the small bar
+over the messages goes.
+
 `Calls` is the call on screen, `CallState` its rules in plain functions: how
 long it still says why it ended, and when it can be placed again. One that comes
 during another waits for its turn and is not declined. Its screen can be left,
@@ -120,7 +136,13 @@ dialogs are the desktop's own where there are any. What covers the window tells
 it (`Ui.cover`), so that a short note is shown over what the user looks at.
 `Acts` does what the entries of the menu of a message say, in the conversation
 and in the viewer, and `ChatMenu` is the one of a chat in the list. `EmptyState`
-is a page with nothing in it, and `Greeting` a conversation with nothing yet.
+is what a page with nothing in it shows, and `EmptyPage` such a page where there
+may be little room; `Greeting` is a conversation with nothing yet. `Welcome` is
+what the whole window shows while there is no account. `AddAccount` has the pages
+of each network, and `LinkProgress` the steps of the way. A dialog that is `snug`
+is only as high as what is in it, and lies at the foot of a narrow window.
+`HoverBar` is beside the bubble under the pointer, and `Shortcuts` is the list of
+the keys.
 `ListRow`
 is what a chat, an archived one and a message that was found have in common.
 `RecordRow` takes the place of the entry in `Composer` while something is
@@ -140,7 +162,9 @@ can be marked.
   build ends with an error when a text has no translation. One that is not
   written where it is looked up is marked with `QT_TR_NOOP`. Texts with a
   number take one wording for one and another for the rest: `T.count` in QML,
-  `textCount` in C++. What the daemon says goes through `daemonText`.
+  `textCount` in C++. What the daemon says goes through `daemonText`, and an error
+  through `explain`, with the sentence for what was not done, so errors stay in
+  English until then, those of `Link` too.
 - **Networks** are in the table of `Networks.cpp`: names, colours and order, and
   what a bridge calls each. It is a copy of the one in
   `crates/confluence-core/src/network.rs`; `tools/networks.py` compares them
@@ -151,6 +175,11 @@ can be marked.
   list of a wide one, and are not there with one network. `ChatListPage.ground`
   is what they leave free, for the short notes. A toggle that is on stays in
   sight at the end of the line (`TabLine.kept`), as it hides chats.
+- **Two columns**: the list takes 32 % of a wide window, from 300 to 420 px, and
+  the messages are at most 860 px wide in the rest.
+- **Keys** are `Shortcut`s of `Main.qml`. Those about the chats wait while
+  something is over the list (`listed`). Whoever adds one adds it to
+  `Shortcuts.qml`.
 - **The archive** is a page of the list, behind its first row, which is there
   while something is archived and nothing is looked for. A search looks in the
   archive and in every network, whatever the tab.
@@ -403,6 +432,12 @@ first. The scene `settings` goes through every page of the settings, changes
 what is on them and looks at what the daemon was sent; in `limited` the daemon
 has settings but neither the switches nor the storage, nor is there a camera,
 and nothing can be done to a group.
+`linking` begins without an account and links one in every way there is, which the
+demo plays by itself with `CONFLUENCE_DEMO_LINKING=1`; in `signin` the stand-in
+refuses numbers, codes and passwords, and there is a helper for WhatsApp for
+Android that only writes down what it is told. `window` has the size of the
+window, which is there again the next time, the keys, the bar under the pointer
+and the note with `Try again`.
 The scene `calls` has two cameras, calls that come and are placed, one during
 another, and what they end with, `camera` has one camera, and the demo account
 of `demo` sends back what three cameras gave. The scene `voice` has

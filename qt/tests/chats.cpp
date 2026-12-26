@@ -373,6 +373,33 @@ private Q_SLOTS:
         QCOMPARE(shown(), QStringList());
     }
 
+    void theChatBesideIsTheNextOfTheList()
+    {
+        start();
+        const QStringList all = shown();
+        QVERIFY(all.size() > 2);
+        const auto beside = [this](bool forward) { return p_->chats.beside(p_->chat.account(), p_->chat.chat(), forward); };
+        const auto next = [&beside] { return beside(true)["chat"].toString(); };
+        const auto last = [&beside] { return beside(false)["chat"].toString(); };
+        // With none open, or one that is not in the list, it is the first.
+        QCOMPARE(next(), all.first());
+        QCOMPARE(last(), all.first());
+        const auto pick = [this](int row) { p_->shell.pickChat(p_->chats.index(row).data(ChatList::AccountRole).toString(), p_->chats.index(row).data(ChatList::ChatRole).toString()); };
+        pick(1);
+        QCOMPARE(next(), all[2]);
+        QCOMPARE(last(), all[0]);
+        QCOMPARE(beside(true)["row"].toInt(), 2);
+        // It ends where the list does.
+        pick(0);
+        QVERIFY(beside(false).isEmpty());
+        pick(int(all.size()) - 1);
+        QVERIFY(beside(true).isEmpty());
+        p_->chat.close();
+        QCOMPARE(next(), all.first());
+        p_->chats.setQuery("nobody is called this");
+        QVERIFY(beside(true).isEmpty());
+    }
+
     void aChatOpenedFromOutsideShowsInTheList()
     {
         start();

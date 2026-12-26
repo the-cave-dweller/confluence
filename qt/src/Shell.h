@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 #pragma once
 #include "ChatList.h"
+#include "Explain.h"
 #include "Links.h"
 
 #include <QObject>
@@ -65,8 +66,13 @@ public:
     // Where a file the user keeps goes, unless another place is chosen.
     Q_INVOKABLE QString keepingFolder() const;
     Q_INVOKABLE QString clock(qint64 ms) const;
+    // Does what the note `offered` with that number was about once more.
+    Q_INVOKABLE void again(int number);
 
 public Q_SLOTS:
+    // Tells of something that failed, with a button for another try where there
+    // is one.
+    void tell(const QString &text, const Again &again);
     // Shows a chat because the daemon or a notification says so. While a call
     // of that chat rings it is only to bring the window up, and the
     // conversation below stays the one it was; an older daemon does the same for
@@ -81,8 +87,11 @@ Q_SIGNALS:
     void chatShownChanged();
     // `brief`: for what the user already knows and only wants confirmed.
     void toast(const QString &text, bool brief = false);
-    // `add-account`, `new-chat`, `settings`, `stickers` or `about`. `page` is the
-    // one of the settings to open them at, and empty for the list of them.
+    // One with another try, see `again`. Only the last one can be taken up.
+    void offered(const QString &text, int number);
+    // `add-account`, `new-chat`, `settings`, `stickers`, `shortcuts` or `about`.
+    // `page` is the one of the settings to open them at, and empty for the list
+    // of them.
     void wanted(const QString &screen, const QString &page = {});
     // The window should show the conversation.
     void chatWanted();
@@ -113,4 +122,6 @@ private:
     bool together_ = true;
     bool chatShown_ = false, sealed_ = false;
     links::Last last_;
+    Again again_;
+    int offer_ = 0;
 };

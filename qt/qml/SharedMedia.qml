@@ -7,7 +7,7 @@ import Confluence
 // messages: pictures and videos, files, what can be heard, and links.
 Item {
     id: shared
-    property int most: 760
+    property int most: 860
     property string tab: "looks"
     readonly property MediaList current: Shared[tab]
 
@@ -143,11 +143,11 @@ Item {
         anchors.horizontalCenter: parent.horizontalCenter
         y: shared.current.empty || looks.count + lines.count === 0 ? 120 : parent.height - height - 12
     }
-    Txt {
+    EmptyPage {
         objectName: "media-nothing"
-        anchors.centerIn: parent
+        anchors { top: tabs.bottom; topMargin: 8; left: parent.left; right: parent.right; bottom: parent.bottom }
         visible: shared.current.empty
-        text: T.of("No results")
-        color: Theme.dim
+        icon: ({ looks: "pictures", files: "file", sounds: "music", links: "link" })[shared.tab]
+        title: T.of("No results")
     }
 }

@@ -28,6 +28,8 @@ class ConversationTest : public QObject
     // Replies that stand in for the usual ones, by method.
     QHash<QString, QJsonObject> instead_;
     QStringList toasts_;
+    // What the button of the last one that failed does.
+    Again again_;
     // What the composer does: the text in it, and how often some came back.
     QString entry_;
     int returns_ = 0;
@@ -218,6 +220,10 @@ private Q_SLOTS:
         transfers_ = std::make_unique<Transfers>(link_.get());
         chat_ = std::make_unique<Conversation>(link_.get(), accounts_.get(), chats_.get(), transfers_.get());
         connect(chat_.get(), &Conversation::toast, this, [this](const QString &text) { toasts_.append(text); });
+        connect(chat_.get(), &Conversation::failed, this, [this](const QString &text, const Again &again) {
+            toasts_.append(text);
+            again_ = again;
+        });
         connect(chat_.get(), &Conversation::opened, this, [this] { write(chat_->draft()); });
         connect(chat_.get(), &Conversation::closed, this, [this] { write(chat_->draft()); });
         connect(chat_.get(), &Conversation::returned, this, [this] {
@@ -727,7 +733,7 @@ private Q_SLOTS:
         chat_->sendText("  hello ");
         QVERIFY(chat_->reply().isEmpty());
         QTRY_COMPARE(entry_, "hello");
-        QCOMPARE(toasts_, QStringList{"not now"});
+        QCOMPARE(toasts_, QStringList{text("Could not send the message")});
         QCOMPARE(chat_->reply(), reply);
         // The entry takes the focus only when the user chose to reply.
         QCOMPARE(replying.size(), 0);
@@ -1621,7 +1627,7 @@ private Q_SLOTS:
         rename("ana", "otto");
         QTRY_COMPARE_WITH_TIMEOUT(followed.size(), 1, 20'000);
         QTRY_VERIFY(!chat_->loading());
-        QCOMPARE(toasts_, fails ? QStringList{"busy"} : QStringList());
+        QCOMPARE(toasts_, fails ? QStringList{text("Could not load the messages")} : QStringList());
         QCOMPARE(shown(), stored().mid(store_.size() - chat_->rowCount()));
         QVERIFY(shown().first().startsWith('b') && chat_->more());
         // What is older comes as ever.
@@ -2060,7 +2066,7 @@ private Q_SLOTS:
         chat_->touch("bad");
         QTRY_COMPARE(peer_->asked("fetch_media").size(), 3);
         peer_->reply(peer_->idOf("fetch_media"), error("Not enough free space"));
-        QTRY_COMPARE(toasts_, QStringList{text("Not enough free space")});
+        QTRY_COMPARE(toasts_, QStringList{text("Could not download") + ": " + goingOn(text("Not enough free space"))});
         QCOMPARE(view("bad"), "failed");
         QCOMPARE(view("gone"), "waiting");
         // The message says already that it is gone.
@@ -2362,7 +2368,7 @@ private Q_SLOTS:
         chat_->sendText("better");
         QTRY_COMPARE(entry_, "better");
         QVERIFY(chat_->editing());
-        QCOMPARE(toasts_, QStringList({"not now"}));
+        QCOMPARE(toasts_, QStringList({text("Could not change the message")}));
         // It stays with its conversation, and what was being written too.
         open("other");
         QCOMPARE(entry_, "");
@@ -2378,6 +2384,36 @@ private Q_SLOTS:
         QVERIFY(!chat_->editing());
         QCOMPARE(entry_, "half a thought");
         QCOMPARE(chat_->bar()["who"], textWith("Replying to {}", "Ana"));
+    }
+
+    void theLastOfTheUsersOwnIsTheOneThatGoingUpChanges()
+    {
+        const auto written = [this](const QString &text) { write(text); };
+        connect(chat_.get(), &Conversation::rewritten, this, written);
+        peer_->hello["features"] = QJsonArray{"transfers", "settings", "edit"};
+        QSignalSpy greeted(link_.get(), &Link::greeted);
+        peer_->drop();
+        QVERIFY(greeted.wait());
+        accounts_->replace({QJsonObject{{"id", "a"}, {"protocol", "telegram"}, {"state", QJsonObject{{"state", "online"}}}, {"features", QJsonObject{{"edit", true}}}}});
+        fill(5, [](int i) -> qint64 { return i * 1000; });
+        store_[1]["outgoing"] = true;
+        store_[2]["outgoing"] = true;
+        // A sticker has no text to change.
+        store_[3] = media("m3", "sticker");
+        store_[3]["ts"] = 3000;
+        store_[3]["outgoing"] = true;
+        open();
+        chat_->editLast();
+        QVERIFY(chat_->editing());
+        QCOMPARE(entry_, "m2");
+        chat_->leaveBar();
+        // With none that can be, it does nothing.
+        peer_->say({{"event", "message_removed"}, {"account", "a"}, {"chat", "ana"}, {"message", "m1"}});
+        peer_->say({{"event", "message_removed"}, {"account", "a"}, {"chat", "ana"}, {"message", "m2"}});
+        QTRY_COMPARE(chat_->rowCount(), 3);
+        chat_->editLast();
+        QVERIFY(!chat_->editing());
+        QCOMPARE(entry_, "");
     }
 
     // Nothing the user wrote is lost when the message is gone.
@@ -2526,7 +2562,20 @@ private Q_SLOTS:
         QTRY_COMPARE(toasts_, QStringList({text("Sent")}));
         instead_["forward"] = error("not there");
         chat_->forward("a", "ana", "m", "b", "luis");
-        QTRY_COMPARE(toasts_.last(), "not there");
+        QTRY_COMPARE(toasts_.last(), text("Could not forward the message"));
+        // One that may pass can be asked for once more, and what a network does
+        // not do cannot.
+        instead_["react"] = error("the server does not answer");
+        chat_->react("m", "🎉");
+        QTRY_COMPARE(toasts_.last(), text("Could not react") + ": " + text("no connection"));
+        const qsizetype reactions = peer_->asked("react").size();
+        instead_["react"] = error("This chat does not allow that reaction");
+        QVERIFY(again_);
+        again_();
+        QTRY_COMPARE(peer_->asked("react").size(), reactions + 1);
+        QCOMPARE(peer_->asked("react").last()["emoji"], "🎉");
+        QTRY_COMPARE(toasts_.last(), text("Could not react") + ": " + goingOn(daemonText("This chat does not allow that reaction")));
+        QVERIFY(!again_);
         QSignalSpy dropped(chat_.get(), &Conversation::fileDropped);
         chat_->dropFile("m");
         QTRY_COMPARE(dropped.size(), 1);
@@ -2858,7 +2907,7 @@ private Q_SLOTS:
         QTRY_VERIFY(!link_->up());
         chat_->sendText("hello");
         QCOMPARE(entry_, "hello");
-        QCOMPARE(toasts_.last(), text("not connected to the background service"));
+        QCOMPARE(toasts_.last(), text("Could not send the message") + ": " + goingOn(text("Confluence is not running")));
         // Blank lines are not worth keeping; anything else is.
         write("\n ");
         chat_->sendText("again");

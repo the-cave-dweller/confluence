@@ -631,6 +631,25 @@ private Q_SLOTS:
     }
 
     // It was hidden, as while something plays, or minimized.
+    void whatFailedIsAskedForOnceMoreByItsNote()
+    {
+        QSignalSpy toasts(&p_->shell, &Shell::toast), offered(&p_->shell, &Shell::offered);
+        int first = 0, second = 0;
+        p_->shell.tell("no way", {});
+        QCOMPARE(toasts.size(), 1);
+        QCOMPARE(toasts.first().first().toString(), "no way");
+        p_->shell.tell("one", [&first] { ++first; });
+        p_->shell.tell("two", [&second] { ++second; });
+        QCOMPARE(offered.size(), 2);
+        // The note of the first is gone, and it is done once.
+        p_->shell.again(offered.first().at(1).toInt());
+        p_->shell.again(offered.last().at(1).toInt());
+        p_->shell.again(offered.last().at(1).toInt());
+        QCOMPARE(first, 0);
+        QCOMPARE(second, 1);
+        QCOMPARE(toasts.size(), 1);
+    }
+
     void theWindowComesBackAsItWas()
     {
         QQuickWindow window;

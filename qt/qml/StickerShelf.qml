@@ -182,10 +182,18 @@ Item {
             }
         }
     }
+    EmptyPage {
+        objectName: "shelf-nothing"
+        anchors.fill: parent
+        visible: view.managing && view.empty && view.looked
+        icon: "confluence-sticker-symbolic"
+        title: T.of("No stickers here")
+        help: T.of("Save the ones you receive, or import pictures and packs from the sticker panel.")
+    }
     Txt {
         anchors.centerIn: parent
         width: Math.min(parent.width - 48, 420)
-        visible: view.empty && view.looked
+        visible: !view.managing && view.empty && view.looked
         text: view.emptyText
         color: Theme.dim
         horizontalAlignment: Text.AlignHCenter

@@ -147,6 +147,14 @@ bool Tour::press(const QString &name, int nth)
     return true;
 }
 
+bool Tour::hover(const QString &name, int nth)
+{
+    if (!aim(name, nth))
+        return false;
+    mouse(QEvent::MouseMove, Qt::NoButton, Qt::NoButton);
+    return true;
+}
+
 bool Tour::tapOther(const QString &name, int nth)
 {
     if (!aim(name, nth))

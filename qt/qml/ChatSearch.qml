@@ -6,7 +6,7 @@ import Confluence
 // What was found in the conversation on screen, in the place of its messages.
 Item {
     id: results
-    property int most: 760
+    property int most: 860
     signal wanted(string message)
 
     function fill() {
@@ -85,11 +85,11 @@ Item {
         anchors.horizontalCenter: parent.horizontalCenter
         y: list.count === 0 ? 40 : parent.height - height - 10
     }
-    Txt {
+    EmptyPage {
         objectName: "found-nothing"
-        anchors.centerIn: parent
+        anchors.fill: parent
         visible: Found.nothing
-        text: T.of("No results")
-        color: Theme.dim
+        icon: "search"
+        title: T.fill("Nothing found for “{}”", Found.query.trim())
     }
 }

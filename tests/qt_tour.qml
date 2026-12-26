@@ -22,7 +22,12 @@ Item {
     function until(check) { return [() => check() ? undefined : false, 350]; }
     function hold(name, nth) { return [[() => { tour.press(name, nth ?? 0); }, 1000], [() => { tour.release(); }, 250]]; }
     function act(name, parameter) { return [() => { App.act(name, parameter ?? ""); }, 500]; }
-    function closeDialog() { return tap(narrow ? "dialog-back" : "dialog-close"); }
+    // Out of the page that is over the others: some of them have no more than
+    // the way back.
+    function outOf() { return tour.find("dialog-close") ? "dialog-close" : tour.find("dialog-back") ? "dialog-back" : ""; }
+    function closeDialog() { return [() => { tour.tap(outOf(), -1); }, 450]; }
+    // The account that the daemon has for tests.
+    function linkDemo() { return [act("add-account"), tap("net-demo"), until(() => count("chat-row") >= 4 && !tour.find("linked"))]; }
     function check(what, ok) {
         return [() => {
             if (ok())
@@ -186,12 +191,7 @@ Item {
         return [
             wait(900), shot("01-empty"),
             tap("main-menu"), shot("02-menu"), key(Qt.Key_Escape),
-            tap("instead-action"), shot("03-networks"),
-            tap("net-telegram"), wait(300), shot("04-telegram"), tap("dialog-back"),
-            tap("net-whatsapp"), shot("05-whatsapp"), tap("dialog-back"),
-            tap("net-matrix"), shot("06-matrix"), tap("dialog-back"),
-            tap("net-demo"),
-            until(() => count("chat-row") >= 4 && !tour.find("net-demo")), wait(600), shot("07-list"),
+            ...linkDemo(), wait(600), shot("07-list"),
             // The daemon keeps the tab and the toggles.
             pickTab("whatsapp"), [() => { Chats.unreadOnly = true; }, 300], until(() => Settings.value("interface.tab") === "whatsapp" && Settings.value("interface.unread_only") === true),
             check("both together", () => seen("wa-neighbours")), shot("07a-unread-in-a-tab"),
@@ -213,10 +213,10 @@ Item {
             open("media"), until(() => count("bubble") > 1), shot("08a-media"),
             until(() => viewOf("m-photo") === "here" && viewOf("m-video") === "here" && viewOf("m-song") === "here" && viewOf("m-voice-2") === "here" && viewOf("m-gone") === "gone"),
             check("a document waits", () => viewOf("m-doc") === "remote" && viewOf("m-flaky") === "remote" && viewOf("m-big") === "remote"), shot("08b-media-here"),
-            ...tapMessage("file-button", "m-flaky"), until(() => viewOf("m-flaky") === "failed"), shot("08c-failed"), check("it says why", () => saidLast("Connection lost")),
+            ...tapMessage("file-button", "m-flaky"), until(() => viewOf("m-flaky") === "failed"), shot("08c-failed"), check("it says why", () => saidUnreached("Could not download")),
             ...tapMessage("file-button", "m-flaky"), until(() => viewOf("m-flaky") === "here"),
             ...tapMessage("media-tile", "m-big"), until(() => messageOf("m-big").percent >= 15), shot("08d-big-comes"),
-            ...tapMessage("media-tile", "m-big"), until(() => viewOf("m-big") === "remote"), check("it was stopped, without a word", () => saidLast("Connection lost")),
+            ...tapMessage("media-tile", "m-big"), until(() => viewOf("m-big") === "remote"), check("it was stopped, without a word", () => saidUnreached("Could not download")),
             ...tapMessage("media-tile", "m-photo"), check("the picture is seen", () => viewing("m-photo")), shot("08e-photo"),
             key(Qt.Key_Right), check("then the video, which waits", () => viewing("m-video") && !film().playing), until(() => film().drawn || film().length > 0), shot("08f-video"),
             key(Qt.Key_Escape), check("closed", () => !tour.find("viewer-pages")),
@@ -320,10 +320,9 @@ Item {
     // Out of all of them, however deep.
     function closeAll() {
         return [() => {
-            const out = narrow ? "dialog-back" : "dialog-close";
-            if (!tour.find(out))
+            if (outOf() === "")
                 return;
-            tour.tap(out);
+            tour.tap(outOf(), -1);
             return false;
         }, 300];
     }
@@ -353,7 +352,7 @@ Item {
         const greyed = (reason, ...names) => check("they wait: " + names.join(), () => names.every(name => rowOn(name).greyed && rowOn(name).note === T.of(reason) && tour.find(name)?.subtitle === T.of(reason)));
         let sent = 0;
         return [
-            until(() => count("chat-row") >= 6), tap("main-menu"), shot("s0-menu"), check("three things", () => count("menu-entry") === 3), tap("menu-entry", 0),
+            until(() => count("chat-row") >= 6), tap("main-menu"), shot("s0-menu"), offers("what there is, and the keys only where there is room for them", ["Settings", "Sticker manager", ...(narrow ? [] : ["Keyboard shortcuts"]), "About Confluence"]), tap("menu-entry", 0),
             until(() => Preferences.about.storage.summary !== ""), shot("s1-index"),
             check("seven pages", () => Preferences.pages.every(page => tour.find("page-" + page)) && Preferences.pages.length === 7), check("large enough", () => fingers("page-general")),
             check("nothing was changed", () => changes().length === 0),
@@ -413,7 +412,7 @@ Item {
             tap("accounts.connect.telegram-1"), light("telegram-1", "trying"), wait(100), shot("s8c-connecting"), light("telegram-1", "well"),
             tap("account", 3), wait(300), rowsFit("an account"), shot("s8d-beeper"), check("two networks are off", () => Preferences.accounts["beeper-1"].networks.filter(one => one.light === "failed").length === 2 && count("bridge") === 5),
             reveal("reconnect"), tap("reconnect"), light("beeper-1", "trying"), light("beeper-1", "well"), check("asked once", () => asked("reconnect_account") === 1), tap("dialog-back"), wait(200),
-            tap("account", 2), wait(300), shot("s8e-signed-out"), check("there is a way back", () => count("relink") === 1 && count("unlock") === 1), tap("relink"), wait(300), shot("s8f-link-again"), closeDialog(), wait(200), ...(narrow ? [closeDialog(), wait(200)] : []),
+            tap("account", 2), wait(300), shot("s8e-signed-out"), check("there is a way back", () => count("relink") === 1 && count("unlock") === 1), tap("relink"), wait(300), shot("s8f-link-again"), closeDialog(), wait(200),
             reveal("unlock"), tap("unlock"), wait(200), shot("s8g-unlock"), tap("ask-cancel"), closeAll(), ...talk("broken"),
             act("accounts"), tap("account", 2), wait(300), shot("s8h-broken"), check("the whole of what is wrong", () => shownIn("account-problem") === T.of("Connection lost")), tap("dialog-back"), wait(200),
             tap("account", 4), wait(300), reveal("remove-account"), tap("remove-account"), wait(200), shot("s8i-remove"), tap("ask-accept"), wait(300), shot("s8j-leaving"), check("it is leaving", () => Accounts.leaving.length === 1),
@@ -496,13 +495,6 @@ Item {
             tap("manager-more"), pick("Remove the copies"), shot("54b-undo"), tap("ask-accept"), wait(200),
             check("the copies are being removed", () => Library.syncText === T.fill("Removing the copies… {} left", 14)), shot("54c-removing"),
             until(() => Library.syncText === T.fill2("{} is missing {} stickers", "Telegram", 6)), check("nothing is left to undo", () => Library.syncCopies === 0), closeAll(),
-            act("add-account"), tap("net-telegram"), wait(200), shot("55-telegram-api"), tap("tg-qr"), wait(700), shot("56-telegram-qr"),
-            tap("dialog-back"), tap("dialog-back"), tap("net-whatsapp"), tap("wa-qr"), wait(700), shot("57-whatsapp-qr"),
-            tap("dialog-back"), tap("wa-phone"), tap("wa-number"), type("34600000001"), shot("58-phone"), tap("wa-get"), wait(700), shot("59-code"),
-            [() => { SignIn.cancel(); SignIn.begin({ kind: "beeper", email: "a@example.org" }); }, 1000], shot("60-input"),
-            [() => { SignIn.cancel(); SignIn.begin({ kind: "matrix_sso", homeserver: "example.org" }); }, 1000], shot("61-browser"),
-            [() => { SignIn.cancel(); SignIn.begin({ kind: "matrix_password", homeserver: "example.org", user: "a", password: "b" }); }, 1000], shot("62-failed"),
-            [() => { SignIn.cancel(); }, 100], tap("dialog-back"), tap("dialog-back"), tap("dialog-back"), closeDialogIfAny(),
             tap("attach"), tap("menu-entry", 1), wait(600), check("the file dialog opens", () => Ui.host.files.item !== null), [() => { Ui.host.files.item.close(); }, 400],
             act("accounts"), shot("63-accounts"), tap("account", 0), wait(300), reveal("remove-account"), tap("remove-account"), shot("64-remove"), tap("ask-cancel"), closeAll(),
             tap("entry"), type("video"), enter(), until(() => Calls.phase === "ringing"), wait(300), shot("65-ringing"),
@@ -786,7 +778,7 @@ Item {
             // Taps in the conversation.
             ...tapMessage("play", "voice-running"), until(() => viewOf("voice-running") === "remote"), check("a tap stops it", () => asked("cancel_transfer") === 1 && root.said.length === 0),
             ...tapMessage("play", "voice-remote"), until(() => viewOf("voice-remote") === "here"), until(() => Player.playing), check("it plays by itself", () => Player.message === "voice-remote"), shot("a1-voice"), tap("bar-close"),
-            ...tapMessage("file-button", "file-remote"), until(() => viewOf("file-remote") === "failed"), check("it says why", () => saidLast("Connection lost")), wait(100), shot("a2-failed"),
+            ...tapMessage("file-button", "file-remote"), until(() => viewOf("file-remote") === "failed"), check("it says why", () => saidUnreached("Could not download")), wait(100), shot("a2-failed"),
             ...tapMessage("file-button", "file-remote"), until(() => viewOf("file-remote") === "here"),
             [() => { root.said = []; before = asked("fetch_media"); }, 10], ...tapMessage("file-button", "file-gone"), until(() => asked("fetch_media") > before), wait(300),
             check("still gone, which the message says already", () => viewOf("file-gone") === "gone" && root.said.length === 0),
@@ -1124,7 +1116,7 @@ Item {
     function sends() {
         const open = chat => [() => { App.openChat("demo-1", chat); }, 900];
         return [
-            wait(900), tap("instead-action"), tap("net-demo"), until(() => count("chat-row") >= 4 && !tour.find("net-demo")), wait(1200),
+            wait(900), ...linkDemo(), wait(1200),
             open("luis"), until(() => rowOf("demo-link") >= 0), ...goTo("demo-link"), wait(500), check("no card", () => count("link-card") === 0), shot("h0-link"),
             act("settings"), until(() => Settings.known), ...turnTo("privacy"), reveal("privacy.link_previews"), tap("privacy.link_previews"), wait(300), closeAll(),
             ...goTo("demo-link"), until(() => messageOf("demo-link").card?.link === "https://example.org/"), wait(300), noOverflow("the card"), shot("h1-link-card"),
@@ -1362,7 +1354,7 @@ Item {
             type(" y más"), key(Qt.Key_Escape), check("only that is left", () => up() && without("details-name-field") && shownIn("details-name") === "Huerto del barrio"),
             tap("details-name-change"), all, type("Huerto nuevo"), key(Qt.Key_Return), check("on its way", () => ChatInfo.naming && shownIn("details-name") === "Huerto nuevo" && Chat.name === "Huerto del barrio"), shot("03b-on-its-way"),
             until(() => !ChatInfo.naming && Chat.name === "Huerto nuevo"),
-            tap("details-name-change"), all, type("fail"), key(Qt.Key_Return), until(() => saidLast("Connection lost")), check("the one it had", () => shownIn("details-name") === "Huerto nuevo"), shot("03c-refused"),
+            tap("details-name-change"), all, type("fail"), key(Qt.Key_Return), until(() => saidUnreached("Could not change the chat")), check("the one it had", () => shownIn("details-name") === "Huerto nuevo"), shot("03c-refused"),
             tap("details-topic-change"), shot("04-describing"), all, type("Riego y semillas"), tap("details-topic-accept"), until(() => !ChatInfo.describing), check("what it is about now", () => shownIn("details-topic") === "Riego y semillas" && lastAsked("administer").action.do === "describe"), wait(3000),
 
             // Its members, looked for, and what is done with them.
@@ -1452,7 +1444,7 @@ Item {
             check("so it was asked", () => lastAsked("delete_chat").for_everyone === true),
             ...menuOfChat("noor"), offers("a network that keeps it all", ["Mark as read", "Pin", "Mute", "Archive", "Clear on this device", "Delete chat"]), pick("Clear on this device"), says(T.of("Clear this chat?")), shot("r5-clear-here"), tap("ask-cancel"),
             ...menuOfChat("loft"), offers("one that was left", ["Mark as unread", "Pin", "Mute", "Archive", "Clear chat", "Delete chat"]), shot("r6-left"), key(Qt.Key_Escape),
-            [() => { root.said = []; }, 10], ...menuOfChat("general"), pick("Pin"), until(() => root.said.length > 0), check("it says why, and nothing changes", () => saidLast("Connection lost") && !chatNamed("general").pinned), shot("r6a-refused"),
+            [() => { root.said = []; }, 10], ...menuOfChat("general"), pick("Pin"), until(() => root.said.length > 0), check("it says why, and nothing changes", () => saidUnreached("Could not change the chat") && !chatNamed("general").pinned), shot("r6a-refused"),
             ...menuOfChat("readers"), pick("Leave"), says(T.fill("Leave {}?", "Club de lectura"), T.of("You will leave the group.")), shot("r7-leave"), tap("ask-accept"), until(() => asked("leave_chat") === 1), wait(400),
             ...menuOfChat("readers"), offers("it can be deleted now", ["Mark as read", "Pin", "Mute", "Archive", "Clear chat", "Delete chat"]), key(Qt.Key_Escape),
             ...menuOfChat("office"), pick("Delete and leave"), says(T.fill("Delete and leave {}?", "Oficina"), T.of("You will leave the group.")), shot("r7a-delete-and-leave"), tap("ask-accept"), until(() => !listed().includes("office")), wait(400),
@@ -1484,9 +1476,9 @@ Item {
             [() => { tour.find("person-field").forceActiveFocus(); }, 50], type("inigo"), until(() => people().join() === "Íñigo Sáenz"), wait(500), shot("n2-found"),
             [() => { tour.find("person-field").text = ""; }, 100], type("nobody at all"), until(() => count("nobody") === 1), check("nobody", () => tour.find("nobody").text === T.of("No results")), shot("n2a-nobody"),
             // Why the service cannot say who there is, and a number however it is written.
-            [() => { tour.find("person-field").text = ""; root.said = []; }, 100], type("fail"), until(() => count("nobody") === 1 && tour.find("nobody").text === T.of("Connection lost")), check("no note for it", () => root.said.length === 0), shot("n2c-trouble"),
+            [() => { tour.find("person-field").text = ""; root.said = []; }, 100], type("fail"), until(() => count("nobody") === 1 && tour.find("nobody").text === unreached("Could not load the list")), check("no note for it", () => root.said.length === 0), shot("n2c-trouble"),
             [() => { tour.find("person-field").text = ""; }, 100], type("(611) 000-014"), until(() => people().join() === "Íñigo Sáenz"), shot("n2d-number"),
-            [() => { tour.find("person-field").text = ""; root.said = []; }, 100], type("nadie"), until(() => people().join() === "Nadie"), key(Qt.Key_Return), until(() => root.said.length > 0), check("it says why", () => saidLast("Connection lost") && count("people") === 1), shot("n2b-refused"),
+            [() => { tour.find("person-field").text = ""; root.said = []; }, 100], type("nadie"), until(() => people().join() === "Nadie"), key(Qt.Key_Return), until(() => root.said.length > 0), check("it says why", () => saidUnreached("Could not open the chat") && count("people") === 1), shot("n2b-refused"),
             [() => { tour.find("person-field").text = ""; }, 100], type("+34 699 111 222"), until(() => people().join() === "+34 699 111 222"), shot("n3-address"),
             // Return behind the last figure waits for whom the service finds.
             [() => { tour.find("person-field").text = ""; }, 100], [() => { tour.find("person-field").text = "+34 699 111 222"; tour.key(Qt.Key_Return, 0); }, 10], check("not yet", () => Chat.name !== "+34 699 111 222"), until(() => Chat.name === "+34 699 111 222"), wait(300), check("it is open", () => count("people") === 0 && App.chatShown), shot("n3a-begun"),
@@ -1497,7 +1489,7 @@ Item {
             ...begin, tap("new-group"), until(() => count("person") > 4), wait(200), check("not yet", () => !tour.find("group-create").enabled && tour.find("group-note").text === T.of("Add at least one person")), shot("n4-group"),
             tap("person", 0), tap("person", 2), [() => { tour.find("person-field").forceActiveFocus(); }, 50], type("joaquin"), until(() => count("person") === 1), wait(300), tap("person"), check("three of them", () => count("person-chip") === 3 && !tour.find("group-create").enabled),
             check("large enough", () => fingers("person") && (!narrow || fingers("person-chip")) && fingers("group-name") && fingers("group-create")), tap("group-name"), type("fail"), check("now it can", () => tour.find("group-create").enabled), shot("n4a-filled"),
-            tap("group-create"), until(() => tour.find("group-note")?.text === T.of("Connection lost")), check("nothing is lost", () => count("person-chip") === 3 && tour.find("group-name").text === "fail"), shot("n4b-failed"),
+            tap("group-create"), until(() => tour.find("group-note")?.text === unreached("Could not create the group")), check("nothing is lost", () => count("person-chip") === 3 && tour.find("group-name").text === "fail"), shot("n4b-failed"),
             key(Qt.Key_Escape), check("the first page", () => count("group-name") === 0 && count("new-group") === 1), tap("new-group"), until(() => count("person-chip") === 3), tap("person-chip"), check("one less", () => count("person-chip") === 2),
             [() => { const field = tour.find("group-name"); field.forceActiveFocus(); field.selectAll(); }, 50], type("Sierra"), key(Qt.Key_Return), until(() => Chat.name === "Sierra"), wait(400), check("it is open", () => count("group-name") === 0 && App.chatShown), shot("n5-made"),
             check("with those", () => lastAsked("create_group").members.length === 2 && lastAsked("create_group").name === "Sierra"), ...leaveChat(), wait(300), check("on top of the list", () => listed()[0] === Chat.chat), shot("n5a-in-the-list"),
@@ -1739,7 +1731,7 @@ Item {
         const answered = "Llevo el";
         let places = "", id = "";
         return [
-            wait(900), tap("instead-action"), tap("net-demo"), until(() => count("chat-row") >= 4 && !tour.find("net-demo")), wait(1200),
+            wait(900), ...linkDemo(), wait(1200),
             check("no chat is open", () => !Chat.open && (narrow || count("no-chat") === 1)), shot("70-list"),
 
             // Who is there. Nothing moves when that changes.
@@ -1870,8 +1862,12 @@ Item {
     Connections {
         target: App
         function onToast(text) { root.said.push(text); }
+        function onOffered(text) { root.said.push(text); }
     }
     function saidLast(english) { return root.said[root.said.length - 1] === T.of(english); }
+    // What did not work because a network is not reached.
+    function unreached(action) { return T.of(action) + ": " + T.of("no connection"); }
+    function saidUnreached(action) { return root.said[root.said.length - 1] === unreached(action); }
     function row(name) {
         for (let n = 0, item; (item = tour.find("chat-row", n)); ++n)
             if (item.name === name)
@@ -1918,10 +1914,11 @@ Item {
             // A text that is not taken is back in the entry, with its reply.
             ...hold("bubble", -1), tap("menu-entry", 0), type(written), enter(),
             until(() => entry().text === written), check("with its reply", () => Chat.reply.id === "m13"),
-            check("it says why", () => saidLast("WhatsApp is not connected")), wait(200), shot("83-text-back"),
+            check("it says why", () => saidUnreached("Could not send the message")), wait(200), shot("83-text-back"),
             enter(), wait(500), check("the second time it is taken", () => entry().text === "" && Chat.reply.id === undefined), shot("84-text-sent"),
             // The next note waits until this one has gone.
             wait(3000), type("odd"), enter(), until(() => entry().text === "odd"), wait(300), shot("85-not-understood"),
+            check("it says that too", () => root.said[root.said.length - 1] === T.of("Could not send the message") + ": " + T.fill("the background service gave an answer that is not understood: {}", "something_new")),
             [() => { entry().clear(); }, 100],
 
             // The daemon goes away in a call, while something is being written.
@@ -1940,9 +1937,8 @@ Item {
     }
     function closeDialogIfAny() {
         return [() => {
-            const name = narrow ? "dialog-back" : "dialog-close";
-            if (tour.find(name))
-                tour.tap(name);
+            if (outOf() !== "")
+                tour.tap(outOf(), -1);
         }, 400];
     }
 
@@ -2222,12 +2218,12 @@ Item {
             // not possible.
             ...(narrow ? [goToSection("pack:telegram:office"), [() => { tour.find("sticker-shelf").contentY += 90; }, 300], eachItsMark, check("large enough", () => fingers("network-mark")), nothingCut("the marks"), shot("n23-heading-states")] : []),
             goToSection("pack:telegram:office"), tapMark("pack:telegram:office", "telegram"), check("it asks", () => questionSays().startsWith(T.fill("Remove this pack from your {} account?", "Telegram"))), nothingCut("the question"), shot("n23-remove-native-ask"), tap("ask-cancel"), check("nothing was asked for", () => asked("set_pack_network") === 0),
-            tapMark("pack:telegram:office", "whatsapp"), until(() => tour.find("toast-undo")), check("at once", () => lastAsked("set_pack_network").present === false && looks("pack:telegram:office", "full", "busy")()), nothingCut("the note"), shot("n23-taken-off"),
-            until(looks("pack:telegram:office", "full", "out")), shot("n23-taken-out"), tap("toast-undo"), check("back again", () => lastAsked("set_pack_network").present === true && lastAsked("set_pack_network").pack === "telegram:office"), until(looks("pack:telegram:office", "full", "ring")),
+            tapMark("pack:telegram:office", "whatsapp"), until(() => tour.find("toast-act")), check("at once", () => lastAsked("set_pack_network").present === false && looks("pack:telegram:office", "full", "busy")()), nothingCut("the note"), shot("n23-taken-off"),
+            until(looks("pack:telegram:office", "full", "out")), shot("n23-taken-out"), tap("toast-act"), check("back again", () => lastAsked("set_pack_network").present === true && lastAsked("set_pack_network").pack === "telegram:office"), until(looks("pack:telegram:office", "full", "ring")),
             // Two in a row leave the same words: what is taken back is the last.
-            goToSection("pack:telegram:cats"), tapMark("pack:telegram:cats", "whatsapp"), until(() => tour.find("toast-undo")),
-            goToSection("pack:telegram:office"), tapMark("pack:telegram:office", "whatsapp"), until(looks("pack:telegram:office", "full", "out")), check("both were", () => lastAsked("set_pack_network").present === false && lastAsked("set_pack_network").pack === "telegram:office" && tour.find("toast-undo") !== null),
-            tap("toast-undo"), check("the last one", () => lastAsked("set_pack_network").present === true && lastAsked("set_pack_network").pack === "telegram:office"), until(looks("pack:telegram:office", "full", "ring")), check("no other note", () => tour.find("toast") === null),
+            goToSection("pack:telegram:cats"), tapMark("pack:telegram:cats", "whatsapp"), until(() => tour.find("toast-act")),
+            goToSection("pack:telegram:office"), tapMark("pack:telegram:office", "whatsapp"), until(looks("pack:telegram:office", "full", "out")), check("both were", () => lastAsked("set_pack_network").present === false && lastAsked("set_pack_network").pack === "telegram:office" && tour.find("toast-act") !== null),
+            tap("toast-act"), check("the last one", () => lastAsked("set_pack_network").present === true && lastAsked("set_pack_network").pack === "telegram:office"), until(looks("pack:telegram:office", "full", "ring")), check("no other note", () => tour.find("toast") === null),
             goToSection("pack:telegram:cats"), check("the first one stays off", looks("pack:telegram:cats", "full", "out")), tapMark("pack:telegram:cats", "whatsapp"), until(looks("pack:telegram:cats", "full", "ring")),
             goToSection("pack:telegram:waves"), [() => { root.said = []; before = asked("set_pack_network"); }, 10], tapMark("pack:telegram:waves", "whatsapp"), check("why not", () => root.said.join() === "WhatsApp does not take stickers this long" && asked("set_pack_network") === before), nothingCut("why not"), shot("n23-refused"),
             tapMark("pack:telegram:waves", "whatsapp"), check("then it is tried", () => asked("set_pack_network") === before + 1), until(looks("pack:telegram:waves", "full", "refused")), wait(3500),
@@ -2302,13 +2298,135 @@ Item {
         ];
     }
 
+    // Every way to link an account, as far as the daemon goes with one that
+    // stands for it: no network is asked for anything.
+    function step(name) { return until(() => SignIn.step === name); }
+    function add(network) { return [act("add-account"), tap("net-" + network), wait(250)]; }
+    function over(what, first, second) { return check(what, () => tour.find(first).mapToItem(null, 0, 0).y < tour.find(second).mapToItem(null, 0, 0).y); }
+    // Writes in place of what is in a field that has the keyboard.
+    function instead(text) { return [key(Qt.Key_A, Qt.ControlModifier), type(text)]; }
+    function linking() {
+        const bare = check("nothing is behind it", () => !Ui.host.listed && count("instead") === 0);
+        const steps = (many, now) => check(many + " steps, at " + now, () => count("step") + count("step-done") + count("step-later") === many && count("step-done") === now && count("step") === 1);
+        // On the other device nobody knows how far the user is.
+        const elsewhere = check("3 steps, all alike", () => count("step") === 3 && count("step-done") + count("step-later") === 0);
+        return [
+            until(() => tour.find("welcome")), wait(300), shot("01-welcome"), bare, scheme(tour.option("SCHEME") === "light" ? "dark" : "light"), shot("01b-welcome-other-scheme"), scheme(tour.option("SCHEME") || "dark"),
+            key(Qt.Key_K, Qt.ControlModifier), check("no search over nothing", () => !tour.find("search-field")), tap("main-menu"), shot("01c-menu"), check("the keys only where there is room for them", () => entries().includes(T.of("Keyboard shortcuts")) === !narrow), key(Qt.Key_Escape),
+            key(Qt.Key_Comma, Qt.ControlModifier), wait(300), check("the settings are there", () => tour.find("page-general") !== null), closeAll(),
+
+            tap("welcome-whatsapp"), wait(250), shot("02-whatsapp"), over("what this device can do comes first", ...(narrow ? ["phone-number", "scan"] : ["scan", "phone-number"])), check("and only a phone brings its keyboard at once", () => tour.find("phone-number").activeFocus === narrow),
+            tap("scan"), step("qr"), wait(200), shot("03-whatsapp-qr"), elsewhere, tap("dialog-back"), check("given up", () => SignIn.step === "idle"),
+            tap("phone-number"), check("not yet", () => !tour.find("get-code").enabled), type("+34 612-345 670"), check("where that is", () => tour.find("field-prefix").text === "🇪🇸"), shot("04-whatsapp-number"),
+            tap("get-code"), step("failed"), wait(200), shot("05-failed"), tap("link-again"), step("failed"), tap("link-elsewhere"), wait(200), check("what was typed is still there", () => tour.find("phone-number").text === "+34 612-345 670"),
+            tap("phone-number"), key(Qt.Key_Backspace), type("1"), enter(), step("code"), wait(200), shot("06-code"), check("it says how long", () => /0:5\d|1:00/.test(shownIn("code-left"))), tap("code-copy"), check("copied", () => shownIn("code-copy") === T.of("Code copied")), shot("06b-copied"),
+            step("done"), wait(100), shot("07-linked"), until(() => count("chat-row") > 0 && !tour.find("linked")), wait(500), check("no welcome any more", () => !tour.find("welcome")), shot("08-first-chats"),
+
+            ...add("telegram"), shot("10-telegram"), ...(narrow ? [] : [tap("phone-number")]), type("15550112"), enter(), step("input"), wait(200), shot("11-telegram-code"), steps(3, 1), type("1234"), check("not yet", () => SignIn.step === "input"),
+            type("5"), check("the last one sends it", () => SignIn.step !== "input"), step("done"), wait(100), shot("12-telegram-linked"), until(() => !tour.find("linked")),
+            ...add("telegram"), tap("scan"), step("qr"), wait(200), shot("13-telegram-qr"), elsewhere, closeDialog(), check("given up", () => SignIn.step === "idle"),
+
+            ...add("beeper"), shot("20-beeper"), check("not yet", () => !tour.find("send-code").enabled), type("someone@example.org"), enter(), step("input"), wait(200), shot("21-beeper-code"), steps(3, 1), type("123456"), step("done"), until(() => !tour.find("linked")),
+
+            ...add("matrix"), shot("30-matrix"), over("the browser comes first", "matrix-browser", "matrix-user"), check("the usual server", () => count("homeserver-address") === 0), tap("homeserver"), wait(300), shot("31-matrix-server"),
+            tap("homeserver-address"), ...instead("example.org"), tap("matrix-user"), type("nora"), tap("matrix-password"), type("anything"), shot("32-matrix-password"), enter(), until(() => SignIn.step === "done"), wait(100), shot("33-matrix-linked"), until(() => !tour.find("linked")),
+            ...add("matrix"), tap("matrix-browser"), step("input"), wait(200), shot("34-matrix-asks"), check("nobody reads it", () => SignIn.secret && tour.find("answer").echoMode === TextInput.Password), type("anything"), enter(), step("done"), until(() => !tour.find("linked")),
+            act("accounts"), wait(300), shot("40-accounts"), closeAll(),
+        ];
+    }
+
+    // The same with a daemon where more goes wrong, and with WhatsApp for
+    // Android on the same device.
+    function signin() {
+        const problem = words => check("why: " + words, () => shownIn("link-problem") === words);
+        return [
+            until(() => tour.find("welcome")), tap("welcome-whatsapp"), wait(250), shot("a0-with-android"), over("on this device before all others", "wa-android", narrow ? "phone-number" : "scan"),
+            tap("wa-android"), wait(250), shot("a1-android"), type("34600000009"), enter(), step("code"), wait(150), shot("a2-android-code"), check("it is ready to be pasted", () => SignIn.copied),
+            tap("android-type"), check("it is being typed", () => SignIn.typing), until(() => !SignIn.typing), until(() => SignIn.expired), wait(100), shot("a3-expired"), check("nothing to do with an old one", () => count("code-copy") + count("android-type") + count("android-open") === 0),
+            tap("code-again"), step("code"), check("a new one", () => !SignIn.expired), tap("android-open"), until(() => tour.read(tour.option("ANDROID")).trim().split("\n").length === 2), check("what the helper was told", () => tour.read(tour.option("ANDROID")) === "root\ntype ABCD2345\nlaunch\n" || tour.read(tour.option("ANDROID")) === "type ABCD2345\nlaunch\n"),
+            tap("dialog-back"), wait(200), check("where it was", () => tour.find("get-code") && !tour.find("scan")), tap("dialog-back"), wait(200),
+
+            tap("phone-number"), ...instead("34600000000"), tap("get-code"), step("failed"), wait(200), problem(T.of("This number is not on WhatsApp")), shot("b0-refused"), tap("link-elsewhere"), wait(200),
+            tap("scan"), step("qr"), step("failed"), wait(200), problem("Actualiza WhatsApp en el teléfono y vuelve a intentarlo"), shot("b1-old-app"), tap("link-again"), step("qr"), step("done"), wait(100), shot("b2-linked"),
+            until(() => !tour.find("linked")), wait(300), check("no chats yet", () => Chats.state === "no-chats" && !tour.find("welcome")), shot("b3-no-chats"),
+
+            ...add("telegram"), shot("c0-credentials"), tap("phone-number"), type("34600000002"), enter(), step("input"), type("00000"), until(() => SignIn.words.includes(T.of("That code is not right."))), wait(200), shot("c1-wrong-code"),
+            type("12345"), check("after a mistake, only when it is sent", () => SignIn.step === "input"), tap("answer-send"), until(() => SignIn.secret), wait(200), shot("c2-password"), check("the third step", () => SignIn.at === 2),
+            type("wrong"), enter(), until(() => SignIn.step === "input" && SignIn.words !== ""), wait(700), shot("c3-wrong-password"), type("the cat"), enter(), step("done"), until(() => !tour.find("linked")),
+            ...add("telegram"), tap("phone-number"), type("34600000003"), enter(), step("input"), type("99999"), step("failed"), wait(200), shot("c4-too-many"), tap("link-elsewhere"), wait(250),
+            // The daemon goes away in the middle of it, and is there again.
+            tap("phone-number"), enter(), step("input"), type("77777"), step("failed"), wait(200), problem(T.of("Confluence is not running")), shot("c5-service-away"), until(() => Accounts.notice !== T.of("Background service not reachable")), wait(300), tap("link-again"), step("input"), wait(200), shot("c6-once-more"), closeDialog(),
+
+            // What it needs is asked for as soon as it is there.
+            ...add("beeper"), type("nora@example.org"), enter(), step("input"), type("123456"), step("done"), wait(100), shot("d0-beeper-linked"), until(() => tour.find("ask-cancel")), wait(300), shot("d1-recovery-key"), tap("ask-cancel"),
+
+            ...add("matrix"), tap("homeserver"), wait(300), tap("homeserver-address"), ...instead("fail.example.org"), tap("matrix-browser"), step("failed"), wait(200), problem("No se encontró un servidor de Matrix con esa dirección: sin conexión"), shot("e0-no-server"), tap("link-elsewhere"), wait(300),
+            check("the server is still there", () => tour.find("matrix-browser").enabled), tap("homeserver"), wait(300), tap("homeserver-address"), ...instead("matrix.org"), tap("matrix-browser"), step("browser"), wait(200), shot("e1-browser"),
+            step("done"), until(() => !tour.find("linked")),
+            ...add("matrix"), tap("matrix-user"), type("nora"), tap("matrix-password"), type("wrong"), tap("matrix-go"), step("failed"), wait(200), problem("El servidor rechazó el usuario o la contraseña"), shot("e2-rejected"), tap("link-elsewhere"), wait(200),
+            check("no password is kept", () => tour.find("matrix-password").text === "" && tour.find("matrix-user").text === "nora"),
+            // Escape is the way out, and nothing goes on behind it.
+            [() => { root.said = []; }, 10], tap("matrix-browser"), step("browser"), key(Qt.Key_Escape), wait(300), check("closed, and given up", () => !tour.find("dialog-close") && SignIn.step === "idle" && asked("login_cancel") > 0), wait(3500), check("nobody was linked", () => count("linked") === 0),
+        ];
+    }
+
+    // The window itself: its size, its keys, what is under the pointer, and
+    // what it says when something goes wrong.
+    function windowAgain() {
+        return [
+            until(() => count("chat-row") >= 6), check("the size it was left with", () => Ui.host.width === 780 && Ui.host.height === 640), shot("w9-as-it-was-left"),
+        ];
+    }
+    function windowFirst() {
+        const as = (width, wanted) => [[() => { tour.resize(width, 720); }, 500], check("the list at " + width, () => tour.find("chats").width === wanted), shot("w0-at-" + width)];
+        const bar = () => tour.find("hover-bar"), at = (message, x) => [() => { tour.off(x ?? 0, 0); tour.hover("bubble", nthOf("bubble", message)); }, 300];
+        const where = item => item.mapToItem(null, 0, 0);
+        const marta = [() => { App.openChat("whatsapp-1", "marta"); }, 800];
+        const again = [
+            // What did not work is asked for once more by its note.
+            ...leaveChat(), ...menuOfChat("general"), pick("Pin"), until(() => tour.find("toast-act")), check("it says why", () => saidUnreached("Could not change the chat") && shownIn("toast-act") === T.of("Try again")), wait(200), shot("w6-try-again"),
+            [() => { root.said = []; }, 10], tap("toast-act"), until(() => root.said.length > 0), check("asked again, and refused again", () => asked("set_chat_pinned") === 2 && saidUnreached("Could not change the chat")), wait(5500), check("it goes by itself", () => !tour.find("toast-act")),
+            // What is wrong with an account, by its name.
+            marta, say("unlocked"), say("broken"), ...leaveChat(), until(() => Accounts.notice !== "" && Accounts.noticeLocked === ""), wait(300), shot("w7-an-account-fails"), check("whose it is", () => Accounts.notice.startsWith(T.fill("Problem with {}", "")) && !Accounts.notice.includes("Connection lost")),
+        ];
+        if (narrow)
+            return [until(() => count("chat-row") >= 6), marta, wait(400), at("a"), check("there is no mouse", () => !bar()), tap("chat-back"), tap("main-menu"), check("nor keys", () => !entries().includes(T.of("Keyboard shortcuts"))), key(Qt.Key_Escape), marta, ...again];
+        return [
+            until(() => count("chat-row") >= 6), ...as(720, 300), ...as(1100, 352), marta, ...as(1500, 420), [() => { tour.resize(1100, 720); }, 500],
+
+            // Beside the bubble under the pointer, on the side where there is room.
+            at("a"), check("beside theirs", () => bar() && where(bar()).x > where(tour.find("bubble", nthOf("bubble", "a"))).x), shot("w1-hover-theirs"), check("small", () => bar().height === 32 && tour.find("hover-react").width === 28),
+            at("b"), check("and mine", () => bar() && where(bar()).x + bar().width < where(tour.find("bubble", nthOf("bubble", "b"))).x), shot("w1b-hover-mine"),
+            [() => { tour.hover("chat-menu"); }, 400], check("other buttons have it too", () => tour.find("chat-menu").hovered), at("b"), [() => { tour.hover("hover-reply"); }, 900], check("it waits for the pointer", () => bar()), check("and has a name", () => shownIn("tip") === T.of("Reply")), shot("w1c-over-it"), tap("hover-react"), wait(900), shot("w1d-reactions"), check("nothing lies over them", () => tour.find("hover-react").hovered && count("tip") === 0), check("only those", () => entries().length === 0 && count("reaction-pick") === 6 && bar()), tap("reaction-pick", 1), until(() => lastAsked("react")?.message === "b"), wait(200),
+            at("a"), tap("hover-reply"), check("it is answered", () => Chat.reply.id === "a" && !bar() && tour.find("entry").activeFocus), shot("w2-reply"), key(Qt.Key_Escape), check("not any more", () => Chat.reply.id === undefined),
+            at("a"), [() => { tour.hover("entry"); }, 300], check("gone with the pointer", () => !bar()),
+
+            // Up, in an entry with nothing in it.
+            tap("entry"), key(Qt.Key_Up), check("the last one of mine", () => Chat.bar.who === T.of("Editing") && tour.find("entry").text.startsWith("Muy bien")), shot("w3-edit-last"), key(Qt.Key_Up), check("it is being changed already", () => Chat.bar.who === T.of("Editing")), key(Qt.Key_Escape), check("left as it was", () => Chat.bar.who === undefined && tour.find("entry").text === ""),
+
+            // From one chat to the next as the list has them.
+            [() => { root.other = Chat.chat; }, 10], key(Qt.Key_Down, Qt.AltModifier), wait(500), check("the next", () => Chat.chat === listed()[listed().indexOf(root.other) + 1]), shot("w4-next"), key(Qt.Key_Up, Qt.AltModifier), wait(500), check("and back", () => Chat.chat === root.other),
+            key(Qt.Key_F, Qt.ControlModifier), wait(300), check("to look for one", () => tour.find("search").checked), type("x"), shot("w4b-search"), type("yz"), wait(600), until(() => !Everywhere.looking), wait(200), shot("w4c-nothing-found"), check("nothing", () => count("not-found") === 1), key(Qt.Key_Escape),
+
+            // The keys themselves.
+            key(Qt.Key_Question, Qt.ControlModifier | Qt.ShiftModifier), wait(300), shot("w5-shortcuts"), check("all of them", () => count("shortcut") === 9), key(Qt.Key_Escape), wait(200), check("closed", () => !tour.find("shortcut")), tap("main-menu"), pick("Keyboard shortcuts"), check("from the menu too", () => count("shortcut") === 9), closeDialog(),
+            ...again,
+
+            // It is closed by the user and opened again. No window is larger
+            // than the screen, which is not that large here.
+            [() => { tour.resize(780, 640); tour.write(tour.option("AGAIN"), ""); }, 600],
+        ];
+    }
+
     function run(list) { steps = steps.concat(list); }
     Component.onCompleted: {
-        tour.resize(parseInt(tour.option("WIDTH")), parseInt(tour.option("HEIGHT")));
         const scene = tour.option("SCENE");
+        // There, the one it was left with is looked at.
+        if (scene !== "window" || tour.option("ROUND") !== "2")
+            tour.resize(parseInt(tour.option("WIDTH")), parseInt(tour.option("HEIGHT")));
         const motion = tour.option("MOTION");
         run([check("the motion asked for", () => !motion || Motion.choice === motion && Motion.on === (motion === "on")), scheme(tour.option("SCHEME") || "dark")]);
-        run(scene === "demo" ? demo() : scene === "calls" ? calls() : scene === "camera" ? camera() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "writing" ? writing() : scene === "stickers" ? stickers() : scene === "conversation" ? conversation() : scene === "states" ? states() : scene === "details" ? details() : scene === "photos" ? photos() : scene === "bubbles" ? bubbles() : scene === "groups" ? groups() : scene === "sends" ? sends() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "rows" ? list() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "trouble" ? trouble() : full());
+        run(scene === "demo" ? demo() : scene === "calls" ? calls() : scene === "camera" ? camera() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "writing" ? writing() : scene === "stickers" ? stickers() : scene === "conversation" ? conversation() : scene === "states" ? states() : scene === "details" ? details() : scene === "photos" ? photos() : scene === "bubbles" ? bubbles() : scene === "groups" ? groups() : scene === "sends" ? sends() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "rows" ? list() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "linking" ? linking() : scene === "signin" ? signin() : scene === "window" ? (tour.option("ROUND") === "2" ? windowAgain() : windowFirst()) : scene === "trouble" ? trouble() : full());
         run([[() => { tour.finish(0); }, 100]]);
         next.start();
     }

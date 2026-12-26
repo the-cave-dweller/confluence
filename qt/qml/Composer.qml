@@ -6,7 +6,7 @@ import Confluence
 // Where a message is written, a voice one recorded or a sticker chosen.
 Rectangle {
     id: composer
-    property int most: 760
+    property int most: 860
     // What the file dialog shows for them.
     readonly property string looks: "*.jpg *.jpeg *.jfif *.png *.gif *.webp *.heic *.heif *.avif *.jxl *.bmp *.svg *.tif *.tiff *.mp4 *.m4v *.mov *.webm *.mkv *.avi *.3gp *.mpg *.mpeg *.ogv"
     readonly property string sounds: "*.mp3 *.ogg *.oga *.opus *.m4a *.aac *.flac *.wav *.wma *.amr *.3ga *.mka *.aiff"
@@ -114,6 +114,8 @@ Rectangle {
         field: entry
         wide: !composer.narrow
         onSent: composer.send()
+        // Not from a message that is being answered or changed already.
+        onWentUp: if (Chat.bar.who === undefined) Chat.editLast()
     }
     // Wherever the keyboard is in the conversation.
     Shortcut {

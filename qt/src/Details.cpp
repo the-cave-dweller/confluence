@@ -4,9 +4,9 @@
 #include "Accounts.h"
 #include "ChatMenu.h"
 #include "Conversation.h"
+#include "Explain.h"
 #include "Head.h"
 #include "Link.h"
-#include "Log.h"
 #include "Networks.h"
 #include "Rights.h"
 #include "Texts.h"
@@ -131,7 +131,7 @@ ChatDetails::ChatDetails(Link *link, Accounts *accounts, ChatList *chats, Conver
     connect(chat, &Conversation::detailsFailed, this, [this](const QString &error) {
         // The page is short of what it is for.
         if (open_)
-            Q_EMIT toast(daemonText(error));
+            Q_EMIT toast(explain(error, "Could not load the list"));
     });
     connect(link, &Link::greeted, this, &ChatDetails::refresh);
 }
@@ -272,10 +272,8 @@ void ChatDetails::write(details::Line &line, const QString &written, bool topic)
     const QJsonObject action = topic ? QJsonObject{{"do", "describe"}, {"text", *wanted}} : QJsonObject{{"do", "rename"}, {"name", *wanted}};
     const QJsonObject request{{"method", "administer"}, {"account", chat_->account()}, {"chat", chat_->chat()}, {"action", action}};
     link_->request(request, this, [this, &line, turn = turn_](const QJsonObject &, const QString &error) {
-        if (!error.isEmpty()) {
-            qCWarning(LOG) << "[details] changing a group:" << error;
-            Q_EMIT toast(daemonText(error));
-        }
+        if (!error.isEmpty())
+            Q_EMIT toast(explain(error, "Could not change the chat"));
         if (turn != turn_)
             return;
         line.settle(error.isEmpty());
@@ -347,9 +345,7 @@ void ChatDetails::administer(const QJsonObject &member, const QJsonObject &actio
     members_.setBusy(id, true);
     const QJsonObject request{{"method", "administer"}, {"account", chat_->account()}, {"chat", chat_->chat()}, {"action", action}};
     link_->request(request, this, [this, id, name, turn = turn_](const QJsonObject &answer, const QString &error) {
-        if (!error.isEmpty())
-            qCWarning(LOG) << "[details] changing a member:" << error;
-        const QString refused = error.isEmpty() ? details::refusals(answer["result"].toObject(), [&name](const QString &) { return name; }) : daemonText(error);
+        const QString refused = error.isEmpty() ? details::refusals(answer["result"].toObject(), [&name](const QString &) { return name; }) : explain(error, "Could not change the chat");
         if (!refused.isEmpty())
             Q_EMIT toast(refused);
         if (turn != turn_)
@@ -368,10 +364,8 @@ void ChatDetails::writeTo(const QJsonObject &member)
     members_.setBusy(id, true);
     link_->request({{"method", "start_chat"}, {"account", chat_->account()}, {"contact", id}}, this,
         [this, id, turn = turn_](const QJsonObject &answer, const QString &error) {
-            if (!error.isEmpty()) {
-                qCWarning(LOG) << "[details] writing to a member:" << error;
-                Q_EMIT toast(daemonText(error));
-            }
+            if (!error.isEmpty())
+                Q_EMIT toast(explain(error, "Could not open the chat"));
             // The user is somewhere else.
             if (turn != turn_)
                 return;

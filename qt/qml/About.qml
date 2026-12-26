@@ -5,9 +5,10 @@ import Confluence
 AppDialog {
     title: T.of("About Confluence")
     wide: 380
-    tall: 400
+    snug: true
+    within: about.contentHeight
     Scroller {
-        centered: true
+        id: about
         spacing: 12
         Image {
             anchors.horizontalCenter: parent.horizontalCenter

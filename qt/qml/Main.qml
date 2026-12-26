@@ -22,16 +22,19 @@ Base.ApplicationWindow {
     Behavior on called { NumberAnimation { duration: Motion.normal; easing.type: Easing.OutCubic } }
     Behavior on played { NumberAnimation { duration: Motion.normal; easing.type: Easing.OutCubic } }
     // Where short notes go when nothing covers the window.
-    readonly property Item ground: App.chatShown ? conversation.ground : narrow ? list.ground : contentItem
+    readonly property Item ground: welcome.visible ? contentItem : App.chatShown ? conversation.ground : narrow ? list.ground : contentItem
     // Whether the user still looks at the conversation and at nothing else.
     readonly property bool idle: App.chatShown && active && !covered
     readonly property bool covered: viewer.active || Ui.covers.length > 0 || asker.opened || menus.opened
-    // Whether there are tabs to go through with the keys.
-    readonly property bool tabbed: (!narrow || !inChat) && !covered && Chats.tabs.length > 0
+    // Whether the chats are there for the keys.
+    readonly property bool listed: !covered && !welcome.visible
+    // Whether there are tabs to go through with them.
+    readonly property bool tabbed: (!narrow || !inChat) && listed && Chats.tabs.length > 0
 
     title: Chat.open && !narrow && Chat.name ? Chat.name + " · Confluence" : "Confluence"
-    width: 1040
-    height: 720
+    // The usual size: the one it was left with is given to it before it shows.
+    width: 1000
+    height: 700
     minimumWidth: 300
     minimumHeight: 360
     visible: false
@@ -42,7 +45,7 @@ Base.ApplicationWindow {
     // archive, and on a desktop what is written is searched for.
     contentItem.focus: true
     contentItem.Keys.onPressed: event => {
-        if (covered || (narrow && inChat))
+        if (!listed || (narrow && inChat))
             return;
         if (list.deep && (event.key === Qt.Key_Escape || event.key === Qt.Key_Back)) {
             event.accepted = true;
@@ -61,7 +64,8 @@ Base.ApplicationWindow {
         // It can be asked for from outside, too, when there is no account for it.
         if (screen === "new-chat" && !NewChat.able)
             return;
-        const known = { "add-account": addAccount, "settings": settings, "stickers": stickers, "about": about, "new-chat": newChat };
+        const known = { "add-account": addAccount, "settings": settings, "stickers": stickers, "about": about, "new-chat": newChat,
+            "shortcuts": shortcuts };
         if (!known[screen].item?.opened)
             known[screen].start(page);
         else if (screen === "settings")
@@ -90,12 +94,13 @@ Base.ApplicationWindow {
     Connections {
         target: App
         function onToast(text, brief) { toaster.show(text, brief); }
+        function onOffered(text, number) { toaster.show(text, false, { text: T.of("Try again"), run: () => App.again(number) }); }
         function onWanted(screen, page) { window.show(screen, page); }
         function onChatWanted() { window.inChat = true; }
     }
     Connections {
         target: Library
-        function onTookOff(text, key, network) { toaster.show(text, false, () => Library.setOnNetwork(key, network, true)); }
+        function onTookOff(text, key, network) { toaster.show(text, false, { text: T.of("Undo"), run: () => Library.setOnNetwork(key, network, true) }); }
     }
     Connections {
         target: Chat
@@ -121,11 +126,24 @@ Base.ApplicationWindow {
     }
 
     // The mobile Back key, and Escape, go back to the messages and from there
-    // to the list.
+    // to the list. Escape gives up an answer or a change on the way.
+    readonly property bool goesBack: ((narrow && inChat) || conversation.goesBack) && !viewer.active
+    readonly property bool answers: App.chatShown && listed && !list.deep && !conversation.goesBack && Chat.bar.who !== undefined
+    function goBack() {
+        if (conversation.goesBack)
+            conversation.stepBack();
+        else
+            leaveChat();
+    }
     Shortcut {
-        sequences: ["Back", "Esc"]
-        enabled: ((window.narrow && window.inChat) || conversation.goesBack) && !viewer.active
-        onActivated: conversation.goesBack ? conversation.stepBack() : window.leaveChat()
+        sequence: "Back"
+        enabled: window.goesBack
+        onActivated: window.goBack()
+    }
+    Shortcut {
+        sequence: "Esc"
+        enabled: window.goesBack || window.answers
+        onActivated: window.answers ? Chat.leaveBar() : window.goBack()
     }
     Shortcut { sequences: [StandardKey.Quit]; onActivated: App.act("quit") }
     Shortcut {
@@ -139,19 +157,31 @@ Base.ApplicationWindow {
         onActivated: App.act("new-chat")
     }
     Shortcut {
-        sequences: [StandardKey.Find]
-        enabled: (!window.narrow || !window.inChat) && !viewer.active
-        onActivated: list.search()
-    }
-    // The same from anywhere: a phone goes back to the list for it.
-    Shortcut {
-        sequence: "Ctrl+K"
+        // With Shift the sign has another name on some systems.
+        sequences: ["Ctrl+?", "Ctrl+Shift+?"]
         enabled: !window.covered
+        onActivated: App.act("shortcuts")
+        onActivatedAmbiguously: App.act("shortcuts")
+    }
+    // From anywhere: a phone goes back to the list for it.
+    Shortcut {
+        sequences: ["Ctrl+K", StandardKey.Find]
+        enabled: window.listed
         onActivated: {
             if (window.narrow && window.inChat)
                 window.leaveChat();
             list.search();
         }
+    }
+    Shortcut {
+        sequence: "Alt+Up"
+        enabled: window.listed
+        onActivated: window.goBeside(false)
+    }
+    Shortcut {
+        sequence: "Alt+Down"
+        enabled: window.listed
+        onActivated: window.goBeside(true)
     }
     // The first one is the tab with everything.
     Repeater {
@@ -179,6 +209,15 @@ Base.ApplicationWindow {
         onActivatedAmbiguously: list.turn(() => Chats.goBeside(false))
     }
 
+    // The chat after the open one in the list, or before it.
+    function goBeside(forward) {
+        const next = Chats.beside(App.chatShown ? Chat.account : "", App.chatShown ? Chat.chat : "", forward);
+        if (next.chat === undefined)
+            return;
+        list.bringUp(next.row);
+        App.pickChat(next.account, next.chat);
+    }
+
     // Opens a conversation that was just begun: what was searched for is found.
     function begin(account, chat) {
         list.endSearch();
@@ -193,11 +232,11 @@ Base.ApplicationWindow {
 
     ChatListPage {
         id: list
-        width: window.narrow ? window.width : Math.max(290, Math.min(380, Math.round(window.width * 0.34)))
+        width: window.narrow ? window.width : Math.max(300, Math.min(420, Math.round(window.width * 0.32)))
         y: window.below
         height: window.height - y
         x: window.narrow && window.inChat ? -width / 4 : 0
-        visible: !window.narrow || conversation.x > 0
+        visible: (!window.narrow || conversation.x > 0) && !welcome.visible
         enabled: !viewer.active
         narrow: window.narrow
         onWanted: (screen, page) => window.show(screen, page)
@@ -221,7 +260,7 @@ Base.ApplicationWindow {
         width: window.narrow ? window.width : window.width - list.width - 1 - aside.width
         y: window.below
         height: window.height - y
-        visible: x < window.width
+        visible: x < window.width && !welcome.visible
         enabled: !viewer.active
         canGoBack: window.narrow
         onBack: window.leaveChat()
@@ -240,6 +279,18 @@ Base.ApplicationWindow {
         height: window.height - y
         enabled: !viewer.active
         onAddWanted: adding.start()
+    }
+
+    Welcome {
+        id: welcome
+        objectName: "welcome"
+        visible: Chats.state === "no-accounts"
+        y: window.below
+        width: window.width
+        height: window.height - y
+        enabled: visible && !viewer.active
+        onChosen: network => window.show("add-account", network)
+        onAccountsWanted: window.show("settings", "accounts")
     }
 
     PlayerBar {
@@ -318,6 +369,7 @@ Base.ApplicationWindow {
     }
     Screen { id: stickers; sourceComponent: Component { StickerManager {} } }
     Screen { id: about; sourceComponent: Component { About {} } }
+    Screen { id: shortcuts; sourceComponent: Component { Shortcuts {} } }
     Screen {
         id: newChat
         sourceComponent: Component {

@@ -28,7 +28,8 @@ class LinkTest : public QObject
     {
         return {{"reply", "hello"}, {"version", version}, {"daemon", daemon}, {"features", QJsonArray::fromStringList(features)}};
     }
-    static QString notUnderstood(const QString &what) { return textWith("the background service gave an answer that is not understood: {}", what); }
+    // In English, as every error is until the user is told of it.
+    static QString notUnderstood(const QString &what) { return QStringLiteral("the background service gave an answer that is not understood: ") + what; }
 
 private Q_SLOTS:
     void init()
@@ -236,9 +237,9 @@ private Q_SLOTS:
         ask("list_chats");
         QTRY_COMPARE(peer_->asked("list_chats").size(), 1);
         peer_->leave();
-        QTRY_COMPARE(ended_, QStringList{text("the background service went away")});
+        QTRY_COMPARE(ended_, QStringList{"the background service went away"});
         ask("list_chats");
-        QCOMPARE(ended_.last(), text("not connected to the background service"));
+        QCOMPARE(ended_.last(), "not connected to the background service");
     }
 
     void requestsThatEndTogetherEndInTheirOrder()

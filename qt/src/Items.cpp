@@ -5,6 +5,7 @@
 
 #include <QPainter>
 #include <QPainterPath>
+#include <QQuickWindow>
 #include <cmath>
 
 DashesItem::DashesItem(QQuickItem *parent)
@@ -85,10 +86,14 @@ void QrItem::paint(QPainter *painter)
     painter->fillRect(boundingRect(), Qt::white);
     if (!valid())
         return;
-    // Four modules of quiet zone, as scanners expect.
-    const int total = code_.side + 8;
-    const qreal side = std::max(1.0, std::floor(std::min(width(), height()) / total));
-    const QPointF from((width() - side * total) / 2 + 4 * side, (height() - side * total) / 2 + 4 * side);
+    // Scanners expect four modules without anything around it. What it lies on
+    // is white too, and is about two of them.
+    const int total = code_.side + 4;
+    const qreal ratio = window() ? window()->effectiveDevicePixelRatio() : 1;
+    const auto whole = [ratio](qreal length) { return std::floor(length * ratio) / ratio; };
+    // As large as whole pixels of the screen let it be.
+    const qreal side = std::max(1 / ratio, whole(std::min(width(), height()) / total));
+    const QPointF from(whole((width() - side * code_.side) / 2), whole((height() - side * code_.side) / 2));
     for (int y = 0; y < code_.side; ++y)
         for (int x = 0; x < code_.side; ++x)
             if (code_.dark[y * code_.side + x])

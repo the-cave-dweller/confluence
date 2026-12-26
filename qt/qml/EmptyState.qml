@@ -11,6 +11,12 @@ Column {
     property url picture
     property string title
     property string help
+    // What can be done about it.
+    property string action
+    // Two networks to show beside it, as in `SignIn.networks`, instead of
+    // something that was said and a sticker.
+    property var networks: []
+    signal acted()
 
     spacing: 6
 
@@ -22,6 +28,14 @@ Column {
         border.width: 1
         border.color: Theme.line
         Icon { anchors.centerIn: parent; name: parent.icon; size: 14; color: Theme.readable(Theme.accent, Theme.card) }
+    }
+
+    component Disc: NetworkCircle {
+        property var about
+        visible: about !== undefined
+        size: 28
+        name: about?.icon ?? ""
+        color: about?.color ?? "transparent"
     }
 
     // The bubbles go a little over the edge of the circle.
@@ -38,8 +52,10 @@ Column {
             Icon { anchors.centerIn: parent; visible: state.icon !== ""; name: state.icon; size: 48; color: Theme.accentText }
             Image { anchors.centerIn: parent; visible: state.icon === ""; source: state.picture; width: 48; height: 48; sourceSize: Qt.size(48 * Screen.devicePixelRatio, 48 * Screen.devicePixelRatio) }
         }
-        Small { anchors { right: parent.right; top: parent.top } width: 28; icon: "confluence-chat-symbolic" }
-        Small { anchors { left: parent.left; leftMargin: 14; bottom: parent.bottom } width: 20; icon: "confluence-sticker-symbolic" }
+        Small { visible: state.networks.length === 0; anchors { right: parent.right; top: parent.top } width: 28; icon: "confluence-chat-symbolic" }
+        Small { visible: state.networks.length === 0; anchors { left: parent.left; leftMargin: 14; bottom: parent.bottom } width: 20; icon: "confluence-sticker-symbolic" }
+        Disc { anchors { right: parent.right; top: parent.top } about: state.networks[0] }
+        Disc { anchors { left: parent.left; leftMargin: 14; bottom: parent.bottom } about: state.networks[1] }
     }
     Item { width: 1; height: 6 }
     Txt {
@@ -55,5 +71,14 @@ Column {
         text: state.help
         color: Theme.dim
         horizontalAlignment: Text.AlignHCenter
+    }
+    Item { visible: offer.visible; width: 1; height: 6 }
+    TextButton {
+        id: offer
+        objectName: "instead-action"
+        visible: text !== ""
+        anchors.horizontalCenter: parent.horizontalCenter
+        text: state.action
+        onClicked: state.acted()
     }
 }

@@ -156,7 +156,7 @@ private Q_SLOTS:
         answers_["clear_storage"] = {{{"reply", "error"}, {"message", "no"}}};
         p_->storage.clear({"images"}, 0);
         QTRY_COMPARE(toasts.size(), 2);
-        QCOMPARE(toasts.last().first().toString(), "no");
+        QCOMPARE(toasts.last().first().toString(), text("Could not free the space"));
         QVERIFY(p_->storage.known());
     }
 
@@ -219,7 +219,7 @@ private Q_SLOTS:
         QSignalSpy toasts(&p_->storage, &Storage::toast);
         p_->storage.empty("a", "ana");
         QTRY_COMPARE(toasts.size(), 1);
-        QCOMPARE(toasts.first().first().toString(), "it is being sent");
+        QCOMPARE(toasts.first().first().toString(), text("Could not delete the file"));
         QVERIFY(!p_->storage.about()["a\nana"].toMap()["busy"].toBool());
     }
 };

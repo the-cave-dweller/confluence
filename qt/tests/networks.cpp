@@ -30,6 +30,19 @@ private Q_SLOTS:
         QCOMPARE(networks::nameFor("whatsapp", beeper), "WhatsApp");
     }
 
+    void anAccountIsCalledByItsNetworkOrByItsName()
+    {
+        QJsonObject whatsapp = account("whatsapp", "+1 555 0142"), other = account("whatsapp", "+34 600"), beeper = account("matrix", "@ana:beeper.com");
+        whatsapp["id"] = "w";
+        other["id"] = "o";
+        beeper["id"] = "b";
+        QCOMPARE(networks::shortName(whatsapp, {whatsapp, beeper}), "WhatsApp");
+        QCOMPARE(networks::shortName(beeper, {whatsapp, beeper}), "Beeper");
+        // Two of the same network are told apart.
+        QVERIFY(networks::shortName(whatsapp, {whatsapp, other}) != networks::shortName(other, {whatsapp, other}));
+        QVERIFY(networks::isName("WhatsApp") && networks::isName("Telegram") && !networks::isName("The"));
+    }
+
     void icons()
     {
         QCOMPARE(networks::icon("telegram"), "confluence-telegram-symbolic");
@@ -71,6 +84,9 @@ private Q_SLOTS:
         QCOMPARE(networks::iconOf("facebook"), "confluence-facebook-symbolic");
         QCOMPARE(networks::colorOf("facebook"), "#813d9c");
         QCOMPARE(networks::colorOf("whatsapp"), "#26a269");
+        // Signing in to it shows the service, not what it is made of.
+        QCOMPARE(networks::iconOf("beeper"), "confluence-beeper-symbolic");
+        QCOMPARE(networks::colorOf("beeper"), "#9141ac");
         // One that is not in the table.
         QCOMPARE(networks::displayName("carrier-pigeon"), "Carrier-pigeon");
         QCOMPARE(networks::iconOf("carrier-pigeon"), "confluence-chat-symbolic");

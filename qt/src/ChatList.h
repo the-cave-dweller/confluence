@@ -139,6 +139,10 @@ public:
     // The user goes to the tab at a place, from zero, or to the one beside.
     Q_INVOKABLE void goTo(int place);
     Q_INVOKABLE void goBeside(bool forward);
+    // The chat that comes after another in the list, or before it: {row,
+    // account, chat}. The first one when that is none of them, and nothing past
+    // the end.
+    Q_INVOKABLE QVariantMap beside(const QString &account, const QString &chat, bool forward) const;
 
     // Has the list show a chat that is opened from outside of it.
     void reveal(const ChatKey &key);

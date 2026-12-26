@@ -13,6 +13,6 @@ Base.ToolTip {
     delay: 600
     implicitWidth: contentItem.implicitWidth + 2 * padding
     implicitHeight: contentItem.implicitHeight + 2 * padding
-    contentItem: Txt { text: tip.text; font.pixelSize: Theme.small; wrapMode: Text.NoWrap; color: Theme.window }
+    contentItem: Txt { objectName: "tip"; text: tip.text; font.pixelSize: Theme.small; wrapMode: Text.NoWrap; color: Theme.window }
     background: Rectangle { radius: 6; color: Theme.text }
 }

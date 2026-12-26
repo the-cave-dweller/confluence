@@ -15,6 +15,11 @@ Base.AbstractButton {
     property color ink: Theme.onAccent
     // From the edge to its round background.
     property int rim: 2
+    // Whoever used it knows what it is, and its tip would lie over what it
+    // opened: there is none until the pointer comes back.
+    property bool used: false
+    onPressedChanged: if (pressed) used = true
+    onHoveredChanged: if (!hovered) used = false
 
     implicitWidth: 44
     implicitHeight: 44
@@ -46,7 +51,7 @@ Base.AbstractButton {
         }
     }
     Loader {
-        active: button.hovered && button.text !== ""
+        active: button.hovered && !button.used && button.text !== ""
         sourceComponent: Tip { parent: button; text: button.text; visible: true }
     }
 }

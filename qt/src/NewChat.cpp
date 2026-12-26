@@ -3,13 +3,12 @@
 
 #include "Accounts.h"
 #include "ChatList.h"
+#include "Explain.h"
 #include "Fold.h"
 #include "Link.h"
-#include "Log.h"
 #include "Networks.h"
 #include "Pages.h"
 #include "Settings.h"
-#include "Texts.h"
 
 #include <algorithm>
 #include <utility>
@@ -162,11 +161,9 @@ void People::ask(bool all)
             look_.asking = false;
         }
         // No note that goes by itself: each letter would bring one more.
-        look_.trouble = error.isEmpty() ? QString() : daemonText(error);
+        look_.trouble = error.isEmpty() ? QString() : explain(error, "Could not load the list");
         if (error.isEmpty())
             add(answer["contacts"].toArray(), all);
-        else
-            qCWarning(LOG) << "[new chat] asking for the contacts failed:" << error;
         Q_EMIT lookChanged();
         chooseFirst();
     });
@@ -415,8 +412,7 @@ void NewChat::begin(const QString &contact)
             go(answer["chat"].toObject());
             return;
         }
-        qCWarning(LOG) << "[new chat] beginning a conversation failed:" << error;
-        Q_EMIT toast(daemonText(error));
+        Q_EMIT toast(explain(error, "Could not open the chat"));
     });
 }
 
@@ -433,10 +429,8 @@ void NewChat::create()
             return;
         busy_ = false;
         // It stays with what is filled in, to be read and tried again.
-        if (!error.isEmpty()) {
-            qCWarning(LOG) << "[new chat] making a group failed:" << error;
-            problem_ = daemonText(error);
-        }
+        if (!error.isEmpty())
+            problem_ = explain(error, "Could not create the group");
         Q_EMIT changed();
         if (error.isEmpty())
             go(answer["chat"].toObject());

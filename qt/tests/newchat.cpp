@@ -251,11 +251,11 @@ private Q_SLOTS:
         const auto answer = stage_->peer.answer;
         stage_->peer.answer = [](const QString &, const QJsonObject &) { return QJsonObject{{"reply", "error"}, {"message", "no connection"}}; };
         QTRY_VERIFY(!people.busy());
-        QCOMPARE(people.trouble(), daemonText("no connection"));
+        QCOMPARE(people.trouble(), text("Could not load the list") + ": " + text("no connection"));
         people.setQuery("ana");
         QCOMPARE(people.trouble(), "");
         QTRY_VERIFY(!people.busy());
-        QCOMPARE(people.trouble(), daemonText("no connection"));
+        QCOMPARE(people.trouble(), text("Could not load the list") + ": " + text("no connection"));
         QCOMPARE(people.rowCount(), 0);
         QVERIFY(toasts_.isEmpty());
         // With the field empty the whole list is tried once more.
@@ -290,7 +290,7 @@ private Q_SLOTS:
         // One that fails is told, and the next can be tried.
         stage_->peer.answer = [](const QString &, const QJsonObject &) { return QJsonObject{{"reply", "error"}, {"message", "no connection"}}; };
         chat_->begin("b");
-        QTRY_COMPARE(toasts_, QStringList{daemonText("no connection")});
+        QTRY_COMPARE(toasts_, QStringList{text("Could not open the chat") + ": " + text("no connection")});
         QCOMPARE(begun_.size(), 1);
         // Closed meanwhile, the user has gone somewhere else.
         stage_->peer.answer = [](const QString &, const QJsonObject &) { return QJsonObject(); };
@@ -325,7 +325,7 @@ private Q_SLOTS:
         stage_->peer.answer = [](const QString &, const QJsonObject &) { return QJsonObject{{"reply", "error"}, {"message", "no connection"}}; };
         chat_->create();
         chat_->create();
-        QTRY_COMPARE(chat_->property("problem").toString(), daemonText("no connection"));
+        QTRY_COMPARE(chat_->property("problem").toString(), text("Could not create the group") + ": " + text("no connection"));
         const QList<QJsonObject> asked = stage_->peer.asked("create_group");
         QCOMPARE(asked.size(), 1);
         QCOMPARE(asked.first(), QJsonObject({{"method", "create_group"}, {"account", "a"}, {"name", "Hiking"}, {"members", QJsonArray{"e", "a"}}}));

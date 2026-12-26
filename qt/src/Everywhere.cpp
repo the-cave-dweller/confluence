@@ -2,13 +2,12 @@
 #include "Everywhere.h"
 
 #include "Accounts.h"
+#include "Explain.h"
 #include "Found.h"
 #include "Link.h"
-#include "Log.h"
 #include "Messages.h"
 #include "Networks.h"
 #include "Rights.h"
-#include "Texts.h"
 
 #include <algorithm>
 
@@ -220,9 +219,8 @@ void Everywhere::ask()
             if (error.isEmpty()) {
                 merge_.took(account, answer["messages"].toArray(), answer["more"].toBool());
             } else {
-                qCWarning(LOG) << "[chats] searching in" << account << "failed:" << error;
                 merge_.gaveUp(account);
-                Q_EMIT toast(daemonText(error));
+                Q_EMIT toast(explain(error, "Could not search"));
             }
             fill();
         });

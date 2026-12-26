@@ -281,7 +281,7 @@ private Q_SLOTS:
         QCOMPARE(p_->calls.name(), "Ana");
         peer_->reply(peer_->idOf("call"), {{"reply", "error"}, {"message", "not today"}});
         QTRY_COMPARE(phase(), "");
-        QCOMPARE(toasts_, QList<Toast>({{"not today", false}}));
+        QCOMPARE(toasts_, QList<Toast>({{text("Could not start the call"), false}}));
 
         // It is answered on its notification meanwhile, and then it ends.
         slow_ = false;
@@ -350,7 +350,7 @@ private Q_SLOTS:
         refusal_ = "not today";
         p_->calls.callAgain();
         QTRY_COMPARE(phase(), "");
-        QCOMPARE(toasts_, QList<Toast>({{"not today", false}}));
+        QCOMPARE(toasts_, QList<Toast>({{text("Could not start the call"), false}}));
     }
 
     // The other side would go on ringing, and the screen come back.
@@ -425,7 +425,7 @@ private Q_SLOTS:
         QCOMPARE(phase(), "");
         peer_->reply(peer_->idOf("call"), {{"reply", "error"}, {"message", "not that one"}});
         QTRY_COMPARE(toasts_.size(), 1);
-        QCOMPARE(toasts_.first().text, "not that one");
+        QCOMPARE(toasts_.first().text, text("Could not end the call"));
         say(call("connecting", {}, "c4"));
         QCOMPARE(phase(), "going");
     }

@@ -40,6 +40,10 @@ constexpr Network NETWORKS[] = {
 };
 constexpr const char *GENERIC_ICON = "confluence-chat-symbolic";
 constexpr const char *GENERIC_COLOR = "#5e5c64";
+// Matrix accounts on the server of Beeper have an icon and a colour of their
+// own.
+constexpr const char *BEEPER = "beeper";
+constexpr const char *BEEPER_COLOR = "#9141ac";
 
 struct Spelling {
     const char *reported, *id;
@@ -135,6 +139,13 @@ QString shortLabel(const QJsonObject &account, const QJsonArray &accounts)
     return isBeeper(account) && beepers <= 1 ? text("Beeper") : account["label"].toString();
 }
 
+QString shortName(const QJsonObject &account, const QJsonArray &accounts)
+{
+    const QString name = accountName(account);
+    const auto same = std::count_if(accounts.begin(), accounts.end(), [&name](const QJsonValue &a) { return accountName(a.toObject()) == name; });
+    return same <= 1 ? name : account["label"].toString();
+}
+
 QString normalize(const QString &id)
 {
     static const QHash<QString, QString> same = [] {
@@ -168,15 +179,20 @@ QString displayName(const QString &network)
     return entry ? QString::fromUtf8(entry->name) : network.left(1).toUpper() + network.mid(1);
 }
 
+bool isName(const QString &word)
+{
+    return std::any_of(std::begin(NETWORKS), std::end(NETWORKS), [&word](const Network &network) { return word == QLatin1String(network.name); });
+}
+
 QString iconOf(const QString &network)
 {
-    return known(network) ? QStringLiteral("confluence-%1-symbolic").arg(network) : QString::fromLatin1(GENERIC_ICON);
+    return known(network) || network == QLatin1String(BEEPER) ? QStringLiteral("confluence-%1-symbolic").arg(network) : QString::fromLatin1(GENERIC_ICON);
 }
 
 QString colorOf(const QString &network)
 {
     const Network *entry = known(network);
-    return QString::fromLatin1(entry ? entry->color : GENERIC_COLOR);
+    return QString::fromLatin1(entry ? entry->color : network == QLatin1String(BEEPER) ? BEEPER_COLOR : GENERIC_COLOR);
 }
 
 bool before(const QString &a, const QString &b)

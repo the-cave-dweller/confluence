@@ -4,6 +4,7 @@
 #include "Audio.h"
 #include "Calls.h"
 #include "Conversation.h"
+#include "Explain.h"
 #include "Film.h"
 #include "Link.h"
 #include "Log.h"
@@ -155,7 +156,7 @@ void Player::play(const QString &message, qreal from, MediaList *of)
         const Wanted wanted = *std::exchange(wanted_, {});
         if (!error.isEmpty()) {
             if (!media::isSilent(error))
-                Q_EMIT toast(daemonText(error));
+                Q_EMIT toast(explain(error, "Could not download"));
             return;
         }
         past_.clear();

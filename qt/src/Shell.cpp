@@ -319,10 +319,28 @@ QString Shell::clock(qint64 ms) const
     return media::clock(ms);
 }
 
+void Shell::tell(const QString &text, const Again &again)
+{
+    if (!again) {
+        Q_EMIT toast(text);
+        return;
+    }
+    again_ = again;
+    Q_EMIT offered(text, ++offer_);
+}
+
+void Shell::again(int number)
+{
+    // An older one is of something that is over.
+    if (const Again again = number == offer_ ? std::exchange(again_, {}) : Again())
+        again();
+}
+
 void Shell::act(const QString &name, const QString &parameter)
 {
     static const QStringList screens{
-        QStringLiteral("add-account"), QStringLiteral("new-chat"), QStringLiteral("settings"), QStringLiteral("stickers"), QStringLiteral("about")};
+        QStringLiteral("add-account"), QStringLiteral("new-chat"), QStringLiteral("settings"), QStringLiteral("stickers"), QStringLiteral("shortcuts"),
+        QStringLiteral("about")};
     // Two pages of the settings had a screen of their own once.
     static const QStringList pagesOnce{QStringLiteral("accounts"), QStringLiteral("appearance")};
     if (name == QLatin1String("quit")) {

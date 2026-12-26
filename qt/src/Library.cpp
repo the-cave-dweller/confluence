@@ -2,6 +2,7 @@
 #include "Library.h"
 
 #include "Accounts.h"
+#include "Explain.h"
 #include "Link.h"
 #include "Log.h"
 #include "Networks.h"
@@ -190,7 +191,7 @@ void Library::took(const QString &error)
     reloading_ = false;
     if (!error.isEmpty()) {
         dirty_ = true;
-        Q_EMIT toast(daemonText(error));
+        Q_EMIT toast(explain(error, "Could not load the stickers"));
     }
 }
 
@@ -203,7 +204,7 @@ void Library::sync(const QJsonObject &request)
 {
     link_->request(request, this, [this](const QJsonObject &reply, const QString &error) {
         if (!error.isEmpty())
-            Q_EMIT toast(daemonText(error));
+            Q_EMIT toast(explain(error, "Could not change the stickers"));
         setStatus(error.isEmpty() ? reply["status"].toObject() : sync_);
     });
 }
@@ -255,7 +256,7 @@ void Library::ask(const QJsonObject &request)
 {
     link_->request(request, this, [this](const QJsonObject &, const QString &error) {
         if (!error.isEmpty())
-            Q_EMIT toast(daemonText(error));
+            Q_EMIT toast(explain(error, "Could not change the stickers"));
     });
 }
 
@@ -271,7 +272,7 @@ void Library::saveIn(const QString &sticker, const QString &network)
         return;
     }
     link_->request({{"method", "file_sticker"}, {"sticker", sticker}, {"network", network}, {"favorite", true}}, this,
-        [this](const QJsonObject &, const QString &error) { Q_EMIT toast(error.isEmpty() ? text("Sticker saved") : daemonText(error)); });
+        [this](const QJsonObject &, const QString &error) { Q_EMIT toast(error.isEmpty() ? text("Sticker saved") : explain(error, "Could not change the stickers")); });
 }
 
 void Library::remove(const QString &sticker)
@@ -290,7 +291,7 @@ void Library::setOnNetwork(const QString &key, const QString &network, bool pres
         return;
     link_->request(request, this, [=, this](const QJsonObject &reply, const QString &error) {
         if (!error.isEmpty()) {
-            Q_EMIT toast(daemonText(error));
+            Q_EMIT toast(explain(error, "Could not change the stickers"));
             return;
         }
         // It says at once which packs it is at.
@@ -307,7 +308,7 @@ void Library::setOnNetwork(const QString &key, const QString &network, bool pres
 void Library::fetchPack(const QString &pack, QObject *context, std::function<void(const QString &failed)> over)
 {
     link_->request({{"method", "fetch_pack"}, {"pack", pack}}, context,
-        [over = std::move(over)](const QJsonObject &, const QString &error) { over(error.isEmpty() ? QString() : daemonText(error)); });
+        [over = std::move(over)](const QJsonObject &, const QString &error) { over(error.isEmpty() ? QString() : explain(error, "Could not load the stickers")); });
 }
 
 void Library::movePack(const QString &pack, const QString &folder)
@@ -322,7 +323,7 @@ void Library::makeFolder(const QString &name, const QString &pack)
         known.append(folder.id);
     link_->request({{"method", "edit_sticker_folder"}, {"id", ""}, {"name", name}}, this, [=, this](const QJsonObject &reply, const QString &error) {
         if (!error.isEmpty())
-            Q_EMIT toast(daemonText(error));
+            Q_EMIT toast(explain(error, "Could not create the folder"));
         else if (const QString made = shelf::newAmong(foldersOf(reply), known); !made.isEmpty())
             movePack(pack, made);
     });

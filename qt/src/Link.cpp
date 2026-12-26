@@ -3,7 +3,6 @@
 
 #include "Log.h"
 #include "Paths.h"
-#include "Texts.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -108,7 +107,7 @@ Link::Link(QObject *parent)
         held_.clear();
         holding_ = foreign_ = false;
         features_.reset();
-        failAll(text("the background service went away"));
+        failAll(QStringLiteral("the background service went away"));
         if (late_)
             giveUp();
         else if (!patience_.isActive())
@@ -189,7 +188,7 @@ void Link::connectNow()
 void Link::request(const QJsonObject &body, QObject *context, Done done)
 {
     if (!up()) {
-        done({}, text("not connected to the background service"));
+        done({}, QStringLiteral("not connected to the background service"));
         return;
     }
     const qint64 id = next_++;
@@ -314,7 +313,7 @@ void Link::finish(qint64 id, const QJsonObject &reply, const QString &problem)
         waiter.done(reply, {});
     } else {
         qCWarning(LOG) << "[link] a reply that is not understood:" << kind;
-        waiter.done({}, textWith("the background service gave an answer that is not understood: {}", problem.isEmpty() ? kind : problem));
+        waiter.done({}, QStringLiteral("the background service gave an answer that is not understood: ") + (problem.isEmpty() ? kind : problem));
     }
 }
 

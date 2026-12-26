@@ -54,6 +54,7 @@ Item {
         field.insert(field.length, event.text);
     }
     function deselect() { view.forceActiveFocus(); }
+    function bringUp(row) { view.positionViewAtIndex(row, ListView.Contain); }
     // The keys go from tab to tab, which are not there while searching.
     function turn(run) {
         endSearch();
@@ -155,17 +156,9 @@ Item {
             text: T.of("New conversation")
             onClicked: page.wanted("new-chat", "")
         }
-        IconButton {
+        MainMenu {
             id: more
-            objectName: "main-menu"
             anchors { right: parent.right; rightMargin: 6; verticalCenter: parent.verticalCenter }
-            name: "menu"
-            text: T.of("Menu")
-            onClicked: Ui.menu(more, [
-                { text: T.of("Settings"), icon: "settings", run: () => page.wanted("settings", "") },
-                { text: T.of("Sticker manager"), icon: "confluence-sticker-symbolic", run: () => page.wanted("stickers", "") },
-                { text: T.of("About Confluence"), icon: "info", run: () => page.wanted("about", "") },
-            ])
         }
     }
 
@@ -183,39 +176,7 @@ Item {
         y: header.height + (page.narrow ? 0 : tabs.height)
         width: parent.width
         height: box.y + box.height
-        Rectangle {
-            id: banner
-            objectName: "notice"
-            // The page below says it, or it is still early to say so.
-            readonly property bool shown: Accounts.notice !== "" && !(Accounts.unreachable && (Chats.state === "loading" || Chats.state === "away"))
-            visible: shown
-            width: parent.width
-            height: shown ? Math.max(48, notice.implicitHeight + 20) : 0
-            color: Qt.alpha(Theme.accent, 0.18)
-            Txt {
-                id: notice
-                anchors { left: parent.left; leftMargin: 14; right: fix.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
-                text: Accounts.notice
-                font.pixelSize: Theme.small
-            }
-            TextButton {
-                id: fix
-                anchors { right: parent.right; rightMargin: 4; verticalCenter: parent.verticalCenter }
-                visible: text !== ""
-                width: visible ? implicitWidth : 0
-                plain: true
-                text: Accounts.noticeAction
-                // A locked account goes straight to its recovery key; anything
-                // else is sorted out in the list of accounts.
-                onClicked: {
-                    const locked = Accounts.noticeLocked;
-                    if (locked)
-                        Ui.unlock(locked);
-                    else
-                        page.wanted("settings", "accounts");
-                }
-            }
-        }
+        Notice { id: banner; onAccountsWanted: page.wanted("settings", "accounts") }
         Item {
             id: box
             visible: searching.checked
@@ -335,20 +296,21 @@ Item {
         visible: Chats.state === "loading"
     }
 
-    Column {
+    EmptyPage {
         objectName: "not-found"
         visible: view.visible && Chats.searching && view.count === 0 && Everywhere.count === 0 && !Everywhere.looking
-        anchors.centerIn: view
-        width: Math.min(view.width - 48, 320)
-        spacing: 14
-        Icon { anchors.horizontalCenter: parent.horizontalCenter; name: "search"; size: 72; color: Theme.dim }
-        Txt {
-            width: parent.width
-            horizontalAlignment: Text.AlignHCenter
-            font.pixelSize: Theme.fontSize + 5
-            font.weight: Font.Bold
-            text: T.of("No results")
-        }
+        anchors.fill: view
+        icon: "search"
+        title: T.fill("Nothing found for “{}”", Chats.query.trim())
+    }
+    // All of them are archived: their row is still there to go to.
+    EmptyPage {
+        objectName: "all-archived"
+        visible: view.visible && !Chats.searching && !Chats.archive && view.count === 0
+        anchors { fill: view; topMargin: page.measure.height }
+        icon: "confluence-chat-symbolic"
+        title: T.of("No chats yet")
+        help: T.of("Chats appear here as they sync.")
     }
 
     // Over the tabs, where the thumb is.
@@ -367,42 +329,20 @@ Item {
     }
 
     // What there is instead of a list.
-    Column {
+    EmptyPage {
         id: instead
         objectName: "instead"
         readonly property var about: ({
             "away": { icon: "offline", title: T.of("Confluence is not running"), action: T.of("Try again"), run: () => App.tryAgain() },
-            "no-accounts": { icon: "chat", title: T.of("No accounts yet"), words: T.of("Link a Matrix or WhatsApp account to start."),
-                action: T.of("Add account"), suggested: true, run: () => page.wanted("add-account", "") },
-            "no-chats": { icon: "chat", title: T.of("No chats yet"), words: T.of("Chats appear here as they sync.") },
+            "no-chats": { icon: "confluence-chat-symbolic", title: T.of("No chats yet"), help: T.of("Chats appear here as they sync.") },
             "nothing": { icon: Chats.icon, title: Chats.nothing, action: T.of("Show all"), run: () => Chats.showAll() },
         })[Chats.state] ?? null
         visible: about !== null
-        anchors.centerIn: view
-        width: Math.min(view.width - 48, 320)
-        spacing: 14
-        Icon { anchors.horizontalCenter: parent.horizontalCenter; name: instead.about?.icon ?? ""; size: 72; color: Theme.dim }
-        Txt {
-            width: parent.width
-            horizontalAlignment: Text.AlignHCenter
-            font.pixelSize: Theme.fontSize + 5
-            font.weight: Font.Bold
-            text: instead.about?.title ?? ""
-        }
-        Txt {
-            visible: text !== ""
-            width: parent.width
-            horizontalAlignment: Text.AlignHCenter
-            color: Theme.dim
-            text: instead.about?.words ?? ""
-        }
-        TextButton {
-            objectName: "instead-action"
-            visible: text !== ""
-            anchors.horizontalCenter: parent.horizontalCenter
-            suggested: instead.about?.suggested ?? false
-            text: instead.about?.action ?? ""
-            onClicked: instead.about.run()
-        }
+        anchors.fill: view
+        icon: about?.icon ?? "confluence-chat-symbolic"
+        title: about?.title ?? ""
+        help: about?.help ?? ""
+        action: about?.action ?? ""
+        onActed: about.run()
     }
 }

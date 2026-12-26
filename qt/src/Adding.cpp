@@ -3,6 +3,7 @@
 
 #include "Conversation.h"
 #include "Details.h"
+#include "Explain.h"
 #include "Link.h"
 #include "Log.h"
 #include "Texts.h"
@@ -106,7 +107,7 @@ void Adding::add()
                 Q_EMIT changed();
             }
             if (!error.isEmpty()) {
-                Q_EMIT toast(daemonText(error));
+                Q_EMIT toast(explain(error, "Could not add the person"));
                 return;
             }
             again(group);
@@ -143,7 +144,7 @@ void Adding::invite(const QString &contact)
     const QString name = at->toMap()["name"].toString();
     note(contact, QStringLiteral("busy"));
     ask({{"do", "invite"}, {"users", QJsonArray{contact}}}, [this, contact, name, group = group_, turn = turn_](const QJsonObject &result, const QString &error) {
-        const QString refused = error.isEmpty() ? details::refusals(result, [&name](const QString &) { return name; }) : daemonText(error);
+        const QString refused = error.isEmpty() ? details::refusals(result, [&name](const QString &) { return name; }) : explain(error, "Could not send the invitation");
         if (refused.isEmpty())
             again(group);
         else

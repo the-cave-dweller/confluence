@@ -3,6 +3,7 @@
 #include "Album.h"
 #include "ChatList.h"
 #include "Drafts.h"
+#include "Explain.h"
 #include "Head.h"
 #include "Media.h"
 #include "MessageMenu.h"
@@ -222,6 +223,8 @@ public:
     // Has the entry change the text of a message. What was being written comes
     // back afterwards.
     Q_INVOKABLE void edit(const QString &message);
+    // The same with the last of the user's own that can be changed.
+    Q_INVOKABLE void editLast();
     // Closes the line over the entry: nothing is replied to, or the message
     // that was being changed stays as it is.
     Q_INVOKABLE void leaveBar();
@@ -396,6 +399,8 @@ Q_SIGNALS:
     // What `dropFile` was asked for is done.
     void fileDropped(const QString &message);
     void toast(const QString &text);
+    // `again` asks for it once more, and is nothing when that would not help.
+    void failed(const QString &text, const Again &again);
 
 private:
     struct Unsent {
@@ -526,8 +531,11 @@ private:
     void forgetDraft(const ChatKey &key);
     void dropLost();
     void startOver(const ChatKey &key);
-    // Asks for something that shows by itself once it is done.
-    void act(const QJsonObject &request);
+    // What the network and the state of a message let be done with it.
+    menu::Gates gatesOf(const QJsonObject &message) const;
+    // Asks for something that shows by itself once it is done. `action` is the
+    // sentence for what was not done, see `explain`.
+    void act(const QJsonObject &request, const QString &action);
     void giveBack(const ChatKey &key, const QList<Unsent> &unsent);
     static void sort(QList<Unsent> &unsent);
     static QString textOf(const QList<Unsent> &unsent);
