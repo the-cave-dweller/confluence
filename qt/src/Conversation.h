@@ -69,7 +69,8 @@ class Conversation : public QAbstractListModel
     // was told of; or empty.
     Q_PROPERTY(QVariantMap reply READ reply NOTIFY replyChanged)
     // Whether the entry has the text of a message that is being changed, and
-    // {who, what} for the line over it: of that message or of `reply`.
+    // {who, what, picture, color} for the line over it: of that message or of
+    // `reply`. The colour is that of who wrote it, -1 for the user.
     Q_PROPERTY(bool editing READ editing NOTIFY replyChanged)
     Q_PROPERTY(QVariantMap bar READ bar NOTIFY replyChanged)
     // What stands in the entry. It stays with its conversation when another is

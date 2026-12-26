@@ -29,6 +29,8 @@ public:
     // With the other button of the mouse.
     Q_INVOKABLE bool tapOther(const QString &name, int nth = 0);
     Q_INVOKABLE bool press(const QString &name, int nth = 0);
+    // While the button is down, so far from where it is.
+    Q_INVOKABLE void move(int x, int y, int ms = 200);
     Q_INVOKABLE void release();
     // The system takes the finger away, as for a gesture of its own.
     Q_INVOKABLE void cancel();

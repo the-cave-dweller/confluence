@@ -30,9 +30,9 @@ On Debian:
   plugin of Qt Base; without one the daemon finds out by itself. The camera of a
   call is a GStreamer pipeline in the program, with `x264enc` or `openh264enc`,
   or an encoder of the hardware; those of a phone come through PipeWire, with
-  `gstreamer1.0-pipewire`. Recording a voice message and decoding what the other
-  side of a call sends use `gst-launch-1.0`, and `gst-inspect-1.0` tells whether
-  there is what a recording needs (`opusenc` and `oggmux`, of the base plugins):
+  `gstreamer1.0-pipewire`. So is the recording of a voice message, with `opusenc`
+  and `oggmux` of the base plugins. Decoding what the other side of a call sends
+  uses `gst-launch-1.0`:
   `gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
   gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav`.
   With `xdg-desktop-portal` the user chooses which application opens a file;
@@ -76,10 +76,15 @@ words, `MessageMenu` what can be done with it and `OneFile` what may leave with
 it. `EmojiView` is the list of `emoji.txt`, by groups or by what the user looks
 for. `Track` is a voice message or an audio file to play, and
 `Queue` the voice messages that follow it. `SeekLine` draws the bars or the line
-of one, and moves the position. `Activation` is the program on the session bus:
-one instance, `--gapplication-service`, `--chat ACCOUNT CHAT`, and the actions
-of the application, among them `settings`, `settings-page` with the id of a
-page and `stickers`. Without a bus it runs as a plain window. `Mpris` shows the
+of one, and moves the position. `Hold` is what a finger on the button that
+records asks for, in plain functions: sending, giving up, or going on without
+it. `Microphone` is the pipeline of the recording, which rests and goes on in the
+same file; that one can be read while it is written, so `Player` plays what was
+recorded so far. `EnterKey` says what the Enter key does in the entry.
+`Activation` is the program on the session bus: one instance,
+`--gapplication-service`, `--chat ACCOUNT CHAT`, and the actions of the
+application, among them `settings`, `settings-page` with the id of a page and
+`stickers`. Without a bus it runs as a plain window. `Mpris` shows the
 player to the system as `org.mpris.MediaPlayer2.confluence` while something is
 loaded, for the media keys and the lock screen. `Background` hides the window
 instead of closing it while something plays, and ends the program after it;
@@ -107,6 +112,9 @@ and in the viewer, and `ChatMenu` is the one of a chat in the list. `EmptyState`
 is a page with nothing in it, and `Greeting` a conversation with nothing yet.
 `ListRow`
 is what a chat, an archived one and a message that was found have in common.
+`RecordRow` takes the place of the entry in `Composer` while something is
+recorded. `ChatGround` is what lies behind messages, and `LookPreview` a few of
+them, which show the look while it is chosen.
 `EmojiGrid` is any emoji, to put anywhere. `SharedMedia` and
 `ChatSearch` take the place of the messages in `ChatPage` (`over`). `Aside` puts
 `DetailsPage`, the page about a chat, where there is room for it: beside the
@@ -306,8 +314,10 @@ can be marked.
 - **Recordings** are in `~/.cache/confluence/media/ACCOUNT/outgoing`, which
   only the user can read. One that is not sent waits in its conversation until
   it is sent or thrown away, also when the program ends. One under 700 ms is
-  thrown away, and a note says so. Without `opusenc` nothing is recorded, and a
-  note says what is missing.
+  thrown away, and a note says so. One ends by itself after 30 minutes, not
+  counting pauses, and when the microphone gives nothing for 8 seconds; what was
+  heard until then waits. Without `opusenc` nothing is recorded, and a note says
+  what is missing.
 
 ## Rules
 
@@ -356,7 +366,8 @@ with a class of Qt Test and end it with `CONFLUENCE_TEST(Class, "NAME")` and
 `#include "NAME.moc"`; `ctest` runs it after the next build. All the sources
 but `main.cpp` are at hand, and `Peer.h` is the other end of `Link` for what
 depends on the answers of the daemon; `Programs.h` puts a script in the place
-of `gst-launch-1.0`. The program that holds them,
+of a program, and leaves GStreamer without the plugins that look for devices.
+The program that holds them,
 `qt/build/confluence-qt-tests [NAME [FUNCTION]]`, is not installed.
 
 All of them run off screen in a throwaway home, without the session bus, a
@@ -376,8 +387,10 @@ The scene `calls` has two cameras, calls that come and are placed, one during
 another, and what they end with, `camera` has one camera, and the demo account
 of `demo` sends back what three cameras gave. The scene `voice` has
 voice messages in every state, the player and its bar, and `messages` has the
-menu, what is sent, what does not leave and what is looked for. The scene
-`conversation` goes from the header of one to its end with the demo account, and
+menu, what is sent, what does not leave and what is looked for. `writing` has
+the place where one is written: what the Enter key does, emoji, a recording that
+is held, given up, locked, paused and heard, and the page about the look. The
+scene `conversation` goes from the header of one to its end with the demo account, and
 the program is killed on the way to see what it finds again; `states` does the
 same with networks and a daemon that go away. The scene `details` has the page
 about a person, about a group that the user runs, about one where they are one

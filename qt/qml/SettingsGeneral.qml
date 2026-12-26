@@ -13,6 +13,10 @@ Scroller {
         title: T.of("Calls")
         PickRow { setting: "calls.camera"; title: T.of("Camera for video calls"); below: true }
     }
+    Group {
+        title: T.of("Writing")
+        PickRow { setting: "composer.enter_sends"; title: T.of("Enter sends the message") }
+    }
     // Where another page takes the place of this one right away, nobody needs
     // to know them.
     Timer {

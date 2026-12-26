@@ -13,7 +13,7 @@ namespace {
 const QString GENERAL = QStringLiteral("general"), NOTIFICATIONS = QStringLiteral("notifications"), MEDIA = QStringLiteral("media"),
               STORAGE = QStringLiteral("storage"), PRIVACY = QStringLiteral("privacy"), APPEARANCE = QStringLiteral("appearance"),
               ACCOUNTS = QStringLiteral("accounts");
-const QString LINK_PREVIEWS = QStringLiteral("privacy.link_previews");
+const QString LINK_PREVIEWS = QStringLiteral("privacy.link_previews"), ENTER_SENDS = QStringLiteral("composer.enter_sends");
 
 using pages::Facts;
 using pages::Line;
@@ -63,8 +63,8 @@ QList<Line> general(const Facts &facts)
         const QString ends = isOn("service.background", facts.settings) ? QString() : text("Needs \"Stay connected with the window closed\"");
         lines = {plain(QStringLiteral("service.background")), unless(QStringLiteral("service.autostart"), ends)};
     }
-    // This program sees to it by itself, and the daemon only keeps it.
-    lines.append(unless(QStringLiteral("calls.camera"), facts.cameras == 0 ? text("No camera found") : QString()));
+    // This program sees to both by itself, and the daemon only keeps them.
+    lines << unless(QStringLiteral("calls.camera"), facts.cameras == 0 ? text("No camera found") : QString()) << plain(ENTER_SENDS);
     return lines;
 }
 
@@ -247,8 +247,11 @@ QJsonValue value(const QString &row, const QJsonObject &settings)
     const QStringList path = Settings::parts(row);
     for (const QString &key : path)
         at = at[key];
-    // The only one that is off until the user turns it on.
-    return at.isUndefined() || at.isNull() ? QJsonValue(row != LINK_PREVIEWS) : at;
+    if (!at.isUndefined() && !at.isNull())
+        return at;
+    // The first is no switch, and the other the only one that is off until the
+    // user turns it on.
+    return row == ENTER_SENDS ? QJsonValue(QStringLiteral("auto")) : QJsonValue(row != LINK_PREVIEWS);
 }
 
 bool connects(const QString &account, const QJsonObject &settings)

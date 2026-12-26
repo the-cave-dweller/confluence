@@ -190,6 +190,7 @@ SETTINGS = {
     "stickers": {"import": True, "grouping": "pack"},
     "accounts": {"connect": {}},
     "calls": {"camera": "last", "rotation": {}},
+    "composer": {"enter_sends": "auto"},
 }
 WAVE = [int(20 + 75 * abs(math.sin(i / 3.1) * math.cos(i / 9))) for i in range(64)]
 

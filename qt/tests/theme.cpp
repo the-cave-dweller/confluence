@@ -432,6 +432,96 @@ private Q_SLOTS:
         }
     }
 
+    void aReadyMadeThemeIsDrawnWithItsColours()
+    {
+        const auto drawn = [this](const char *name) {
+            const QVariantList all = theme_->presets();
+            for (const QVariant &one : all)
+                if (const QVariantMap theme = one.toMap(); theme["name"] == QLatin1String(name))
+                    return QStringList{theme["background"].value<QColor>().name(), theme["theirs"].value<QColor>().name(), theme["mine"].value<QColor>().name()};
+            return QStringList();
+        };
+        theme_->set("scheme", "light");
+        QCOMPARE(drawn("Ocean"), QStringList({"#e8f0fa", "#ffffff", "#d0e3fa"}));
+        // Whatever else was chosen is in none of them, and each is as it is worn.
+        for (const char *scheme : {"light", "dark"}) {
+            theme_->set("scheme", scheme);
+            for (const QString &name : presets::names()) {
+                theme_->applyPreset(name);
+                QCOMPARE(drawn(name.toUtf8()), QStringList({color("background").name(), color("theirs").name(), color("mine").name()}));
+            }
+            const QStringList ocean = drawn("Ocean");
+            theme_->set("wallpaper", "/a.jpg");
+            theme_->set("bubble_mine", "#123456");
+            QCOMPARE(drawn("Ocean"), ocean);
+            theme_->restore();
+        }
+    }
+
+    void theThemeThatIsWornIsMarked()
+    {
+        QCOMPARE(theme_->worn(), "System");
+        theme_->applyPreset("Ocean");
+        QCOMPARE(theme_->worn(), "Ocean");
+        // Also when it is chosen again.
+        theme_->applyPreset("Ocean");
+        QCOMPARE(theme_->worn(), "Ocean");
+        theme_->set("bubble_mine", "#123456");
+        QCOMPARE(theme_->worn(), "");
+        theme_->applyPreset("System");
+        QCOMPARE(theme_->worn(), "System");
+        // What is no colour is no part of a theme.
+        theme_->set("tails", "drawn");
+        QCOMPARE(theme_->worn(), "System");
+    }
+
+    void aPictureIsDimmed()
+    {
+        QCOMPARE(theme_->wallpaperDim(), 0);
+        for (const auto &[written, dim] : {std::pair("20", 20), std::pair("60", 60), std::pair("200", 60), std::pair("-3", 0), std::pair("\"much\"", 0), std::pair("12.5", 0), std::pair("null", 0)}) {
+            start(QByteArray("{\"dim\": ") + written + "}");
+            QCOMPARE(theme_->wallpaperDim(), dim);
+        }
+        theme_->set("dim", 35);
+        QCOMPARE(theme_->wallpaperDim(), 35);
+        QCOMPARE(kept()["dim"].toInt(), 35);
+        theme_->set("dim", 90);
+        QCOMPARE(kept()["dim"].toInt(), 60);
+        // It waits for a picture, and is no other one with each.
+        theme_->set("wallpaper", "/a.jpg");
+        QCOMPARE(theme_->wallpaperDim(), 60);
+    }
+
+    void everythingGoesBackToWhatItWas()
+    {
+        // As it is kept by who chose nothing.
+        theme_->set("scheme", "system");
+        const QVariantMap usual = theme_->look();
+        // Something else for every one there is.
+        const QJsonObject chosen{{"scheme", "dark"}, {"text_percent", 130}, {"motion", "off"}, {"network_mark", "edge"}, {"compact", true}, {"pattern", "doodles"}, {"tails", "drawn"},
+            {"time_always", true}, {"accent", "#111111"}, {"bubble_mine", "#222222"}, {"bubble_theirs", "#333333"}, {"background", "#444444"}, {"wallpaper", "/a.jpg"},
+            {"dim", 30}, {"radius", 4}, {"media_motion", "never"}, {"preset", "Aurora"}, {"later", "kept"}};
+        start(QJsonDocument(chosen).toJson());
+        QCOMPARE(theme_->wallpaperDim(), 30);
+        QSignalSpy told(theme_.get(), &Theme::changed);
+        theme_->restore();
+        QVERIFY(!told.isEmpty());
+        const QJsonObject after = kept();
+        for (auto it = chosen.begin(); it != chosen.end(); ++it)
+            if (it.key() != QLatin1String("later"))
+                QVERIFY2(after[it.key()] != it.value(), qPrintable(it.key()));
+        // What only another version knows stays.
+        QCOMPARE(after["later"], "kept");
+        QCOMPARE(after.keys().size(), chosen.size());
+        QCOMPARE(theme_->wallpaper(), "");
+        QCOMPARE(theme_->radius(), 16);
+        QCOMPARE(theme_->messageScale(), 1.0);
+        QCOMPARE(theme_->worn(), "System");
+        QVariantMap now = theme_->look();
+        now.remove("later");
+        QCOMPARE(now, usual);
+    }
+
     void aChosenCornerKeepsTheGroupsAndTheTail()
     {
         for (const auto &[radius, joined, tail] : {std::tuple(28, 6, 2), std::tuple(16, 6, 2), std::tuple(8, 6, 2), std::tuple(4, 4, 2), std::tuple(1, 1, 1), std::tuple(0, 0, 0)}) {

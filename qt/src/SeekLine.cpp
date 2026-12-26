@@ -40,6 +40,11 @@ QList<int> SeekLine::bars(const QList<int> &samples, int count)
     return out;
 }
 
+QList<int> SeekLine::latest(const QList<int> &samples, int count)
+{
+    return samples.last(std::min<qsizetype>(samples.size(), count));
+}
+
 QList<int> SeekLine::pattern(const QString &id)
 {
     quint64 seed = 0xcbf29ce484222325;
@@ -93,14 +98,29 @@ void SeekLine::paintBars(QPainter *painter) const
     QList<int> samples;
     for (const QVariant &sample : samples_)
         samples.append(sample.toInt());
+    if (live_) {
+        paintLive(painter, samples);
+        return;
+    }
     const int count = barCount(width());
     const QList<int> drawn = bars(samples.isEmpty() ? pattern(seed_) : samples, count);
+    for (int i = 0; i < drawn.size(); ++i)
+        paintBar(painter, i * (BAR + GAP), drawn[i], REST + (1 - REST) * played(i, count, progress_));
+}
+
+void SeekLine::paintLive(QPainter *painter, const QList<int> &samples) const
+{
+    const QList<int> drawn = latest(samples, barCount(width()));
+    for (int i = 0; i < drawn.size(); ++i)
+        paintBar(painter, width() - BAR - (drawn.size() - 1 - i) * (BAR + GAP), drawn[i], 1);
+}
+
+void SeekLine::paintBar(QPainter *painter, qreal x, int loud, qreal alpha) const
+{
+    const qreal tall = std::min(LOW + (HIGH - LOW) * std::clamp(loud, 0, 100) / 100, height());
     painter->setPen(Qt::NoPen);
-    for (int i = 0; i < drawn.size(); ++i) {
-        const qreal tall = std::min(LOW + (HIGH - LOW) * std::clamp(drawn[i], 0, 100) / 100, height());
-        painter->setBrush(shade(REST + (1 - REST) * played(i, count, progress_)));
-        painter->drawRoundedRect(QRectF(i * (BAR + GAP), (height() - tall) / 2, BAR, tall), BAR / 2, BAR / 2);
-    }
+    painter->setBrush(shade(alpha));
+    painter->drawRoundedRect(QRectF(x, (height() - tall) / 2, BAR, tall), BAR / 2, BAR / 2);
 }
 
 void SeekLine::paintLine(QPainter *painter) const

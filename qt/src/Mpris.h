@@ -128,7 +128,7 @@ Q_SIGNALS:
     void Seeked(qlonglong Position);
 
 private:
-    QVariant says(const char *name) const { return Mpris::properties(player_->state())[QLatin1String(name)]; }
+    QVariant says(const char *name) const { return Mpris::properties(player_->told())[QLatin1String(name)]; }
 
     Player *player_;
 };

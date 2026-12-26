@@ -16,6 +16,8 @@ Item {
     function shot(name) { return [() => { tour.shot(name); }, 30]; }
     function type(text) { return [() => { tour.type(text); }, 150]; }
     function key(k, held) { return [() => { tour.key(k, held ?? 0); }, 350]; }
+    // What is written goes: a narrow window has the Enter key begin a line.
+    function enter() { return key(Qt.Key_Return, narrow ? Qt.ControlModifier : 0); }
     function wait(ms) { return [() => {}, ms]; }
     function until(check) { return [() => check() ? undefined : false, 350]; }
     function hold(name, nth) { return [[() => { tour.press(name, nth ?? 0); }, 1000], [() => { tour.release(); }, 250]]; }
@@ -202,7 +204,7 @@ Item {
             // A group that is made is there, and open. It is not needed below.
             tap(narrow ? "round-new" : "new-chat"), until(() => count("person") > 4), wait(200), shot("07e-new"), tap("new-group"), until(() => count("person") > 4), [() => { tour.find("person-field").forceActiveFocus(); }, 50],
             type("bruno"), until(() => count("person") === 1), key(Qt.Key_Return), [() => { tour.find("person-field").text = ""; }, 100], type("elena"), until(() => count("person") === 1), tap("person"), tap("group-name"), type("Excursión"), check("two of them", () => count("person-chip") === 2), shot("07f-group"),
-            tap("group-create"), until(() => Chat.name === "Excursión"), wait(600), check("open", () => App.chatShown && count("group-create") === 0), shot("07g-group-made"), tap("entry"), type("¿A qué hora quedamos?"), key(Qt.Key_Return), until(() => rows("¿A qué hora quedamos?") === 1), wait(300), ...leaveChat(),
+            tap("group-create"), until(() => Chat.name === "Excursión"), wait(600), check("open", () => App.chatShown && count("group-create") === 0), shot("07g-group-made"), tap("entry"), type("¿A qué hora quedamos?"), enter(), until(() => rows("¿A qué hora quedamos?") === 1), wait(300), ...leaveChat(),
             shot("07h-in-the-list"), [() => { root.other = Chat.chat; }, 10], ...menuOfChat(() => root.other), check("its menu", () => entries().includes(T.of("Delete and leave"))), pick("Delete and leave"), check("it asks", () => questionSays().includes(T.of("You will leave the group."))), shot("07i-leave"), tap("ask-accept"), until(() => !Chat.open), until(() => !listed().includes(root.other)),
 
             open("family"), until(() => count("bubble") > 1), shot("08-family"), ...leaveChat(),
@@ -235,12 +237,12 @@ Item {
             ...tapMessage("quote", "demo-quote-text"), until(() => lit() === "demo-old"), check("it went to the original", () => nthOf("bubble", "demo-old") >= 0), shot("09b-original"),
             [() => { root.said = []; }, 10], ...tapMessage("quote", "demo-quote-lost"), until(() => root.said.length > 0), check("it is too far back", () => saidLast("That message is too far back to show here")), shot("09c-too-far"),
             [() => { tour.find("messages").toEnd(); }, 3000],
-            tap("entry"), type("Hola, probando"), shot("10-typed"), key(Qt.Key_Return),
+            tap("entry"), type("Hola, probando"), shot("10-typed"), enter(),
             until(() => Chat.detailTone === "lively"), shot("11-writing"), wait(2600), shot("12-reply"), check("what was sent has one row", () => rows("Hola, probando") === 1),
             // Its menu, and its text changed.
-            ...menuOf(() => saying("Hola, probando").message), shot("12a-menu"), pick("Edit"), type(" otra vez"), key(Qt.Key_Return), until(() => rows("Hola, probando otra vez") === 1), check("changed", () => saying("Hola, probando otra vez").edited && rows("Hola, probando") === 0), shot("12b-edited"),
+            ...menuOf(() => saying("Hola, probando").message), shot("12a-menu"), pick("Edit"), type(" otra vez"), enter(), until(() => rows("Hola, probando otra vez") === 1), check("changed", () => saying("Hola, probando otra vez").edited && rows("Hola, probando") === 0), shot("12b-edited"),
             // One that does not leave, and is not lost.
-            tap("entry"), type("/fail"), key(Qt.Key_Return), until(() => saying("/fail")?.status === "failed"), wait(200), shot("12c-failed"), check("one row", () => rows("/fail") === 1),
+            tap("entry"), type("/fail"), enter(), until(() => saying("/fail")?.status === "failed"), wait(200), shot("12c-failed"), check("one row", () => rows("/fail") === 1),
             ...tapMessage("retry", () => saying("/fail").message), wait(1500), until(() => saying("/fail")?.status === "failed"), check("still one", () => rows("/fail") === 1), ...menuOf(() => saying("/fail").message), shot("12d-failed-menu"), pick("Delete"), until(() => rows("/fail") === 0),
             // A look at a file first.
             [() => { Outgoing.offer(Outgoing.here(), [App.fileUrl(photo)], false); }, 700], tap("send-words"), type("Otra vez"), shot("12e-preview"), tap("send-files-go"), until(() => saying("Otra vez") !== null), until(() => ["sent", "delivered", "read"].includes(saying("Otra vez").status) && !saying("Otra vez").message.startsWith("local-")), wait(300), check("one row", () => rows("Otra vez") === 1), shot("12f-sent"),
@@ -249,7 +251,7 @@ Item {
             [() => { root.sentBefore = count("bubble"); }, 10],
             tap("sticker-cell"), wait(500), shot("15-sticker-sent"), tap("stickers"),
             tap("send"), wait(1300), check("recording", () => Recorder.active), shot("16-recording"),
-            tap("record-send"), wait(1200), shot("17-voice-sent"),
+            tap("send"), wait(1200), shot("17-voice-sent"),
             act("stickers"), wait(300), tap("manager-cell", 1), tap("manager-cell", 2), shot("18-manager"), closeDialog(),
             tap("call-voice"), wait(400), shot("19-call-dialing"), wait(2500), shot("20-call-active"),
             tap("call-hangup"), wait(500), check("call over", () => !Calls.active),
@@ -479,10 +481,10 @@ Item {
             tap("reaction-pick", 1), wait(300), shot("37-reacted"),
             ...hold("bubble", -4), wait(100), shot("38-sticker-menu"),
             key(Qt.Key_Escape),
-            ...hold("bubble", -1), tap("menu-entry", 0), type("Claro que sí\u2026 a las nueve"), shot("39-replying"), key(Qt.Key_Return), wait(600), shot("40-replied"),
+            ...hold("bubble", -1), tap("menu-entry", 0), type("Claro que sí\u2026 a las nueve"), shot("39-replying"), enter(), wait(600), shot("40-replied"),
             tap("stickers"), until(() => tour.find("sticker-cell")), wait(300), shot("41-panel-all"),
-            tap("sticker-source", 2), shot("42-panel-network"), tap("sticker-source", 0), tap("sticker-tab", 2), shot("43-panel-everything"),
-            tap("sticker-tab", 3), shot("44-panel-mood"),
+            tap("sticker-source", 2), shot("42-panel-network"), tap("sticker-source", 0), tap("sticker-tab", 3), shot("43-panel-everything"),
+            tap("sticker-tab", 4), shot("44-panel-mood"),
             tap("sticker-search"), tap("sticker-field"), type("amor"), shot("45-panel-search"), tap("sticker-search"),
             ...hold("sticker-cell"), shot("46-hold"), key(Qt.Key_Escape), tap("sticker-add"), shot("47-import"), key(Qt.Key_Escape), tap("stickers"),
             act("stickers"), shot("48-manager"), tap("pack-filter"), shot("49-packs"), key(Qt.Key_Escape),
@@ -506,7 +508,7 @@ Item {
             [() => { SignIn.cancel(); }, 100], tap("dialog-back"), tap("dialog-back"), tap("dialog-back"), closeDialogIfAny(),
             tap("attach"), tap("menu-entry", 1), wait(600), check("the file dialog opens", () => Ui.host.files.item !== null), [() => { Ui.host.files.item.close(); }, 400],
             act("accounts"), shot("63-accounts"), tap("account", 0), wait(300), reveal("remove-account"), tap("remove-account"), shot("64-remove"), tap("ask-cancel"), closeAll(),
-            tap("entry"), type("video"), key(Qt.Key_Return), until(() => Calls.phase === "ringing"), wait(300), shot("65-ringing"),
+            tap("entry"), type("video"), enter(), until(() => Calls.phase === "ringing"), wait(300), shot("65-ringing"),
             tap("call-accept"), wait(2500), shot("66-video"), tap("call-mute"), shot("67-muted"),
             wait(2500), shot("67b-turned"), tap("call-hangup"), wait(500),
             check("call over", () => !Calls.active),
@@ -543,6 +545,7 @@ Item {
             required property int quoteColor
             required property var card
             required property var reactions
+            required property real length
         }
     }
     function rowOf(message) {
@@ -694,8 +697,8 @@ Item {
             ...tapMessage("quote", "m13"), check("it went to the original", () => shows("m3") && lit() === "m3"), shot("m14-original"), wait(1300), check("the light goes", () => lit() === ""),
 
             // The text of a message, once more in the entry.
-            tap("entry"), type("a medias"), ...menuOf("m11"), pick("Edit"), check("its text is in the entry", () => tour.find("entry").text === "Yo llevo la comida, y el café" && Chat.editing && !tour.find("attach").enabled), shot("m15-editing"),
-            type(" y té"), key(Qt.Key_Return), until(() => messageOf("m11").body === "Yo llevo la comida, y el café y té"), check("it says so", () => messageOf("m11").edited && !Chat.editing), check("what was being written is back", () => tour.find("entry").text === "a medias"), [() => { tour.find("entry").clear(); }, 50], ...goTo("m11"), shot("m16-edited"),
+            tap("entry"), type("a medias"), ...menuOf("m11"), pick("Edit"), check("its text is in the entry", () => tour.find("entry").text === "Yo llevo la comida, y el café" && Chat.editing && !tour.find("attach")?.enabled), shot("m15-editing"),
+            type(" y té"), enter(), until(() => messageOf("m11").body === "Yo llevo la comida, y el café y té"), check("it says so", () => messageOf("m11").edited && !Chat.editing), check("what was being written is back", () => tour.find("entry").text === "a medias"), [() => { tour.find("entry").clear(); }, 50], ...goTo("m11"), shot("m16-edited"),
             ...menuOf("m11"), pick("Delete"), check("for whom", () => count("ask-way") === 2), shot("m17-delete"), tap("ask-way", 1), until(() => messageOf("m11").kind === "deleted"), wait(200), ...goTo("m11"), shot("m18-deleted"),
 
             // Forwarded to a chat of another account.
@@ -714,7 +717,7 @@ Item {
             [() => { before = asked("resend"); root.held.find(entry => entry.text === T.of("Try again")).run(); }, 400], check("it is not sent twice", () => asked("resend") === before),
             [() => { root.held.find(entry => entry.text === T.of("Delete")).run(); }, 400], check("it asks for whom", () => count("ask-way") === 2 && rows("Esto no salió") === 1), key(Qt.Key_Escape), check("and nothing was deleted", () => !tour.find("ask-way") && rows("Esto no salió") === 1),
             ...menuOf("local-2"), offers("a voice message that did not leave", ["Try again", "Send as an audio file", "Save a copy…", "Open with another application", "Details", "Delete"]), shot("n3-voice-menu"), pick("Send as an audio file"), until(() => rowOf("local-2") < 0 && newest().kind === "audio" && newest().status === "read"), shot("n4-as-audio"),
-            [() => { Chat.sendText("fail"); }, 700], tap("entry"), type("No te pierdas"), key(Qt.Key_Return), until(() => saying("No te pierdas")?.status === "failed"), wait(200), shot("n5-failed"), check("one row, with its reason", () => rows("No te pierdas") === 1 && tour.find("problem") !== null),
+            [() => { Chat.sendText("fail"); }, 700], tap("entry"), type("No te pierdas"), enter(), until(() => saying("No te pierdas")?.status === "failed"), wait(200), shot("n5-failed"), check("one row, with its reason", () => rows("No te pierdas") === 1 && tour.find("problem") !== null),
             ...tapMessage("retry", () => saying("No te pierdas").message), until(() => saying("No te pierdas").status === "read"), check("still one row", () => rows("No te pierdas") === 1),
 
             // Files on their way out: how far they are, and one that is stopped.
@@ -916,7 +919,7 @@ Item {
             until(() => Chat.chat === "photos+"), wait(600), check("under another name", () => Chat.name === "Sierra 2026"),
             check("nothing moved", () => unmoved("four-1")), check("nor was lost", () => wrote() === "Aún no lo he enviado"),
             until(() => viewOf("four-3") === "here"), check("it was asked for there", () => lastAsked("fetch_media").chat === "photos+"), shot("eh-after"),
-            key(Qt.Key_Return), until(() => saying("Aún no lo he enviado")?.status === "read"), check("it is sent there", () => lastAsked("send_text").chat === "photos+" && rows("Aún no lo he enviado") === 1),
+            enter(), until(() => saying("Aún no lo he enviado")?.status === "read"), check("it is sent there", () => lastAsked("send_text").chat === "photos+" && rows("Aún no lo he enviado") === 1),
             // Again, while the viewer is open.
             say("rename Sierra y mar"), ...tapMessage("media-tile", "eight-3"), until(() => viewing("eight-3")), check("still the one before", () => Chat.chat === "photos+"), until(() => Chat.chat === "photos++"), wait(600),
             check("the same picture", () => viewing("eight-3")), shot("ei-viewer-after"), key(Qt.Key_Left), check("and those around it", () => viewing("eight-2")), key(Qt.Key_Escape),
@@ -1215,7 +1218,7 @@ Item {
             ...tapMessage("play", "heard-here-theirs"), until(() => Player.playing), tap("send"), check("it waits while it records", () => Recorder.active && !Player.playing && Player.track !== ""), shot("v9-recording"),
             tap("record-discard"), check("and stays so", () => !Player.playing), tap("bar-play"), check("until it is asked", () => Player.playing), tap("bar-play"),
             // One that was only touched is no message.
-            [() => { root.said = []; Recorder.start(); }, 200], [() => { Recorder.send(); }, 200], check("too short", () => saidLast("Recording too short") && !Recorder.held && asked("send_media") === 0), shot("v9b-too-short"), wait(3000),
+            [() => { root.said = []; Recorder.start(); }, 200], [() => { Recorder.send(); }, 200], check("too short", () => saidLast("Recording too short") && Recorder.look !== "kept" && asked("send_media") === 0), shot("v9b-too-short"), wait(3000),
             tap("bar-close"),
 
             // Large text.
@@ -1663,18 +1666,18 @@ Item {
             [() => { entry().clear(); }, 100],
 
             // So does a recording, which ends when its chat is left.
-            tap("send"), wait(900), check("it records", () => Recorder.active && !Recorder.held),
-            pablo, check("not in another chat", () => !Recorder.active && !Recorder.held && entry().text === "Otra cosa"), shot("91-other-chat"),
+            tap("send"), wait(900), check("it records", () => Recorder.active && Recorder.look !== "kept"),
+            pablo, check("not in another chat", () => !Recorder.active && Recorder.look !== "kept" && entry().text === "Otra cosa"), shot("91-other-chat"),
             [() => { entry().clear(); }, 100],
-            marta, check("it waits in its own", () => Recorder.held && !Recorder.active), shot("92-recording-kept"),
-            tap("record-send"), until(() => last().kind === "voice"), wait(400), check("and is sent from there", () => !Recorder.held), shot("93-recording-sent"),
+            marta, check("it waits in its own", () => Recorder.look === "kept" && !Recorder.active), shot("92-recording-kept"),
+            tap("send"), until(() => last().kind === "voice"), wait(400), check("and is sent from there", () => Recorder.look !== "kept"), shot("93-recording-sent"),
 
             // A call that rings ends it, too.
             tap("send"), wait(400), [() => { Chat.sendText("call"); }, 50], until(() => Calls.phase === "ringing"), wait(300),
-            check("nothing records in a call", () => Recorder.held && !Recorder.active), shot("94-ringing"),
+            check("nothing records in a call", () => Recorder.look === "kept" && !Recorder.active), shot("94-ringing"),
             tap("call-decline"), until(() => !Calls.active), wait(300), shot("95-after-the-call"),
             // What was said about the call is over the last message for a while.
-            tap("record-discard"), check("thrown away", () => !Recorder.held), wait(3000),
+            tap("record-discard"), check("thrown away", () => Recorder.look !== "kept"), wait(3000),
 
             // Files that are not there any more are offered again; the daemon
             // brings a picture by itself.
@@ -1777,8 +1780,8 @@ Item {
         return [
             until(() => count("chat-row") >= 6), wait(600), check("it still waits", () => draftOf("luis") === "Llevo el postre"), shot("78e-list-after-a-restart"),
             open("luis"), check("the text and what it answers", () => entry().text === "Llevo el postre" && Chat.reply.id === id), shot("78f-draft-after-a-restart"),
-            tap("entry"), key(Qt.Key_Return), until(() => saying("Llevo el postre") !== null), wait(300), check("it answers", () => saying("Llevo el postre").quoteWhat !== ""), shot("78g-sent"),
-            open("wa-marta"), check("the recording as well", () => Recorder.held && !Recorder.active), shot("78k-recorded-before-the-restart"), tap("record-send"), until(() => newest().kind === "voice"),
+            tap("entry"), enter(), until(() => saying("Llevo el postre") !== null), wait(300), check("it answers", () => saying("Llevo el postre").quoteWhat !== ""), shot("78g-sent"),
+            open("wa-marta"), check("the recording as well", () => Recorder.look === "kept" && !Recorder.active), shot("78k-recorded-before-the-restart"), tap("send"), until(() => newest().kind === "voice"),
             until(() => drafts().length === 0), wait(1500),
 
             // What is new begins with a line, once.
@@ -1916,16 +1919,16 @@ Item {
             check("and scrolling asked again", () => root.said.length === 0 && Chat.says === ""), ...leaveChat(), tap("chat-row", 0), until(() => tour.find("messages").count === 40), wait(400),
 
             // A text that is not taken is back in the entry, with its reply.
-            ...hold("bubble", -1), tap("menu-entry", 0), type(written), key(Qt.Key_Return),
+            ...hold("bubble", -1), tap("menu-entry", 0), type(written), enter(),
             until(() => entry().text === written), check("with its reply", () => Chat.reply.id === "m13"),
             check("it says why", () => saidLast("WhatsApp is not connected")), wait(200), shot("83-text-back"),
-            key(Qt.Key_Return), wait(500), check("the second time it is taken", () => entry().text === "" && Chat.reply.id === undefined), shot("84-text-sent"),
+            enter(), wait(500), check("the second time it is taken", () => entry().text === "" && Chat.reply.id === undefined), shot("84-text-sent"),
             // The next note waits until this one has gone.
-            wait(3000), type("odd"), key(Qt.Key_Return), until(() => entry().text === "odd"), wait(300), shot("85-not-understood"),
+            wait(3000), type("odd"), enter(), until(() => entry().text === "odd"), wait(300), shot("85-not-understood"),
             [() => { entry().clear(); }, 100],
 
             // The daemon goes away in a call, while something is being written.
-            type("cut"), key(Qt.Key_Return), type(written), [() => { root.openings = 0; }, 10],
+            type("cut"), enter(), type(written), [() => { root.openings = 0; }, 10],
             until(() => Calls.phase === "ringing"), tap("call-accept"), wait(900), check("the call is on", () => Calls.active && Calls.phase === "going"), shot("86-call"),
             until(() => !Calls.active), wait(300), shot("87-gone"),
             check("the daemon is out of reach", () => Accounts.notice === T.of("Background service not reachable")),
@@ -1934,7 +1937,7 @@ Item {
             check("the call is over", () => !Calls.active),
 
             // It comes back as another version.
-            [() => { entry().clear(); }, 50], type("newer"), key(Qt.Key_Return), wait(600), ...leaveChat(),
+            [() => { entry().clear(); }, 50], type("newer"), enter(), wait(600), ...leaveChat(),
             until(() => Accounts.notice === T.of("The background service is from another version of Confluence. Restart it or the device.")), wait(300), shot("89-other-version"),
         ];
     }
@@ -1951,9 +1954,9 @@ Item {
         return [
             until(() => count("chat-row") >= 6), tap("chat-row", 0), until(() => count("bubble") > 3), wait(300), tap("to-end"), wait(300),
             act("appearance"), tap("scheme", 1), shot("70-light"),
-            tap("preset", 5), shot("71-rose"), closeAll(), shot("72-rose-chat"),
-            act("appearance"), tap("preset", 1), closeAll(), shot("73-ocean-chat"),
-            act("appearance"), tap("scheme", 2), tap("preset", 3), closeAll(), shot("74-sunset-chat"),
+            pickTheme("Rose"), shot("71-rose"), closeAll(), shot("72-rose-chat"),
+            act("appearance"), pickTheme("Ocean"), closeAll(), shot("73-ocean-chat"),
+            act("appearance"), tap("scheme", 2), pickTheme("Sunset"), closeAll(), shot("74-sunset-chat"),
             [() => { Theme.applyPreset("System"); Theme.set("wallpaper", tour.option("PHOTO")); Theme.set("text_percent", 130); Theme.set("radius", 4); }, 500], shot("75-wallpaper-large-text"),
             check("the accent of Plasma", () => String(Theme.accent) === "#c83c8c"),
             act("appearance"), tap("color-accent"), shot("76-colour"), tap("color-cancel"), closeAll(),
@@ -1979,13 +1982,135 @@ Item {
         ];
     }
 
+    // A theme of the row there is of them.
+    function pickTheme(name) {
+        const nth = () => Theme.presets.findIndex(theme => theme.name === name);
+        return [() => {
+            const row = tour.find("presets"), item = tour.find("preset", nth());
+            row.contentX = Math.max(0, Math.min(item.mapToItem(row.contentItem, 0, 0).x + item.width / 2 - row.width / 2, row.contentWidth - row.width));
+            tour.tap("preset", nth());
+        }, 450];
+    }
+    // Along the line of a row, to a part of it.
+    function slide(name, part) {
+        return [() => {
+            for (let n = 0, item; (item = tour.find("slider", n)); ++n) {
+                let owner = item;
+                while (owner && owner.objectName !== name)
+                    owner = owner.parent;
+                if (!owner)
+                    continue;
+                tour.off((part - 0.5) * (item.width - 20), 0);
+                tour.tap("slider", n);
+                return;
+            }
+            return false;
+        }, 350];
+    }
+    function whole(...names) {
+        return check("nothing is cut: " + names.join(), () => names.every(name => {
+            const item = tour.find(name);
+            return item && !item.truncated && tour.overflow(name) === "";
+        }));
+    }
+
+    // One message after another in every way there is: with keys, with emoji, and
+    // spoken. And how all of it looks, seen while that is chosen.
+    function writing() {
+        const entry = () => tour.find("entry"), view = () => tour.find("messages");
+        const is = look => check("it is " + (look || "nothing"), () => Recorder.look === look);
+        const type_ = text => [[() => { entry().clear(); entry().forceActiveFocus(); }, 50], type(text)];
+        const chooses = way => [() => { Settings.set("composer.enter_sends", way); }, 300];
+        const field = () => entry().mapToItem(null, 0, 0);
+        const inPill = (...names) => names.every(name => {
+            const pill = tour.find("pill"), item = tour.find(name), at = item?.mapToItem(pill, 0, 0);
+            return item && at.x >= 0 && at.y >= 0 && at.x + item.width <= pill.width && at.y + item.height <= pill.height;
+        });
+        let before = 0, length = 0, sent = 0, said = 0;
+        // What the Enter key does, and the two that do the same whatever it is.
+        const enters = (way, sends) => {
+            const words = "Con " + way;
+            return [
+                chooses(way), ...type_(words), key(Qt.Key_Return), check(way + " sends: " + sends, () => sends ? entry().text === "" && rows(words) === 1 : entry().text === words + "\n" && rows(words) === 0),
+                ...type_(words + " y mayúsculas"), key(Qt.Key_Return, Qt.ShiftModifier), check("a line", () => entry().text === words + " y mayúsculas\n"),
+                key(Qt.Key_Return, Qt.ControlModifier), check("sent", () => entry().text === "" && rows(words + " y mayúsculas") === 1),
+            ];
+        };
+        return [
+            until(() => count("chat-row") >= 9), until(() => Settings.known), [() => { App.openChat("whatsapp-1", "team"); }, 700], until(() => view().count === 40), wait(300),
+
+            // One pill with its buttons, and the one that records beside it.
+            check("one line", () => entry().text === "" && tour.find("pill").height === 44 && inPill("stickers", "entry", "attach")), check("large enough", () => fingers("stickers") && fingers("attach") && fingers("send")),
+            inside("stickers", "entry", "attach", "send"), shot("w01-empty"),
+            ...type_("Nos vemos a las nueve en la estación, junto a la puerta"), check("the text has the room", () => (tour.find("attach") === null) === root.narrow), shot("w02-text"),
+            key(Qt.Key_Return, Qt.ShiftModifier), type("y otra línea"), check("it grows", () => tour.find("pill").height > 60), shot("w02b-lines"), [() => { entry().clear(); }, 100],
+
+            // What the Enter key does.
+            ...enters("on", true), ...enters("off", false), ...enters("auto", !root.narrow),
+
+            // Who is answered is in it as well, with the picture.
+            ...menuOf("m3"), pick("Reply"), wait(200), check("in the pill", () => inPill("bar", "bar-picture", "bar-cancel", "entry") && fingers("bar-cancel")), ...type_("¡Qué bien!"), shot("w03-reply"),
+            enter(), check("it went", () => tour.find("bar") === null && newest().quoteLeads === "m3"), ...menuOf("m11"), pick("Reply"), check("without one", () => tour.find("bar") && tour.find("bar-picture") === null), shot("w03b-reply-own"), tap("bar-cancel"),
+
+            // Held: it lasts for as long as that, and is sent.
+            [() => { sent = asked("send_media"); root.said = []; tour.press("send"); }, 1600], is("held"), check("it can go on without the finger", () => tour.find("record-lock").opacity === 1 && tour.find("send").rim === -4), whole("record-hint-words", "record-lock", "record-time"),
+            check("bars", () => Recorder.levels.length >= 10 && tour.find("record-bars").width >= 18), check("the others are told", () => lastAsked("typing")?.voice && lastAsked("typing").active), shot("w10-held"),
+            [() => { tour.move(-60, 0); }, 150], check("the hint goes", () => Recorder.hint > 0.3 && Recorder.hint < 0.5), shot("w11-sliding"),
+            [() => { tour.move(-60, 0); }, 300], is(""), check("it says so", () => saidLast("Recording cancelled")), shot("w12-cancelled"), [() => { tour.release(); }, 300], check("nothing was sent", () => asked("send_media") === sent), wait(3000),
+            [() => { tour.press("send"); }, 1500], [() => { length = Recorder.elapsed; tour.release(); }, 10], until(() => newest().kind === "voice"), check("as long as it was held", () => Math.abs(lastAsked("send_media").media.duration_ms - length) < 300), is(""),
+
+            // Let go of too soon, or only touched.
+            [() => { root.said = []; tour.press("send"); }, 450], [() => { tour.release(); }, 200], check("too short", () => saidLast("Recording too short") && Recorder.look === ""), wait(3000),
+            tap("send"), is("runs"), tap("record-discard"), is(""), check("where the keys were", () => entry().activeFocus === !root.narrow),
+            // Up, it goes on without the finger. The system may take that away.
+            [() => { tour.press("send"); }, 500], [() => { tour.move(0, -70); }, 200], is("runs"), [() => { tour.release(); }, 200], is("runs"), inside("record-discard", "record-turn", "send"), check("large enough", () => fingers("record-discard") && fingers("record-turn") && fingers("send")),
+            check("in the pill", () => inPill("record-discard", "record-time", "record-bars", "record-turn")), wait(3200), shot("w13-locked"), tap("record-discard"),
+            [() => { tour.press("send"); }, 500], [() => { tour.cancel(); }, 200], is("runs"),
+
+            // It rests, and can be heard as far as it got.
+            wait(1200), tap("record-turn"), is("paused"), wait(300), [() => { length = Recorder.elapsed; }, 700], check("it counts no more", () => Recorder.elapsed === length && Recorder.levels.length === 0 && Recorder.waveform.length === 64),
+            check("nor are they told", () => lastAsked("typing").voice && !lastAsked("typing").active), whole("record-time"), check("large enough", () => fingers("record-listen")), shot("w14-paused"),
+            tap("record-listen"), until(() => Player.take && Player.playing && Player.position > 300), check("nobody else knows", () => Player.track === "" && tour.find("player-bar") === null), shot("w15-heard"),
+            until(() => !Player.playing), is("paused"), check("nothing follows", () => Player.track === ""), tap("record-bars"), until(() => Player.playing), check("from the middle", () => Player.position >= length * 0.4),
+            tap("record-turn"), is("runs"), check("it is quiet for that", () => !Player.playing && !Player.take), wait(1000), check("it goes on", () => Recorder.elapsed > length + 400), tap("record-turn"), is("paused"), wait(300), [() => { length = Recorder.elapsed; }, 10],
+            [() => { before = newest().message; }, 10], tap("send"), until(() => newest().message !== before && newest().kind === "voice"), wait(300), is(""), [() => { if (Math.abs(newest().length - length) > 60) console.warn("[tour] recorded", length, "sent", newest().length); }, 10], check("as long as what was recorded", () => Math.abs(newest().length - length) < 150), shot("w16-sent"),
+            [() => { before = newest().message; }, 10], ...tapMessage("play", () => before), until(() => Player.message === before && Player.playing && Player.position > 200), check("all of it is there", () => Player.times.endsWith("/ " + App.clock(length))), shot("w17-sent-and-heard"), until(() => !Player.playing), wait(300),
+            // Another chat while it rests: it is kept, and heard there too.
+            [() => { tour.find("send").forceActiveFocus(); }, 100], key(Qt.Key_Space), is("runs"), wait(1200), tap("record-turn"), is("paused"), [() => { App.openChat("whatsapp-1", "marta"); }, 700], is(""), [() => { App.openChat("whatsapp-1", "team"); }, 900], is("kept"),
+            check("nothing to go on with", () => tour.find("record-turn") === null), tap("record-listen"), until(() => Player.take && Player.playing), shot("w18-kept"), tap("record-discard"), check("and quiet", () => !Player.playing), is(""),
+
+            // Emoji, where the cursor is.
+            tap("stickers"), until(() => tour.find("sticker-cell")), wait(400), check("the way back to the keyboard", () => tour.find("stickers").name === "keyboard" && !entry().activeFocus), shot("w20-stickers"),
+            tap("sticker-tab", 0), check("emoji", () => count("emoji-cell") > 20 && tour.find("sticker-cell") === null), shot("w21-emoji"), [() => { entry().text = "ab"; entry().cursorPosition = 1; }, 50],
+            tap("emoji-cell", 2), tap("emoji-group", 3), tap("emoji-cell", 0), check("in their place", () => entry().text.length === 6 && entry().text.startsWith("a") && entry().text.endsWith("b") && !entry().activeFocus), shot("w22-emoji-written"),
+            tap("sticker-search"), type("gato"), wait(200), check("found by a word", () => count("emoji-cell") > 3 && count("emoji-cell") < 20), shot("w23-emoji-found"), tap("sticker-search"), tap("sticker-source", 0), check("its stickers", () => tour.find("sticker-cell") !== null && tour.find("emoji-cell") === null),
+            tap("stickers"), wait(300), check("back to the entry", () => entry().activeFocus && tour.find("stickers").name === "confluence-sticker-symbolic"), [() => { entry().clear(); }, 50],
+
+            // The setting.
+            act("settings"), ...turnTo("general"), reveal("composer.enter_sends"), check("as it is", () => tour.find("composer.enter_sends").chosenTitle === T.of("Automatic")), shot("w30-general"),
+            tap("composer.enter_sends"), offers("three ways", ["Automatic", "Always", "Never"]), pick("Never"), check("chosen", () => Settings.value("composer.enter_sends") === "off"), chooses("auto"),
+
+            // The look, with what it does on top.
+            ...turnTo("appearance"), check("a few messages", () => tour.find("look-preview").height === 180 && tour.find("look-pattern") !== null && count("preset-worn") === 1), shot("w31-look"),
+            pickTheme("Ocean"), check("worn", () => Theme.worn === "Ocean" && count("preset-worn") === 1), pickTheme("Ocean"), check("still", () => Theme.worn === "Ocean"), shot("w32-ocean"),
+            [() => { tour.tap("scheme", Theme.dark ? 1 : 2); }, 400], shot("w33-other-scheme"), tap("scheme", 0),
+            reveal("text-size"), slide("text-size", 0.46), check("larger", () => Theme.messageScale === 1.3), shot("w34-text-130"), slide("text-size", 1), check("the largest", () => Theme.messageScale === 2), shot("w35-text-200"),
+            slide("text-size", 3 / 13), check("as it was", () => Theme.messageScale === 1 && Theme.look.text_percent === 0), slide("corners", 0), check("square", () => Theme.radius === 0), reveal("tails"), tap("tails", 1), check("tails", () => Theme.drawnTails), reveal("time-always"), tap("time-always"), check("the time", () => Theme.timeAlways), shot("w36-square"),
+            reveal("wallpaper-dim"), check("it waits for a picture", () => tour.find("slide-subtitle").text === T.of("Needs a background picture") && !tour.find("wallpaper-dim").enabled), shot("w37-no-picture"),
+            [() => { Theme.set("wallpaper", tour.option("PHOTO")); }, 600], slide("wallpaper-dim", 0.75), check("darker", () => Theme.wallpaperDim === 45 && Math.abs(tour.find("look-pattern-dim").opacity - 0.45) < 0.01), check("the pattern waits instead", () => !tour.find("pattern-row").enabled), shot("w38-dimmed"),
+            closeAll(), check("so is the conversation", () => root.narrow && !App.chatShown || Math.abs(tour.find("chat-pattern-dim").opacity - 0.45) < 0.01), shot("w39-dimmed-chat"),
+            act("appearance"), reveal("restore"), tap("restore"), check("asked first", () => questionSays() === T.of("Restore the look to its defaults?") + "\n"), shot("w40-restore"), key(Qt.Key_Return), check("the key says no", () => questionSays() === "" && Theme.radius === 0),
+            tap("restore"), tap("ask-accept"), check("as at first", () => Theme.wallpaper === "" && Theme.worn === "System" && Theme.radius === 16 && !Theme.drawnTails && !Theme.timeAlways && Theme.wallpaperDim === 0), shot("w41-restored"), closeAll(),
+        ];
+    }
+
     function run(list) { steps = steps.concat(list); }
     Component.onCompleted: {
         tour.resize(parseInt(tour.option("WIDTH")), parseInt(tour.option("HEIGHT")));
         const scene = tour.option("SCENE");
         const motion = tour.option("MOTION");
         run([check("the motion asked for", () => !motion || Motion.choice === motion && Motion.on === (motion === "on")), scheme(tour.option("SCHEME") || "dark")]);
-        run(scene === "demo" ? demo() : scene === "calls" ? calls() : scene === "camera" ? camera() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "conversation" ? conversation() : scene === "states" ? states() : scene === "details" ? details() : scene === "photos" ? photos() : scene === "bubbles" ? bubbles() : scene === "groups" ? groups() : scene === "sends" ? sends() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "rows" ? list() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "trouble" ? trouble() : full());
+        run(scene === "demo" ? demo() : scene === "calls" ? calls() : scene === "camera" ? camera() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "writing" ? writing() : scene === "conversation" ? conversation() : scene === "states" ? states() : scene === "details" ? details() : scene === "photos" ? photos() : scene === "bubbles" ? bubbles() : scene === "groups" ? groups() : scene === "sends" ? sends() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "rows" ? list() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "trouble" ? trouble() : full());
         run([[() => { tour.finish(0); }, 100]]);
         next.start();
     }

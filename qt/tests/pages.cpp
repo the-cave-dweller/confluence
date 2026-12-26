@@ -69,7 +69,7 @@ private Q_SLOTS:
         facts.features = QStringList{"settings", "storage"};
         facts.accounts = {account("a", "whatsapp"), account("b", "telegram")};
         QCOMPARE(offered(facts), QStringList({"general", "media", "storage", "privacy", "appearance", "accounts"}));
-        QCOMPARE(rows("general", facts), QStringList("calls.camera"));
+        QCOMPARE(rows("general", facts), QStringList({"calls.camera", "composer.enter_sends"}));
         QVERIFY(!rows("media", facts).contains("stickers.import"));
         QVERIFY(rows("media", facts).contains("stickers.sync"));
         QCOMPARE(rows("privacy", facts), QStringList({"privacy.read_receipts", "privacy.typing"}));
@@ -83,7 +83,7 @@ private Q_SLOTS:
     {
         const Facts facts = all();
         QCOMPARE(offered(facts), ids());
-        QCOMPARE(rows("general", facts), QStringList({"service.background", "service.autostart", "calls.camera"}));
+        QCOMPARE(rows("general", facts), QStringList({"service.background", "service.autostart", "calls.camera", "composer.enter_sends"}));
         QCOMPARE(rows("notifications", facts), QStringList({"notifications.enabled", "notifications.preview", "notifications.sound", "notifications.groups", "notifications.calls"}));
         QStringList media;
         for (const char *net : {"unmetered", "metered"}) {
@@ -147,6 +147,12 @@ private Q_SLOTS:
     }
 
     // The site learns of it: nobody is told anything before the user says so.
+    void whatEnterDoesIsKnownBeforeItIsChosen()
+    {
+        QCOMPARE(pages::value("composer.enter_sends", {}), QJsonValue("auto"));
+        QCOMPARE(pages::value("composer.enter_sends", QJsonObject{{"composer", QJsonObject{{"enter_sends", "off"}}}}), QJsonValue("off"));
+    }
+
     void linksArePreviewedOnlyWhenTheUserSaysSo()
     {
         Facts facts = all();

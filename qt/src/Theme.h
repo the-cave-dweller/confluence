@@ -55,6 +55,8 @@ class Theme : public QObject
     Q_PROPERTY(QColor success MEMBER success_ NOTIFY changed)
     Q_PROPERTY(QColor warning MEMBER warning_ NOTIFY changed)
     Q_PROPERTY(QString wallpaper READ wallpaper NOTIFY changed)
+    // How much darker that is made, in percent.
+    Q_PROPERTY(int wallpaperDim READ wallpaperDim NOTIFY changed)
     // The pattern that was chosen for the background: `none`, `dots` or
     // `doodles`. The address of its tile, which is empty while none is seen, and
     // the side of that.
@@ -84,13 +86,19 @@ class Theme : public QObject
     // missing. The colours are those of the ready-made theme, if there is one, as
     // it is in the light or in the dark.
     Q_PROPERTY(QVariantMap look READ look NOTIFY changed)
-    // [{name, title, accent}]
-    Q_PROPERTY(QVariantList presets READ presets CONSTANT)
+    // [{name, title, background, theirs, mine}], with the colours that a
+    // conversation has in each as the interface is now.
+    Q_PROPERTY(QVariantList presets READ presets NOTIFY changed)
+    // The one of those that is worn. Empty with colours of the user's own.
+    Q_PROPERTY(QString worn READ worn NOTIFY changed)
 
 public:
     explicit Theme(QObject *parent = nullptr);
 
-    QString wallpaper() const { return look_["wallpaper"].toString(); }
+    QString wallpaper() const { return wallpaperOf(look_); }
+    int wallpaperDim() const;
+    // As dark as a picture can be made.
+    static constexpr int MOST_DIM = 60;
     qreal messageScale() const;
     int radius() const;
     QString pattern() const;
@@ -104,6 +112,7 @@ public:
     static constexpr qreal quoteTint() { return 0.07; }
     QVariantMap look() const;
     QVariantList presets() const;
+    QString worn() const;
 
     // How round the corners of a bubble are: the two above and the two below,
     // from left to right. Between those that belong together they are less so at
@@ -119,6 +128,8 @@ public:
     // default.
     Q_INVOKABLE void set(const QString &key, const QVariant &value);
     Q_INVOKABLE void applyPreset(const QString &name);
+    // Nothing is chosen any more, except for what only another version knows.
+    Q_INVOKABLE void restore();
 
     // See `shades::readable`.
     Q_INVOKABLE static QColor readable(const QColor &color, const QColor &on);
@@ -133,10 +144,17 @@ protected:
     bool eventFilter(QObject *object, QEvent *event) override;
 
 private:
+    // What a conversation has under it, and what is written on each.
+    struct Grounds {
+        QColor background, onBackground, plate, onPlate, mine, onMine, theirs, onTheirs;
+    };
+    // Those of a look with the colours of its theme, in the interface as it is.
+    Grounds groundsOf(const QJsonObject &look, const QColor &accent) const;
     // The accent in use while none is chosen.
     static QColor systemAccent();
+    static QString wallpaperOf(const QJsonObject &look) { return look["wallpaper"].toString(); }
     // Whether a pattern is seen: not under a picture.
-    bool patterned() const;
+    static bool patterned(const QJsonObject &look);
     // Reads the file; whether it says something else than what is in use.
     bool load();
     void save();

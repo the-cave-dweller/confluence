@@ -210,6 +210,37 @@ private Q_SLOTS:
         load({sticker("native", {"whatsapp"}), sticker("imported", {})});
         QCOMPARE(panel.source(), "all");
     }
+
+    void thePanelOpensOnEmojiWithoutStickers()
+    {
+        accounts_->replace({account("whatsapp", "online"), account("signal", "online")});
+        load({});
+        StickerView panel;
+        QCOMPARE(panel.tabs().first().toMap()["id"].toString(), "emoji");
+        QCOMPARE(panel.tab(), "emoji");
+        // Only for as long as there are none.
+        StickerView searched;
+        searched.setQuery("gato");
+        load({sticker("one", {"whatsapp"})});
+        QCOMPARE(panel.tab(), "everything");
+        // Unless one is looked for there, also once that is over.
+        QCOMPARE(searched.tab(), "emoji");
+        searched.setQuery("");
+        QCOMPARE(searched.tab(), "emoji");
+        // Or they are what the user wants.
+        panel.setTab("emoji");
+        load({sticker("one", {"whatsapp"}), sticker("two", {"whatsapp"})});
+        QCOMPARE(panel.tab(), "emoji");
+        // Of a network there are its stickers.
+        panel.setSource(panel.source());
+        QCOMPARE(panel.tab(), "everything");
+        QCOMPARE(panel.shown().size(), 2);
+
+        StickerView manager;
+        manager.setManaging(true);
+        QCOMPARE(manager.tab(), "everything");
+        QCOMPARE(manager.tabs().first().toMap()["id"].toString(), "recent");
+    }
 };
 
 CONFLUENCE_TEST(LibraryTest, "library")

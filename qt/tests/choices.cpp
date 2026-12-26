@@ -72,6 +72,7 @@ private Q_SLOTS:
         const QList<choices::Way> groups = choices::of("notifications.groups", "all");
         QCOMPARE(groups.size(), 3);
         QCOMPARE(groups[1], (choices::Way{"mentions", text("Only mentions and replies")}));
+        QCOMPARE(choices::of("composer.enter_sends", "auto"), QList<choices::Way>({{"auto", text("Automatic")}, {"on", text("Always")}, {"off", text("Never")}}));
         // Those are switches.
         QVERIFY(choices::of("storage.include_sent", true).isEmpty());
         QVERIFY(choices::of("notifications.enabled", true).isEmpty());

@@ -11,6 +11,7 @@
 #include "Conversation.h"
 #include "Details.h"
 #include "EmojiView.h"
+#include "EnterKey.h"
 #include "Everywhere.h"
 #include "Film.h"
 #include "Found.h"
@@ -169,7 +170,7 @@ int main(int argc, char **argv)
     QObject::connect(&newChat, &NewChat::toast, &shell, say);
     QObject::connect(&outgoing, &Outgoing::toast, &shell, say);
     // The other side is told that a voice message is on its way.
-    QObject::connect(&recorder, &Recorder::activeChanged, &chat, [&chat, &recorder] { chat.recording(recorder.active()); });
+    QObject::connect(&recorder, &Recorder::changed, &chat, [&chat, &recorder] { chat.recording(recorder.active()); });
     // Nothing on screen would say that the microphone is open.
     QObject::connect(&shell, &Shell::chatShownChanged, &recorder, [&shell, &recorder] {
         if (!shell.chatShown())
@@ -207,12 +208,14 @@ int main(int argc, char **argv)
     StickerView::setLibrary(&library);
     VideoItem::setCalls(&calls);
     DropSpot::setOutgoing(&outgoing);
+    EnterKey::setSettings(&settings);
     qmlRegisterUncreatableType<MediaList>(uri, 1, 0, "MediaList", QStringLiteral("Shared has them"));
     qmlRegisterUncreatableType<MemberList>(uri, 1, 0, "MemberList", QStringLiteral("ChatInfo has them"));
     qmlRegisterUncreatableType<People>(uri, 1, 0, "People", QStringLiteral("NewChat has them"));
     qmlRegisterType<StickerView>(uri, 1, 0, "StickerView");
     qmlRegisterType<EmojiView>(uri, 1, 0, "EmojiView");
     qmlRegisterType<DropSpot>(uri, 1, 0, "DropSpot");
+    qmlRegisterType<EnterKey>(uri, 1, 0, "EnterKey");
     qmlRegisterType<SeekLine>(uri, 1, 0, "SeekLine");
     qmlRegisterType<DashesItem>(uri, 1, 0, "DashesItem");
     qmlRegisterType<RingItem>(uri, 1, 0, "RingItem");

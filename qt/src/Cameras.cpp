@@ -280,6 +280,26 @@ bool startGStreamer()
     return started;
 }
 
+QString trouble(GstElement *pipeline)
+{
+    GstBus *bus = gst_element_get_bus(pipeline);
+    GstMessage *message = gst_bus_pop_filtered(bus, GstMessageType(GST_MESSAGE_ERROR | GST_MESSAGE_EOS));
+    gst_object_unref(bus);
+    if (!message)
+        return {};
+    QString out = QStringLiteral("it gives nothing more");
+    if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ERROR) {
+        GError *error = nullptr;
+        gchar *detail = nullptr;
+        gst_message_parse_error(message, &error, &detail);
+        out = QStringLiteral("%1 (%2)").arg(QString::fromUtf8(error->message), QString::fromUtf8(detail));
+        g_error_free(error);
+        g_free(detail);
+    }
+    gst_message_unref(message);
+    return out;
+}
+
 GstElement *element(const Camera &camera, QString *problem)
 {
     if (!camera.device) {

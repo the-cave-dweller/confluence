@@ -7,22 +7,26 @@ import Confluence
 // somebody offers its colours of skin.
 Item {
     id: panel
+    // What is looked for, with a field of whoever has it.
+    property string query
+    property bool own: true
     signal picked(string emoji)
 
-    EmojiView { id: emojis; query: field.text }
+    EmojiView { id: emojis; query: panel.own ? field.text : panel.query }
 
     SearchField {
         id: field
         objectName: "emoji-field"
         width: parent.width
+        visible: panel.own
         hint: T.of("Search emoji")
     }
     ListView {
         id: groups
-        y: 48
+        y: panel.own ? 48 : 0
         width: parent.width
         height: 44
-        visible: field.text.trim() === ""
+        visible: emojis.query.trim() === ""
         orientation: ListView.Horizontal
         boundsBehavior: Flickable.StopAtBounds
         clip: true
@@ -63,7 +67,7 @@ Item {
     GridView {
         id: grid
         objectName: "emoji-grid"
-        anchors { top: groups.visible ? groups.bottom : field.bottom; topMargin: 4; bottom: parent.bottom }
+        anchors { top: groups.visible ? groups.bottom : panel.own ? field.bottom : parent.top; topMargin: 4; bottom: parent.bottom }
         width: parent.width
         clip: true
         boundsBehavior: Flickable.StopAtBounds

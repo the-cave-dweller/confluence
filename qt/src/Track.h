@@ -27,6 +27,10 @@ struct Track {
 
     // The track a message is, if it is one.
     static std::optional<Track> of(const QJsonObject &message);
+    // A recording that was not sent yet, to be heard before that. It is of no
+    // message, and nothing is played after it.
+    static Track take(const QString &path, qint64 length);
+    bool isTake() const { return message.isEmpty(); }
     // One text for the account, the chat and the message.
     QString name() const { return QStringList{chat.first, chat.second, message}.join(QLatin1Char('\n')); }
     bool here() const;

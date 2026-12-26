@@ -103,26 +103,6 @@ Item {
         return false;
     }
 
-    component ServiceLine: Rectangle {
-        property alias text: words.text
-        property alias weight: words.font.weight
-        anchors.horizontalCenter: parent.horizontalCenter
-        width: words.width + 24
-        height: words.height + 8
-        radius: Math.min(12, height / 2)
-        color: Theme.plate
-        border.width: 1
-        border.color: Qt.alpha(Theme.onPlate, 0.13)
-        Txt {
-            id: words
-            anchors.centerIn: parent
-            width: Math.min(implicitWidth, row.width - 60)
-            color: Theme.onPlate
-            font.pixelSize: Theme.small
-            horizontalAlignment: Text.AlignHCenter
-        }
-    }
-
     ServiceLine { id: heading; visible: row.day !== ""; y: row.apart + 4; text: row.day; weight: Font.Bold }
     // Over a picture as well there is something behind it.
     Rectangle {

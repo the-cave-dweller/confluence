@@ -11,8 +11,11 @@ Rectangle {
     readonly property string looks: "*.jpg *.jpeg *.jfif *.png *.gif *.webp *.heic *.heif *.avif *.jxl *.bmp *.svg *.tif *.tiff *.mp4 *.m4v *.mov *.webm *.mkv *.avi *.3gp *.mpg *.mpeg *.ogv"
     readonly property string sounds: "*.mp3 *.ogg *.oga *.opus *.m4a *.aac *.flac *.wav *.wma *.amr *.3ga *.mka *.aiff"
     readonly property bool writing: entry.text.trim() !== ""
-    // Recording, or with a recording that waits to be sent or discarded.
-    readonly property bool recording: Recorder.active || Recorder.held
+    // There is a recording, under way or waiting to be sent or discarded.
+    readonly property bool recording: Recorder.look !== ""
+    // Whether the button beside the entry records.
+    readonly property bool microphone: !recording && !writing && !Chat.editing
+    readonly property bool narrow: Ui.host?.narrow ?? false
 
     color: Theme.window
     implicitHeight: column.height + 12
@@ -36,6 +39,24 @@ Rectangle {
     function change() {
         composer.fill(Chat.draft);
         panel.shown = false;
+    }
+    // An emoji goes where the entry has its cursor. The keyboard of a phone
+    // stays away.
+    function put(emoji) {
+        entry.remove(entry.selectionStart, entry.selectionEnd);
+        entry.insert(entry.cursorPosition, emoji);
+    }
+    // Begins a recording that goes on by itself.
+    function record() {
+        // Playback would leak into it.
+        Player.pause();
+        Recorder.start();
+    }
+    // It was sent or thrown away: where there are keys, they go on where they
+    // were.
+    function writeOn() {
+        if (!narrow)
+            entry.forceActiveFocus();
     }
     // Something else takes the place of the conversation: nothing on screen
     // would say that the microphone is open.
@@ -66,10 +87,22 @@ Rectangle {
         target: Outgoing
         // A text was dropped on the conversation.
         function onWritten(text) {
-            entry.remove(entry.selectionStart, entry.selectionEnd);
-            entry.insert(entry.cursorPosition, text);
+            composer.put(text);
             entry.forceActiveFocus();
         }
+    }
+    Connections {
+        target: Recorder
+        // The entry goes out of sight, and the keyboard of a phone with it.
+        function onChanged() {
+            if (composer.recording && entry.activeFocus)
+                action.forceActiveFocus();
+        }
+    }
+    EnterKey {
+        field: entry
+        wide: !composer.narrow
+        onSent: composer.send()
     }
     // Wherever the keyboard is in the conversation.
     Shortcut {
@@ -90,182 +123,232 @@ Rectangle {
         spacing: 6
 
         Item {
-            objectName: "bar"
-            visible: Chat.bar.who !== undefined
             width: parent.width
-            height: 46
-            Rectangle { x: 4; width: 3; height: parent.height; radius: 1.5; color: Theme.accentText }
-            Column {
-                anchors { left: parent.left; leftMargin: 16; right: forget.left; rightMargin: 6; verticalCenter: parent.verticalCenter }
-                Txt { width: parent.width; text: Chat.bar.who ?? ""; font.pixelSize: Theme.small; font.weight: Font.DemiBold; wrapMode: Text.NoWrap; elide: Text.ElideRight }
-                Txt { width: parent.width; text: Chat.bar.what ?? ""; font.pixelSize: Theme.small; color: Theme.dim; wrapMode: Text.NoWrap; elide: Text.ElideRight }
-            }
-            IconButton {
-                id: forget
-                objectName: "bar-cancel"
-                anchors { right: parent.right; verticalCenter: parent.verticalCenter }
-                name: "close"
-                size: 18
-                text: T.of("Cancel")
-                onClicked: Chat.leaveBar()
-            }
-        }
+            height: Math.max(action.height, pill.height + 2 * pill.anchors.bottomMargin)
 
-        Item {
-            visible: !composer.recording
-            width: parent.width
-            height: Math.max(44, field.height)
-            IconButton {
-                id: attach
-                objectName: "attach"
-                anchors.bottom: parent.bottom
-                name: "attach"
-                text: T.of("Attach a file")
-                // A text that is being changed takes none.
-                enabled: !Chat.editing
-                onClicked: Ui.menu(attach, [
-                    { text: T.of("Photos and videos"), icon: "pictures", run: () => composer.attachFrom([T.of("Photos and videos") + " (" + composer.looks + ")"], T.of("Photos and videos"), false) },
-                    { text: T.of("File"), icon: "file", run: () => composer.attachFrom([], T.of("File"), true) },
-                    { text: T.of("Audio"), icon: "music", run: () => composer.attachFrom([T.of("Audio") + " (" + composer.sounds + ")"], T.of("Audio"), false) },
-                ], undefined, { sheet: true })
-            }
-            IconButton {
-                id: stickers
-                objectName: "stickers"
-                anchors { left: attach.right; bottom: parent.bottom }
-                name: "confluence-sticker-symbolic"
-                text: T.of("Stickers")
-                checked: panel.shown
-                enabled: !Chat.editing
-                onClicked: {
-                    panel.shown = !panel.shown;
-                    // Off the entry, so an on-screen keyboard makes room.
-                    if (panel.shown)
-                        stickers.forceActiveFocus();
-                }
-            }
+            // The field in one piece with its buttons, and with who is answered
+            // over it. A recording takes the place of the text.
             Rectangle {
-                id: field
-                anchors { left: stickers.right; leftMargin: 4; right: action.left; rightMargin: 4; bottom: parent.bottom }
-                height: Math.min(148, Math.max(44, entry.implicitHeight))
-                radius: 20
+                id: pill
+                objectName: "pill"
+                anchors { left: parent.left; right: action.left; rightMargin: 6; bottom: parent.bottom; bottomMargin: 2 }
+                height: inside.height
+                radius: 22
                 color: Theme.card
                 border.width: 1
                 border.color: entry.activeFocus ? Theme.accent : Theme.line
-                Flickable {
-                    id: scroll
-                    anchors.fill: parent
-                    clip: true
-                    boundsBehavior: Flickable.StopAtBounds
-                    Base.ScrollBar.vertical: Bar {}
-                    Base.TextArea.flickable: Base.TextArea {
-                        id: entry
-                        objectName: "entry"
-                        implicitHeight: contentHeight + topPadding + bottomPadding
-                        leftPadding: 16
-                        rightPadding: 16
-                        topPadding: Math.round((44 - metrics.height) / 2)
-                        bottomPadding: topPadding
-                        color: Theme.text
-                        selectionColor: Theme.accent
-                        selectedTextColor: Theme.onAccent
-                        font.pixelSize: Theme.fontSize
-                        textFormat: TextEdit.PlainText
-                        wrapMode: TextEdit.Wrap
-                        selectByMouse: true
-                        Accessible.name: T.of("Message")
-                        onTextChanged: {
-                            Chat.draft = text;
-                            const some = text.trim() !== "";
-                            if (!some || !composer.filling)
-                                Chat.writing(some);
+                Column {
+                    id: inside
+                    width: parent.width
+
+                    Item {
+                        objectName: "bar"
+                        readonly property color tone: (Chat.bar.color ?? -1) < 0 ? Theme.readable(Theme.accent, Theme.card) : Theme.senderColor(Chat.bar.color, Theme.card)
+                        visible: Chat.bar.who !== undefined
+                        width: parent.width
+                        height: 48
+                        Rectangle { id: line; x: 14; y: 8; width: 3; height: 36; radius: 1.5; color: parent.tone }
+                        Image {
+                            id: picture
+                            objectName: "bar-picture"
+                            readonly property string file: Chat.bar.picture ?? ""
+                            visible: file !== ""
+                            anchors { left: line.right; leftMargin: 8; verticalCenter: line.verticalCenter }
+                            width: 36
+                            height: 36
+                            source: visible ? App.cover(file, Math.round(5 * Screen.devicePixelRatio)) : ""
+                            sourceSize: Qt.size(Math.ceil(36 * Screen.devicePixelRatio), Math.ceil(36 * Screen.devicePixelRatio))
                         }
-                        onPressAndHold: event => edit.openAt(Qt.point(event.x, event.y))
-                        EditMenu { id: edit; editor: entry; pasting: composer.paste }
-                        // Shift and Enter keep their meaning of a new line.
-                        Keys.onPressed: event => {
-                            if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && !(event.modifiers & Qt.ShiftModifier)) {
-                                composer.send();
-                                event.accepted = true;
-                            } else if (event.matches(StandardKey.Paste)) {
-                                composer.paste();
-                                event.accepted = true;
+                        Column {
+                            anchors { left: picture.visible ? picture.right : line.right; leftMargin: 8; right: forget.left; rightMargin: 4; verticalCenter: line.verticalCenter }
+                            Txt { width: parent.width; text: Chat.bar.who ?? ""; color: parent.parent.tone; font.pixelSize: Theme.small; font.weight: Font.DemiBold; wrapMode: Text.NoWrap; elide: Text.ElideRight }
+                            Txt { width: parent.width; text: Chat.bar.what ?? ""; font.pixelSize: Theme.small; color: Theme.dim; wrapMode: Text.NoWrap; elide: Text.ElideRight }
+                        }
+                        IconButton {
+                            id: forget
+                            objectName: "bar-cancel"
+                            anchors { right: parent.right; top: parent.top; topMargin: 4 }
+                            name: "close"
+                            size: 18
+                            text: T.of("Cancel")
+                            onClicked: Chat.leaveBar()
+                        }
+                    }
+
+                    Item {
+                        // What is only out of sight would keep the keyboard.
+                        enabled: !composer.recording
+                        visible: enabled
+                        width: parent.width
+                        height: field.height
+                        IconButton {
+                            id: stickers
+                            objectName: "stickers"
+                            anchors { left: parent.left; bottom: parent.bottom }
+                            name: panel.shown ? "keyboard" : "confluence-sticker-symbolic"
+                            text: T.of("Stickers")
+                            enabled: !Chat.editing
+                            onClicked: {
+                                panel.shown = !panel.shown;
+                                // Off the entry, so an on-screen keyboard makes
+                                // room, and back to it.
+                                (panel.shown ? stickers : entry).forceActiveFocus();
                             }
                         }
-                        FontMetrics { id: metrics; font: entry.font }
-                        Txt {
-                            x: 16
-                            y: entry.topPadding
-                            visible: entry.length === 0 && !entry.preeditText
-                            text: T.of("Message")
-                            color: Theme.dim
+                        Flickable {
+                            id: field
+                            anchors { left: stickers.right; right: attach.visible ? attach.left : parent.right; rightMargin: attach.visible ? 0 : 12; bottom: parent.bottom }
+                            height: Math.min(160, Math.max(44, entry.implicitHeight))
+                            clip: true
+                            boundsBehavior: Flickable.StopAtBounds
+                            Base.ScrollBar.vertical: Bar {}
+                            Base.TextArea.flickable: Base.TextArea {
+                                id: entry
+                                objectName: "entry"
+                                implicitHeight: contentHeight + topPadding + bottomPadding
+                                leftPadding: 4
+                                rightPadding: 8
+                                topPadding: Math.round((44 - metrics.height) / 2)
+                                bottomPadding: topPadding
+                                color: Theme.text
+                                selectionColor: Theme.accent
+                                selectedTextColor: Theme.onAccent
+                                font.pixelSize: Theme.fontSize
+                                textFormat: TextEdit.PlainText
+                                wrapMode: TextEdit.Wrap
+                                selectByMouse: true
+                                Accessible.name: T.of("Message")
+                                onTextChanged: {
+                                    Chat.draft = text;
+                                    const some = text.trim() !== "";
+                                    if (!some || !composer.filling)
+                                        Chat.writing(some);
+                                }
+                                onPressAndHold: event => edit.openAt(Qt.point(event.x, event.y))
+                                EditMenu { id: edit; editor: entry; pasting: composer.paste }
+                                Keys.onPressed: event => {
+                                    if (event.matches(StandardKey.Paste)) {
+                                        composer.paste();
+                                        event.accepted = true;
+                                    }
+                                }
+                                FontMetrics { id: metrics; font: entry.font }
+                                Txt {
+                                    x: entry.leftPadding
+                                    y: entry.topPadding
+                                    width: entry.width - x - entry.rightPadding
+                                    visible: entry.length === 0 && !entry.preeditText
+                                    text: T.of("Message")
+                                    color: Theme.dim
+                                    wrapMode: Text.NoWrap
+                                    elide: Text.ElideRight
+                                }
+                            }
+                        }
+                        IconButton {
+                            id: attach
+                            objectName: "attach"
+                            anchors { right: parent.right; bottom: parent.bottom }
+                            // On a small phone the text gets its room.
+                            visible: entry.length === 0 || composer.width >= 380
+                            name: "attach"
+                            text: T.of("Attach a file")
+                            // A text that is being changed takes none.
+                            enabled: !Chat.editing
+                            onClicked: Ui.menu(attach, [
+                                { text: T.of("Photos and videos"), icon: "pictures", run: () => composer.attachFrom([T.of("Photos and videos") + " (" + composer.looks + ")"], T.of("Photos and videos"), false) },
+                                { text: T.of("File"), icon: "file", run: () => composer.attachFrom([], T.of("File"), true) },
+                                { text: T.of("Audio"), icon: "music", run: () => composer.attachFrom([T.of("Audio") + " (" + composer.sounds + ")"], T.of("Audio"), false) },
+                            ], undefined, { sheet: true })
+                        }
+                    }
+
+                    RecordRow {
+                        visible: composer.recording
+                        width: parent.width
+                        onDiscarded: {
+                            Recorder.discard();
+                            composer.writeOn();
                         }
                     }
                 }
             }
+
+            // It stays where it is whatever is beside it: a finger may be on it.
             IconButton {
                 id: action
                 objectName: "send"
+                readonly property bool held: Recorder.look === "held"
                 anchors { right: parent.right; bottom: parent.bottom }
+                width: 48
+                height: 48
+                // Larger while it is held, and it takes no more room.
+                rim: held ? -4 : 0
                 filled: true
-                name: Chat.editing ? "check" : composer.writing ? "send" : "mic"
-                text: Chat.editing || composer.writing ? T.of("Send") : T.of("Record a voice message")
+                name: composer.microphone || held ? "mic" : Chat.editing && !composer.recording ? "check" : "send"
+                text: held ? "" : composer.recording ? T.of("Send recording") : Chat.editing || composer.writing ? T.of("Send") : T.of("Record a voice message")
                 // The text of a message cannot become nothing: that is what
                 // deleting it is for.
-                enabled: !Chat.editing || composer.writing
+                enabled: composer.recording || !Chat.editing || composer.writing
                 onClicked: {
-                    if (composer.writing) {
-                        composer.send();
+                    if (composer.recording) {
+                        Recorder.send();
+                        composer.writeOn();
+                    } else if (composer.microphone) {
+                        composer.record();
                     } else {
-                        // Playback would leak into the recording.
-                        Player.pause();
-                        Recorder.start();
+                        composer.send();
                     }
                 }
             }
-        }
-
-        Item {
-            visible: composer.recording
-            width: parent.width
-            height: 44
-            IconButton {
-                id: discard
-                objectName: "record-discard"
-                name: "trash"
-                text: T.of("Discard recording")
-                onClicked: Recorder.discard()
+            // The microphone is held while somebody speaks. It may move under the
+            // finger, when the keyboard of a phone goes.
+            MouseArea {
+                id: finger
+                property point from
+                function at(event): point { return mapToItem(null, event.x, event.y); }
+                anchors.fill: action
+                enabled: composer.microphone || action.held
+                preventStealing: true
+                onPressed: event => {
+                    from = at(event);
+                    Player.pause();
+                    Recorder.press();
+                }
+                onPositionChanged: event => {
+                    const now = at(event);
+                    Recorder.moves(now.x - from.x, now.y - from.y);
+                }
+                onReleased: {
+                    Recorder.release();
+                    if (!composer.recording)
+                        composer.writeOn();
+                }
+                onCanceled: Recorder.lose()
             }
-            // The dot tells of a microphone that is open.
-            Rectangle { id: dot; visible: Recorder.active; anchors { left: discard.right; leftMargin: 6; verticalCenter: parent.verticalCenter } width: 12; height: 12; radius: 6; color: "#e01b24" }
-            Txt {
-                id: lasted
-                objectName: "record-time"
-                anchors { left: dot.visible ? dot.right : discard.right; leftMargin: 8; verticalCenter: parent.verticalCenter }
-                text: App.clock(Recorder.elapsed)
-                wrapMode: Text.NoWrap
-            }
+            // Over the button that is held: its lock is in the same line.
             Rectangle {
-                anchors { left: lasted.right; leftMargin: 12; right: finish.left; rightMargin: 12; verticalCenter: parent.verticalCenter }
-                height: 8
-                radius: 4
-                color: Theme.press
-                Rectangle { height: parent.height; radius: 4; color: Theme.accent; width: parent.width * Recorder.level / 100 }
-            }
-            IconButton {
-                id: finish
-                objectName: "record-send"
-                anchors.right: parent.right
-                filled: true
-                name: "send"
-                text: T.of("Send recording")
-                onClicked: Recorder.send()
+                objectName: "record-lock"
+                readonly property bool there: action.held && Recorder.lasts
+                anchors { right: parent.right; bottom: action.top; bottomMargin: 12 }
+                width: hint.width + sign.width + 14 + 6 + 14
+                height: 36
+                radius: 18
+                color: Theme.card
+                border.width: 1
+                border.color: Theme.line
+                opacity: there ? 1 : 0
+                visible: opacity > 0
+                Behavior on opacity { NumberAnimation { duration: Motion.quick } }
+                Txt { id: hint; x: 14; anchors.verticalCenter: parent.verticalCenter; text: T.of("Slide up to lock"); font.pixelSize: Theme.small; wrapMode: Text.NoWrap }
+                Icon { id: sign; anchors { right: parent.right; rightMargin: 14; verticalCenter: parent.verticalCenter } name: "lock"; size: 20 }
             }
         }
 
         StickerPanel {
             id: panel
             width: parent.width
+            onEmoji: emoji => composer.put(emoji)
         }
     }
 }

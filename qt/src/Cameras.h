@@ -82,6 +82,9 @@ std::optional<QList<Camera>> given(const std::optional<QString> &one, const std:
 // Gets GStreamer ready to be used. It is done once, and takes its time then:
 // not for the thread of the window.
 bool startGStreamer();
+// What a pipeline reported to have gone wrong, if anything. That it came to its
+// end is that, too: a camera or a microphone has none.
+QString trouble(GstElement *pipeline);
 // The part of a pipeline that gives the pictures of a camera, or nothing and
 // the reason. Whoever calls this owns it as anything that floats.
 GstElement *element(const Camera &camera, QString *problem);

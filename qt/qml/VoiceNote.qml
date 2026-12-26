@@ -33,6 +33,9 @@ Row {
         height: Math.max(44, middle.height)
         IconButton {
             objectName: "play"
+            // Among the messages that only show the look it cannot be used, and is
+            // drawn as ever.
+            opacity: 1
             anchors.verticalCenter: parent.verticalCenter
             rim: 0
             name: note.coming ? "" : note.playing ? "pause" : note.open ? "play" : note.message.fileState === "failed" ? "retry" : note.broken ? "warning" : "play"
@@ -77,69 +80,19 @@ Row {
             wrapMode: Text.NoWrap
             elide: Text.ElideMiddle
         }
-        SeekLine {
+        SeekBars {
             id: line
             objectName: "voice-seek"
-            // Whether a tap goes to that part, playing it if it does not yet.
-            readonly property bool active: note.open || (!note.broken && (note.message.fileState === "here" || note.message.fileState === "remote"))
-            // Where a finger holds it.
-            property real held: -1
-            // The finger is gone without having let go: the system took it for
-            // a gesture of its own, or the message is not shown any more.
-            function lose() {
-                if (held >= 0)
-                    Player.letGo();
-                held = -1;
-            }
-            Component.onDestruction: lose()
             width: parent.width
-            height: 28
+            loaded: note.open
+            active: note.open || (!note.broken && (note.message.fileState === "here" || note.message.fileState === "remote"))
+            hasMenu: true
             plain: !note.voice
-            knob: active
             seed: note.message.message
             samples: note.voice ? note.message.waveform ?? [] : []
             color: note.holder.accent
-            progress: note.open ? Player.fraction : Math.max(0, held)
-            MouseArea {
-                id: finger
-                property point from
-                // The menu opened under the finger.
-                property bool menu: false
-                anchors { fill: parent; topMargin: -4; bottomMargin: -4 }
-                enabled: line.active
-                cursorShape: Qt.PointingHandCursor
-                // A finger that goes up or down scrolls the messages.
-                preventStealing: line.held >= 0
-                onPressed: event => {
-                    from = Qt.point(event.x, event.y);
-                    menu = false;
-                }
-                onPositionChanged: event => {
-                    const across = Math.abs(event.x - from.x);
-                    if (menu || (line.held < 0 && (across <= 8 || across < Math.abs(event.y - from.y))))
-                        return;
-                    line.held = line.partAt(event.x);
-                    if (note.open)
-                        Player.seek(line.held, true);
-                }
-                onReleased: event => {
-                    if (!menu && (line.held >= 0 || containsMouse)) {
-                        const part = line.partAt(event.x);
-                        if (note.open)
-                            Player.seek(part);
-                        else
-                            note.play(part);
-                    }
-                    line.held = -1;
-                }
-                onCanceled: line.lose()
-                onPressAndHold: {
-                    if (line.held >= 0)
-                        return;
-                    menu = true;
-                    note.holder.openMenu(mapToItem(note.holder, mouseX, mouseY), note.message.message);
-                }
-            }
+            onAsked: part => note.play(part)
+            onMenuAsked: at => note.holder.openMenu(mapToItem(note.holder, at), note.message.message)
         }
         // The time goes under it where there is no room beside it.
         Item {

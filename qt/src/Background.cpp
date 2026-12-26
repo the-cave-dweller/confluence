@@ -44,7 +44,7 @@ bool Background::eventFilter(QObject *object, QEvent *event)
         event->ignore();
         return true;
     }
-    if (unseen(player_->state()) != Unseen::Stays)
+    if (unseen(player_->told()) != Unseen::Stays)
         return false;
     qCInfo(LOG) << "[app] the window is closed and playing goes on";
     event->ignore();
@@ -61,7 +61,7 @@ void Background::follow()
 {
     if (!away_)
         return;
-    switch (unseen(player_->state())) {
+    switch (unseen(player_->told())) {
     case Unseen::Stays:
         patience_.stop();
         break;

@@ -5,10 +5,10 @@ import Confluence
 
 // A few ways, one of them in force, side by side. Each is as wide as its words
 // need; words that do not fit in one line go on in a second, and none is cut
-// while there is room for the longest one of each.
+// while there is room for the longest one of each. One can have an icon instead.
 Rectangle {
     id: choices
-    // [{id, title}]
+    // [{id, title, icon}]
     property var ways: []
     property string current
     // The name tests find the ways by.
@@ -47,7 +47,8 @@ Rectangle {
                 required property var modelData
                 readonly property bool current: choices.current === modelData.id
                 // Measured in bold, so nothing moves when another is chosen.
-                readonly property real wanted: words.advanceWidth + 20
+                readonly property string sign: modelData.icon ?? ""
+                readonly property real wanted: sign !== "" ? 48 : words.advanceWidth + 20
                 readonly property real least: Math.min(wanted, longest.advanceWidth + 20)
                 objectName: choices.name
                 width: choices.tight ? least + (choices.width - choices.least) * (wanted - least) / (choices.wanted - choices.least)
@@ -75,7 +76,7 @@ Rectangle {
                     id: label
                     leftPadding: 6
                     rightPadding: 6
-                    text: way.modelData.title
+                    text: way.sign === "" ? way.modelData.title : ""
                     color: way.current ? Theme.onAccent : Theme.text
                     font.weight: way.current ? Font.DemiBold : Font.Normal
                     horizontalAlignment: Text.AlignHCenter
@@ -83,8 +84,19 @@ Rectangle {
                     wrapMode: Text.WordWrap
                     maximumLineCount: 2
                     elide: Text.ElideRight
+                    Icon {
+                        anchors.centerIn: parent
+                        visible: way.sign !== ""
+                        name: way.sign
+                        size: 20
+                        color: way.current ? Theme.onAccent : Theme.text
+                    }
                 }
                 onClicked: choices.chosen(modelData.id)
+                Loader {
+                    active: way.hovered && way.sign !== ""
+                    sourceComponent: Tip { parent: way; text: way.modelData.title; visible: true }
+                }
             }
         }
     }

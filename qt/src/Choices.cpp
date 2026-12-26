@@ -131,6 +131,9 @@ QList<Way> of(const QString &row, const QJsonValue &now)
 {
     if (row == QLatin1String("notifications.groups"))
         return {{QStringLiteral("all"), text("Every message")}, {QStringLiteral("mentions"), text("Only mentions and replies")}, {QStringLiteral("none"), text("No group")}};
+    // By itself it does where there is a keyboard to write with.
+    if (row == QLatin1String("composer.enter_sends"))
+        return {{QStringLiteral("auto"), text("Automatic")}, {QStringLiteral("on"), text("Always")}, {QStringLiteral("off"), text("Never")}};
     if (isAged(row))
         return ways(DAYS, now, daysName);
     if (isCeiling(row))

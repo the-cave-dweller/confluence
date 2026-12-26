@@ -57,6 +57,7 @@ Player::Player(Link *link, Conversation *chat, Settings *settings, Calls *calls,
     , link_(link)
     , conversation_(chat)
     , settings_(settings)
+    , recorder_(recorder)
 {
     tick_.setInterval(REPORT_MS);
     connect(&tick_, &QTimer::timeout, this, [this] {
@@ -78,15 +79,28 @@ Player::Player(Link *link, Conversation *chat, Settings *settings, Calls *calls,
     // A call that rings or starts, and a recording, are not to be mixed with
     // what plays.
     connect(calls, &Calls::begins, this, &Player::pause);
-    connect(recorder, &Recorder::activeChanged, this, [this, recorder] {
-        if (recorder->active())
+    connect(recorder, &Recorder::changed, this, [this] {
+        if (recorder_->active())
             pause();
+    });
+    connect(recorder, &Recorder::hushed, this, [this] {
+        if (take())
+            stop();
     });
 }
 
 Player::~Player()
 {
     close();
+}
+
+PlayState Player::told() const
+{
+    if (!take())
+        return state_;
+    PlayState nothing;
+    nothing.speed = state_.speed;
+    return nothing;
 }
 
 QString Player::speedText() const
@@ -148,6 +162,18 @@ void Player::play(const QString &message, qreal from, MediaList *of)
         queue_ = wanted.queue;
         load(wanted.track, wanted.from, true);
     });
+}
+
+void Player::listen(qreal from)
+{
+    const auto track = recorder_->soFar();
+    if (!track)
+        return;
+    wish();
+    told_ = false;
+    past_.clear();
+    queue_ = {};
+    load(*track, from, true);
 }
 
 // Fetches the file of a track. `mine` gives the track as it is known by then,
@@ -288,7 +314,7 @@ void Player::close()
 // Tells the daemon, once, that the track of now is being listened to.
 void Player::started()
 {
-    if (std::exchange(begun_, true))
+    if (std::exchange(begun_, true) || take())
         return;
     Track &track = *state_.track;
     // Its age counts from its last use, not from its download.
@@ -424,7 +450,7 @@ void Player::fail(const QString &why)
 {
     // Without its name, which tells whose it is.
     qCWarning(LOG) << "[audio] cannot play:" << why;
-    if (const QString name = track(); !broken_.contains(name)) {
+    if (const QString name = track(); !name.isEmpty() && !broken_.contains(name)) {
         broken_.append(name);
         Q_EMIT brokenChanged();
     }

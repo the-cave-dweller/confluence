@@ -89,6 +89,29 @@ private Q_SLOTS:
         QCOMPARE(dark(image, 6, 10), 0);
     }
 
+    // Of what is recorded there is a bar for each sample, the last one at the
+    // right.
+    void whatIsRecordedComesInAtTheRight()
+    {
+        QCOMPARE(SeekLine::latest({1, 2, 3}, 2), QList<int>({2, 3}));
+        QCOMPARE(SeekLine::latest({1, 2, 3}, 9), QList<int>({1, 2, 3}));
+        SeekLine line;
+        line.setProperty("color", QColor(Qt::black));
+        line.setProperty("live", true);
+        line.setProperty("samples", QVariantList{100, 0});
+        const QImage image = drawn(line, {18, 28});
+        // Room for four, all of them in the whole colour.
+        QCOMPARE(dark(image, 6, 14), 0);
+        QCOMPARE(dark(image, 11, 14), 255);
+        QVERIFY(dark(image, 11, 3) > 200);
+        QCOMPARE(dark(image, 16, 14), 255);
+        QCOMPARE(dark(image, 16, 10), 0);
+        line.setProperty("samples", QVariantList{0, 0, 0, 0, 0, 100});
+        QVERIFY(dark(drawn(line, {18, 28}), 16, 3) > 200);
+        line.setProperty("samples", QVariantList());
+        QCOMPARE(dark(drawn(line, {18, 28}), 16, 14), 0);
+    }
+
     void aPlaceOnItIsAPartOfTheLength()
     {
         SeekLine line;

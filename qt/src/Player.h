@@ -52,12 +52,14 @@ class Player : public QObject
 {
     Q_OBJECT
     // The one that is loaded: account, chat and message, a line each. Empty
-    // when there is none.
+    // when there is none, or only a recording that was not sent.
     Q_PROPERTY(QString track READ track NOTIFY changed)
     Q_PROPERTY(QString account READ account NOTIFY changed)
     Q_PROPERTY(QString chat READ chat NOTIFY changed)
     Q_PROPERTY(QString message READ message NOTIFY changed)
     Q_PROPERTY(QString title READ title NOTIFY changed)
+    // What was recorded is loaded, to be heard before it is sent.
+    Q_PROPERTY(bool take READ take NOTIFY changed)
     Q_PROPERTY(bool playing READ playing NOTIFY changed)
     Q_PROPERTY(bool waiting READ waiting NOTIFY changed)
     Q_PROPERTY(QString speed READ speedText NOTIFY changed)
@@ -73,7 +75,11 @@ public:
     ~Player() override;
 
     const PlayState &state() const { return state_; }
-    QString track() const { return state_.track ? state_.track->name() : QString(); }
+    // The same for who is not in the conversation: a recording that was not sent
+    // is no matter of theirs.
+    PlayState told() const;
+    bool take() const { return state_.track && state_.track->isTake(); }
+    QString track() const { return state_.track && !take() ? state_.track->name() : QString(); }
     QString account() const { return state_.track ? state_.track->chat.first : QString(); }
     QString chat() const { return state_.track ? state_.track->chat.second : QString(); }
     QString message() const { return state_.track ? state_.track->message : QString(); }
@@ -91,6 +97,8 @@ public:
     // and then the voice messages after it: the loaded ones, or those of a
     // list the message was found in.
     Q_INVOKABLE void play(const QString &message, qreal from = 0, MediaList *of = nullptr);
+    // Plays what was recorded so far.
+    Q_INVOKABLE void listen(qreal from = 0);
     Q_INVOKABLE void toggle();
     // Something else is to be heard. What is still on its way does not start
     // then, either.
@@ -153,6 +161,7 @@ private:
     Link *link_;
     Conversation *conversation_;
     Settings *settings_;
+    Recorder *recorder_;
     // One of them takes the sound, the second one in tests.
     std::unique_ptr<QAudioOutput> sound_;
     std::unique_ptr<QAudioBufferOutput> nowhere_;

@@ -201,6 +201,12 @@ bool Tour::hold(const QString &name, int x, int y, int ms, int nth)
 {
     if (!press(name, nth))
         return false;
+    move(x, y, ms);
+    return true;
+}
+
+void Tour::move(int x, int y, int ms)
+{
     const QPointF from = at_;
     constexpr int steps = 10;
     for (int i = 1; i <= steps; ++i) {
@@ -208,7 +214,6 @@ bool Tour::hold(const QString &name, int x, int y, int ms, int nth)
         time_ += ms / steps;
         mouse(QEvent::MouseMove, Qt::NoButton, Qt::LeftButton);
     }
-    return true;
 }
 
 bool Tour::drag(const QString &name, int x, int y, int ms, int nth)

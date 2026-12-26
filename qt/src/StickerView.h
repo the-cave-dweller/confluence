@@ -18,7 +18,8 @@ class StickerView : public QAbstractListModel
     Q_PROPERTY(QString source READ source WRITE setSource NOTIFY refreshed)
     // [{id, icon, title}]; empty when there is nothing to tell apart.
     Q_PROPERTY(QVariantList sources READ sources NOTIFY refreshed)
-    // `recent`, `favorites`, `everything`, `mood:N` or `pack:NAME`.
+    // `recent`, `favorites`, `everything`, `mood:N`, `pack:NAME`, or `emoji`,
+    // which are written and are no stickers.
     Q_PROPERTY(QString tab READ tab WRITE setTab NOTIFY refreshed)
     // [{id, icon, label, title}]
     Q_PROPERTY(QVariantList tabs READ tabs NOTIFY refreshed)
@@ -80,5 +81,6 @@ private:
     QVariantList sources_, tabs_;
     QStringList packs_;
     QSet<QString> picked_;
-    bool managing_ = false, chosen_ = false;
+    // `decided_`: the tab was chosen, by the user or for what there is.
+    bool managing_ = false, chosen_ = false, decided_ = false;
 };

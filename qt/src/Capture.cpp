@@ -33,27 +33,6 @@ QString encoder()
     return {};
 }
 
-// What a pipeline reported to have gone wrong, if anything.
-QString trouble(GstElement *pipeline)
-{
-    GstBus *bus = gst_element_get_bus(pipeline);
-    GstMessage *message = gst_bus_pop_filtered(bus, GstMessageType(GST_MESSAGE_ERROR | GST_MESSAGE_EOS));
-    gst_object_unref(bus);
-    if (!message)
-        return {};
-    QString out = QStringLiteral("it gives no more pictures");
-    if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ERROR) {
-        GError *error = nullptr;
-        gchar *detail = nullptr;
-        gst_message_parse_error(message, &error, &detail);
-        out = QStringLiteral("%1 (%2)").arg(QString::fromUtf8(error->message), QString::fromUtf8(detail));
-        g_error_free(error);
-        g_free(detail);
-    }
-    gst_message_unref(message);
-    return out;
-}
-
 } // namespace
 
 std::shared_ptr<Capture> Capture::make()
@@ -148,7 +127,7 @@ std::optional<Capture::Job> Capture::next(QString *problem)
             news_.wait(&mutex_);
         } else if (!news_.wait(&mutex_, LOOK_AFTER_MS)) {
             lock.unlock();
-            *problem = trouble(running_);
+            *problem = cameras::trouble(running_);
             lock.relock();
             // What there is to do now takes care of it as well.
             if (over_ || job_)
@@ -182,7 +161,7 @@ Capture::Opening Capture::start(const Shot &shot)
     }
     const bool started = gst_element_set_state(made, GST_STATE_PLAYING) != GST_STATE_CHANGE_FAILURE;
     // Its own words say more than that it did not start.
-    problem = trouble(made);
+    problem = cameras::trouble(made);
     if (!started && problem.isEmpty())
         problem = QStringLiteral("it does not start");
     if (!problem.isEmpty())
@@ -199,7 +178,7 @@ Capture::Opening Capture::start(const Shot &shot)
             stop();
             return Overtaken;
         }
-        problem = trouble(made);
+        problem = cameras::trouble(made);
         if (problem.isEmpty() && since.elapsed() > patienceMs)
             problem = QStringLiteral("no picture came");
         if (!problem.isEmpty())

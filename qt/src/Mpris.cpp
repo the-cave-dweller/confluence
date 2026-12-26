@@ -98,8 +98,9 @@ QVariantMap Mpris::changes(const QVariantMap &before, const QVariantMap &now)
 
 void Mpris::follow()
 {
-    const QVariantMap before = std::exchange(told_, properties(player_->state()));
-    if (!player_->state().track) {
+    const PlayState state = player_->told();
+    const QVariantMap before = std::exchange(told_, properties(state));
+    if (!state.track) {
         withdraw();
     } else if (!there_) {
         // Whoever looks at the new name asks for everything.
@@ -152,6 +153,7 @@ void MprisPlayer::SetPosition(const QDBusObjectPath &TrackId, qlonglong Position
     // One for a track that has ended meanwhile, or outside of it, is to be
     // ignored.
     const qint64 to = Position / 1000;
-    if (TrackId.path() == Mpris::pathOf(player_->state().track) && Position >= 0 && to <= player_->state().length)
+    const PlayState state = player_->told();
+    if (state.track && TrackId.path() == Mpris::pathOf(state.track) && Position >= 0 && to <= state.length)
         player_->seekTo(to);
 }

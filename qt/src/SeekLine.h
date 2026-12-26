@@ -14,6 +14,9 @@ class SeekLine : public QQuickPaintedItem
     // `seed`, the id of the message.
     Q_PROPERTY(QVariantList samples MEMBER samples_ NOTIFY repaint)
     Q_PROPERTY(QString seed MEMBER seed_ NOTIFY repaint)
+    // What is recorded right now: the last of the samples with a bar each, all of
+    // them in the whole colour. New ones come in at the right.
+    Q_PROPERTY(bool live MEMBER live_ NOTIFY repaint)
     // A line instead of bars, and whether it has its knob.
     Q_PROPERTY(bool plain MEMBER plain_ NOTIFY repaint)
     Q_PROPERTY(bool knob MEMBER knob_ NOTIFY repaint)
@@ -36,6 +39,8 @@ public:
     static int barCount(qreal width);
     // Reduces samples to `count` bars, each as high as the loudest it covers.
     static QList<int> bars(const QList<int> &samples, int count);
+    // The last of them, as many as fit.
+    static QList<int> latest(const QList<int> &samples, int count);
     // Stands in for the bars of a message that came without them: gentle hills
     // that are always the same for the same message.
     static QList<int> pattern(const QString &id);
@@ -47,6 +52,9 @@ Q_SIGNALS:
 
 private:
     void paintBars(QPainter *painter) const;
+    void paintLive(QPainter *painter, const QList<int> &samples) const;
+    // One with its left edge at `x`.
+    void paintBar(QPainter *painter, qreal x, int loud, qreal alpha) const;
     void paintLine(QPainter *painter) const;
     QColor shade(qreal alpha) const;
 
@@ -54,5 +62,5 @@ private:
     QString seed_;
     QColor color_;
     qreal progress_ = 0;
-    bool plain_ = false, knob_ = false;
+    bool plain_ = false, knob_ = false, live_ = false;
 };

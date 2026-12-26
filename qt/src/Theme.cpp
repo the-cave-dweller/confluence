@@ -45,15 +45,29 @@ QString file()
     return paths::configDir() + QStringLiteral("/appearance.json");
 }
 
+// Every field of the file, with what it says while nothing is chosen.
+const QJsonObject &usual()
+{
+    static const QJsonObject all{{"scheme", "system"}, {"text_percent", 0}, {"motion", "system"}, {"network_mark", "badge"}, {"compact", false}, {"pattern", "dots"}, {"tails", "corner"},
+        {"time_always", false}, {"preset", {}}, {"accent", {}}, {"bubble_mine", {}}, {"bubble_theirs", {}}, {"background", {}}, {"wallpaper", {}}, {"dim", 0}, {"radius", {}}, {"media_motion", {}}};
+    return all;
+}
+
 // With every field, as the GTK interface writes them.
 QJsonObject complete(QJsonObject look)
 {
-    static const QJsonObject USUAL{{"scheme", "system"}, {"text_percent", 0}, {"motion", "system"}, {"network_mark", "badge"}, {"compact", false}, {"pattern", "dots"}, {"tails", "corner"},
-        {"time_always", false}, {"preset", {}}, {"accent", {}}, {"bubble_mine", {}}, {"bubble_theirs", {}}, {"background", {}}, {"wallpaper", {}}, {"radius", {}}, {"media_motion", {}}};
-    for (auto it = USUAL.begin(); it != USUAL.end(); ++it)
+    for (auto it = usual().begin(); it != usual().end(); ++it)
         if (!look.contains(it.key()))
             look.insert(it.key(), it.value());
     return look;
+}
+
+// One of the colours that were chosen.
+QColor colorIn(const QJsonObject &look, const char *key)
+{
+    static const QRegularExpression color(QStringLiteral("^#[0-9a-fA-F]{6}$"));
+    const QString value = look.value(QLatin1String(key)).toString();
+    return color.match(value).hasMatch() ? QColor(value) : QColor();
 }
 
 // Something that stands a little above what is behind it, whatever its colour.
@@ -143,16 +157,40 @@ QColor Theme::systemAccent()
     return plasma.isValid() ? plasma : QGuiApplication::palette().color(QPalette::Active, QPalette::Highlight);
 }
 
+Theme::Grounds Theme::groundsOf(const QJsonObject &look, const QColor &accent) const
+{
+    Grounds on;
+    on.background = colorIn(look, "background");
+    // Over a picture nothing is known of what is behind, and what stands on it
+    // has the colours of the window.
+    const bool pictured = !wallpaperOf(look).isEmpty();
+    const bool own = on.background.isValid() && !pictured;
+    on.onBackground = own ? textOn(on.background) : text_;
+    // While the background is the program's own it has some of the accent, and
+    // the pattern over that.
+    if (!on.background.isValid())
+        on.background = patterned(look) ? mix(window_, accent, TINT) : window_;
+    const QColor ground = pictured ? window_ : on.background;
+    const QColor card = own ? cardOn(ground) : raised(ground, dark_);
+    on.plate = pictured ? window_ : card;
+    on.onPlate = own ? textOn(on.plate) : text_;
+    // The bubbles that were not chosen go with the background, not with the
+    // theme's own.
+    on.mine = colorIn(look, "bubble_mine");
+    on.onMine = on.mine.isValid() ? textOn(on.mine) : on.onBackground;
+    if (!on.mine.isValid())
+        on.mine = mix(ground, accent, 0.24);
+    on.theirs = colorIn(look, "bubble_theirs");
+    on.onTheirs = on.theirs.isValid() ? textOn(on.theirs) : own ? on.onPlate : text_;
+    if (!on.theirs.isValid())
+        on.theirs = card;
+    return on;
+}
+
 void Theme::apply()
 {
     if (std::exchange(applying_, true))
         return;
-    const auto chosen = [this](const char *key) {
-        static const QRegularExpression color(QStringLiteral("^#[0-9a-fA-F]{6}$"));
-        const QString value = worn_.value(QLatin1String(key)).toString();
-        return color.match(value).hasMatch() ? QColor(value) : QColor();
-    };
-
     // The desktop is asked for the scheme, so its dialogs follow; where it
     // cannot give it, the colours below stand in.
     const QString scheme = look_["scheme"].toString();
@@ -183,35 +221,21 @@ void Theme::apply()
     if (std::exchange(unsettled_, false))
         look_ = complete(presets::settled(look_, system));
     worn_ = presets::worn(look_, dark_, system);
-    accent_ = chosen("accent");
+    accent_ = colorIn(worn_, "accent");
     if (!accent_.isValid())
         accent_ = system;
     onAccent_ = textOn(accent_);
     accentText_ = dark_ ? mix(accent_, Qt::white, 0.45) : mix(accent_, Qt::black, 0.2);
 
-    background_ = chosen("background");
-    // Over a picture nothing is known of what is behind, and what stands on it
-    // has the colours of the window.
-    const bool own = background_.isValid() && wallpaper().isEmpty();
-    onBackground_ = own ? textOn(background_) : text_;
-    // While the background is the program's own it has some of the accent, and
-    // the pattern over that.
-    if (!background_.isValid())
-        background_ = patterned() ? mix(window_, accent_, TINT) : window_;
-    const QColor ground = wallpaper().isEmpty() ? background_ : window_;
-    const QColor card = own ? cardOn(ground) : raised(ground, dark_);
-    plate_ = wallpaper().isEmpty() ? card : window_;
-    onPlate_ = own ? textOn(plate_) : text_;
-    // The bubbles that were not chosen go with the background, not with the
-    // theme's own.
-    mine_ = chosen("bubble_mine");
-    onMine_ = mine_.isValid() ? textOn(mine_) : onBackground_;
-    if (!mine_.isValid())
-        mine_ = mix(ground, accent_, 0.24);
-    theirs_ = chosen("bubble_theirs");
-    onTheirs_ = theirs_.isValid() ? textOn(theirs_) : own ? onPlate_ : text_;
-    if (!theirs_.isValid())
-        theirs_ = card;
+    const Grounds on = groundsOf(worn_, accent_);
+    background_ = on.background;
+    onBackground_ = on.onBackground;
+    plate_ = on.plate;
+    onPlate_ = on.onPlate;
+    mine_ = on.mine;
+    onMine_ = on.onMine;
+    theirs_ = on.theirs;
+    onTheirs_ = on.onTheirs;
     theirsEdge_ = isDark(theirs_) ? mix(theirs_, Qt::white, EDGE_DARK) : mix(theirs_, Qt::black, EDGE_LIGHT);
     mineDim_ = faint(onMine_, mine_);
     theirsDim_ = faint(onTheirs_, theirs_);
@@ -252,6 +276,12 @@ QColor Theme::senderColor(int which, const QColor &ground, bool quoted)
     return contrast(there, ground) >= 4.5 ? there : name;
 }
 
+int Theme::wallpaperDim() const
+{
+    const double percent = look_["dim"].toDouble();
+    return percent > 0 && percent == std::floor(percent) ? int(std::min<double>(percent, MOST_DIM)) : 0;
+}
+
 qreal Theme::messageScale() const
 {
     const int percent = look_["text_percent"].toInt();
@@ -283,14 +313,14 @@ QString Theme::pattern() const
     return backdrop::named(look_["pattern"].toString());
 }
 
-bool Theme::patterned() const
+bool Theme::patterned(const QJsonObject &look)
 {
-    return pattern() != QLatin1String("none") && wallpaper().isEmpty();
+    return backdrop::named(look["pattern"].toString()) != QLatin1String("none") && wallpaperOf(look).isEmpty();
 }
 
 QString Theme::tile() const
 {
-    return patterned() ? backdrop::address(pattern(), isDark(background_)) : QString();
+    return patterned(look_) ? backdrop::address(pattern(), isDark(background_)) : QString();
 }
 
 int Theme::tileSide() const
@@ -310,11 +340,23 @@ QVariantMap Theme::look() const
 QVariantList Theme::presets() const
 {
     QVariantList out;
+    const QColor system = systemAccent();
     for (const QString &name : presets::names()) {
-        const QColor accent = presets::accent(name);
-        out.append(QVariantMap{{"name", name}, {"title", ::text(name)}, {"accent", accent.isValid() ? accent.name() : QString()}});
+        // Nothing else that was chosen is in it.
+        const QJsonObject look = presets::dressed(usual(), name, dark_, system);
+        const QColor accent = colorIn(look, "accent");
+        const Grounds on = groundsOf(look, accent.isValid() ? accent : system);
+        out.append(QVariantMap{{"name", name}, {"title", ::text(name)}, {"background", on.background}, {"theirs", on.theirs}, {"mine", on.mine}});
     }
     return out;
+}
+
+QString Theme::worn() const
+{
+    if (const QString name = look_["preset"].toString(); !name.isEmpty())
+        return name;
+    // Those of the system are no theme, and have no name in the file.
+    return presets::isSame(look_, {}) ? presets::names().first() : QString();
 }
 
 void Theme::set(const QString &key, const QVariant &value)
@@ -331,6 +373,8 @@ void Theme::set(const QString &key, const QVariant &value)
             look_.remove(key);
         else
             look_[key] = value.toInt();
+    } else if (key == QLatin1String("dim")) {
+        look_[key] = std::clamp(value.toInt(), 0, MOST_DIM);
     } else if (key == QLatin1String("compact") || key == QLatin1String("time_always")) {
         look_[key] = value.toBool();
     } else {
@@ -345,6 +389,14 @@ void Theme::applyPreset(const QString &name)
     if (!presets::names().contains(name))
         return;
     look_ = presets::dressed(look_, name, dark_, systemAccent());
+    save();
+    apply();
+}
+
+void Theme::restore()
+{
+    for (auto it = usual().begin(); it != usual().end(); ++it)
+        look_.remove(it.key());
     save();
     apply();
 }

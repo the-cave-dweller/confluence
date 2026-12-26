@@ -348,7 +348,7 @@ private Q_SLOTS:
         run_->open("ana-3");
         QCOMPARE(run_->entry, "half a sentence");
         QCOMPARE(run_->chat.reply()["id"], "m99");
-        QVERIFY(run_->recorder.held() && QFile::exists(sound["path"].toString()));
+        QVERIFY(run_->recorder.kept() && QFile::exists(sound["path"].toString()));
     }
 
     void aRecordingWaitsWithItsChatAndGoesWithIt()
@@ -367,13 +367,13 @@ private Q_SLOTS:
         QVERIFY(there(one) && there(two));
         QCOMPARE(run_->draftOf("ana"), text("Voice message"));
         run_->open("ana");
-        QVERIFY(run_->recorder.held());
+        QVERIFY(run_->recorder.kept());
         QCOMPARE(run_->recorder.elapsed(), 4200);
         // The messages of its chat may go: it is none of them.
         run_->peer.say({{"event", "chat_removed"}, {"account", "a"}, {"chat", "ana"}});
         run_->peer.say({{"event", "chat"}, {"chat", chatOf("ana")}});
         QTest::qWait(ChatList::goneMs + 50);
-        QVERIFY(run_->recorder.held());
+        QVERIFY(run_->recorder.kept());
 
         // One that did not leave waits again, if there is room for it.
         run_->recorder.giveBack("a", "ana", three);
@@ -381,7 +381,7 @@ private Q_SLOTS:
         // Of two chats that are one now there is one recording.
         rename("luis", "ana");
         QVERIFY(there(one) != there(two));
-        QVERIFY(run_->recorder.held());
+        QVERIFY(run_->recorder.kept());
         QCOMPARE(run_->entry, "and this");
         // Sent, it does not wait any more.
         run_->recorder.send();

@@ -644,9 +644,12 @@ bool Conversation::keepable() const
 
 QVariantMap Conversation::bar() const
 {
-    if (editing_)
-        return {{"who", text("Editing")}, {"what", summary(editing_->message)}};
-    return reply_;
+    const QJsonObject about = editing_ ? editing_->message : answeredBy(reply_);
+    if (!editing_ && reply_.isEmpty())
+        return {};
+    const messages::Quote quote = messages::quoteOf({}, &about);
+    return {{"who", editing_ ? text("Editing") : reply_["who"]}, {"what", quote.what}, {"picture", quote.picture},
+        {"color", about["outgoing"].toBool() ? -1 : senders::colorOf(about["sender"].toString())}};
 }
 
 QJsonObject Conversation::features(const QString &account) const

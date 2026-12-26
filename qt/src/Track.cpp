@@ -30,6 +30,15 @@ std::optional<Track> Track::of(const QJsonObject &message)
     };
 }
 
+Track Track::take(const QString &path, qint64 length)
+{
+    Track out;
+    out.path = path;
+    out.length = length;
+    out.outgoing = true;
+    return out;
+}
+
 bool Track::here() const
 {
     return !path.isEmpty() && QFileInfo(path).isFile();

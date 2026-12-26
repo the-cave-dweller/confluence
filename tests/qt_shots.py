@@ -7,7 +7,7 @@ there is no display, the bus address leads nowhere and HOME is a new folder.
 Nor does it reach a real camera, microphone or sound card: it fails if a
 program of the run holds one open.
 
-    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene absent|bubbles|calls|camera|conversation|demo|details|full|groups|leave|limited|looks|media|messages|older|photos|replaced|rows|sends|settings|states|tabs|trouble|voice]...
+    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene absent|bubbles|calls|camera|conversation|demo|details|full|groups|leave|limited|looks|media|messages|older|photos|replaced|rows|sends|settings|states|tabs|trouble|voice|writing]...
                               [--scheme dark|light] [--motion on|off] [--lang es_MX.UTF-8]
                               [--bin DIR] [--app BINARY] [--daemon BINARY] [--older-service]
 
@@ -27,7 +27,9 @@ what has nothing; `states` is the same with networks that go away. In
 fails, goes away and comes back. `media` has files in every state, the viewer
 and messages that are too wide, and is as narrow as a phone gets, and so is
 `voice`, with voice messages in every state and the bar of the player; `messages`
-is what can be done with one, what is sent and looked for; `photos` has albums
+is what can be done with one, what is sent and looked for; `writing` is the place
+where one is written, with what the Enter key does, emoji and a recording that is
+held, locked, paused and heard, and the page about the look; `photos` has albums
 and better copies, and its chat gets another id; `older` has a daemon made before downloads were its business, and in `replaced` the
 interface puts the real one in its place. `tabs` is the list of chats with
 accounts of many networks, and then with one; in `absent` there is no daemon
@@ -72,8 +74,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 from daemon_smoke import Client, built, stage_sends, write_png  # noqa: E402
 
-SCENES = ["absent", "bubbles", "calls", "camera", "conversation", "demo", "details", "full", "groups", "leave", "limited", "looks", "media", "messages", "older", "photos", "replaced", "rows", "sends", "settings", "states", "tabs", "trouble", "voice"]
-SIZES = {scene: ["360x720", "1100x720"] for scene in ("bubbles", "calls", "camera", "conversation", "groups", "limited", "media", "messages", "photos", "rows", "sends", "settings", "states", "tabs", "voice")}
+SCENES = ["absent", "bubbles", "calls", "camera", "conversation", "demo", "details", "full", "groups", "leave", "limited", "looks", "media", "messages", "older", "photos", "replaced", "rows", "sends", "settings", "states", "tabs", "trouble", "voice", "writing"]
+SIZES = {scene: ["360x720", "1100x720"] for scene in ("bubbles", "calls", "camera", "conversation", "groups", "limited", "media", "messages", "photos", "rows", "sends", "settings", "states", "tabs", "voice", "writing")}
 SIZES["details"] = ["360x720", "1100x720", "1300x720"]
 # Those with the real daemon.
 REAL = ("conversation", "demo", "sends")
@@ -338,7 +340,7 @@ def run(options, scene, size):
             with open(look) as f:
                 saved = json.load(f)
             wanted = {"scheme": "dark", "accent": "#123456", "text_percent": 130, "radius": 4, "bubble_mine": None, "motion": "system", "media_motion": None,
-                      "network_mark": "badge", "compact": False, "preset": None, "pattern": "doodles", "tails": "drawn", "time_always": False, "other": "kept"}
+                      "network_mark": "badge", "compact": False, "preset": None, "pattern": "doodles", "tails": "drawn", "time_always": False, "dim": 0, "other": "kept"}
             if any(saved.get(key, "missing") != value for key, value in wanted.items()):
                 print("the appearance file is not as expected:", saved)
                 code = 1

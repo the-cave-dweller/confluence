@@ -3,11 +3,14 @@ import QtQuick
 import QtQuick.Templates as Base
 import Confluence
 
-// The sticker panel under the composer: the network they come from on the first
-// line, the category or the search on the second, and the stickers.
+// The panel under the composer, with emoji and stickers: the network these come
+// from on the first line, the category or the search on the second, and what
+// there is of it.
 Item {
     id: panel
     property bool shown: false
+    readonly property bool writing: stickers.tab === "emoji"
+    signal emoji(string sign)
     readonly property int cell: Math.floor(grid.width / Math.max(4, Math.floor(grid.width / 68)))
 
     visible: height > 0
@@ -34,7 +37,7 @@ Item {
         anchors.right: add.left
         checkable: true
         name: "search"
-        text: T.of("Search stickers")
+        text: panel.writing ? T.of("Search emoji") : T.of("Search stickers")
         onCheckedChanged: {
             if (checked)
                 field.forceActiveFocus();
@@ -102,12 +105,27 @@ Item {
         y: 44
         width: parent.width
         visible: looking.checked
-        hint: T.of("Emoji, pack or word")
+        hint: panel.writing ? T.of("Search emoji") : T.of("Emoji, pack or word")
         Keys.onEscapePressed: looking.checked = false
     }
 
+    Loader {
+        anchors { left: parent.left; right: parent.right; top: parent.top; topMargin: 88 }
+        height: 176
+        active: panel.height > 0 && panel.writing
+        sourceComponent: EmojiGrid {
+            own: false
+            query: field.text
+            onPicked: sign => {
+                // Where the user is, whatever stickers come.
+                stickers.tab = "emoji";
+                panel.emoji(sign);
+            }
+        }
+    }
     GridView {
         id: grid
+        visible: !panel.writing
         anchors { top: parent.top; topMargin: 92 }
         width: parent.width
         height: 172
@@ -152,7 +170,7 @@ Item {
     Txt {
         anchors.centerIn: grid
         width: Math.min(parent.width - 48, 420)
-        visible: panel.shown && grid.count === 0
+        visible: panel.shown && !panel.writing && grid.count === 0
         text: stickers.emptyText
         color: Theme.dim
         horizontalAlignment: Text.AlignHCenter

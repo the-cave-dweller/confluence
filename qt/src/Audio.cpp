@@ -3,8 +3,8 @@
 
 #include "Calls.h"
 #include "Conversation.h"
-#include "Elements.h"
 #include "Log.h"
+#include "Microphone.h"
 #include "Paths.h"
 #include "Texts.h"
 
@@ -12,33 +12,15 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
-#include <QtEndian>
-#include <cmath>
-#include <csignal>
 
 namespace {
 
 // Samples of a voice message's waveform, as the protocols carry it.
 constexpr int WAVEFORM_POINTS = 64;
-// Samples in a tenth of a second.
-constexpr int STRETCH = 4800;
-
-// Loudness of a stretch of 16-bit samples, 0 to 100: -50 dB and below reads as
-// silence, 0 dB as full scale.
-int loudness(const char *samples, int count)
-{
-    double sum = 0;
-    for (int i = 0; i < count; ++i) {
-        const double v = qFromLittleEndian<qint16>(samples + 2 * i);
-        sum += v * v;
-    }
-    const double rms = std::sqrt(sum / count) / 32768.0;
-    return rms <= 0 ? 0 : int(std::clamp((20.0 * std::log10(rms) + 50.0) * 2.0, 0.0, 100.0));
-}
 
 // Any number of loudness samples in the waveform's fixed length, keeping the
 // peak of each stretch.
-QJsonArray waveform(const QList<int> &levels)
+QJsonArray waveformOf(const QList<int> &levels)
 {
     QJsonArray out;
     const qsizetype n = levels.size();
@@ -56,9 +38,11 @@ Recorder::Recorder(ChatList *chats, Conversation *chat, Calls *calls, QObject *p
     : QObject(parent)
     , conversation_(chat)
 {
+    now_.start();
     tick_.setInterval(100);
     connect(&tick_, &QTimer::timeout, this, [this] {
-        if (elapsed() >= limitMs)
+        // By the clock: a microphone may hear less than that.
+        if (const TakePtr take = shown(); take && take->open() >= limitMs)
             keep();
         else
             Q_EMIT ticked();
@@ -78,9 +62,23 @@ Recorder::Recorder(ChatList *chats, Conversation *chat, Calls *calls, QObject *p
 Recorder::~Recorder()
 {
     // Nothing would offer them again, unless they are kept.
+    QList<std::shared_ptr<Microphone>> open;
     for (const TakePtr &take : std::as_const(takes_))
         if (take->state != Take::Kept || take->media.isEmpty() || !conversation_->keepsDrafts())
-            drop(*take);
+            open.append(drop(*take));
+    // They take away what they made meanwhile.
+    for (const auto &microphone : std::as_const(open))
+        if (microphone)
+            microphone->waitForEnd(1000);
+}
+
+QString Recorder::look() const
+{
+    const TakePtr take = shown();
+    if (!take)
+        return {};
+    return take->state == Take::Kept ? QStringLiteral("kept") : take->state == Take::Paused ? QStringLiteral("paused")
+        : hold_.isHeld() ? QStringLiteral("held") : QStringLiteral("runs");
 }
 
 bool Recorder::active() const
@@ -89,29 +87,62 @@ bool Recorder::active() const
     return take && take->state == Take::Recording;
 }
 
-bool Recorder::held() const
+bool Recorder::paused() const
+{
+    const TakePtr take = shown();
+    return take && take->state == Take::Paused;
+}
+
+bool Recorder::kept() const
 {
     const TakePtr take = shown();
     return take && take->state == Take::Kept;
 }
 
-int Recorder::level() const
+bool Recorder::lasts() const
 {
-    const TakePtr take = shown();
-    return active() && !take->levels.isEmpty() ? take->levels.last() : 0;
+    return hold_.lasts(now_.elapsed());
 }
 
 qint64 Recorder::elapsed() const
 {
     const TakePtr take = shown();
-    return !take ? 0 : take->state == Take::Recording ? take->clock.elapsed() : take->length;
+    return !take ? 0 : take->lasts() ? take->microphone->elapsed() : take->length;
+}
+
+QVariantList Recorder::levels() const
+{
+    QVariantList out;
+    if (active()) {
+        const QList<int> all = shown()->microphone->levels();
+        for (const int level : all.last(std::min<qsizetype>(all.size(), LEVELS)))
+            out.append(level);
+    }
+    return out;
+}
+
+QVariantList Recorder::waveform() const
+{
+    const TakePtr take = shown();
+    if (!take || take->state == Take::Recording)
+        return {};
+    return (take->microphone ? waveformOf(take->microphone->levels()) : take->media["waveform"].toArray()).toVariantList();
+}
+
+std::optional<Track> Recorder::soFar() const
+{
+    if (!paused() && !kept())
+        return {};
+    return Track::take(shown()->path, elapsed());
 }
 
 void Recorder::tellState()
 {
     if (!active())
         tick_.stop();
-    Q_EMIT activeChanged();
+    else if (!tick_.isActive())
+        tick_.start();
+    Q_EMIT changed();
     Q_EMIT ticked();
 }
 
@@ -127,6 +158,10 @@ void Recorder::setChat(const ChatKey &chat)
 void Recorder::forget(const ChatKey &chat)
 {
     if (const TakePtr take = takes_.take(chat)) {
+        if (chat == chat_) {
+            hold_.forget();
+            Q_EMIT hushed();
+        }
         drop(*take);
         tellState();
     }
@@ -154,17 +189,51 @@ void Recorder::follow(const ChatKey &old, const ChatKey &now)
     tellState();
 }
 
-void Recorder::start()
+void Recorder::slide(qreal hint)
+{
+    hint_ = hint;
+    Q_EMIT slid();
+}
+
+void Recorder::press()
+{
+    slide(1);
+    hold_.press(now_.elapsed(), *this);
+}
+
+void Recorder::moves(qreal x, qreal y)
+{
+    if (!hold_.isHeld())
+        return;
+    slide(hold::hint(x));
+    hold_.moves(x, y, *this);
+}
+
+void Recorder::release()
+{
+    hold_.release(now_.elapsed(), *this);
+}
+
+void Recorder::lose()
+{
+    hold_.lose(*this);
+}
+
+void Recorder::cancel()
+{
+    discard();
+    Q_EMIT toast(text("Recording cancelled"));
+}
+
+void Recorder::lock()
+{
+    tellState();
+}
+
+bool Recorder::start()
 {
     if (chat_.second.isEmpty() || shown())
-        return;
-    // Asked again each time until they are there.
-    able_ = able_ || (hasElement("opusenc").value_or(true) && hasElement("oggmux").value_or(true));
-    if (!able_) {
-        qCWarning(LOG) << "[audio] GStreamer has no opusenc or no oggmux";
-        Q_EMIT toast(text("Voice messages need the GStreamer Opus plugin (gstreamer1.0-plugins-base)."));
-        return;
-    }
+        return false;
     const QString folder = paths::outgoingDir(chat_.first);
     const auto take = std::make_shared<Take>();
     take->chat = chat_;
@@ -173,104 +242,107 @@ void Recorder::start()
     if (QFile file(take->path); folder.isEmpty() || !file.open(QIODevice::WriteOnly | QIODevice::NewOnly, QFile::ReadOwner | QFile::WriteOwner)) {
         qCWarning(LOG) << "[audio] cannot make" << take->path;
         Q_EMIT toast(text("Could not record audio"));
-        return;
+        return false;
     }
-
-    // Mono 48 kHz Opus at voice bitrate is what both WhatsApp and the Matrix
-    // voice-message convention expect.
-    const QString source = qEnvironmentVariable("CONFLUENCE_MICROPHONE", QStringLiteral("autoaudiosrc"));
-    QStringList line{QStringLiteral("-q"), QStringLiteral("-e")};
-    line += QProcess::splitCommand(source
-        + QStringLiteral(" ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate=48000,channels=1 ! tee name=t"
-                         " t. ! queue ! opusenc bitrate=24000 audio-type=voice ! oggmux ! filesink name=out"
-                         " t. ! queue leaky=downstream ! fdsink fd=1 sync=false"));
-    // As its own argument, so a folder with spaces stays whole.
-    line.insert(line.indexOf(QStringLiteral("name=out")) + 1, QStringLiteral("location=\"%1\"").arg(QString(take->path).replace(QLatin1Char('"'), QLatin1String("\\\""))));
-
-    auto *process = take->process = new QProcess(this);
-    process->setProcessChannelMode(QProcess::ForwardedErrorChannel);
-    connect(process, &QProcess::readyReadStandardOutput, this, [this, take] { measure(*take); });
-    connect(process, &QProcess::errorOccurred, this, [this, take](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart) {
-            qCWarning(LOG) << "[audio] cannot run gst-launch-1.0";
-            lose(take);
-        }
-    });
-    connect(process, &QProcess::finished, this, [this, take] { ended(take); });
     takes_.insert(chat_, take);
     take->clock.start();
-    tick_.start();
-    process->start(QStringLiteral("gst-launch-1.0"), line, QIODevice::ReadOnly);
+    take->microphone = Microphone::open(take->path);
+    connect(take->microphone.get(), &Microphone::rested, this, &Recorder::ticked);
+    connect(take->microphone.get(), &Microphone::ended, this, [this, take] { ended(take); });
+    tellState();
+    return true;
+}
+
+void Recorder::pause()
+{
+    if (!active())
+        return;
+    hold_.forget();
+    const TakePtr take = shown();
+    take->state = Take::Paused;
+    take->before = take->open();
+    take->clock.invalidate();
+    take->microphone->rest();
     tellState();
 }
 
-void Recorder::measure(Take &take)
+void Recorder::resume()
 {
-    if (!take.process)
+    if (!paused())
         return;
-    take.samples += take.process->readAllStandardOutput();
-    qsizetype at = 0;
-    for (; take.samples.size() - at >= STRETCH * 2; at += STRETCH * 2)
-        take.levels.append(loudness(take.samples.constData() + at, STRETCH));
-    take.samples.remove(0, at);
+    Q_EMIT hushed();
+    const TakePtr take = shown();
+    take->state = Take::Recording;
+    take->clock.start();
+    take->microphone->goOn();
+    tellState();
 }
 
-// Stops recording. The file is complete when the process has ended. False when
-// it is too short to be a message, and gone.
-bool Recorder::end(const TakePtr &of)
+// Stops recording. The file is complete when the microphone says that it ended.
+// False when it is too short to be a message, and gone.
+bool Recorder::end(const TakePtr &take)
 {
-    Take &take = *of;
-    take.length = take.clock.elapsed();
-    if (take.length < leastMs) {
-        drop(take);
-        takes_.remove(take.chat);
-        tellState();
-        Q_EMIT toast(text("Recording too short"));
+    take->length = take->microphone->elapsed();
+    if (take->length < leastMs) {
+        // Unless there was enough time for more.
+        const bool deaf = take->length == 0 && take->open() >= leastMs;
+        lose(take, deaf ? text("Could not record audio") : text("Recording too short"));
         return false;
     }
-    // With -e an interrupt ends the stream, so the muxer writes its last page.
-    if (take.process->state() == QProcess::Starting)
-        take.process->waitForStarted(1000);
-    // Gone when it could not be started.
-    if (!take.process)
-        return true;
-    if (const qint64 id = take.process->processId(); id > 0)
-        ::kill(pid_t(id), SIGINT);
-    QTimer::singleShot(3000, take.process, &QProcess::kill);
+    take->microphone->finish();
     return true;
 }
 
 void Recorder::ended(const TakePtr &take)
 {
-    measure(*take);
-    // It ends by itself only when the microphone cannot be used.
-    if (take->state == Take::Recording || QFileInfo(take->path).size() == 0) {
-        lose(take);
+    // It was dropped, or waited for, meanwhile.
+    if (!take->microphone)
+        return;
+    const bool lacks = take->microphone->lacks();
+    take->length = take->microphone->elapsed();
+    const bool failed = take->lasts();
+    // It ends by itself only when the microphone cannot be used, or not any
+    // more. What it heard until then is not lost.
+    if (lacks || take->length < std::max(leastMs, 1) || QFileInfo(take->path).size() == 0) {
+        lose(take, lacks ? text("Voice messages need the GStreamer Opus plugin (gstreamer1.0-plugins-base).") : text("Could not record audio"));
         return;
     }
-    std::exchange(take->process, nullptr)->deleteLater();
-    take->media = {{"kind", "voice"}, {"path", take->path}, {"mime", "audio/ogg; codecs=opus"}, {"duration_ms", take->length}, {"waveform", waveform(take->levels)}};
-    if (take->state == Take::Sent)
+    take->media = {{"kind", "voice"}, {"path", take->path}, {"mime", "audio/ogg; codecs=opus"}, {"duration_ms", take->length}, {"waveform", waveformOf(take->microphone->levels())}};
+    take->microphone.reset();
+    if (take->state == Take::Sent) {
         Q_EMIT recorded(take->chat.first, take->chat.second, take->media);
-    else
-        conversation_->holdRecording(take->chat, take->media);
+        return;
+    }
+    take->state = Take::Kept;
+    conversation_->holdRecording(take->chat, take->media);
+    if (failed) {
+        hold_.forget();
+        Q_EMIT toast(text("Could not record audio"));
+    }
+    if (takes_.value(chat_) == take)
+        tellState();
 }
 
-void Recorder::lose(const TakePtr &take)
+// Nothing comes of it, and the user is told why.
+void Recorder::lose(const TakePtr &take, const QString &why)
 {
     drop(*take);
     if (takes_.value(take->chat) == take) {
         takes_.remove(take->chat);
+        if (take->chat == chat_)
+            hold_.forget();
         tellState();
     }
-    Q_EMIT toast(text("Could not record audio"));
+    Q_EMIT toast(why);
 }
 
 void Recorder::keep()
 {
-    if (!active())
-        return;
+    Q_EMIT hushed();
+    hold_.forget();
     const TakePtr take = shown();
+    if (!take || !take->lasts())
+        return;
     take->state = Take::Kept;
     if (end(take))
         tellState();
@@ -279,7 +351,13 @@ void Recorder::keep()
 void Recorder::send()
 {
     const TakePtr take = shown();
-    if (!take || (std::exchange(take->state, Take::Sent) == Take::Recording && !end(take)))
+    if (!take)
+        return;
+    Q_EMIT hushed();
+    hold_.forget();
+    const bool lasted = take->lasts();
+    take->state = Take::Sent;
+    if (lasted && !end(take))
         return;
     takes_.remove(chat_);
     conversation_->holdRecording(chat_, {});
@@ -293,9 +371,14 @@ void Recorder::finish()
 {
     keep();
     const QList<TakePtr> takes = takes_.values();
-    for (const TakePtr &take : takes)
-        if (take->state == Take::Kept && take->process && !take->process->waitForFinished(2000))
+    for (const TakePtr &take : takes) {
+        if (take->state != Take::Kept || !take->microphone)
+            continue;
+        if (take->microphone->waitForEnd(2000))
+            ended(take);
+        else
             qCWarning(LOG) << "[audio] a recording was not complete in time";
+    }
 }
 
 void Recorder::discard()
@@ -321,15 +404,11 @@ void Recorder::giveBack(const QString &account, const QString &chat, const QJson
     tellState();
 }
 
-void Recorder::drop(Take &take)
+std::shared_ptr<Microphone> Recorder::drop(Take &take)
 {
-    if (QProcess *process = std::exchange(take.process, nullptr)) {
-        process->disconnect(this);
-        if (process->state() != QProcess::NotRunning) {
-            process->kill();
-            process->waitForFinished(1000);
-        }
-        process->deleteLater();
-    }
+    const auto microphone = std::exchange(take.microphone, nullptr);
+    if (microphone)
+        microphone->drop();
     QFile::remove(take.path);
+    return microphone;
 }

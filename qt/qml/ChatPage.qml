@@ -82,32 +82,9 @@ Item {
         visible: Chat.open
         color: Theme.background
     }
-    // A pattern over that: one small tile that is repeated, with a pixel of its
-    // own for each one of the screen. Nothing of it is drawn again when the
-    // messages move.
-    Image {
-        objectName: "chat-pattern"
-        readonly property real dense: Screen.devicePixelRatio
-        visible: Chat.open && Theme.tile !== ""
-        anchors { top: header.bottom; left: parent.left }
-        width: Math.ceil(parent.width * dense)
-        height: Math.ceil((parent.height - header.height) * dense)
-        scale: 1 / dense
-        transformOrigin: Item.TopLeft
-        source: Theme.tile
-        sourceSize: Qt.size(Math.round(Theme.tileSide * dense), Math.round(Theme.tileSide * dense))
-        fillMode: Image.Tile
-        horizontalAlignment: Image.AlignLeft
-        verticalAlignment: Image.AlignTop
-    }
-    Image {
+    ChatGround {
         anchors { top: header.bottom; left: parent.left; right: parent.right; bottom: parent.bottom }
         visible: Chat.open
-        source: App.picture(Theme.wallpaper, 0)
-        // As large as a screen at most, whatever the photo is.
-        sourceSize: Theme.wallpaper ? Qt.size(2560, 2560) : Qt.size(0, 0)
-        fillMode: Image.PreserveAspectCrop
-        clip: true
     }
 
     Rectangle {
@@ -685,7 +662,8 @@ Item {
     IconButton {
         id: toEnd
         objectName: "to-end"
-        readonly property bool shown: Chat.open && page.over === "" && !view.stuck && view.count > 0 && view.fromEnd >= 1
+        // How a recording is locked is said in its place.
+        readonly property bool shown: Chat.open && page.over === "" && !view.stuck && view.count > 0 && view.fromEnd >= 1 && Recorder.look !== "held"
         anchors { right: view.right; rightMargin: 12; bottom: view.bottom; bottomMargin: 12 }
         rim: 0
         filled: true

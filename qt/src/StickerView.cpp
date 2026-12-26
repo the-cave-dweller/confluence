@@ -180,20 +180,25 @@ void StickerView::refresh()
     tabs_ = {QVariantMap{{"id", "recent"}, {"icon", "clock"}, {"title", text("Recent")}},
         QVariantMap{{"id", "favorites"}, {"icon", "star"}, {"title", text("Favourites")}},
         QVariantMap{{"id", "everything"}, {"icon", "grid"}, {"title", text("All stickers")}}};
+    if (!managing_)
+        tabs_.prepend(QVariantMap{{"id", "emoji"}, {"icon", "emoji"}, {"title", text("Emoji")}});
     for (int i = 0; i < int(std::size(MOODS)); ++i)
         if (std::any_of(view.begin(), view.end(), [i](const Sticker &s) { return inMood(s, i); }))
             tabs_.append(QVariantMap{{"id", QStringLiteral("mood:%1").arg(i)}, {"label", QString::fromUtf8(MOODS[i].emoji)}, {"title", text(QString::fromUtf8(MOODS[i].name))}});
     for (const QString &pack : std::as_const(packs_))
         tabs_.append(QVariantMap{{"id", QStringLiteral("pack:") + pack}, {"label", pack}, {"title", pack}});
-    if (std::none_of(tabs_.cbegin(), tabs_.cend(), [this](const QVariant &t) { return t.toMap()["id"].toString() == tab_; })) {
+    if (!decided_ || std::none_of(tabs_.cbegin(), tabs_.cend(), [this](const QVariant &t) { return t.toMap()["id"].toString() == tab_; })) {
         // Open on what is most likely wanted and not empty.
         const bool used = std::any_of(view.begin(), view.end(), [](const Sticker &s) { return s.lastUsed > 0; });
         const bool liked = std::any_of(view.begin(), view.end(), [](const Sticker &s) { return s.favorite; });
-        // Before the library arrives nothing is decided.
-        if (managing_)
-            tab_ = QStringLiteral("everything");
-        else if (!library_->all().isEmpty())
-            tab_ = used ? QStringLiteral("recent") : liked ? QStringLiteral("favorites") : QStringLiteral("everything");
+        // Without any there are still emoji. Before the library arrives nothing
+        // is decided.
+        decided_ = managing_ || !view.isEmpty();
+        tab_ = managing_ ? QStringLiteral("everything")
+            : !decided_  ? QStringLiteral("emoji")
+            : used       ? QStringLiteral("recent")
+            : liked      ? QStringLiteral("favorites")
+                         : QStringLiteral("everything");
     }
 
     QList<Sticker> shown;
@@ -242,23 +247,27 @@ void StickerView::setManaging(bool managing)
 {
     managing_ = managing;
     // Chosen again: the panel and the manager open on different ones.
-    tab_.clear();
+    decided_ = false;
     refresh();
 }
 
 void StickerView::setSource(const QString &source)
 {
     chosen_ = true;
-    if (source == source_)
+    // No emoji is of a network: these are its stickers.
+    const bool emoji = tab_ == QLatin1String("emoji");
+    if (source == source_ && !emoji)
         return;
     source_ = source;
-    if (managing_)
+    if (managing_ || emoji)
         tab_ = QStringLiteral("everything");
+    decided_ = !emoji;
     refresh();
 }
 
 void StickerView::setTab(const QString &tab)
 {
+    decided_ = true;
     if (tab == tab_)
         return;
     tab_ = tab;
@@ -270,6 +279,9 @@ void StickerView::setQuery(const QString &query)
     if (query == query_)
         return;
     query_ = query;
+    // Whoever looks for an emoji stays with them, whatever stickers come.
+    if (!query.isEmpty() && tab_ == QLatin1String("emoji"))
+        decided_ = true;
     refresh();
 }
 

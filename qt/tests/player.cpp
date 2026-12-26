@@ -721,8 +721,8 @@ private Q_SLOTS:
 
     void aCallAndARecordingPauseIt()
     {
-        standIn("gst-launch-1.0", "exec sleep 5\n");
-        standIn("gst-inspect-1.0", "exit 0\n");
+        if (!withATone())
+            QSKIP("GStreamer has not what a recording takes");
         store_ = {note("v", 1, sound("v", 5000))};
         open();
         player().play("v");
@@ -752,6 +752,41 @@ private Q_SLOTS:
         p_->recorder.discard();
         QVERIFY(!player().playing());
         QCOMPARE(player().message(), "v");
+    }
+
+    // In the one player there is, and as what it is: no message.
+    void nothingFollowsARecordingThatIsHeardBeforeItIsSent()
+    {
+        store_ = {note("v1", 1, sound("v1", 400)), note("v2", 2, sound("v2", 400))};
+        open();
+        const QString path = opus("take", 700);
+        p_->recorder.giveBack("a", "ana", {{"kind", "voice"}, {"path", path}, {"duration_ms", 700}, {"waveform", QJsonArray{1, 2}}});
+        QVERIFY(p_->recorder.kept());
+        player().listen();
+        QVERIFY(player().take() && player().playing());
+        QCOMPARE(player().track(), "");
+        QCOMPARE(player().message(), "");
+        // Whoever holds the keys of the media is not told of it.
+        QVERIFY(!player().told().track);
+        QTRY_VERIFY(player().position() > 0);
+        QTRY_VERIFY(!player().playing());
+        QVERIFY(!player().take() || player().position() == 0);
+        QTest::qWait(100);
+        QCOMPARE(player().track(), "");
+        QCOMPARE(peer_->asked("mark_played").size(), 0);
+
+        // From a part of it, until it is sent.
+        player().listen(0.5);
+        QTRY_VERIFY(player().position() >= 300);
+        p_->recorder.send();
+        QVERIFY(!player().take() && !player().playing());
+        // One that is played takes its place.
+        p_->recorder.giveBack("a", "ana", {{"kind", "voice"}, {"path", path}, {"duration_ms", 700}});
+        player().listen();
+        QVERIFY(player().take());
+        player().play("v2");
+        QVERIFY(!player().take());
+        QCOMPARE(player().message(), "v2");
     }
 
     void theBarSaysThatItWaits()
