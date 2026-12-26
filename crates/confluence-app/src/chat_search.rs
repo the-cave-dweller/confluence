@@ -12,7 +12,9 @@ use confluence_core::model::*;
 
 use crate::bubbles::{clock, day_label, one_line};
 use crate::client::Client;
-use crate::i18n::{tr, tr_dyn};
+use crate::empty_state::Empty;
+use crate::explain::explain;
+use crate::i18n::{tr, trf};
 use crate::message_menu::text_of;
 use crate::paging::{self, Back};
 use crate::search::{Fate, fate};
@@ -103,6 +105,8 @@ struct State {
 pub struct ChatSearch {
     pub entry: gtk::SearchEntry,
     pub root: gtk::Stack,
+    /// What is there when nothing was found.
+    none: Empty,
     list: gtk::ListBox,
     client: Client,
     toast: Toast,
@@ -121,22 +125,21 @@ impl ChatSearch {
         list.add_css_class("navigation-sidebar");
         list.set_valign(gtk::Align::Start);
         let clamp = adw::Clamp::new();
-        clamp.set_maximum_size(760);
+        clamp.set_maximum_size(860);
         clamp.set_child(Some(&list));
         let scroll = gtk::ScrolledWindow::new();
         scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
         scroll.set_child(Some(&clamp));
-        let none = adw::StatusPage::new();
-        none.set_icon_name(Some("system-search-symbolic"));
-        none.set_title(tr("No results"));
+        let none = Empty::new("edit-find-symbolic", "", None);
         let root = gtk::Stack::new();
         root.add_named(&gtk::Box::new(gtk::Orientation::Vertical, 0), Some("empty"));
-        root.add_named(&none, Some("none"));
+        root.add_named(&none.scrolling(), Some("none"));
         root.add_named(&scroll, Some("found"));
 
         let this = Rc::new_cyclic(|me| ChatSearch {
             entry,
             root,
+            none,
             list,
             client,
             toast,
@@ -240,7 +243,7 @@ impl ChatSearch {
                 Err(e) => {
                     // Asked for again by the next letter or by scrolling.
                     this.state.borrow_mut().back.failed();
-                    (this.toast)(tr_dyn(&format!("{e:#}")));
+                    (this.toast)(explain(&e, "Could not search"));
                 }
             }
         });
@@ -256,6 +259,7 @@ impl ChatSearch {
         for m in messages {
             self.list.append(&row(m, &query));
         }
+        self.none.set_title(&trf("Nothing found for “{}”", &query));
         self.root.set_visible_child_name(if none { "none" } else { "found" });
     }
 

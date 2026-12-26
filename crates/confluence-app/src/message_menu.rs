@@ -109,6 +109,11 @@ pub fn can_react(m: &Message) -> bool {
     !is_local(m) && !matches!(m.content, Content::Deleted)
 }
 
+/// Whether there is something in a message to react to.
+pub fn is_reactable(m: &Message) -> bool {
+    can_react(m) && !matches!(m.content, Content::Notice { .. } | Content::Call { .. })
+}
+
 /// Whether a message can be answered.
 pub fn can_reply(m: &Message) -> bool {
     !is_local(m) && !matches!(m.content, Content::Deleted | Content::Notice { .. } | Content::Call { .. })
@@ -217,6 +222,13 @@ fn reactions(m: &Message, choose: &Choose) -> gtk::Widget {
     });
     row.append(&more);
     row.upcast()
+}
+
+/// Only the reactions, at a point of the row of the message. `closed` is called
+/// when they go.
+pub fn show_reactions(row: &gtk::Box, at: (f64, f64), m: &Message, choose: impl Fn(Choice) + 'static, closed: impl Fn() + 'static) {
+    let choose: Choose = Rc::new(choose);
+    sheet::open(row, Some(at), &reactions(m, &choose), closed);
 }
 
 /// The second page: which network to file a sticker under.

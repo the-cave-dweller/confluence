@@ -21,6 +21,7 @@ mod contacts;
 mod details;
 mod emoji;
 mod empty_state;
+mod explain;
 mod fit;
 mod forward;
 mod i18n;
@@ -47,6 +48,7 @@ mod senders;
 mod settings;
 mod shared_media;
 mod sheet;
+mod shortcuts;
 mod speaker;
 mod stage;
 mod sticker_files;
@@ -67,7 +69,9 @@ mod transfers;
 mod video;
 mod viewer;
 mod voice_widget;
+mod welcome;
 mod window;
+mod window_file;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -218,15 +222,23 @@ fn main() -> glib::ExitCode {
                 main.show_new_chat();
             }
         });
+        let shortcuts = gio::SimpleAction::new("shortcuts", None);
+        let weak = Rc::downgrade(&main);
+        shortcuts.connect_activate(move |_, _| {
+            if let Some(main) = weak.upgrade() {
+                main.show_shortcuts();
+            }
+        });
         let quit = gio::SimpleAction::new("quit", None);
         let target = app.clone();
         quit.connect_activate(move |_, _| target.quit());
-        for action in [&add_account, &accounts, &stickers, &all_settings, &look, &settings_page, &about, &open_chat, &new_chat, &quit] {
+        for action in [&add_account, &accounts, &stickers, &all_settings, &look, &settings_page, &about, &open_chat, &new_chat, &shortcuts, &quit] {
             app.add_action(action);
         }
         app.set_accels_for_action("app.quit", &["<Control>q"]);
         app.set_accels_for_action("app.settings", &["<Control>comma"]);
         app.set_accels_for_action("app.new-chat", &["<Control>n"]);
+        app.set_accels_for_action("app.shortcuts", &["<Control>question"]);
 
         *holder.borrow_mut() = Some(main);
     });

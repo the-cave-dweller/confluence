@@ -14,7 +14,8 @@ use super::pages::empty;
 use super::rows::{Aged, Page, Row};
 use super::{Choices, Dialog, View, leading};
 use crate::bubbles::size_text;
-use crate::i18n::{tr, tr_dyn, trf, trn};
+use crate::explain::{explain, explain_text};
+use crate::i18n::{tr, trf, trn};
 use crate::paging::{self, Back};
 use crate::{motion, one_file};
 
@@ -422,7 +423,7 @@ impl Dialog {
                     }
                 }
                 Ok(_) => {}
-                Err(e) => toast(tr_dyn(&format!("{e:#}"))),
+                Err(e) => toast(explain(&e, "Could not free the space")),
             }
         });
     }
@@ -548,7 +549,7 @@ impl Dialog {
         let request = Request::SetChatKeepMedia { account: key.0.clone(), chat: key.1.clone(), keep };
         glib::spawn_future_local(async move {
             if let Err(e) = client.request(request).await {
-                toast(tr_dyn(&format!("{e:#}")));
+                toast(explain(&e, "Could not change the chat"));
                 // The switch goes back to what the conversation has.
                 if let Some(this) = weak.upgrade() {
                     this.refresh();
@@ -589,13 +590,13 @@ impl Dialog {
             Ok(Reply::Storage { usage, .. }) => {
                 let freed = before.saturating_sub(taken(&usage));
                 (self.toast)(match refused {
-                    Some(error) if freed == 0 => tr_dyn(&error),
+                    Some(error) if freed == 0 => explain_text(&error, "Could not delete the file"),
                     _ => freed_text(freed),
                 });
                 self.usage_is(usage);
             }
             Ok(_) => {}
-            Err(e) => (self.toast)(tr_dyn(&format!("{e:#}"))),
+            Err(e) => (self.toast)(explain(&e, "Could not load the list")),
         }
     }
 }

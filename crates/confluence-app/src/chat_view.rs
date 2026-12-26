@@ -8,6 +8,7 @@ mod drafts;
 mod faces;
 pub mod head;
 mod hold;
+mod hover;
 mod keeping;
 mod linked;
 mod menu;
@@ -36,11 +37,12 @@ use crate::chat_menu::{self, Span};
 use crate::chat_search::ChatSearch;
 use crate::client::Client;
 use crate::empty_state::empty_state;
-use crate::i18n::{tr, tr_dyn, trf};
+use crate::explain::explain;
+use crate::i18n::{tr, trf};
 use crate::previews::Previews;
 use crate::shared_media::SharedMedia;
 use crate::sticker_panel::StickerPanel;
-use crate::toasts::{self, Toast};
+use crate::toasts::{self, Repeatable, Toast};
 use crate::transfers::{self, Key, Transfers, View};
 use crate::viewer::{self, Viewer};
 use crate::{fit, links, motion, pictures, stage};
@@ -49,6 +51,7 @@ use aside::{Aside, OnChat, OnChoice};
 use composer::ReplyBar;
 use drafts::Drafts;
 use head::Head;
+use hover::HoverBar;
 use places::{NEAR_START, Places};
 use recording::RecordRow;
 use rows::{Hunt, PAGE, Put, Way};
@@ -67,6 +70,8 @@ const RETRY_LIMIT: Duration = Duration::from_secs(60);
 /// How often such a page is asked for again by itself. Every try may reach
 /// the network, or the user's phone: it is not asked without end.
 const RETRY_TRIES: u32 = 5;
+/// The messages and the field are no wider than this.
+const LIST_WIDTH: i32 = 860;
 /// Holds what waits to be sent, in the folder with the state of the programs.
 const DRAFTS: &str = "drafts-gtk.json";
 
@@ -296,6 +301,8 @@ pub struct ChatView {
     places: Places,
     /// The circle beside a message that is pulled to be answered.
     reply_mark: gtk::Image,
+    /// What is done most with the message under the pointer.
+    hover: HoverBar,
     drop_frame: gtk::Box,
     drop_label: gtk::Label,
     call_voice: gtk::Button,
@@ -361,6 +368,8 @@ pub struct ChatView {
     /// When something in the entry changed last that is in no file yet.
     changed: Cell<Option<Instant>>,
     toast: Toast,
+    /// Tells of something that can be tried once more.
+    repeatable: Repeatable,
     state: RefCell<State>,
     /// Counts the files opened, so that one that comes late does not open
     /// over something else.
@@ -449,7 +458,7 @@ impl ChatView {
         whole.append(&places.begins);
         whole.append(&list);
         let canvas = adw::Clamp::new();
-        canvas.set_maximum_size(760);
+        canvas.set_maximum_size(LIST_WIDTH);
         canvas.set_child(Some(&whole));
         let scroller = gtk::ScrolledWindow::new();
         scroller.set_hscrollbar_policy(gtk::PolicyType::Never);
@@ -461,6 +470,8 @@ impl ChatView {
         over.set_child(Some(&scroller));
         let reply_mark = swipe::mark();
         over.add_overlay(&reply_mark);
+        let hover = HoverBar::new();
+        over.add_overlay(&hover.root);
         places.lie_over(&over);
         let drop_label = gtk::Label::new(None);
         drop_label.set_wrap(true);
@@ -523,7 +534,7 @@ impl ChatView {
         row.append(&pill);
         row.append(&holder);
         let lock = adw::Clamp::new();
-        lock.set_maximum_size(760);
+        lock.set_maximum_size(LIST_WIDTH);
         lock.set_child(Some(&record.lock));
         lock.set_valign(gtk::Align::End);
         lock.set_can_target(false);
@@ -536,7 +547,7 @@ impl ChatView {
         sticker_reveal.set_transition_duration(motion::NORMAL);
         bottom.append(&sticker_reveal);
         let bottom_clamp = adw::Clamp::new();
-        bottom_clamp.set_maximum_size(760);
+        bottom_clamp.set_maximum_size(LIST_WIDTH);
         bottom_clamp.set_child(Some(&bottom));
 
         let view = adw::ToolbarView::new();
@@ -649,6 +660,7 @@ impl ChatView {
             over,
             places,
             reply_mark,
+            hover,
             drop_frame,
             drop_label,
             call_voice,
@@ -693,6 +705,7 @@ impl ChatView {
             on_chat: RefCell::new(None),
             changed: Cell::new(None),
             toast,
+            repeatable: toasts::repeatable(toasts, toasts::USUAL, None),
             state: RefCell::new(State { drafts: Drafts::read(state_dir().join(DRAFTS)), ..Default::default() }),
             opened: Cell::new(0),
             least: Cell::new(0),
@@ -733,7 +746,9 @@ impl ChatView {
                 gdk::Key::Left | gdk::Key::KP_Left => modifiers.contains(gdk::ModifierType::ALT_MASK),
                 _ => false,
             };
-            let leaves = |this: &Rc<ChatView>| is_back && this.leave_stickers();
+            let leaves = |this: &Rc<ChatView>| {
+                is_back && this.leave_stickers() || key == gdk::Key::Escape && this.leave_one()
+            };
             glib::Propagation::from(weak.upgrade().as_ref().is_some_and(leaves))
         });
         this.view.add_controller(keys);
@@ -788,9 +803,9 @@ impl ChatView {
                 this.send_text();
                 return glib::Propagation::Stop;
             }
-            if key == gdk::Key::Escape && this.reply_bar.is_shown() {
-                this.leave_bar();
-                return glib::Propagation::Stop;
+            let up = matches!(key, gdk::Key::Up | gdk::Key::KP_Up);
+            if up && composer::edits_last(modifiers, &this.text()) && !this.reply_bar.is_shown() {
+                return this.edit_last().into();
             }
             glib::Propagation::Proceed
         });
@@ -871,6 +886,7 @@ impl ChatView {
             }
         });
         this.listen_to_swipes();
+        this.listen_to_pointer();
         // While the messages are being laid out nothing else can change.
         let weak = this.me.clone();
         this.scroller.hadjustment().connect_page_size_notify(move |_| {
@@ -886,13 +902,8 @@ impl ChatView {
             button.connect_clicked(move |_| {
                 let Some(this) = weak.upgrade() else { return };
                 let Some((account, chat)) = this.key() else { return };
-                let (client, toast) = (this.client.clone(), this.toast.clone());
-                glib::spawn_future_local(async move {
-                    let action = CallAction::Start { chat, video };
-                    if let Err(e) = client.request(Request::Call { account, action }).await {
-                        toast(format!("{e:#}"));
-                    }
-                });
+                let action = CallAction::Start { chat, video };
+                this.ask(Request::Call { account, action }, "Could not start the call");
             });
         }
 
@@ -902,12 +913,7 @@ impl ChatView {
             let Some((account, chat)) = this.key() else { return };
             let keep = !action.state().and_then(|state| state.get::<bool>()).unwrap_or(false);
             // The mark changes when the daemon says that the chat did.
-            let (client, toast) = (this.client.clone(), this.toast.clone());
-            glib::spawn_future_local(async move {
-                if let Err(e) = client.request(Request::SetChatKeepMedia { account, chat, keep }).await {
-                    toast(tr_dyn(&format!("{e:#}")));
-                }
-            });
+            this.ask(Request::SetChatKeepMedia { account, chat, keep }, "Could not change the chat");
         });
 
         let adjustment = this.scroller.vadjustment();
@@ -1465,7 +1471,7 @@ impl ChatView {
                     };
                     if !empty {
                         // What is there may not be the newest any more.
-                        (this.toast)(tr_dyn(&format!("{e:#}")));
+                        (this.toast)(explain(&e, "Could not load the messages"));
                     }
                     false
                 }
@@ -1587,7 +1593,7 @@ impl ChatView {
         };
         // The menu changes when the service says that the chat did.
         if let Some(request) = request {
-            self.ask(request);
+            self.ask(request, "Could not change the chat");
         }
     }
 
@@ -1628,6 +1634,19 @@ impl ChatView {
     /// How the stickers are grouped, from the settings.
     pub fn group_stickers(&self, grouping: StickerGrouping) {
         self.stickers.set_grouping(grouping);
+    }
+
+    /// Leaves the message that is answered or changed, or else the search in the
+    /// chat. False when there is neither.
+    fn leave_one(&self) -> bool {
+        if self.reply_bar.is_shown() {
+            self.leave_bar();
+        } else if self.is_searching() {
+            self.stop_search();
+        } else {
+            return false;
+        }
+        true
     }
 
     /// Goes back one step in the sticker panel, or closes it. False when it is
@@ -1929,7 +1948,7 @@ impl ChatView {
                     let hunted = this.state.borrow_mut().target.take().is_some();
                     if by_user || hunted {
                         if hunted {
-                            (this.toast)(tr_dyn(&text));
+                            (this.toast)(explain(&e, "Could not load the messages"));
                         }
                         // Scrolling up again asks again.
                         (RETRY_PAUSE, false)
@@ -2162,7 +2181,7 @@ impl ChatView {
             let request = Request::SendText { account: account.clone(), chat: chat.clone(), body: body.clone(), reply_to };
             let Err(e) = client.request(request).await else { return };
             let Some(this) = weak.upgrade() else { return };
-            (this.toast)(tr_dyn(&format!("{e:#}")));
+            (this.toast)(explain(&e, "Could not send the message"));
             // The daemon did not take the message, so it exists nowhere
             // else: it goes back to where it was written.
             this.put_back(&(account.clone(), chat.clone()), &body);

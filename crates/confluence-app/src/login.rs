@@ -1,8 +1,13 @@
 //! The "add account" dialog: pick a protocol, then follow its linking steps.
 
+mod number;
+mod parts;
+mod steps;
+
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -10,12 +15,36 @@ use confluence_core::ipc::{Reply, Request};
 use confluence_core::model::{Account, LoginStart, LoginStep, Protocol};
 
 use crate::client::Client;
-use crate::i18n::{tr, tr_dyn};
-use crate::{motion, network};
+use crate::explain::alone;
+use crate::i18n::{tr, tr_dyn, trf};
+use crate::{fit, motion, network};
 use crate::toasts::{self, Toast};
+use parts::{choice, column, group, head, hint, page, pill, wrapped};
+use steps::{Field, Route};
 
 /// Where the window forwards `Event::Login` while a dialog is open.
 pub type LoginListener = Rc<dyn Fn(u64, &LoginStep)>;
+
+/// How long the page that says that it went well stays.
+const LINKED: Duration = Duration::from_millis(1200);
+/// And the button that says that the code was copied.
+const COPIED: Duration = Duration::from_secs(2);
+/// A row that has others under it closes in this time.
+const CLOSING: Duration = Duration::from_millis(300);
+
+/// The way of WhatsApp for Android, that asks for the number on a page of its
+/// own.
+const ANDROID: &str = "whatsapp-android";
+
+/// Where the dialog begins.
+pub enum At<'a> {
+    /// With the networks there are.
+    Networks,
+    /// On the page of one: "whatsapp", "telegram", "beeper" or "matrix".
+    Network(&'static str),
+    /// Where this account is linked again.
+    Again(&'a Account),
+}
 
 struct Flow {
     /// `None` until the daemon answers the login request.
@@ -37,6 +66,10 @@ fn adopt(current: &mut Option<Flow>, attempt: u64, id: u64) -> Option<Vec<(u64, 
     Some(std::mem::take(&mut flow.early))
 }
 
+/// How an account is found by its id. The service tells of a new one before it
+/// says that it is linked.
+type Known = Box<dyn Fn(&str) -> Option<Account>>;
+
 struct Dialog {
     dialog: adw::Dialog,
     nav: adw::NavigationView,
@@ -45,15 +78,20 @@ struct Dialog {
     flow: RefCell<Option<Flow>>,
     /// Flows started so far.
     attempts: Cell<u64>,
+    /// How the flow under way was started, for one more try. It may hold a
+    /// password: it goes with the page of the flow.
+    last: RefCell<Option<LoginStart>>,
     /// Shows a text in the dialog.
     toast: Toast,
-    /// Shows one in the window behind it, for when the dialog closes.
-    behind: Toast,
     /// The code being asked for goes to the WhatsApp of the Android container.
     android: Cell<bool>,
-    /// The network of the flow under way: it decides how a QR code is
-    /// explained.
-    protocol: Cell<Protocol>,
+    /// The way of the flow under way, and the step of it the user is at.
+    route: Cell<Option<Route>>,
+    at: Cell<Option<usize>>,
+    known: Known,
+    /// The account that was linked.
+    linked: RefCell<Option<String>>,
+    me: Weak<Dialog>,
 }
 
 /// The helper that reaches WhatsApp inside Waydroid or Andromeda, when this
@@ -91,120 +129,81 @@ async fn run_helper(args: &[&str], as_root: bool) -> bool {
     }
 }
 
-fn page(title: &str, tag: &str, child: &impl IsA<gtk::Widget>) -> adw::NavigationPage {
-    let view = adw::ToolbarView::new();
-    view.add_top_bar(&adw::HeaderBar::new());
-    let scroll = gtk::ScrolledWindow::new();
-    scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
-    let clamp = adw::Clamp::new();
-    clamp.set_maximum_size(420);
-    clamp.set_margin_top(12);
-    clamp.set_margin_bottom(12);
-    clamp.set_margin_start(12);
-    clamp.set_margin_end(12);
-    clamp.set_child(Some(child));
-    scroll.set_child(Some(&clamp));
-    view.set_content(Some(&scroll));
-    let page = adw::NavigationPage::new(&view, title);
-    page.set_tag(Some(tag));
-    page
-}
-
-fn choice(title: &str, subtitle: &str) -> adw::ActionRow {
-    let row = adw::ActionRow::new();
-    row.set_title(title);
-    row.set_subtitle(subtitle);
-    row.set_activatable(true);
-    row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
-    row
-}
-
-fn pill(label: &str, suggested: bool) -> gtk::Button {
-    let button = gtk::Button::with_label(label);
-    button.add_css_class("pill");
-    if suggested {
-        button.add_css_class("suggested-action");
-    }
-    button.set_halign(gtk::Align::Center);
-    button
-}
-
-fn column() -> gtk::Box {
-    gtk::Box::new(gtk::Orientation::Vertical, 18)
-}
-
-fn group(rows: &[&dyn AsRef<gtk::Widget>]) -> adw::PreferencesGroup {
-    let group = adw::PreferencesGroup::new();
-    for row in rows {
-        group.add(row.as_ref());
-    }
-    group
-}
-
-fn wrapped(text: &str) -> gtk::Label {
-    let label = gtk::Label::new(Some(text));
-    label.set_wrap(true);
-    label.set_justify(gtk::Justification::Center);
-    label
-}
-
-/// Square drawing of a QR code, dark on white whatever the theme.
-fn qr_widget(data: &str) -> gtk::Widget {
-    let Ok(code) = qrcode::QrCode::new(data.as_bytes()) else {
-        return wrapped(data).upcast();
-    };
-    let width = code.width();
-    let cells = code.to_colors();
-    let area = gtk::DrawingArea::new();
-    area.set_content_width(260);
-    area.set_content_height(260);
-    area.set_halign(gtk::Align::Center);
-    area.set_draw_func(move |_, cr, w, h| {
-        // Four modules of quiet zone, as scanners expect.
-        let total = width as f64 + 8.0;
-        let side = (w.min(h) as f64 / total).floor().max(1.0);
-        let offset_x = (w as f64 - side * total) / 2.0;
-        let offset_y = (h as f64 - side * total) / 2.0;
-        cr.set_source_rgb(1.0, 1.0, 1.0);
-        let _ = cr.paint();
-        cr.set_source_rgb(0.0, 0.0, 0.0);
-        for (i, cell) in cells.iter().enumerate() {
-            if *cell == qrcode::Color::Dark {
-                let (x, y) = ((i % width) as f64 + 4.0, (i / width) as f64 + 4.0);
-                cr.rectangle(offset_x + x * side, offset_y + y * side, side, side);
-            }
-        }
-        let _ = cr.fill();
-    });
-    area.upcast()
-}
-
 impl Dialog {
     fn set_progress(&self, children: &[gtk::Widget]) {
+        // Nothing that goes away here has the focus: it would be on its way to
+        // the next one, that goes as well.
+        if self.progress.focus_child().is_some() && let Some(root) = self.progress.root() {
+            root.set_focus(gtk::Widget::NONE);
+        }
         while let Some(child) = self.progress.first_child() {
             self.progress.remove(&child);
         }
         for child in children {
             self.progress.append(child);
         }
+        motion::fade(&self.progress);
+        self.keep_focus();
+        self.fit_height();
+    }
+
+    /// Makes the dialog as high as the page on show. By itself it stays as high
+    /// as its first one was.
+    fn fit_height(&self) {
+        let weak = self.me.clone();
+        glib::idle_add_local_once(move || {
+            let Some(this) = weak.upgrade() else { return };
+            let width = Some(this.nav.width()).filter(|width| *width > 0);
+            let page = this.nav.visible_page();
+            if let Some(height) = page.zip(width).and_then(|(page, width)| parts::height(&page, width)) {
+                this.dialog.set_content_height(height);
+            }
+        });
+    }
+
+    /// Has the keys go to the dialog. What had the focus may be gone, and then
+    /// not even Escape would come here.
+    fn keep_focus(&self) {
+        let weak = self.me.clone();
+        glib::idle_add_local_once(move || {
+            let Some(this) = weak.upgrade() else { return };
+            let Some(root) = this.dialog.root() else { return };
+            if !root.focus().is_some_and(|focus| focus.is_ancestor(&this.dialog) && focus.is_mapped()) {
+                this.nav.child_focus(gtk::DirectionType::TabForward);
+            }
+        });
+    }
+
+    /// The steps of the way that is gone, when there are any to show.
+    fn steps(&self) -> Option<gtk::Widget> {
+        let route = self.route.get()?;
+        Some(parts::steps(route.steps(), self.at.get()).upcast())
     }
 
     fn working(&self, message: &str) {
         let busy = motion::busy(32);
         busy.set_halign(gtk::Align::Center);
-        self.set_progress(&[busy, wrapped(message).upcast()]);
+        // On another device nothing is done yet, or all of it.
+        let steps = self.steps().filter(|_| self.at.get().is_some());
+        let waits = [busy, wrapped(message).upcast()];
+        self.set_progress(&steps.into_iter().chain(waits).collect::<Vec<_>>());
     }
 
     /// Starts a flow and shows the progress page.
-    fn begin(self: &Rc<Self>, start: LoginStart) {
+    fn begin(&self, start: LoginStart) {
         self.cancel();
-        self.protocol.set(start.protocol());
+        let route = Route::of(&start, self.android.get());
+        self.route.set(route);
+        self.at.set(route.and_then(|route| route.at(&LoginStep::Working { message: String::new() })));
+        *self.last.borrow_mut() = Some(start.clone());
         let attempt = self.attempts.get() + 1;
         self.attempts.set(attempt);
         *self.flow.borrow_mut() = Some(Flow { id: None, early: Vec::new(), attempt });
         self.working(tr("Connecting…"));
-        self.nav.push_by_tag("progress");
-        let this = self.clone();
+        if self.nav.visible_page().and_then(|page| page.tag()).as_deref() != Some("progress") {
+            self.nav.push_by_tag("progress");
+        }
+        let Some(this) = self.me.upgrade() else { return };
         glib::spawn_future_local(async move {
             match this.client.request(Request::Login { start }).await {
                 Ok(Reply::Flow { flow }) => {
@@ -237,17 +236,87 @@ impl Dialog {
         }
     }
 
+    /// The page of the flow was left.
+    fn leave(&self) {
+        self.cancel();
+        self.last.take();
+    }
+
+    /// A button that does the same once more.
+    fn once_more(&self) -> gtk::Button {
+        let again = pill(tr("Try again"), true);
+        let weak = self.me.clone();
+        again.connect_clicked(move |_| {
+            let Some(this) = weak.upgrade() else { return };
+            let last = this.last.borrow().clone();
+            if let Some(start) = last {
+                this.begin(start);
+            }
+        });
+        again
+    }
+
     fn failed(&self, message: &str) {
         *self.flow.borrow_mut() = None;
+        log::warn!("[login] an account was not linked: {message}");
         let status = adw::StatusPage::new();
+        status.add_css_class("compact");
         status.set_icon_name(Some("dialog-warning-symbolic"));
         status.set_title(tr("Could not link the account"));
         // The description is read as markup, and this text is the network's.
-        status.set_description(Some(&glib::markup_escape_text(&tr_dyn(message))));
-        self.set_progress(&[status.upcast()]);
+        status.set_description(Some(&glib::markup_escape_text(&alone(&tr_dyn(message)))));
+        let other = pill(tr("Use another method"), false);
+        let weak = self.me.clone();
+        other.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.nav.pop_to_tag(this.route.get().map_or("protocols", ways));
+            }
+        });
+        let buttons = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        buttons.append(&self.once_more());
+        buttons.append(&other);
+        self.set_progress(&[status.upcast(), buttons.upcast()]);
     }
 
-    fn step(self: &Rc<Self>, flow: u64, step: &LoginStep) {
+    /// Says who is there now, and closes.
+    fn done(&self, account: &str) {
+        *self.flow.borrow_mut() = None;
+        self.last.take();
+        *self.linked.borrow_mut() = Some(account.to_string());
+        let account = (self.known)(account);
+        let (name, address) = match &account {
+            Some(account) => {
+                let own = account.display_name.clone().filter(|name| !name.trim().is_empty());
+                (own.unwrap_or_else(|| account.label.clone()), account.label.clone())
+            }
+            None => (tr("Linked").to_string(), String::new()),
+        };
+        let mark = gtk::Image::from_icon_name("object-select-symbolic");
+        mark.add_css_class("linked-mark");
+        mark.set_halign(gtk::Align::End);
+        mark.set_valign(gtk::Align::End);
+        let face = gtk::Overlay::new();
+        face.set_halign(gtk::Align::Center);
+        face.set_child(Some(&adw::Avatar::new(72, Some(&name), account.is_some())));
+        face.add_overlay(&mark);
+        let title = wrapped(&name);
+        title.add_css_class("title-2");
+        let words = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        words.append(&title);
+        if address != name && !address.is_empty() {
+            words.append(&hint(&address));
+        }
+        self.set_progress(&[face.clone().upcast(), words.upcast(), wrapped(tr("Bringing your chats…")).upcast()]);
+        motion::pop(&mark);
+        let weak = self.me.clone();
+        glib::timeout_add_local_once(LINKED, move || {
+            if let Some(this) = weak.upgrade() {
+                this.dialog.close();
+            }
+        });
+    }
+
+    fn step(&self, flow: u64, step: &LoginStep) {
         {
             let mut current = self.flow.borrow_mut();
             let Some(f) = current.as_mut() else { return };
@@ -260,109 +329,509 @@ impl Dialog {
                 Some(_) => {}
             }
         }
+        if !matches!(step, LoginStep::Working { .. }) {
+            self.at.set(self.route.get().and_then(|route| route.at(step)));
+        }
         match step {
             LoginStep::Working { message } => self.working(&tr_dyn(message)),
-            LoginStep::OpenUrl { url } => {
-                let address = gtk::Label::new(Some(url));
-                address.set_wrap(true);
-                address.set_wrap_mode(gtk::pango::WrapMode::Char);
-                address.set_selectable(true);
-                address.add_css_class("caption");
-                let open = pill(tr("Open in browser"), true);
-                let target = url.clone();
-                let launch = move |widget: &gtk::Widget| {
-                    let window = widget.root().and_downcast::<gtk::Window>();
-                    gtk::UriLauncher::new(&target).launch(window.as_ref(), gio::Cancellable::NONE, |_| {});
-                };
-                launch(self.progress.upcast_ref());
-                open.connect_clicked(move |b| launch(b.upcast_ref()));
-                self.set_progress(&[wrapped(tr("Open this address to continue:")).upcast(), address.upcast(), open.upcast()]);
-            }
-            LoginStep::NeedInput { prompt } => {
-                // A password is typed hidden and sent as it is, spaces included.
-                let secret = prompt.contains("password");
-                let entry: adw::EntryRow =
-                    if secret { adw::PasswordEntryRow::new().upcast() } else { adw::EntryRow::new() };
-                entry.set_title(if secret { tr("Password") } else { tr("Code") });
-                let send = pill(tr("Continue"), true);
-                let this = self.clone();
-                let field = entry.clone();
-                let submit = move || {
-                    let text = if secret { field.text().to_string() } else { field.text().trim().to_string() };
-                    if text.is_empty() {
-                        return;
-                    }
-                    this.working(tr("Connecting…"));
-                    this.client.send(Request::LoginInput { flow, text });
-                };
-                let on_enter = submit.clone();
-                entry.connect_entry_activated(move |_| on_enter());
-                send.connect_clicked(move |_| submit());
-                self.set_progress(&[wrapped(&tr_dyn(prompt)).upcast(), group(&[&entry]).upcast(), send.upcast()]);
-                entry.grab_focus();
-            }
+            LoginStep::OpenUrl { url } => self.lead_to(url),
+            LoginStep::NeedInput { prompt } => self.ask(flow, prompt),
             LoginStep::ShowQr { data } => {
-                let hint = wrapped(if self.protocol.get() == Protocol::Telegram {
+                let how = if self.route.get() == Some(Route::TelegramQr) {
                     tr("In Telegram on your phone open Settings, Devices, Link desktop device and scan this code.")
                 } else {
                     tr("In WhatsApp open Linked devices, choose Link a device and scan this code.")
-                });
-                self.set_progress(&[qr_widget(data), hint.upcast()]);
+                };
+                let card = parts::qr_card(data, self.nav.width(), how);
+                self.set_progress(&[card].into_iter().chain(self.steps()).collect::<Vec<_>>());
             }
-            LoginStep::ShowPairCode { code, .. } => {
-                // Shown as XXXX-XXXX, the way WhatsApp asks for it.
-                let shown = if code.len() == 8 && code.is_ascii() { format!("{}-{}", &code[..4], &code[4..]) } else { code.clone() };
-                let label = gtk::Label::new(Some(&shown));
-                label.add_css_class("title-1");
-                label.add_css_class("numeric");
-                label.set_selectable(true);
-                let hint = wrapped(tr(
-                    "In WhatsApp open Linked devices, choose Link a device, then Link with phone number, and type this code.",
-                ));
-                let mut widgets: Vec<gtk::Widget> = vec![label.upcast()];
-                if self.android.get() {
-                    // The phone app is on this very screen: no camera can
-                    // read a code here, so it is pasted or typed for the user.
-                    self.dialog.clipboard().set_text(&shown);
-                    (self.toast)(tr("Code copied").to_string());
-                    widgets.push(
-                        wrapped(tr(
-                            "WhatsApp for Android runs on this device: open it and paste the code, or let Confluence type it.",
-                        ))
-                        .upcast(),
-                    );
-                    let open = pill(tr("Open WhatsApp for Android"), true);
-                    open.connect_clicked(|_| {
-                        glib::spawn_future_local(async {
-                            run_helper(&["launch"], false).await;
-                        });
-                    });
-                    let type_it = pill(tr("Type it for me"), false);
-                    let (toast, code) = (self.toast.clone(), code.clone());
-                    type_it.connect_clicked(move |b| {
-                        b.set_sensitive(false);
-                        let (toast, code, b) = (toast.clone(), code.clone(), b.clone());
-                        glib::spawn_future_local(async move {
-                            if !run_helper(&["type", &code], true).await {
-                                toast(tr("Could not type the code; enter it by hand.").to_string());
-                            }
-                            b.set_sensitive(true);
-                        });
-                    });
-                    widgets.push(open.upcast());
-                    widgets.push(type_it.upcast());
-                } else {
-                    widgets.push(hint.upcast());
-                }
-                self.set_progress(&widgets);
-            }
-            LoginStep::Done { .. } => {
-                *self.flow.borrow_mut() = None;
-                (self.behind)(tr("Linked").to_string());
-                self.dialog.close();
-            }
+            LoginStep::ShowPairCode { code, valid_ms } => self.show_code(code, *valid_ms),
+            LoginStep::Done { account } => self.done(account),
             LoginStep::Failed { message } => self.failed(message),
         }
+    }
+
+    /// Has the user go on in the browser.
+    fn lead_to(&self, url: &str) {
+        let address = gtk::Label::new(Some(url));
+        address.set_wrap(true);
+        address.set_wrap_mode(gtk::pango::WrapMode::Char);
+        address.set_selectable(true);
+        address.add_css_class("caption");
+        let open = pill(tr("Open in browser"), true);
+        let (target, toast) = (url.to_string(), self.toast.clone());
+        let launch = move |widget: &gtk::Widget| {
+            let window = widget.root().and_downcast::<gtk::Window>();
+            let toast = toast.clone();
+            gtk::UriLauncher::new(&target).launch(window.as_ref(), gio::Cancellable::NONE, move |opened| {
+                if let Err(e) = opened {
+                    log::warn!("[login] opening the page of the server: {e}");
+                    toast(tr("Could not open the link").to_string());
+                }
+            });
+        };
+        launch(self.progress.upcast_ref());
+        open.connect_clicked(move |b| launch(b.upcast_ref()));
+        let page = [wrapped(tr("Open this address to continue:")).upcast(), address.upcast(), open.clone().upcast()];
+        self.set_progress(&self.steps().into_iter().chain(page).collect::<Vec<_>>());
+        // Or else the address has it, and is marked whole.
+        open.grab_focus();
+        // What comes next, comes after that.
+        self.at.set(self.at.get().map(|at| at + 1));
+    }
+
+    /// Asks for what the network wants to know.
+    fn ask(&self, flow: u64, prompt: &str) {
+        let field = steps::field(prompt);
+        // A password is typed hidden.
+        let entry: adw::EntryRow = match field {
+            Field::Password => adw::PasswordEntryRow::new().upcast(),
+            _ => adw::EntryRow::new(),
+        };
+        entry.set_title(match field {
+            Field::Password => tr("Password"),
+            Field::Code { .. } => tr("Code"),
+            Field::Words => tr("Your answer"),
+        });
+        if matches!(field, Field::Code { .. }) {
+            entry.set_input_purpose(gtk::InputPurpose::Digits);
+            entry.add_css_class("numeric");
+        }
+        let send = pill(tr("Continue"), true);
+        send.set_sensitive(false);
+        let (weak, of) = (self.me.clone(), entry.downgrade());
+        let sent = Rc::new(Cell::new(false));
+        let submit = move || {
+            let (Some(this), Some(entry)) = (weak.upgrade(), of.upgrade()) else { return };
+            let Some(text) = steps::answer(field, &entry.text()).filter(|_| !sent.get()) else { return };
+            sent.set(true);
+            this.working(tr("Connecting…"));
+            this.client.send(Request::LoginInput { flow, text });
+        };
+        let on_enter = submit.clone();
+        entry.connect_entry_activated(move |_| on_enter());
+        let (button, whole) = (send.downgrade(), submit.clone());
+        entry.connect_changed(move |entry| {
+            let text = entry.text();
+            if let Some(button) = button.upgrade() {
+                button.set_sensitive(steps::answer(field, &text).is_some());
+            }
+            if steps::goes_by_itself(field, &text) {
+                // The field goes with that, and is still in the middle of this.
+                glib::idle_add_local_once(whole.clone());
+            }
+        });
+        send.connect_clicked(move |_| submit());
+        let page = [wrapped(&tr_dyn(prompt)).upcast(), group(&[&entry]).upcast(), send.upcast()];
+        self.set_progress(&self.steps().into_iter().chain(page).collect::<Vec<_>>());
+        entry.grab_focus();
+    }
+
+    /// Shows a code to be typed in WhatsApp, and how long it can be.
+    fn show_code(&self, code: &str, valid_ms: Option<u64>) {
+        let android = self.route.get() == Some(Route::WhatsappAndroid);
+        let boxes = parts::code_boxes(
+            code,
+            if android {
+                tr("WhatsApp for Android runs on this device: open it and paste the code, or let Confluence type it.")
+            } else {
+                tr("In WhatsApp open Linked devices, choose Link a device, then Link with phone number, and type this code.")
+            },
+        );
+        let copy = pill(tr("Copy code"), false);
+        let dashed = parts::dashed(code);
+        // The button says so itself: a toast would lie over it.
+        let copied = move |copy: &gtk::Button| {
+            copy.clipboard().set_text(&dashed);
+            copy.set_label(tr("Code copied"));
+            let copy = copy.downgrade();
+            glib::timeout_add_local_once(COPIED, move || {
+                if let Some(copy) = copy.upgrade() {
+                    copy.set_label(tr("Copy code"));
+                }
+            });
+        };
+        let buttons = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        if android {
+            // The phone app is on this very screen: no camera can read a code
+            // here, so it is pasted or typed for the user.
+            copied(&copy);
+            let open = pill(tr("Open WhatsApp for Android"), true);
+            open.connect_clicked(|_| {
+                glib::spawn_future_local(async {
+                    run_helper(&["launch"], false).await;
+                });
+            });
+            let type_it = pill(tr("Type it for me"), false);
+            let (toast, code) = (self.toast.clone(), code.to_string());
+            type_it.connect_clicked(move |b| {
+                b.set_sensitive(false);
+                let (toast, code, b) = (toast.clone(), code.clone(), b.clone());
+                glib::spawn_future_local(async move {
+                    if !run_helper(&["type", &code], true).await {
+                        toast(tr("Could not type the code; enter it by hand.").to_string());
+                    }
+                    b.set_sensitive(true);
+                });
+            });
+            buttons.append(&open);
+            buttons.append(&type_it);
+        }
+        copy.connect_clicked(move |copy| copied(copy));
+        buttons.append(&copy);
+        let mut widgets: Vec<gtk::Widget> = self.steps().into_iter().collect();
+        let place = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        place.append(&boxes);
+        if let Some(valid) = valid_ms {
+            place.append(&self.count_down(valid, &boxes, &buttons));
+        }
+        widgets.push(place.upcast());
+        widgets.push(buttons.upcast());
+        self.set_progress(&widgets);
+    }
+
+    /// Says how long a code can still be typed, and when it no longer can. The
+    /// network sends another one by itself, if it does.
+    fn count_down(&self, valid_ms: u64, boxes: &gtk::Box, buttons: &gtk::Box) -> gtk::Label {
+        // By the clock on the wall: that one goes on while the device sleeps.
+        let now = || glib::real_time() / 1000;
+        let end = now().saturating_add(i64::try_from(valid_ms).unwrap_or(i64::MAX));
+        let label = hint("");
+        label.add_css_class("numeric");
+        let (weak, boxes, buttons) = (self.me.clone(), boxes.downgrade(), buttons.downgrade());
+        let show = move |label: &gtk::Label| match steps::countdown(steps::left(end, now())) {
+            Some(left) => {
+                label.set_text(&trf("Code valid for {}", &left));
+                true
+            }
+            None => {
+                label.set_text(tr("The code has expired"));
+                let (Some(this), Some(boxes), Some(buttons)) = (weak.upgrade(), boxes.upgrade(), buttons.upgrade()) else {
+                    return false;
+                };
+                boxes.add_css_class("expired");
+                while let Some(button) = buttons.first_child() {
+                    buttons.remove(&button);
+                }
+                buttons.append(&this.once_more());
+                this.keep_focus();
+                false
+            }
+        };
+        if show(&label) {
+            let label = label.downgrade();
+            glib::timeout_add_local(Duration::from_millis(500), move || {
+                // It is over with the page as well.
+                let there = label.upgrade().filter(|label| label.root().is_some());
+                if there.is_some_and(|label| show(&label)) { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+            });
+        }
+        label
+    }
+
+    /// The field for a phone number, what one looks like, and the button that
+    /// goes on with it once it is long enough. `go` gets its digits.
+    fn number(&self, suggested: bool, go: impl Fn(&Dialog, String) + 'static) -> gtk::Box {
+        let phone = adw::EntryRow::new();
+        phone.set_title(tr("Phone number with country code"));
+        phone.set_input_purpose(gtk::InputPurpose::Phone);
+        let prefix = gtk::Label::new(Some(&number::prefix("")));
+        prefix.add_css_class("number-prefix");
+        phone.add_prefix(&prefix);
+        let get_code = pill(tr("Get code"), suggested);
+        get_code.set_sensitive(false);
+        let example = hint(tr("Example: +34 612 345 678"));
+        example.add_css_class("caption");
+        let (weak, field) = (self.me.clone(), phone.downgrade());
+        let submit = move || {
+            let (Some(this), Some(field)) = (weak.upgrade(), field.upgrade()) else { return };
+            if number::is_enough(&field.text()) {
+                go(&this, number::digits(&field.text()));
+            }
+        };
+        let button = get_code.clone();
+        phone.connect_changed(move |phone| {
+            prefix.set_text(&number::prefix(&phone.text()));
+            button.set_sensitive(number::is_enough(&phone.text()));
+        });
+        let submit = Rc::new(submit);
+        let on_enter = submit.clone();
+        phone.connect_entry_activated(move |_| on_enter());
+        get_code.connect_clicked(move |_| submit());
+        let field = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        field.append(&group(&[&phone]));
+        field.append(&example);
+        let all = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        all.append(&field);
+        all.append(&get_code);
+        all
+    }
+
+    /// Has the dialog go back to its height when a row with others under it is
+    /// closed. That there is less on a page shows in nothing else.
+    fn follow(&self, row: &adw::ExpanderRow) {
+        let weak = self.me.clone();
+        row.connect_expanded_notify(move |row| {
+            let weak = weak.clone();
+            let closed = move || {
+                if let Some(this) = weak.upgrade() {
+                    this.fit_height();
+                }
+            };
+            if !row.is_expanded() {
+                glib::timeout_add_local_once(CLOSING, closed);
+            }
+        });
+    }
+
+    /// The two ways that WhatsApp and Telegram have. On a phone the number comes
+    /// first: it cannot take a picture of its own screen.
+    fn two_ways(&self, body: &gtk::Box, by_qr: &str, qr: impl Fn(&Dialog) + 'static, go: impl Fn(&Dialog, String) + 'static) {
+        let wide = fit::is_wide();
+        let scan = pill(by_qr, wide);
+        let weak = self.me.clone();
+        scan.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                qr(&this);
+            }
+        });
+        let number = self.number(!wide, go);
+        let or = |text: &'static str| {
+            let or = hint(tr(text));
+            or.set_margin_top(6);
+            or
+        };
+        if wide {
+            body.append(&scan);
+            body.append(&or("Or with your phone number:"));
+            body.append(&number);
+        } else {
+            body.append(&number);
+            body.append(&or("Do you have another device?"));
+            body.append(&scan);
+        }
+    }
+
+    /// The networks there are.
+    fn networks(&self) -> adw::NavigationPage {
+        let protocols = adw::PreferencesGroup::new();
+        for (tag, title, subtitle) in [
+            ("whatsapp", tr("WhatsApp"), tr("Direct, as a linked device")),
+            ("telegram", tr("Telegram"), tr("Direct, with your phone number or a QR code")),
+            ("beeper", tr("Beeper"), tr("Matrix with Beeper's bridges")),
+            ("matrix", tr("Matrix"), tr("Any Matrix homeserver")),
+        ] {
+            let row = choice(tag, title, subtitle);
+            let weak = self.me.clone();
+            row.connect_activated(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    this.nav.push_by_tag(tag);
+                }
+            });
+            protocols.add(&row);
+        }
+        if std::env::var_os("CONFLUENCE_DEMO").is_some() {
+            let demo = choice("demo", tr("Demo"), tr("Offline sample account"));
+            let weak = self.me.clone();
+            demo.connect_activated(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    this.begin(LoginStart::Demo);
+                }
+            });
+            protocols.add(&demo);
+        }
+        page(tr("What do you want to add?"), "protocols", &protocols)
+    }
+
+    /// Matrix: with the browser, or with a password.
+    fn matrix(&self) -> adw::NavigationPage {
+        let homeserver = adw::EntryRow::new();
+        homeserver.set_title(tr("Homeserver"));
+        homeserver.set_text("matrix.org");
+        homeserver.set_input_purpose(gtk::InputPurpose::Url);
+        // Most have theirs there, and need not see that there are others.
+        let server = adw::ExpanderRow::new();
+        server.set_title(tr("Homeserver"));
+        server.set_use_markup(false);
+        server.add_row(&homeserver);
+        self.follow(&server);
+        let user = adw::EntryRow::new();
+        user.set_title(tr("User"));
+        let password = adw::PasswordEntryRow::new();
+        password.set_title(tr("Password"));
+        let sso = pill(tr("Sign in with the browser"), true);
+        let sign_in = pill(tr("Sign in"), false);
+        let ready = {
+            let (homeserver, server, user, password) = (homeserver.clone(), server.clone(), user.clone(), password.clone());
+            let (sso, sign_in) = (sso.clone(), sign_in.clone());
+            move || {
+                let address = homeserver.text();
+                server.set_subtitle(address.trim());
+                sso.set_sensitive(!address.trim().is_empty());
+                sign_in.set_sensitive(![address.trim(), user.text().trim(), &password.text()].contains(&""));
+            }
+        };
+        ready();
+        for field in [homeserver.upcast_ref::<gtk::Editable>(), user.upcast_ref(), password.upcast_ref()] {
+            let ready = ready.clone();
+            field.connect_changed(move |_| ready());
+        }
+        let (weak, address) = (self.me.clone(), homeserver.clone());
+        sso.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.begin(LoginStart::MatrixSso { homeserver: address.text().trim().to_string() });
+            }
+        });
+        let submit = {
+            let (weak, user, password) = (self.me.clone(), user.clone(), password.clone());
+            move || {
+                let Some(this) = weak.upgrade() else { return };
+                let (server, name) = (homeserver.text().trim().to_string(), user.text().trim().to_string());
+                if server.is_empty() || name.is_empty() || password.text().is_empty() {
+                    return;
+                }
+                this.begin(LoginStart::MatrixPassword { homeserver: server, user: name, password: password.text().to_string() });
+                // Not kept on screen longer than needed.
+                password.set_text("");
+            }
+        };
+        let on_enter = submit.clone();
+        password.connect_entry_activated(move |_| on_enter());
+        sign_in.connect_clicked(move |_| submit());
+        let body = column();
+        body.append(&head("matrix", tr("Matrix"), tr("Any Matrix homeserver")));
+        body.append(&group(&[&server]));
+        body.append(&sso);
+        body.append(&group(&[&user, &password]));
+        body.append(&sign_in);
+        page(tr("Matrix"), "matrix", &body)
+    }
+
+    /// Beeper: e-mail, then the code it sends.
+    fn beeper(&self) -> adw::NavigationPage {
+        let email = adw::EntryRow::new();
+        email.set_title(tr("E-mail"));
+        email.set_input_purpose(gtk::InputPurpose::Email);
+        let send_code = pill(tr("Send code"), true);
+        send_code.set_sensitive(false);
+        let (weak, field) = (self.me.clone(), email.downgrade());
+        let submit = move || {
+            let (Some(this), Some(field)) = (weak.upgrade(), field.upgrade()) else { return };
+            let address = field.text().trim().to_string();
+            if address.contains('@') {
+                this.begin(LoginStart::Beeper { email: address });
+            }
+        };
+        let button = send_code.clone();
+        email.connect_changed(move |email| button.set_sensitive(email.text().contains('@')));
+        let on_enter = submit.clone();
+        email.connect_entry_activated(move |_| on_enter());
+        send_code.connect_clicked(move |_| submit());
+        let body = column();
+        body.append(&head("beeper", tr("Beeper"), tr("Matrix with Beeper's bridges")));
+        body.append(&group(&[&email]));
+        body.append(&send_code);
+        page(tr("Beeper"), "beeper", &body)
+    }
+
+    /// WhatsApp: QR code or phone number, and where it is on this very device,
+    /// that one before all others.
+    fn whatsapp(&self) -> adw::NavigationPage {
+        let body = column();
+        body.append(&head("whatsapp", tr("WhatsApp"), tr("Direct, as a linked device")));
+        if android_helper().is_some() {
+            let by_android = choice("whatsapp", tr("Link from Android on this device"), tr("Uses WhatsApp inside Waydroid or Andromeda"));
+            let weak = self.me.clone();
+            by_android.connect_activated(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    this.nav.push_by_tag(ANDROID);
+                }
+            });
+            body.append(&group(&[&by_android]));
+        }
+        let qr = |this: &Dialog| {
+            this.android.set(false);
+            this.begin(LoginStart::WhatsappQr);
+        };
+        self.two_ways(&body, tr("Link with a QR code"), qr, |this, phone| {
+            this.android.set(false);
+            this.begin(LoginStart::WhatsappCode { phone });
+        });
+        page(tr("WhatsApp"), "whatsapp", &body)
+    }
+
+    fn whatsapp_android(&self) -> adw::NavigationPage {
+        let body = column();
+        body.append(&head("whatsapp", tr("WhatsApp"), tr("Uses WhatsApp inside Waydroid or Andromeda")));
+        body.append(&self.number(true, |this, phone| {
+            this.android.set(true);
+            this.begin(LoginStart::WhatsappCode { phone });
+        }));
+        page(tr("WhatsApp"), ANDROID, &body)
+    }
+
+    /// Telegram: phone number or QR code, and the credentials Telegram asks
+    /// every program for.
+    fn telegram(&self) -> adw::NavigationPage {
+        let api_id = adw::EntryRow::new();
+        api_id.set_title(tr("API ID"));
+        api_id.set_input_purpose(gtk::InputPurpose::Digits);
+        let api_hash = adw::EntryRow::new();
+        api_hash.set_title(tr("API hash"));
+        let credentials = adw::ExpanderRow::new();
+        credentials.set_title(tr("API credentials"));
+        // They are asked for once: the service remembers the pair that worked.
+        credentials.set_subtitle(tr("Needed the first time"));
+        credentials.set_expanded(true);
+        credentials.add_row(&api_id);
+        credentials.add_row(&api_hash);
+        self.follow(&credentials);
+        let where_from = hint(tr(
+            "Telegram asks every program for its own credentials. Get yours at my.telegram.org, under API development tools.",
+        ));
+        where_from.add_css_class("caption");
+        let own = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        own.append(&group(&[&credentials]));
+        own.append(&where_from);
+        own.set_visible(false);
+        {
+            // The credentials are asked for only while the service has none:
+            // built into the program or remembered, they stay out of sight.
+            let (client, own) = (self.client.clone(), own.clone());
+            glib::spawn_future_local(async move {
+                let has = matches!(client.request(Request::TelegramApi).await, Ok(Reply::Flag { value: true }));
+                own.set_visible(!has);
+            });
+        }
+        // The pair typed, or nothing for the service to use the one it has.
+        let typed = move || {
+            let id = api_id.text().trim().parse::<i32>().ok();
+            let hash = Some(api_hash.text().trim().to_string()).filter(|h| !h.is_empty());
+            (id, hash)
+        };
+        let body = column();
+        body.append(&head("telegram", tr("Telegram"), tr("Direct, with your phone number or a QR code")));
+        body.append(&own);
+        let pair = typed.clone();
+        let qr = move |this: &Dialog| {
+            let (api_id, api_hash) = pair();
+            this.begin(LoginStart::TelegramQr { api_id, api_hash });
+        };
+        self.two_ways(&body, tr("Sign in with a QR code"), qr, move |this, digits| {
+            let (api_id, api_hash) = typed();
+            this.begin(LoginStart::Telegram { phone: format!("+{digits}"), api_id, api_hash });
+        });
+        page(tr("Telegram"), "telegram", &body)
+    }
+}
+
+/// The page with the ways there are for the network of a route.
+fn ways(route: Route) -> &'static str {
+    match route {
+        Route::WhatsappQr | Route::WhatsappNumber | Route::WhatsappAndroid => "whatsapp",
+        Route::TelegramQr | Route::TelegramNumber => "telegram",
+        Route::Beeper => "beeper",
+        Route::MatrixBrowser | Route::MatrixPassword => "matrix",
     }
 }
 
@@ -378,245 +847,83 @@ fn page_of(account: &Account) -> Option<&'static str> {
     }
 }
 
-/// Opens the dialog, at the network of the account that is linked `again` when
-/// there is one, and returns the listener the window must feed with login
-/// events until the dialog closes (`on_closed` tells when).
+/// Opens the dialog and returns the listener the window must feed with login
+/// events until the dialog closes. `on_closed` tells when, and which account was
+/// linked if one was. `known` finds an account by its id.
 pub fn present(
     parent: &impl IsA<gtk::Widget>,
     client: Client,
-    again: Option<&Account>,
+    at: At,
     behind: Toast,
-    on_closed: impl Fn() + 'static,
+    known: impl Fn(&str) -> Option<Account> + 'static,
+    on_closed: impl Fn(Option<String>) + 'static,
 ) -> LoginListener {
     let dialog = adw::Dialog::new();
     dialog.set_title(tr("Add account"));
+    // As high as the page that is shown.
     dialog.set_content_width(440);
-    dialog.set_content_height(620);
     let nav = adw::NavigationView::new();
     let overlay = adw::ToastOverlay::new();
     overlay.set_child(Some(&nav));
     dialog.set_child(Some(&overlay));
-    let toast = toasts::over(&overlay, toasts::USUAL, behind.clone());
+    let toast = toasts::over(&overlay, toasts::USUAL, behind);
     let progress = column();
     progress.set_valign(gtk::Align::Center);
-    let this =
-        Rc::new(Dialog {
-            dialog,
-            nav,
-            progress,
-            client,
-            flow: RefCell::new(None),
-            attempts: Cell::new(0),
-            toast,
-            behind,
-            android: Cell::new(false),
-            protocol: Cell::new(Protocol::Demo),
-        });
-
-    // Protocol choice.
-    let matrix = choice(tr("Matrix"), tr("Any Matrix homeserver"));
-    let beeper = choice(tr("Beeper"), tr("Matrix with Beeper's bridges"));
-    let whatsapp = choice(tr("WhatsApp"), tr("Direct, as a linked device"));
-    let telegram = choice(tr("Telegram"), tr("Direct, with your phone number or a QR code"));
-    let protocols = group(&[&matrix, &beeper, &whatsapp, &telegram]);
-    if std::env::var_os("CONFLUENCE_DEMO").is_some() {
-        let demo = choice(tr("Demo"), tr("Offline sample account"));
-        let dialog = this.clone();
-        demo.connect_activated(move |_| dialog.begin(LoginStart::Demo));
-        protocols.add(&demo);
-    }
-    this.nav.add(&page(tr("What do you want to add?"), "protocols", &protocols));
-    for (row, tag) in [(&matrix, "matrix"), (&beeper, "beeper"), (&whatsapp, "whatsapp"), (&telegram, "telegram")] {
-        let nav = this.nav.clone();
-        row.connect_activated(move |_| nav.push_by_tag(tag));
-    }
-
-    // Matrix: password or single sign-on.
-    let homeserver = adw::EntryRow::new();
-    homeserver.set_title(tr("Homeserver"));
-    homeserver.set_text("matrix.org");
-    homeserver.set_input_purpose(gtk::InputPurpose::Url);
-    let user = adw::EntryRow::new();
-    user.set_title(tr("User"));
-    let password = adw::PasswordEntryRow::new();
-    password.set_title(tr("Password"));
-    let sign_in = pill(tr("Sign in"), true);
-    let sso = pill(tr("Sign in with the browser"), false);
-    let body = column();
-    body.append(&group(&[&homeserver, &user, &password]));
-    body.append(&sign_in);
-    body.append(&sso);
-    this.nav.add(&page(tr("Matrix"), "matrix", &body));
-    {
-        let (dialog, server_row, user, password) = (this.clone(), homeserver.clone(), user.clone(), password.clone());
-        sign_in.connect_clicked(move |_| {
-            let homeserver = &server_row;
-            let (server, name) = (homeserver.text().trim().to_string(), user.text().trim().to_string());
-            if server.is_empty() || name.is_empty() || password.text().is_empty() {
-                return;
-            }
-            dialog.begin(LoginStart::MatrixPassword { homeserver: server, user: name, password: password.text().to_string() });
-            // Not kept on screen longer than needed.
-            password.set_text("");
-        });
-        let dialog = this.clone();
-        sso.connect_clicked(move |_| {
-            let server = homeserver.text().trim().to_string();
-            if !server.is_empty() {
-                dialog.begin(LoginStart::MatrixSso { homeserver: server });
-            }
-        });
-    }
-
-    // Beeper: e-mail, then the code it sends.
-    let email = adw::EntryRow::new();
-    email.set_title(tr("E-mail"));
-    email.set_input_purpose(gtk::InputPurpose::Email);
-    let send_code = pill(tr("Send code"), true);
-    let body = column();
-    body.append(&group(&[&email]));
-    body.append(&send_code);
-    this.nav.add(&page(tr("Beeper"), "beeper", &body));
-    {
-        let (dialog, field) = (this.clone(), email.clone());
-        let submit = move || {
-            let address = field.text().trim().to_string();
-            if address.contains('@') {
-                dialog.begin(LoginStart::Beeper { email: address });
-            }
-        };
-        let on_enter = submit.clone();
-        email.connect_entry_activated(move |_| on_enter());
-        send_code.connect_clicked(move |_| submit());
-    }
-
-    // WhatsApp: QR code or phone-number code.
-    let by_qr = choice(tr("Link with a QR code"), tr("Scan it from WhatsApp on your phone"));
-    let by_code = choice(tr("Link with the phone number"), tr("Type a code in WhatsApp on your phone"));
-    let ways = group(&[&by_qr, &by_code]);
-    if android_helper().is_some() {
-        let by_android = choice(tr("Link from Android on this device"), tr("Uses WhatsApp inside Waydroid or Andromeda"));
-        let dialog = this.clone();
-        by_android.connect_activated(move |_| {
-            dialog.android.set(true);
-            dialog.nav.push_by_tag("whatsapp-phone");
-        });
-        ways.add(&by_android);
-    }
-    this.nav.add(&page(tr("WhatsApp"), "whatsapp", &ways));
-    let dialog = this.clone();
-    by_qr.connect_activated(move |_| dialog.begin(LoginStart::WhatsappQr));
-    let dialog = this.clone();
-    by_code.connect_activated(move |_| {
-        dialog.android.set(false);
-        dialog.nav.push_by_tag("whatsapp-phone");
+    let this = Rc::new_cyclic(|me: &Weak<Dialog>| Dialog {
+        dialog,
+        nav,
+        progress,
+        client,
+        flow: RefCell::new(None),
+        attempts: Cell::new(0),
+        last: RefCell::new(None),
+        toast,
+        android: Cell::new(false),
+        route: Cell::new(None),
+        at: Cell::new(None),
+        known: Box::new(known),
+        linked: RefCell::new(None),
+        me: me.clone(),
     });
-
-    let phone = adw::EntryRow::new();
-    phone.set_title(tr("Phone number with country code"));
-    phone.set_input_purpose(gtk::InputPurpose::Phone);
-    let get_code = pill(tr("Get code"), true);
-    let body = column();
-    body.append(&group(&[&phone]));
-    body.append(&get_code);
-    this.nav.add(&page(tr("WhatsApp"), "whatsapp-phone", &body));
-    {
-        let (dialog, field) = (this.clone(), phone.clone());
-        let submit = move || {
-            let digits: String = field.text().chars().filter(char::is_ascii_digit).collect();
-            if digits.len() >= 7 {
-                dialog.begin(LoginStart::WhatsappCode { phone: digits });
-            }
-        };
-        let on_enter = submit.clone();
-        phone.connect_entry_activated(move |_| on_enter());
-        get_code.connect_clicked(move |_| submit());
-    }
-
-    // Telegram: phone number or QR code, and the credentials Telegram asks
-    // every program for.
-    let tg_phone = adw::EntryRow::new();
-    tg_phone.set_title(tr("Phone number with country code"));
-    tg_phone.set_input_purpose(gtk::InputPurpose::Phone);
-    let tg_code = pill(tr("Get code"), false);
-    let tg_qr = pill(tr("Sign in with a QR code"), true);
-    let api_id = adw::EntryRow::new();
-    api_id.set_title(tr("API ID"));
-    api_id.set_input_purpose(gtk::InputPurpose::Digits);
-    let api_hash = adw::EntryRow::new();
-    api_hash.set_title(tr("API hash"));
-    let credentials = adw::ExpanderRow::new();
-    credentials.set_title(tr("API credentials"));
-    // They are asked for once: the service remembers the pair that worked.
-    credentials.set_subtitle(tr("Needed the first time"));
-    credentials.set_expanded(true);
-    credentials.add_row(&api_id);
-    credentials.add_row(&api_hash);
-    let where_from = wrapped(tr(
-        "Telegram asks every program for its own credentials. Get yours at my.telegram.org, under API development tools.",
-    ));
-    where_from.add_css_class("caption");
-    where_from.add_css_class("dim-label");
-    let own = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    own.append(&group(&[&credentials]));
-    own.append(&where_from);
-    let or_phone = wrapped(tr("Or with your phone number:"));
-    or_phone.add_css_class("dim-label");
-    let body = column();
-    body.append(&own);
-    body.append(&tg_qr);
-    body.append(&or_phone);
-    body.append(&group(&[&tg_phone]));
-    body.append(&tg_code);
-    this.nav.add(&page(tr("Telegram"), "telegram", &body));
-    {
-        // The credentials are asked for only while the service has none:
-        // built into the program or remembered, they stay out of sight.
-        let (client, own) = (this.client.clone(), own.clone());
-        glib::spawn_future_local(async move {
-            if let Ok(Reply::Flag { value: true }) = client.request(Request::TelegramApi).await {
-                own.set_visible(false);
-            }
-        });
-    }
-    {
-        // The pair typed, or nothing for the service to use the one it has.
-        let (id_field, hash_field) = (api_id.clone(), api_hash.clone());
-        let typed = move || {
-            let id = id_field.text().trim().parse::<i32>().ok();
-            let hash = Some(hash_field.text().trim().to_string()).filter(|h| !h.is_empty());
-            (id, hash)
-        };
-        let (dialog, field, pair) = (this.clone(), tg_phone.clone(), typed.clone());
-        let submit = move || {
-            let digits: String = field.text().chars().filter(char::is_ascii_digit).collect();
-            if digits.len() >= 7 {
-                let (api_id, api_hash) = pair();
-                dialog.begin(LoginStart::Telegram { phone: format!("+{digits}"), api_id, api_hash });
-            }
-        };
-        let on_enter = submit.clone();
-        tg_phone.connect_entry_activated(move |_| on_enter());
-        tg_code.connect_clicked(move |_| submit());
-        let dialog = this.clone();
-        tg_qr.connect_clicked(move |_| {
-            let (api_id, api_hash) = typed();
-            dialog.begin(LoginStart::TelegramQr { api_id, api_hash });
-        });
-    }
 
     let progress_page = page(tr("Add account"), "progress", &this.progress);
-    this.nav.add(&progress_page);
-    // Going back from the progress page abandons the flow.
-    let dialog = this.clone();
-    progress_page.connect_hidden(move |_| dialog.cancel());
-
-    let dialog = this.clone();
-    this.dialog.connect_closed(move |_| {
-        dialog.cancel();
-        on_closed();
+    let networks = [this.matrix(), this.beeper(), this.whatsapp(), this.whatsapp_android(), this.telegram()];
+    for page in [this.networks()].iter().chain(&networks).chain([&progress_page]) {
+        this.nav.add(page);
+        let weak = this.me.clone();
+        parts::when_grown(page, move || {
+            if let Some(this) = weak.upgrade() {
+                this.fit_height();
+            }
+        });
+    }
+    let weak = this.me.clone();
+    this.nav.connect_visible_page_notify(move |_| {
+        if let Some(this) = weak.upgrade() {
+            this.fit_height();
+        }
     });
-    if let Some(tag) = again.and_then(page_of) {
+    // Going back from the progress page abandons the flow.
+    let weak = this.me.clone();
+    progress_page.connect_hidden(move |_| {
+        if let Some(this) = weak.upgrade() {
+            this.leave();
+        }
+    });
+
+    let weak = this.me.clone();
+    this.dialog.connect_closed(move |_| {
+        if let Some(this) = weak.upgrade() {
+            this.leave();
+            on_closed(this.linked.take());
+        }
+    });
+    let start = match at {
+        At::Networks => None,
+        At::Network(tag) => Some(tag),
+        At::Again(account) => page_of(account),
+    };
+    if let Some(tag) = start {
         this.nav.replace_with_tags(&["protocols", tag]);
     }
     this.dialog.present(Some(parent));

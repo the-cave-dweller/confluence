@@ -11,7 +11,8 @@ use confluence_core::model::*;
 
 use super::rows::{self, Hunt, Step};
 use super::{ChatView, Editing, is_at_end, unsent_first};
-use crate::i18n::{tr, tr_dyn};
+use crate::explain::explain;
+use crate::i18n::tr;
 use crate::message_menu::{self, Choice, Entry, Gates};
 use crate::shared_media::SharedMedia;
 use crate::transfers::{self, Key};
@@ -31,14 +32,14 @@ impl ChatView {
 
     /// The message with this id, or the one that took its place, and the row
     /// and the bubble that show it. In an album those are its first one's.
-    fn now(&self, id: &str) -> Option<(Message, gtk::Box, gtk::Widget)> {
+    pub(super) fn now(&self, id: &str) -> Option<(Message, gtk::Box, gtk::Widget)> {
         let st = self.state.borrow();
         let at = st.items.iter().position(|i| i.msg.id == id || i.msg.replaces.as_deref() == Some(id))?;
         let shows = &st.items[album::first_of(&st.messages(), at)];
         Some((st.items[at].msg.clone(), shows.row.clone().upcast(), shows.bubble.as_ref()?.widget.clone()))
     }
 
-    fn gates(&self, m: &Message) -> Gates {
+    pub(super) fn gates(&self, m: &Message) -> Gates {
         let path = match &m.content {
             Content::Media(media) => media.path.as_deref(),
             _ => None,
@@ -70,7 +71,7 @@ impl ChatView {
         });
     }
 
-    fn choose(&self, id: &str, at: (f64, f64), choice: Choice) {
+    pub(super) fn choose(&self, id: &str, at: (f64, f64), choice: Choice) {
         // As it is by now: it may have been sent or changed meanwhile.
         let Some((m, row, _)) = self.now(id) else { return };
         let entry = match choice {
@@ -129,13 +130,8 @@ impl ChatView {
     }
 
     /// Asks the service for something that shows by itself once it is done.
-    pub(super) fn ask(&self, request: Request) {
-        let (client, toast) = (self.client.clone(), self.toast.clone());
-        glib::spawn_future_local(async move {
-            if let Err(e) = client.request(request).await {
-                toast(tr_dyn(&format!("{e:#}")));
-            }
-        });
+    pub(super) fn ask(&self, request: Request, action: &'static str) {
+        self.client.ask(request, action, &self.toast, Some(&self.repeatable));
     }
 
     /// Gives a reaction, or takes it back when it is given already.
@@ -143,7 +139,7 @@ impl ChatView {
         let given = m.reactions.iter().any(|r| r.mine && r.emoji == emoji);
         let (account, chat, message) = transfers::key_of(m);
         let emoji = if given { String::new() } else { emoji.to_string() };
-        self.ask(Request::React { account, chat, message, emoji });
+        self.ask(Request::React { account, chat, message, emoji }, "Could not react");
     }
 
     /// The same for a message that is known by its id.
@@ -173,10 +169,11 @@ impl ChatView {
     pub(super) fn resend(&self, id: &str, as_file: bool) {
         let Some((m, ..)) = self.now(id) else { return };
         let (account, chat, message) = transfers::key_of(&m);
-        self.ask(Request::Resend { account, chat, message, as_file });
+        self.ask(Request::Resend { account, chat, message, as_file }, "Could not send the message");
     }
 
     fn delete(&self, m: &Message) {
+        const DELETE: &str = "Could not delete the message";
         let (account, chat, message) = transfers::key_of(m);
         let request = move |for_everyone| Request::DeleteMessage {
             account: account.clone(),
@@ -185,13 +182,13 @@ impl ChatView {
             for_everyone,
         };
         if message_menu::deletes_at_once(m) {
-            return self.ask(request(false));
+            return self.ask(request(false), DELETE);
         }
         let for_everyone = m.outgoing && m.status != Delivery::Failed && self.features(&m.account).delete;
         let weak = self.me.clone();
         message_menu::ask_delete(m, for_everyone, &self.page, move |for_everyone| {
             if let Some(this) = weak.upgrade() {
-                this.ask(request(for_everyone));
+                this.ask(request(for_everyone), DELETE);
             }
         });
     }
@@ -260,7 +257,7 @@ impl ChatView {
         glib::spawn_future_local(async move {
             let Err(e) = client.request(request).await else { return };
             let Some(this) = weak.upgrade() else { return };
-            (this.toast)(tr_dyn(&format!("{e:#}")));
+            (this.toast)(explain(&e, "Could not change the message"));
             // The new text exists nowhere else: the user can try once more,
             // or has it with what is written by now.
             let free = {

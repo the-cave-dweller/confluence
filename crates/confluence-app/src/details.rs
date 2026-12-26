@@ -19,6 +19,7 @@ use crate::ask::{self, Question};
 use crate::chat_menu::{self, Choice, Entry};
 use crate::chat_view::head;
 use crate::client::Client;
+use crate::explain::explain;
 use crate::i18n::{tr, tr_dyn, trf};
 use crate::toasts::{self, Toast};
 use crate::network;
@@ -540,7 +541,7 @@ impl Details {
         let (client, weak, toast) = (self.client.clone(), self.me.clone(), self.toast.clone());
         glib::spawn_future_local(async move {
             let Err(e) = client.request(Request::SetChatKeepMedia { account, chat, keep }).await else { return };
-            toast(tr_dyn(&format!("{e:#}")));
+            toast(explain(&e, "Could not change the chat"));
             if let Some(this) = weak.upgrade() {
                 let as_it_is = this.state.borrow().chat.keep_media;
                 this.fill_keep(as_it_is);
@@ -556,7 +557,7 @@ impl Details {
             let action = if topic { AdminAction::Describe { text: text.clone() } } else { AdminAction::Rename { name: text.clone() } };
             let answer = administer(&client, &place, action).await;
             if let Err(e) = &answer {
-                toast(tr_dyn(&format!("{e:#}")));
+                toast(explain(e, "Could not change the chat"));
             }
             let Some(this) = weak.upgrade() else { return };
             let line = if topic { &this.topic } else { &this.name };
@@ -619,7 +620,7 @@ impl Details {
             let answer = administer(&client, &place, action).await;
             let refused = match &answer {
                 Ok(result) => refusals(result, |_| Some(member.name.clone())),
-                Err(e) => Some(tr_dyn(&format!("{e:#}"))),
+                Err(e) => Some(explain(e, "Could not change the chat")),
             };
             if let Some(refused) = refused {
                 toast(refused);
@@ -640,7 +641,7 @@ impl Details {
         glib::spawn_future_local(async move {
             let reply = client.request(Request::StartChat { account, contact: id.clone() }).await;
             if let Err(e) = &reply {
-                toast(tr_dyn(&format!("{e:#}")));
+                toast(explain(e, "Could not open the chat"));
             }
             // Gone meanwhile: the user is somewhere else.
             let Some(this) = weak.upgrade() else { return };

@@ -16,7 +16,8 @@ use crate::bubbles;
 use crate::call_view::{Bar, Look, Phase, View};
 use crate::cameras::{self, Camera, Facing, Watch};
 use crate::client::Client;
-use crate::i18n::{tr, tr_dyn};
+use crate::explain::explain;
+use crate::i18n::tr;
 use crate::speaker::Speaker;
 use crate::toasts::{self, Toast};
 use crate::video::{Shot, Told, VideoLink};
@@ -357,7 +358,7 @@ impl CallScreen {
         let (client, account) = (self.client.clone(), account.to_string());
         glib::spawn_future_local(async move {
             if let Err(e) = client.request(Request::Call { account, action }).await {
-                toast(tr_dyn(&format!("{e:#}")));
+                toast(explain(&e, "Could not change the call"));
             }
         });
     }
@@ -646,7 +647,7 @@ impl CallScreen {
             if this.is_on(serial) {
                 this.dismiss();
             }
-            (this.toast)(tr_dyn(&format!("{e:#}")));
+            (this.toast)(explain(&e, "Could not start the call"));
         });
     }
 
@@ -691,7 +692,7 @@ impl CallScreen {
             let Some(this) = weak.upgrade() else { return };
             // It goes on, and needs its screen to be ended from.
             this.unwanted.borrow_mut().retain(|one| one.call.as_ref() != Some(&call));
-            (this.toast)(tr_dyn(&format!("{e:#}")));
+            (this.toast)(explain(&e, "Could not end the call"));
         });
     }
 

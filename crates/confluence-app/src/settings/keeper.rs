@@ -10,7 +10,7 @@ use gtk::glib;
 use serde_json::Value;
 
 use crate::client::Client;
-use crate::i18n::tr_dyn;
+use crate::explain::explain;
 use crate::toasts::Toast;
 
 /// The way to one setting, as in `storage`, `images_days`. In parts: the id of
@@ -171,7 +171,7 @@ impl Keeper {
                 }
                 Ok(_) => None,
                 Err(e) => {
-                    (this.toast)(tr_dyn(&format!("{e:#}")));
+                    (this.toast)(explain(&e, "Could not save the settings"));
                     None
                 }
             };
@@ -193,6 +193,7 @@ mod tests {
 
     use super::*;
     use crate::client::tests::{Peer, on_a_loop};
+    use crate::i18n::tr;
 
     fn path(parts: &[&str]) -> Path {
         parts.iter().map(|part| part.to_string()).collect()
@@ -275,7 +276,7 @@ mod tests {
                 glib::timeout_future(std::time::Duration::from_millis(10)).await;
             }
             assert_eq!(at(&keeper, &["privacy", "typing"]), json!(true));
-            assert_eq!(*said.borrow(), ["no room"]);
+            assert_eq!(*said.borrow(), [tr("Could not save the settings")]);
         });
     }
 

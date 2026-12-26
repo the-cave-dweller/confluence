@@ -11,9 +11,11 @@ use gtk::{glib, pango};
 
 use super::pages::empty;
 use super::rows::{Page, Row};
-use super::{Dialog, View, badge};
+use super::{Dialog, View};
 use crate::client::Client;
+use crate::explain::explain;
 use crate::i18n::{tr, tr_dyn, trn};
+use crate::login::At;
 use crate::toasts::Toast;
 use crate::{motion, network};
 
@@ -193,7 +195,7 @@ impl Dialog {
         row.set_title_lines(1);
         row.set_subtitle_lines(1);
         row.set_activatable(true);
-        row.add_prefix(&badge(account));
+        row.add_prefix(&network::circle(network::id_of(account), ""));
         let lamp = Lamp::new();
         lamp.beside_a_name();
         row.add_suffix(&lamp.root);
@@ -221,7 +223,7 @@ impl Dialog {
     /// straight to the page of its network.
     fn link(&self, again: Option<&Account>) {
         if let Some(window) = self.window.upgrade() {
-            window.link_account(&self.dialog, again, self.toast.clone());
+            window.link_account(&self.dialog, again.map_or(At::Networks, At::Again), self.toast.clone());
         }
     }
 
@@ -246,7 +248,7 @@ impl Dialog {
         let (client, toast, id) = (self.client.clone(), self.toast.clone(), account.id.clone());
         reconnect.connect_activated(move |_| {
             // What comes of it is told as a state of the account.
-            say_failure(&client, Request::ReconnectAccount { account: id.clone() }, &toast);
+            client.ask(Request::ReconnectAccount { account: id.clone() }, "Could not connect the account", &toast, None);
         });
         own.add(&reconnect);
         let unlock = super::leading(tr("Unlock encrypted history"));
@@ -355,12 +357,7 @@ impl Dialog {
                 row.set_title(&display_name(&bridge.network));
                 // What the bridge says of it is not in any table.
                 row.set_subtitle(bridge.detail.as_deref().filter(|_| state.0 == Light::Failed).unwrap_or_default());
-                let icon = gtk::Image::from_icon_name(network::icon_of(&bridge.network));
-                icon.add_css_class("network-circle");
-                icon.add_css_class("small");
-                icon.add_css_class(&network::class_of(&bridge.network));
-                icon.set_valign(gtk::Align::Center);
-                row.add_prefix(&icon);
+                row.add_prefix(&network::circle(&bridge.network, "small"));
                 let lamp = Lamp::new();
                 lamp.show(*state);
                 row.add_suffix(&lamp.root);
@@ -401,7 +398,7 @@ impl Dialog {
                 let (button, busy) = (button.clone(), busy.clone());
                 glib::spawn_future_local(async move {
                     if let Err(e) = client.request(Request::RemoveAccount { account: id }).await {
-                        toast(tr_dyn(&format!("{e:#}")));
+                        toast(explain(&e, "Could not remove the account"));
                         button.set_sensitive(true);
                         busy.set_visible(false);
                     }
@@ -412,16 +409,6 @@ impl Dialog {
         group.add(&remove);
         group
     }
-}
-
-/// Sends a request whose answer is only told when it failed.
-fn say_failure(client: &Client, request: Request, toast: &Toast) {
-    let (client, toast) = (client.clone(), toast.clone());
-    glib::spawn_future_local(async move {
-        if let Err(e) = client.request(request).await {
-            toast(tr_dyn(&format!("{e:#}")));
-        }
-    });
 }
 
 /// Asks for the key that opens the encrypted history of an account.
@@ -443,7 +430,7 @@ pub fn ask_recovery_key(parent: &impl IsA<gtk::Widget>, client: &Client, account
     alert.connect_response(None, move |_, response| {
         let recovery_key = entry.text().trim().to_string();
         if response == "unlock" && !recovery_key.is_empty() {
-            say_failure(&client, Request::Verify { account: account.clone(), recovery_key }, &toast);
+            client.ask(Request::Verify { account: account.clone(), recovery_key }, "Could not unlock the messages", &toast, None);
         }
     });
     alert.present(Some(parent));

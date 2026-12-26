@@ -11,7 +11,8 @@ use confluence_core::model::*;
 
 use crate::client::Client;
 use crate::contacts::{Chips, People, over_list};
-use crate::i18n::{tr, tr_dyn};
+use crate::explain::explain;
+use crate::i18n::tr;
 use crate::toasts::{self, Toast};
 use crate::{fit, motion, network};
 
@@ -276,7 +277,7 @@ impl NewChat {
             match reply {
                 Ok(Reply::Chat { chat, .. }) => this.go(chat),
                 Ok(_) => {}
-                Err(e) => (this.toast)(tr_dyn(&format!("{e:#}"))),
+                Err(e) => (this.toast)(explain(&e, "Could not open the chat")),
             }
         });
     }
@@ -389,7 +390,7 @@ impl NewChat {
                 Ok(Reply::Chat { chat, .. }) => this.go(chat),
                 Ok(_) => {}
                 // It stays with what is filled in, to be read and tried again.
-                Err(e) => group.say(&tr_dyn(&format!("{e:#}")), true),
+                Err(e) => group.say(&explain(&e, "Could not create the group"), true),
             }
         });
     }

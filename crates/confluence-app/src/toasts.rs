@@ -7,13 +7,20 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 
+use crate::fit::Snug;
 use crate::i18n::tr;
 
 /// Tells the user something in passing.
 pub type Toast = Rc<dyn Fn(String)>;
 
-/// Tells the user of something that the second argument takes back.
-pub type Undoable = Rc<dyn Fn(String, Box<dyn Fn()>)>;
+/// Tells the user of something that the second argument does something about.
+type Offer = Rc<dyn Fn(String, Box<dyn Fn()>)>;
+
+/// That takes back what is told.
+pub type Undoable = Offer;
+
+/// That tries once more what failed.
+pub type Repeatable = Offer;
 
 /// How long one stays, in seconds.
 pub const USUAL: u32 = 5;
@@ -50,7 +57,9 @@ fn plain(text: &str, seconds: u32) -> adw::Toast {
             widget = above;
         }
     });
-    toast.set_custom_title(Some(&label));
+    // As such it would want all of it in one line as soon as it is told how
+    // high the toast is, and leave no room for the buttons.
+    toast.set_custom_title(Some(&Snug::new(&label)));
     toast
 }
 
@@ -66,15 +75,30 @@ pub fn on(overlay: &adw::ToastOverlay, seconds: u32) -> Toast {
     })
 }
 
-/// Shows texts on an overlay with a button that takes back what they tell.
-pub fn undoable(overlay: &adw::ToastOverlay, seconds: u32) -> Undoable {
+/// Shows texts on an overlay with a button.
+fn with_button(overlay: &adw::ToastOverlay, seconds: u32, label: &'static str) -> Offer {
     let overlay = overlay.downgrade();
-    Rc::new(move |text, undo| {
+    Rc::new(move |text, does| {
         let Some(overlay) = overlay.upgrade() else { return };
         let toast = plain(&text, seconds);
-        toast.set_button_label(Some(tr("Undo")));
-        toast.connect_button_clicked(move |_| undo());
+        toast.set_button_label(Some(tr(label)));
+        toast.connect_button_clicked(move |_| does());
         overlay.add_toast(toast);
+    })
+}
+
+/// Shows texts on an overlay with a button that takes back what they tell.
+pub fn undoable(overlay: &adw::ToastOverlay, seconds: u32) -> Undoable {
+    with_button(overlay, seconds, "Undo")
+}
+
+/// Shows on an overlay what failed, with a button that tries it once more.
+/// While the overlay is not on screen, `beneath` shows it.
+pub fn repeatable(overlay: &adw::ToastOverlay, seconds: u32, beneath: Option<Repeatable>) -> Repeatable {
+    let (shown, weak) = (with_button(overlay, seconds, "Try again"), overlay.downgrade());
+    Rc::new(move |text, again| match &beneath {
+        Some(beneath) if !weak.upgrade().is_some_and(|o| o.is_mapped()) => beneath(text, again),
+        _ => shown(text, again),
     })
 }
 

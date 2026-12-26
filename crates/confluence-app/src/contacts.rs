@@ -11,7 +11,8 @@ use confluence_core::ipc::{Reply, Request};
 use confluence_core::model::*;
 
 use crate::client::Client;
-use crate::i18n::{tr, tr_dyn};
+use crate::explain::explain;
+use crate::i18n::tr;
 use crate::search::{fold, wanted};
 use crate::{fit, motion};
 
@@ -394,7 +395,7 @@ impl People {
                     None => (look.listing, look.unlisted) = (false, reply.is_err()),
                 }
                 // Not a toast: each letter would bring one more.
-                look.trouble = reply.as_ref().err().map(|e| tr_dyn(&format!("{e:#}")));
+                look.trouble = reply.as_ref().err().map(|e| explain(e, "Could not load the list"));
             }
             if let Ok(Reply::Contacts { contacts }) = reply {
                 this.add(contacts, query.is_none());

@@ -11,7 +11,8 @@ use confluence_core::model::{Account, StickerSyncStatus};
 use gtk::{gio, glib};
 
 use crate::client::Client;
-use crate::i18n::{tr, tr_dyn, trn};
+use crate::explain::explain;
+use crate::i18n::{tr, trn};
 use crate::network;
 use crate::sticker_shelf::{self, Progress};
 use crate::toasts::Toast;
@@ -121,7 +122,7 @@ impl SyncRow {
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    toast(tr_dyn(&format!("{e:#}")));
+                    toast(explain(&e, "Could not change the stickers"));
                     // The switch goes back to what is in force.
                     if let Some(this) = this {
                         let status = this.status.borrow().clone();

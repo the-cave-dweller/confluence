@@ -16,7 +16,8 @@ use gtk::{gdk, glib, graphene};
 
 use crate::ask::{self, Question};
 use crate::client::Client;
-use crate::i18n::{tr, tr_dyn, trf};
+use crate::explain::explain;
+use crate::i18n::{tr, trf};
 use crate::sticker_grid::Grid;
 use crate::sticker_mark::MarkButton;
 use crate::sticker_shelf::{About, Act, Bringing, Icon, Key, Library, Part, Place, Section, Step, Tile, View, acts};
@@ -33,6 +34,8 @@ const SIGN: i32 = 18;
 /// Stickers decoded at the same time, and kept once they are out of sight.
 const DECODING: u32 = 4;
 const KEPT: usize = 240;
+/// What did not happen when the service refuses something about a pack.
+const CHANGE: &str = "Could not change the stickers";
 
 type OnSticker = Box<dyn Fn(&Rc<Sticker>)>;
 
@@ -814,7 +817,7 @@ impl StickerView {
         }
         let (client, weak) = (self.client.clone(), self.me.clone());
         glib::spawn_future_local(async move {
-            let failed = client.request(Request::FetchPack { pack: pack.clone() }).await.err().map(|e| tr_dyn(&format!("{e:#}")));
+            let failed = client.request(Request::FetchPack { pack: pack.clone() }).await.err().map(|e| explain(&e, "Could not load the stickers"));
             let Some(this) = weak.upgrade() else { return };
             if this.again.borrow_mut().remove(&pack)
                 && let Some(reason) = &failed
@@ -897,10 +900,10 @@ impl StickerView {
         let (client, toast, undoable) = (self.client.clone(), self.toast.clone(), self.undoable.clone());
         glib::spawn_future_local(async move {
             if let Err(e) = client.request(request).await {
-                return toast(tr_dyn(&format!("{e:#}")));
+                return toast(explain(&e, CHANGE));
             }
             if let Some(back) = back {
-                undoable(gone, Box::new(move || say_failure(&client, back.clone(), &toast)));
+                undoable(gone, Box::new(move || client.ask(back.clone(), CHANGE, &toast, None)));
             }
         });
     }
@@ -1029,7 +1032,7 @@ impl StickerView {
     }
 
     fn send(&self, request: Request) {
-        say_failure(&self.client, request, &self.toast);
+        self.client.ask(request, CHANGE, &self.toast, None);
     }
 
     /// Makes a folder and puts a pack in it.
@@ -1043,10 +1046,10 @@ impl StickerView {
                 let made = match client.request(Request::EditStickerFolder { id: String::new(), name: Some(name) }).await {
                     Ok(Reply::StickerPacks { folders, .. }) => new_among(&folders, &known),
                     Ok(_) => None,
-                    Err(e) => return toast(tr_dyn(&format!("{e:#}"))),
+                    Err(e) => return toast(explain(&e, "Could not create the folder")),
                 };
                 if let Some(folder) = made {
-                    say_failure(&client, Request::SetPackFolder { pack, folder }, &toast);
+                    client.ask(Request::SetPackFolder { pack, folder }, CHANGE, &toast, None);
                 }
             });
         });
@@ -1057,16 +1060,6 @@ impl StickerView {
 fn new_among(folders: &[StickerFolder], known: &[String]) -> Option<String> {
     let new = folders.iter().filter(|folder| !folder.fixed && !known.contains(&folder.id));
     new.max_by_key(|folder| folder.position).map(|folder| folder.id.clone())
-}
-
-/// Asks for something, and tells only when it cannot be.
-fn say_failure(client: &Client, request: Request, toast: &Toast) {
-    let (client, toast) = (client.clone(), toast.clone());
-    glib::spawn_future_local(async move {
-        if let Err(e) = client.request(request).await {
-            toast(tr_dyn(&format!("{e:#}")));
-        }
-    });
 }
 
 /// Asks for the name of a folder. `named` is told of one that is not empty.

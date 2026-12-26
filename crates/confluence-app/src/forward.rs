@@ -7,7 +7,8 @@ use confluence_core::model::*;
 use confluence_core::network::effective_network;
 
 use crate::client::Client;
-use crate::i18n::{tr, tr_dyn};
+use crate::explain::explain;
+use crate::i18n::tr;
 use crate::network;
 use crate::toasts::Toast;
 use crate::transfers::Key;
@@ -152,7 +153,7 @@ pub fn show(
         glib::spawn_future_local(async move {
             match client.request(request).await {
                 Ok(_) => toast(tr("Sent").to_string()),
-                Err(e) => toast(tr_dyn(&format!("{e:#}"))),
+                Err(e) => toast(explain(&e, "Could not forward the message")),
             }
         });
     });

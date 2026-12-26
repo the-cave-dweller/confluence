@@ -10,7 +10,7 @@ use confluence_core::model::StickerGrouping;
 use gtk::glib;
 
 use crate::client::Client;
-use crate::i18n::tr_dyn;
+use crate::explain::explain;
 use crate::sticker_shelf::Library;
 use crate::toasts::Toast;
 
@@ -75,7 +75,7 @@ impl Loader {
                         (this.changed)();
                     }
                     Err(e) if this.stale.get() => log::info!("[ui] the stickers are asked for again: {e:#}"),
-                    Err(e) => (this.toast)(tr_dyn(&format!("{e:#}"))),
+                    Err(e) => (this.toast)(explain(&e, "Could not load the stickers")),
                 }
                 if !this.stale.get() {
                     return this.reloading.set(false);
@@ -116,7 +116,7 @@ pub fn keep_grouping(client: &Client, grouping: StickerGrouping, toast: &Toast, 
     glib::spawn_future_local(async move {
         let changes = serde_json::json!({ "stickers": { "grouping": grouping } });
         if let Err(e) = client.request(Request::SetSettings { changes }).await {
-            toast(tr_dyn(&format!("{e:#}")));
+            toast(explain(&e, "Could not save the settings"));
             failed();
         }
     });

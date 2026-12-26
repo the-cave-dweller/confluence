@@ -25,7 +25,7 @@ use crate::i18n::tr;
 use crate::sticker_sync::SyncRow;
 use crate::toasts::{self, Toast};
 use crate::window::MainWindow;
-use crate::{motion, network};
+use crate::motion;
 use keeper::Keeper;
 use rows::{Facts, Line, Row, Sheet};
 
@@ -692,15 +692,6 @@ fn leading(title: &str) -> adw::ActionRow {
     row.set_activatable(true);
     row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
     row
-}
-
-/// The colour of a network with its icon, for the start of a row.
-fn badge(account: &Account) -> gtk::Image {
-    let icon = gtk::Image::from_icon_name(network::icon(account.protocol));
-    icon.add_css_class("network-circle");
-    icon.add_css_class(&network::class_of(account.protocol.as_str()));
-    icon.set_valign(gtk::Align::Center);
-    icon
 }
 
 #[cfg(test)]

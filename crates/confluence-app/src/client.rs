@@ -16,6 +16,9 @@ use gtk::{gio, glib};
 use confluence_core::ipc::{Event, Frame, PROTOCOL_VERSION, Reply, Request, feature};
 use confluence_core::paths;
 
+use crate::explain::{explain, may_pass};
+use crate::toasts::{Repeatable, Toast};
+
 /// Names of `ipc::feature` whose replies and events this program reads. The
 /// daemon is told at every connection, and sends the others in a form that
 /// is understood without them.
@@ -326,6 +329,24 @@ impl Client {
             Ok(reply) => Ok(reply),
             Err(_) => Err(anyhow!("the background service went away")),
         }
+    }
+
+    /// Asks for something that shows by itself once it is done. When it is not,
+    /// `toast` says so in the words of `action`, and with `again` it offers one
+    /// more try where that can end in another way.
+    pub fn ask(&self, body: Request, action: &'static str, toast: &Toast, again: Option<&Repeatable>) {
+        let (this, toast, again) = (self.clone(), toast.clone(), again.cloned());
+        glib::spawn_future_local(async move {
+            let Err(e) = this.request(body.clone()).await else { return };
+            let said = explain(&e, action);
+            match again.filter(|_| may_pass(&e)) {
+                Some(offers) => {
+                    let (toast, again) = (toast.clone(), offers.clone());
+                    offers(said, Box::new(move || this.ask(body.clone(), action, &toast, Some(&again))));
+                }
+                None => toast(said),
+            }
+        });
     }
 
     /// Sends a request whose reply does not matter; failures are logged.

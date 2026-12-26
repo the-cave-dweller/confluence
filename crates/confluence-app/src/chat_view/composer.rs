@@ -39,6 +39,13 @@ pub fn enter_sends(choice: EnterSends, wide: bool, held: gdk::ModifierType) -> b
     }
 }
 
+/// Whether a key that goes up goes on to the last message: only from a field
+/// with nothing in it, not even a space.
+pub fn edits_last(held: gdk::ModifierType, written: &str) -> bool {
+    use gdk::ModifierType as M;
+    written.is_empty() && !held.intersects(M::CONTROL_MASK | M::SHIFT_MASK | M::ALT_MASK | M::SUPER_MASK)
+}
+
 /// Whether there is room for the button that attaches, in a window this wide.
 pub fn shows_attach(written: bool, width: i32) -> bool {
     !written || width >= ROOM_FOR_ATTACH
@@ -215,6 +222,15 @@ pub fn field() -> (gtk::Overlay, gtk::TextView) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn going_up_leads_to_the_last_message_from_an_empty_field() {
+        let none = gdk::ModifierType::empty();
+        assert!(edits_last(none, "") && edits_last(gdk::ModifierType::LOCK_MASK, ""));
+        // In a text it goes a line up, and with another key it is a shortcut.
+        assert!(!edits_last(none, "a") && !edits_last(none, " ") && !edits_last(none, "\n"));
+        assert!(!edits_last(gdk::ModifierType::ALT_MASK, "") && !edits_last(gdk::ModifierType::SHIFT_MASK, ""));
+    }
 
     #[test]
     fn enter_does_what_was_chosen() {

@@ -23,7 +23,7 @@ what that service can do, and that the settings say how to get a newer one.
 CONFLUENCE_SHOTS_MOTION=off|on sets the animations; without it they follow the
 system.
 
-Needs Xvfb, xdotool, dbus-run-session and PyGObject with GTK 4.
+Needs Xvfb, xdotool, xprop, dbus-run-session and PyGObject with GTK 4.
 """
 
 import argparse
@@ -62,9 +62,6 @@ TEST_SOURCES = {
     "CONFLUENCE_MICROPHONE": "audiotestsrc is-live=true wave=pink-noise volume=0.3",
     "CONFLUENCE_AUDIO_SINK": "fakesink sync=true",
 }
-# The WhatsApp and Telegram rows of the protocol list, down from the top of
-# the dialog.
-ROWS = (200, 260)
 # The narrowest phone, and what its window leaves for a conversation: no message
 # may ask for more width than that.
 NARROWEST = 360
@@ -81,8 +78,8 @@ PLACES = {
         "m-flaky": (0, 100, 418), "m-big": (0, 166, 554),
     },
     "wide": {
-        "m-photo": (12, 524, 256), "m-voice-1": (12, 394, 434), "m-video": (6, 524, 232), "m-song": (6, 394, 396),
-        "m-flaky": (0, 440, 362), "m-big": (0, 524, 506),
+        "m-photo": (12, 560, 256), "m-voice-1": (12, 430, 434), "m-video": (6, 560, 232), "m-song": (6, 430, 396),
+        "m-flaky": (0, 476, 362), "m-big": (0, 560, 506),
     },
 }
 # The bar of the player takes this height, and the button of the speed comes
@@ -94,24 +91,24 @@ SPEED = {"narrow": 270, "wide": 298}
 DAY_ROW = 39
 # The middle of the sticker of the chat `family` while it is the last message:
 # from the left edge, at the same two sizes, and up from the bottom edge.
-STICKER = {"narrow": (115, 160), "wide": (463, 160)}
+STICKER = {"narrow": (115, 160), "wide": (499, 160)}
 # The quotes in two messages of the chat `ana` as it opens: the first one's
 # original is some pages up, the other's never comes.
 QUOTES = {
     "narrow": {"I would go back there today": (210, 278), "And that evening we missed it": (120, 453)},
-    "wide": {"I would go back there today": (870, 251), "And that evening we missed it": (470, 413)},
+    "wide": {"I would go back there today": (906, 251), "And that evening we missed it": (506, 413)},
 }
 # The last message when it is a line of the other side, and the line of ours
 # above it: from the left edge, and up from the bottom edge.
-THEIRS = {"narrow": (60, 93), "wide": (400, 93)}
+THEIRS = {"narrow": (60, 93), "wide": (436, 93)}
 # The row of tabs of the chat list: how far up from the bottom edge it is, or
 # down from the top one, and where its buttons are. The toggles are where they
 # come to once the row is scrolled to its end. An account is in the row below.
 TABS = {
     "narrow": {"row": -28, "whatsapp": 185, "unread": 276, "groups": 353, "accounts": -28, "second": 270, "show all": (190, 464)},
-    "wide": {"row": 70, "whatsapp": 185, "unread": 171, "groups": 247, "accounts": 108, "second": 240, "show all": (145, 500)},
+    "wide": {"row": 70, "whatsapp": 185, "unread": 243, "groups": 319, "accounts": 108, "second": 240, "show all": (176, 500)},
 }
-MINE = {"narrow": (340, 133), "wide": (990, 133)}
+MINE = {"narrow": (340, 133), "wide": (1026, 133)}
 # The entries of the menu of the open conversation, and one of the page with for
 # how long.
 CHAT_MENU = {
@@ -134,7 +131,7 @@ DETAILS = {
         "field": (200, 225), "do add": (200, 725), "invite": (150, 280),
     },
     "wide": {
-        "head": (330, 28), "middle": 550, "rename": (585, 200), "rename again": (610, 200), "describe": (735, 305), "media": 379, "mute": 433, "keep": (729, 488),
+        "head": (402, 28), "middle": 550, "rename": (585, 200), "rename again": (610, 200), "describe": (735, 305), "media": 379, "mute": 433, "keep": (729, 488),
         "add": 252, "leave": 600, "remove": 358,
         "search members": (550, 336), "last member": 448, "media of a person": 400, "links": (874, 64),
         "accept": (705, 386), "yes": (616, 400),
@@ -144,10 +141,10 @@ DETAILS = {
 # The buttons of the composer, up from the bottom edge: the one beside the entry,
 # which records and sends, what opens the panel, what attaches a file, and in
 # place of the entry those of a recording.
-RECORD = {"narrow": (370, 730), "wide": (997, 690)}
+RECORD = {"narrow": (370, 730), "wide": (1033, 690)}
 COMPOSER = {
     "narrow": {"panel": 28, "attach": 308, "pause": 314, "discard": 28, "listen": 76},
-    "wide": {"panel": 379, "attach": 942, "pause": 943, "discard": 380, "listen": 428},
+    "wide": {"panel": 415, "attach": 978, "pause": 979, "discard": 416, "listen": 464},
 }
 # The panel that this opens, from the left edge and up from the bottom one: its
 # search, the first of its tabs, which are the emoji, and how far apart they are,
@@ -161,9 +158,9 @@ PANEL = {
         "group": (313, 307), "pack": (200, 151), "folder": (200, 97), "all": (200, 43),
     },
     "wide": {
-        "search": (600, 247), "tabs": (380, 205), "pitch": 44, "emoji": (380, 122), "sticker": (394, 109), "closes": (379, 298),
-        "demo": (774, 163), "whatsapp": (818, 163), "network": (936, 163), "title": (430, 163),
-        "pack": (859, 247), "folder": (902, 247), "all": (945, 247),
+        "search": (636, 247), "tabs": (416, 205), "pitch": 44, "emoji": (416, 122), "sticker": (430, 109), "closes": (415, 298),
+        "demo": (810, 163), "whatsapp": (854, 163), "network": (972, 163), "title": (466, 163),
+        "pack": (895, 247), "folder": (938, 247), "all": (981, 247),
     },
 }
 # The sticker manager, with the demo account and one of WhatsApp: its menus, the
@@ -185,7 +182,7 @@ MANAGER = {
     },
 }
 # The button of a voice message of ours that is the last one, up from the bottom.
-VOICE = {"narrow": (82, 107), "wide": (686, 112)}
+VOICE = {"narrow": (82, 107), "wide": (722, 112)}
 # The buttons of the header that call, from the right edge.
 HEADER = {"narrow": {"video": 137, "voice": 87}, "wide": {"video": 108, "voice": 68}}
 # The chat with the albums, some turns of the wheel up from its end: a photo of
@@ -193,7 +190,7 @@ HEADER = {"narrow": {"video": 137, "voice": 87}, "wide": {"video": 108, "voice":
 # the answer to that one, at the end.
 PHOTOS = {
     "narrow": {"turns": 6, "photo": (150, 312), "third": (80, 657), "quote": (330, 585)},
-    "wide": {"turns": 6, "photo": (524, 154), "third": (440, 574), "quote": (950, 545)},
+    "wide": {"turns": 6, "photo": (560, 154), "third": (476, 574), "quote": (986, 545)},
 }
 # The chat list: the middle of its first row and how far apart they are, and
 # the only result of a search. Then the tick of a question about a direct chat,
@@ -209,6 +206,23 @@ LIST = {
         "field": (550, 120), "new group": (550, 178), "create": (715, 635),
     },
 }
+# The dialog that links an account, on the line of its middle: the first row of
+# the welcome and that of its own list, what the pages of the networks have, the
+# button that copies a code or asks for another one, and those of a failure.
+LINKING = {
+    "narrow": {
+        "welcome": 420, "row": 421, "number": 521, "qr": 709, "email": 642, "server": 453, "browser": 520, "user": 587,
+        "code": 709, "again": 652, "other": 709,
+    },
+    "wide": {
+        "welcome": 394, "row": 239, "number": 465, "qr": 356, "email": 422, "server": 327, "browser": 394, "user": 461,
+        "code": 492, "again": 470, "other": 527,
+    },
+}
+# What tries once more in a toast over a conversation, and what is in the bar
+# beside the last message of the chat `ana` that is ours.
+AGAIN = {"narrow": (300, 640), "wide": (845, 603)}
+HOVER = {"message": (900, 528), "react": (738, 528), "reply": (768, 528), "in a group": (530, 452)}
 # The buttons of a call, from the middle of its screen: in a call without
 # pictures, in one with them and one camera, and with several.
 CALL_BUTTONS = {
@@ -228,7 +242,7 @@ MPRIS = "org.mpris.MediaPlayer2.confluence"
 # switch of the previews, from the upper one.
 BUBBLES = {
     "narrow": {"link": (80, 111), "card": (120, 180), "reaction": (47, 119), "previews": (345, 490)},
-    "wide": {"link": (420, 94), "card": (460, 180), "reaction": (395, 118), "previews": (885, 405)},
+    "wide": {"link": (456, 94), "card": (496, 180), "reaction": (431, 118), "previews": (921, 405)},
 }
 # The page about the look: how light it is and two of its themes, the last one with
 # their row at its end. Then, some turns of the wheel down, the rows for how dark the
@@ -376,6 +390,8 @@ class Relay:
     def __init__(self, service, own):
         self.service, self.near = service, None
         self.asked, self.refused = [], {}
+        # The last linking that was started.
+        self.flow = 0
         self.answers = lambda body: None
         self.telling = threading.Lock()
         os.makedirs(os.path.dirname(own), mode=0o700)
@@ -412,6 +428,7 @@ class Relay:
     def down(self, near, far):
         try:
             for line in far.makefile("rb"):
+                self.flow = max(self.flow, json.loads(line)["body"].get("flow") or 0)
                 with self.telling:
                     near.sendall(line)
             near.shutdown(socket.SHUT_RDWR)
@@ -693,7 +710,7 @@ def main():
         # are.
         told = {**env, "CONFLUENCE_LOG": "info,confluence=debug", "XDG_RUNTIME_DIR": os.path.join(home, "relay")}
 
-        def start_program(**other):
+        def start_program(sized=True, **other):
             """Starts the program and waits for its window."""
             with open(app_log, "a") as log:
                 procs.append(subprocess.Popen([app], env={**told, **other}, stderr=log))
@@ -703,7 +720,8 @@ def main():
             )
             time.sleep(1)
             # No window manager to maximize it: size the window to the screen.
-            xdo("search", "--onlyvisible", "--class", "confluence", "windowsize", str(width), str(height))
+            if sized:
+                xdo("search", "--onlyvisible", "--class", "confluence", "windowsize", str(width), str(height))
             return procs[-1]
 
         def without_a_service():
@@ -715,7 +733,7 @@ def main():
             gave_up = lambda: len(logged("nobody answers as the service"))
             until("it gave up", gave_up)
             shot("00-not-running")
-            click(200 if narrow else 145, 482 if narrow else 480)  # the button
+            click(200 if narrow else pane // 2, 482 if narrow else 480)  # the button
             assert logged("looking for the daemon once more"), "the button does not try again"
             shot("00b-loading")
             assert gave_up() == 1, "too slow a machine for this picture"
@@ -751,13 +769,16 @@ def main():
             ends.close()
 
         narrow = width < 700
+        # Beside a conversation the list takes a third of the window, within these
+        # limits.
+        pane = 0 if narrow else min(max(width * 32 // 100, 300), 420)
         if not args.older_service:
             without_a_service()
         relay = Relay(service, os.path.join(home, "relay", "confluence", "daemon.sock"))
 
         window = start_program()
         time.sleep(1)
-        shot("01-empty")
+        shot("01-welcome")
 
         def link_account():
             """Links one more demo account and gives its id."""
@@ -1202,7 +1223,7 @@ def main():
         def the_third_pane():
             """The page about a chat beside the conversation, on a window that has
             room for both, and where it is when the window has no more."""
-            head = (380, 28)
+            head = (470, 28)
             page = width - 180
 
             def size(to):
@@ -1382,9 +1403,8 @@ def main():
         shot("09b-group")
         if narrow:
             click(24, 24)
-        # The primary menu, at the end of the list: beside a conversation the
-        # list takes a quarter of the window, within these limits.
-        click((width if narrow else min(max(width // 4, 280), 380)) - 24, 24)
+        # The primary menu, at the end of the list.
+        click((width if narrow else pane) - 24, 24)
         shot("10-menu")
         xdo("key", "Escape")
         time.sleep(0.5)
@@ -1397,13 +1417,12 @@ def main():
 
         action("add-account")
         shot("11-add-account")
-        top = height - 620 if narrow else (height - 620) // 2  # where the dialog starts
-        left = 200 if narrow else width // 2
-        click(left, top + ROWS[0])  # WhatsApp
+        first = height - 339 if narrow else height // 2 - 121  # the row of WhatsApp
+        click(width // 2, first)
         shot("12-whatsapp")
         leave_dialog()
         action("add-account")
-        click(left, top + ROWS[1])  # Telegram
+        click(width // 2, first + 69)  # Telegram
         shot("12b-telegram")
         leave_dialog()
 
@@ -1447,7 +1466,6 @@ def main():
         shot("14b-motion")
         leave_settings()
 
-        pane = 0 if narrow else min(max(width // 4, 280), 380)  # where the conversation starts
         middle = pane + (width - pane) // 2
 
         def wheel(button, turns):
@@ -1624,12 +1642,12 @@ def main():
             until("it failed", lambda: any(m["status"] == "failed" for m in newer(before, True)))
             time.sleep(0.5)
             shot("34-failed")
-            click(width - 120 if narrow else 940, height - 116)
+            click(width - 120 if narrow else 976, height - 116)
             assert relay.requests("resend"), "a touch did not try again"
             until("it failed again", lambda: any(m["status"] == "failed" for m in newer(before, True)))
             time.sleep(0.5)
             # Low enough for the menu to open above, as the others do.
-            at = menu_of({"narrow": (360, 166), "wide": (990, 148)})
+            at = menu_of({"narrow": (360, 166), "wide": (1026, 148)})
             shot("34b-failed-menu")
             pick(at, 0)
             until("it is gone", lambda: not newer(before, True))
@@ -1657,7 +1675,7 @@ def main():
             relay.tell("messages", account=account, chat="luis", messages=waits)
             time.sleep(1)
             shot("35-waiting")
-            menu_of({"narrow": (360, 130), "wide": (990, 130)})
+            menu_of({"narrow": (360, 130), "wide": (1026, 130)})
             shot("35b-waiting-menu")
             xdo("key", "Escape")
             time.sleep(0.6)
@@ -1669,7 +1687,7 @@ def main():
             told = {**row, "id": "told-1", "status": "sent", "content": {"type": "text", "body": "Casi"}}
             relay.tell("messages", account=account, chat="luis", messages=[told])
             time.sleep(1)
-            pick(menu_of({"narrow": (360, 93), "wide": (990, 93)}), 2)
+            pick(menu_of({"narrow": (360, 93), "wide": (1026, 93)}), 2)
             xdo("type", "--delay", "15", " todo")
             time.sleep(0.3)
             relay.tell("messages", account=account, chat="luis", messages=[{**told, "content": {"type": "deleted"}}])
@@ -1685,7 +1703,7 @@ def main():
             os.makedirs(folder)
             write_png(os.path.join(folder, "sunset.png"), 640, 400, (220, 120, 60, 255))
             click(COMPOSER["narrow" if narrow else "wide"]["attach"], height - 28)
-            click(*((120, height - 165) if narrow else (955, 544)))
+            click(*((120, height - 165) if narrow else (991, 544)))
             time.sleep(1)
             xdo("type", "--delay", "15", folder + "/")
             time.sleep(0.5)
@@ -2327,7 +2345,7 @@ def main():
             shot("81f-followed")
 
             def bubbles_now():
-                left = 60 if narrow else 400
+                left = 60 if narrow else 436
                 _, rows = xwd2png.read(os.path.join(fbdir, "Xvfb_screen0"))
                 return [row[3 * left : 3 * (left + 40)] for row in rows[60 : height - 90]]
 
@@ -2885,7 +2903,7 @@ def main():
 
             pulls(*link)
             shot("98d-pulled-from-a-link")
-            answers_none = (width - 32 if narrow else 1000, height - 86)
+            answers_none = (width - 32 if narrow else 1036, height - 86)
             click(*answers_none)
             assert len(opens()) == 2, "holding or pulling a message opened its link"
 
@@ -3813,10 +3831,11 @@ def main():
             shot("49c-older-service-look")
             leave_settings()
 
-        def second_service(name, hides=""):
+        def second_service(name, hides="", first_run=False):
             """Another service in a folder of its own, where accounts of WhatsApp
             and of Telegram can be linked as well, and the program with it. All
-            that is asked for from here on is asked of that one."""
+            that is asked for from here on is asked of that one. On its first run
+            it has no account yet."""
             nonlocal client, relay, account
             place = os.path.join(home, name)
             own = {f"XDG_{of}_HOME": os.path.join(place, of.lower()) for of in ("DATA", "CACHE", "CONFIG", "STATE")}
@@ -3827,7 +3846,7 @@ def main():
             client = Client(theirs)
             relay = Relay(theirs, os.path.join(place, "relay", "confluence", "daemon.sock"))
             start_program(XDG_RUNTIME_DIR=os.path.join(place, "relay"))
-            account = link_account()
+            account = None if first_run else link_account()
 
         def link(start, *answers):
             """Links an account the demo makes for another network."""
@@ -4145,6 +4164,294 @@ def main():
             at("pack")
             escape()
 
+        def the_linking():
+            """What somebody goes through who links the accounts that the demo
+            stands for: what each network asks for, every step on the way, what goes
+            wrong, and how it ends."""
+            nonlocal account
+            place = LINKING["narrow" if narrow else "wide"]
+            starts = lambda: [asked["start"] for asked in relay.requests("login")]
+
+            def at(name):
+                click(width // 2, place[name])
+
+            def type_in(text, *then):
+                xdo("type", "--delay", "15", text)
+                time.sleep(0.4)
+                if then:
+                    xdo("key", *then)
+                    time.sleep(1.2)
+
+            def network(which):
+                action("add-account")
+                click(width // 2, place["row"] + 69 * which)
+
+            def told(**step):
+                """The step of the way that comes next, whatever the demo does."""
+                relay.tell("login", flow=relay.flow, step=step)
+                time.sleep(0.8)
+
+            def ends(how):
+                client.wait_event(lambda e: e["event"] == "login" and e["flow"] == relay.flow and e["step"]["step"] == how, 20)
+
+            leave_program()
+            second_service("linking", first_run=True)
+            shot("linking-welcome")
+            # As if the program had been built with credentials of its own.
+            relay.answers = lambda body: {"reply": "flag", "value": True} if body["method"] == "telegram_api" else None
+            click(width // 2, place["welcome"] + 69)
+            shot("linking-telegram")
+            at("number")
+            type_in("15550112")
+            shot("linking-telegram-number")
+            xdo("key", "Return")
+            time.sleep(1.2)
+            assert (starts()[-1]["kind"], starts()[-1]["phone"]) == ("telegram", "+15550112"), starts()
+            shot("linking-telegram-code")
+            told(step="need_input", prompt="Enter your two-step verification password")
+            shot("linking-telegram-password")
+            told(step="need_input", prompt="Enter the word you got by SMS")
+            shot("linking-telegram-word")
+            told(step="need_input", prompt="That code is not right. Enter the code Telegram sent to your other devices")
+            type_in("12345")
+            shot("linking-telegram-wrong-code")
+            assert not relay.requests("login_input"), "after a mistake the code goes by itself"
+            xdo("key", "Return")
+            ends("done")
+            time.sleep(0.3)
+            glance("linking-telegram-linked")
+            time.sleep(2)
+            shot("linking-first-chats")
+            account = client.call("list_accounts")["accounts"][0]["id"]
+
+            network(0)
+            shot("linking-whatsapp")
+            at("qr")
+            shot("linking-whatsapp-qr")
+            told(step="failed", message="update WhatsApp on the phone and try again")
+            shot("linking-failed")
+            at("again")
+            assert starts()[-2:] == [{"kind": "whatsapp_qr"}] * 2, starts()
+            told(step="failed", message="")
+            at("other")
+            at("number")
+            type_in("34612345670", "Return")
+            ends("failed")
+            shot("linking-whatsapp-refused")
+            at("other")
+            at("number")
+            xdo("key", "ctrl+a")
+            type_in("34612345671", "Return")
+            shot("linking-whatsapp-code")
+            at("code")
+            # It says so for two seconds.
+            glance("linking-whatsapp-code-copied")
+            told(step="show_pair_code", code="DEMO2468", valid_ms=1000)
+            time.sleep(1)
+            shot("linking-whatsapp-code-expired")
+            at("code")
+            assert starts()[-2:] == [{"kind": "whatsapp_code", "phone": "34612345671"}] * 2, starts()
+            for _ in range(3):
+                escape()
+
+            network(2)
+            shot("linking-beeper")
+            at("email")
+            type_in("someone@example.org", "Return")
+            shot("linking-beeper-code")
+            # A code of this length needs no button.
+            type_in("123456")
+            until("the code went by itself", lambda: relay.requests("login_input")[-1]["text"] == "123456")
+            ends("done")
+            time.sleep(3)
+            # An account of Beeper is asked for its key as soon as it is linked.
+            network(2)
+            at("email")
+            type_in("someone@example.org", "Return")
+            of_beeper = {**client.call("list_accounts")["accounts"][-1], "id": "matrix-9", "protocol": "matrix", "label": "@demo:beeper.com", "needs_verification": True}
+            relay.tell("account", account=of_beeper)
+            told(step="done", account="matrix-9")
+            time.sleep(2.5)
+            shot("linking-beeper-key")
+            escape()
+
+            network(3)
+            shot("linking-matrix")
+            at("server")
+            shot("linking-matrix-server")
+            click(width // 2, height - 363 if narrow else 300)
+            time.sleep(0.5)
+            at("browser")
+            time.sleep(0.5)
+            pages = len(links_opened())
+            told(step="open_url", url="https://example.org/_matrix/client/v3/login/sso/redirect?redirectUrl=http://localhost")
+            shot("linking-matrix-browser")
+            assert len(links_opened()) == pages + 1, "the page of the server was not opened"
+            told(step="working", message="Preparing the demo account")
+            shot("linking-matrix-back-here")
+            escape()
+            at("user")
+            type_in("demo", "Tab")
+            type_in("a password")
+            shot("linking-matrix-password")
+            xdo("key", "Return")
+            ends("done")
+            expected = {"kind": "matrix_password", "homeserver": "matrix.org", "user": "demo", "password": "a password"}
+            assert starts()[-1] == expected, starts()[-1]["kind"]
+            time.sleep(3)
+            for kind in ("whatsapp_qr", "whatsapp_code"):
+                pages = [asked for asked in starts() if asked["kind"] == kind]
+                assert len(pages) == (2 if kind == "whatsapp_qr" else 3), pages
+
+        def the_desktop():
+            """What is there for a keyboard and a mouse: the keys and their window,
+            and the bar over a message."""
+            opened_last = lambda: relay.requests("get_messages")[-1]["chat"]
+            shows = lambda: len(windows())
+            entry = (middle, height - 32)
+            open_chat("ana")
+            click(*entry)
+            before = shows()
+            xdo("key", "ctrl+question")
+            until("the window with the keys is there", lambda: shows() == before + 1)
+            time.sleep(0.5)
+            shot("keys-window")
+            escape()
+            until("the window with the keys is gone", lambda: shows() == before)
+
+            for keys, chat in (("alt+Down", "luis"), ("alt+Up", "ana")):
+                xdo("key", keys)
+                until(f"{keys} went to {chat}", lambda: opened_last() == chat)
+            for keys, name in (("ctrl+k", "search"), ("ctrl+f", "search-again"), ("ctrl+n", "new"), ("ctrl+comma", "settings")):
+                xdo("key", keys)
+                time.sleep(1)
+                shot(f"keys-{name}")
+                escape()
+            shot("keys-left")
+
+            # Up goes to the last message that can be changed, but only from an
+            # empty field.
+            click(*entry)
+            before = held_by("ana")
+            type_words = lambda words: xdo("type", "--delay", "15", words)
+            type_words("One thing")
+            xdo("key", "Up")
+            time.sleep(0.5)
+            shot("keys-up-in-a-text")
+            xdo("key", "ctrl+Return")
+            until("it was sent", lambda: newer(before, True))
+            time.sleep(2)
+            xdo("key", "Up")
+            time.sleep(0.5)
+            shot("keys-up")
+            type_words(" more")
+            xdo("key", "ctrl+Return")
+            until("it was changed", lambda: relay.requests("edit_message"))
+            assert relay.requests("edit_message")[-1]["body"] == "One thing more"
+            # Escape takes away the last thing first.
+            xdo("key", "Up")
+            time.sleep(0.5)
+            click(COMPOSER["wide"]["panel"], height - 28)
+            shot("keys-panel-over-a-change")
+            escape()
+            shot("keys-panel-left")
+            escape()
+            shot("keys-change-left")
+
+            open_chat("luis")
+            open_chat("ana")
+
+        def the_bar():
+            """What comes up beside the message under the pointer."""
+            place = {name: (str(x), str(y)) for name, (x, y) in HOVER.items()}
+            xdo("mousemove", *place["message"])
+            time.sleep(0.5)
+            shot("hover-bar")
+            xdo("mousemove", *place["react"], "click", "1")
+            time.sleep(0.8)
+            shot("hover-reactions")
+            escape()
+            shot("hover-left")
+            xdo("mousemove", *place["message"])
+            time.sleep(0.5)
+            xdo("mousemove", *place["reply"], "click", "1")
+            time.sleep(0.8)
+            shot("hover-reply")
+            escape()
+            # Beside the bubble too where a face stands before it.
+            open_chat("family")
+            xdo("mousemove", *place["in a group"])
+            time.sleep(0.5)
+            shot("hover-in-a-group")
+            xdo("click", "--repeat", "2", "4")
+            time.sleep(1)
+            shot("hover-after-a-scroll")
+            open_chat("ana")
+
+        def what_goes_wrong():
+            """What the user is told of it: what did not happen, why when that is
+            known, and a button for another try when that can help."""
+            asked = lambda: len(relay.requests("call"))
+            open_chat("ana")
+            relay.refused["call"] = "account demo-1 is not connected"
+            header_button("voice")
+            until("a call was asked for", lambda: asked() == 1)
+            shot("error-no-connection")
+            relay.refused["call"] = "CALL_FAILED: 500"
+            click(*AGAIN["narrow" if narrow else "wide"])
+            until("it was tried once more", lambda: asked() == 2)
+            shot("error-unknown")
+            relay.refused.clear()
+            me = next(a for a in client.call("list_accounts")["accounts"] if a["id"] == account)
+            relay.tell("account", account={**me, "state": {"state": "error", "message": "The session has ended"}})
+            time.sleep(0.8)
+            if narrow:
+                click(24, 24)
+            shot("error-banner")
+            relay.tell("account", account=me)
+
+        def the_size_is_kept():
+            """The window opens again as large as it was left."""
+            file = os.path.join(home, ".local", "state", "confluence", "window-gtk.json")
+
+            def shape():
+                told = subprocess.run(["xdotool", "getwindowgeometry", "--shell", windows()[0]], env=env, stdout=subprocess.PIPE, text=True)
+                return tuple(int(px) for px in re.search(r"WIDTH=(\d+)\nHEIGHT=(\d+)\n", told.stdout).groups())
+
+            def left():
+                """What the file says once the program is gone."""
+                leave_program()
+                with open(file) as f:
+                    return json.load(f)
+
+            def starts_with(written):
+                with open(file, "w") as f:
+                    f.write(written)
+                start_program(sized=False)
+
+            smaller = (width - 60, height - 50)
+            kept = {"width": smaller[0], "height": smaller[1], "maximized": False}
+            xdo("windowsize", windows()[0], *map(str, smaller))
+            time.sleep(1)
+            assert (now := left()) == kept, now
+            start_program(sized=False)
+            shot("size-kept")
+            assert shape() == smaller, shape()
+            leave_program()
+            # One that makes no sense is as none, and no window is larger than the
+            # screen.
+            for written, size_of_it in (("{", (min(width, 1000), min(height, 700))), ('{"width": 9000, "height": 9000}', (width, height))):
+                starts_with(written)
+                assert shape() == size_of_it, (written, shape())
+                leave_program()
+            # Nothing here makes a window fill the screen: what can be seen is that
+            # it asks for it, and that the size it had before is not lost.
+            starts_with(json.dumps({**kept, "maximized": True}))
+            asks = subprocess.run(["xprop", "-id", windows()[0], "_NET_WM_STATE"], env=env, stdout=subprocess.PIPE, text=True).stdout
+            assert "_NET_WM_STATE_MAXIMIZED_VERT" in asks and "_NET_WM_STATE_MAXIMIZED_HORZ" in asks, asks
+            assert (now := left()) == {**kept, "maximized": True}, now
+            start_program()
+
         def come_back():
             """The next time it starts where it was left, with the tab in
             sight: the last one of the row, which has no room for all of them.
@@ -4192,7 +4499,7 @@ def main():
             sticker_of_an_older_service()
             open_chat("luis")
             open_chat("ana")
-            menu_of({"narrow": (320, 160), "wide": (400, 110)})  # on the phone, a sticker of ours
+            menu_of({"narrow": (320, 160), "wide": (436, 110)})  # on the phone, a sticker of ours
             shot("31-message-menu")
             xdo("key", "Escape")
             time.sleep(0.6)
@@ -4248,6 +4555,15 @@ def main():
             settings_of_others()
             the_calls()
             the_packs()
+            the_linking()
+            leave_program()
+            second_service("desktop")
+            open_chat("ana")
+            if not narrow:
+                the_bar()
+                the_desktop()
+            what_goes_wrong()
+            the_size_is_kept()
         return how_it_went()
     finally:
         for p in reversed(procs):

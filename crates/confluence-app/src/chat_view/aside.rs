@@ -11,8 +11,9 @@ use confluence_core::model::*;
 use super::ChatView;
 use crate::chat_menu::Choice;
 use crate::details::{self, Details, Want};
+use crate::explain::explain;
 use crate::fit;
-use crate::i18n::{tr, tr_dyn};
+use crate::i18n::tr;
 use crate::toasts::Toast;
 
 /// Width of the page beside the conversation, and the size of the dialog.
@@ -330,7 +331,7 @@ impl ChatView {
                     let toast = this.aside.borrow().as_ref().map(|aside| aside.page.toast.clone());
                     // The page is short of what it is for.
                     if let Some(toast) = toast.filter(|_| !known) {
-                        toast(tr_dyn(&format!("{e:#}")));
+                        toast(explain(&e, "Could not load the list"));
                     }
                 }
             }

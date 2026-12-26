@@ -24,7 +24,7 @@ use crate::transfers::{self, Transfers};
 use crate::{links, media_tile, motion, pictures, senders, voice_widget};
 
 /// Width in characters that a line of a bubble asks for at most.
-const LINE_CHARS: i32 = 36;
+const LINE_CHARS: i32 = 60;
 /// Side of the small picture in a quote.
 const QUOTE_SIDE: i32 = 36;
 /// The same of a reaction that is a picture.
@@ -901,7 +901,8 @@ fn link_card(ctx: &Context, link: &str, card: &Card) -> gtk::Widget {
 
 /// What of a bubble depends on those around it.
 pub struct Grouped {
-    bubble: gtk::Box,
+    /// The bubble itself: a row has a face beside it, or a line below.
+    pub bubble: gtk::Box,
     name: Option<gtk::Label>,
     stamp: Stamp,
     tail: Option<Tailed>,
@@ -1017,7 +1018,7 @@ pub fn build(parts: &[&Message], ctx: &Rc<Context>, quoted: &Quoted) -> Shown {
     };
     // Service lines sit centred, without a bubble.
     let service = match &m.content {
-        Content::Notice { body } => Some(body.clone()),
+        Content::Notice { body } => Some(tr_dyn(body)),
         Content::Call { video, missed, duration_ms, .. } => Some(match (missed, video) {
             (true, true) => tr("Missed video call").to_string(),
             (true, false) => tr("Missed call").to_string(),

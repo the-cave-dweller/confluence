@@ -10,6 +10,7 @@ use gtk::{gdk, gio, glib, graphene, pango};
 use confluence_core::ipc::{Event, Reply, Request, feature};
 use confluence_core::model::*;
 use confluence_core::network::{GENERIC_ICON, display_name};
+use confluence_core::paths::state_dir;
 
 use crate::appearance::Theme;
 use crate::audio::{PlayState, Player};
@@ -17,18 +18,20 @@ use crate::call::{About, CallScreen};
 use crate::chat_row::{self, ArchiveRow, ChatRow, Measure};
 use crate::chat_view::ChatView;
 use crate::client::{Client, Standing};
-use crate::i18n::{tr, tr_dyn, trf};
-use crate::login::{self, LoginListener};
+use crate::empty_state::Empty;
+use crate::i18n::{tr, trf};
+use crate::login::{self, At, LoginListener};
 use crate::new_chat::{self, NewChat};
 use crate::search::{self, Found, Hit, Links, Place};
 use crate::settings::Page;
 use crate::tab_bar::{Pick, TabBar};
 use crate::tabs::{self, Choice, Overview, Trouble};
 use crate::sticker_manager::StickerManager;
-use crate::toasts::{self, Toast};
+use crate::toasts::{self, Repeatable, Toast};
 use crate::transfers::Transfers;
 use crate::viewer::Viewer;
-use crate::{ask, chat_menu, fit, forward, motion, mpris, network, player_bar, settings, stage};
+use crate::window_file::{self, WindowSize};
+use crate::{ask, chat_menu, fit, forward, motion, mpris, network, player_bar, settings, shortcuts, stage, welcome};
 
 type Key = (String, String);
 
@@ -117,13 +120,19 @@ pub struct MainWindow {
     /// Shows a text over the conversation, or over the list when there is
     /// none on screen.
     toast: Toast,
+    /// The same for something that can be tried once more.
+    repeatable: Repeatable,
+    /// The chats, or the welcome while there is no account.
+    whole: gtk::Stack,
     split: adw::NavigationSplitView,
+    menu: gio::Menu,
     heading: Heading,
     sidebar_view: adw::ToolbarView,
     sidebar: gtk::Stack,
-    empty: adw::StatusPage,
     /// What the list says when a toggle leaves nothing in it.
-    nothing: adw::StatusPage,
+    nothing: Empty,
+    /// And when a search does.
+    not_found: Empty,
     list: gtk::ListBox,
     list_scroll: gtk::ScrolledWindow,
     /// What scrolls: the chats, and what else a search finds.
@@ -377,7 +386,33 @@ fn turn(key: gdk::Key, modifiers: gdk::ModifierType) -> Option<Turn> {
 
 /// Whether a key asks for the search.
 fn is_to_search(key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
-    matches!(key, gdk::Key::k | gdk::Key::K) && held(modifiers) == gdk::ModifierType::CONTROL_MASK
+    use gdk::Key as K;
+    matches!(key, K::k | K::K | K::f | K::F) && held(modifiers) == gdk::ModifierType::CONTROL_MASK
+}
+
+/// Whether a key asks for the chat after the one that is open, or for the one
+/// before.
+fn is_to_neighbour(key: gdk::Key, modifiers: gdk::ModifierType) -> Option<bool> {
+    let forward = match key {
+        gdk::Key::Down | gdk::Key::KP_Down => true,
+        gdk::Key::Up | gdk::Key::KP_Up => false,
+        _ => return None,
+    };
+    (held(modifiers) == gdk::ModifierType::ALT_MASK).then_some(forward)
+}
+
+/// The one beside `open` in a list. The first one when none of them is, and none
+/// past the ends.
+fn neighbour<'a, T: PartialEq>(listed: &'a [T], open: Option<&T>, forward: bool) -> Option<&'a T> {
+    let Some(at) = open.and_then(|open| listed.iter().position(|key| key == open)) else { return listed.first() };
+    if forward { listed.get(at + 1) } else { listed.get(at.checked_sub(1)?) }
+}
+
+/// How large the largest screen is.
+fn screen() -> Option<(i32, i32)> {
+    let monitors = gdk::Display::default()?.monitors();
+    let sizes = monitors.iter::<gdk::Monitor>().filter_map(|monitor| monitor.ok().map(|m| (m.geometry().width(), m.geometry().height())));
+    sizes.filter(|(width, height)| *width > 0 && *height > 0).max_by_key(|(width, height)| i64::from(*width) * i64::from(*height))
 }
 
 /// Rows without anything in them yet, for as long as there is nothing to say.
@@ -426,6 +461,8 @@ impl MainWindow {
             toasts::over(&over_viewer, seconds, beneath)
         };
         let toast = lasting(toasts::USUAL);
+        let repeatable = toasts::repeatable(&everywhere, toasts::USUAL, None);
+        let repeatable = toasts::repeatable(&conversation, toasts::USUAL, Some(repeatable));
         let player = Player::new(client.clone(), toast.clone());
         let transfers = Transfers::new(client.clone());
         let viewer =
@@ -495,43 +532,19 @@ impl MainWindow {
         lists.append(&list);
         scroll.set_child(Some(&lists));
 
-        let empty = adw::StatusPage::new();
-        empty.set_icon_name(Some("chat-message-new-symbolic"));
-        let add = gtk::Button::with_label(tr("Add account"));
-        add.add_css_class("pill");
-        add.add_css_class("suggested-action");
-        add.set_halign(gtk::Align::Center);
-        add.set_action_name(Some("app.add-account"));
-        empty.set_child(Some(&add));
-
-        let nothing = adw::StatusPage::new();
-        nothing.add_css_class("compact");
-        let show_all = gtk::Button::with_label(tr("Show all"));
-        show_all.add_css_class("pill");
-        show_all.set_halign(gtk::Align::Center);
-        nothing.set_child(Some(&show_all));
-
-        let not_found = adw::StatusPage::new();
-        not_found.add_css_class("compact");
-        not_found.set_icon_name(Some("system-search-symbolic"));
-        not_found.set_title(tr("No results"));
-
-        let away = adw::StatusPage::new();
-        away.add_css_class("compact");
-        away.set_icon_name(Some("network-offline-symbolic"));
-        away.set_title(tr("Confluence is not running"));
-        let try_again = gtk::Button::with_label(tr("Try again"));
-        try_again.add_css_class("pill");
-        try_again.set_halign(gtk::Align::Center);
-        away.set_child(Some(&try_again));
+        let empty = Empty::new("confluence-chat-symbolic", tr("No chats yet"), Some(tr("Chats appear here as they sync.")));
+        let nothing = Empty::new(GENERIC_ICON, "", None);
+        let show_all = nothing.offer(tr("Show all"));
+        let not_found = Empty::new("edit-find-symbolic", "", None);
+        let away = Empty::new("network-offline-symbolic", tr("Confluence is not running"), None);
+        let try_again = away.offer(tr("Try again"));
 
         let sidebar = gtk::Stack::new();
         // The first one is what it starts with.
         sidebar.add_named(&placeholders(), Some("loading"));
-        sidebar.add_named(&away, Some("away"));
-        sidebar.add_named(&empty, Some("empty"));
-        sidebar.add_named(&nothing, Some("nothing"));
-        sidebar.add_named(&not_found, Some("not-found"));
+        for (page, name) in [(&away, "away"), (&empty, "empty"), (&nothing, "nothing"), (&not_found, "not-found")] {
+            sidebar.add_named(&page.scrolling(), Some(name));
+        }
         sidebar.add_named(&scroll, Some("list"));
         // On a phone, above the tabs and in reach of the thumb.
         round_button.add_css_class("suggested-action");
@@ -555,18 +568,23 @@ impl MainWindow {
         let split = adw::NavigationSplitView::new();
         split.set_sidebar(Some(&sidebar_page));
         split.set_content(Some(&chat_view.page));
-        split.set_min_sidebar_width(280.0);
-        split.set_max_sidebar_width(380.0);
-        split.set_vexpand(true);
+        split.set_sidebar_width_fraction(0.32);
+        split.set_min_sidebar_width(300.0);
+        split.set_max_sidebar_width(420.0);
+        let whole = gtk::Stack::new();
+        whole.set_vexpand(true);
+        whole.add_named(&split, Some("chats"));
         // What plays has its bar over both the list and the conversation.
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        content.append(&split);
+        content.append(&whole);
         everywhere.set_child(Some(&content));
 
         let window = adw::ApplicationWindow::new(app);
         window.set_title(Some("Confluence"));
-        window.set_default_size(400, 720);
-        window.set_size_request(300, 360);
+        let size = WindowSize::read(&state_dir().join(window_file::FILE)).within(screen());
+        window.set_default_size(size.width, size.height);
+        window.set_maximized(size.maximized);
+        window.set_size_request(window_file::LEAST.0, window_file::LEAST.1);
         window.set_content(Some(&viewer.root));
         viewer.listen_to(&window);
         // Below tablet width the list and the conversation take turns.
@@ -582,12 +600,15 @@ impl MainWindow {
             found: Found::new(client.clone(), toast.clone(), &scroll, Self::search_links(me)),
             window,
             toast,
+            repeatable,
+            whole,
             split,
+            menu,
             heading,
             sidebar_view,
             sidebar,
-            empty,
             nothing,
+            not_found,
             list,
             list_scroll: scroll,
             lists,
@@ -684,6 +705,14 @@ impl MainWindow {
             }
         }
         this.window.add_breakpoint(very_wide);
+        let weak = this.me.clone();
+        let first = welcome::page(&this.menu, &this.banner, move |network| {
+            if let Some(this) = weak.upgrade() {
+                this.link_account(&this.window, At::Network(network), this.toast.clone());
+            }
+        });
+        this.whole.add_named(&first, Some("welcome"));
+        this.offer_keys(true);
         this.place_tabs(true);
         this.lists.append(&this.found.root);
         this.list.append(&this.archive_row.row);
@@ -754,6 +783,7 @@ impl MainWindow {
             if let Some(this) = weak.upgrade() {
                 this.chat_view.finish_recording();
                 this.chat_view.write_drafts();
+                this.keep_size();
             }
         });
 
@@ -849,6 +879,7 @@ impl MainWindow {
             self.window.add_css_class("narrow");
         }
         fit::set_wide(wide);
+        self.offer_keys(wide);
         self.place_tabs(wide);
         self.fit_rows();
         // Where there is a keyboard, typing is searching.
@@ -870,6 +901,25 @@ impl MainWindow {
         About {
             face: chat.and_then(|chat| chat.avatar),
             network: network.map(|id| (network::icon_of(&id), display_name(&id))),
+        }
+    }
+
+    /// Keeps the size of the window for the next time. The one it has while it
+    /// does not fill the screen, whatever it does now.
+    fn keep_size(&self) {
+        let (width, height) = self.window.default_size();
+        WindowSize { width, height, maximized: self.window.is_maximized() }.write(&state_dir().join(window_file::FILE));
+    }
+
+    /// Has the menu lead to the list of the keys, where there is a keyboard.
+    fn offer_keys(&self, wide: bool) {
+        // After the settings and the stickers.
+        const PLACE: i32 = 2;
+        let is_there = self.menu.n_items() > PLACE + 1;
+        if wide && !is_there {
+            self.menu.insert(PLACE, Some(tr("Keyboard shortcuts")), Some("app.shortcuts"));
+        } else if !wide && is_there {
+            self.menu.remove(PLACE);
         }
     }
 
@@ -899,9 +949,13 @@ impl MainWindow {
                 let shown = weak.upgrade().is_some_and(|this| this.show_search());
                 return if shown { glib::Propagation::Stop } else { glib::Propagation::Proceed };
             }
+            if let Some(forward) = is_to_neighbour(key, modifiers) {
+                let went = weak.upgrade().is_some_and(|this| this.go_beside(forward));
+                return if went { glib::Propagation::Stop } else { glib::Propagation::Proceed };
+            }
             let (Some(this), Some(turn)) = (weak.upgrade(), turn(key, modifiers)) else { return glib::Propagation::Proceed };
             let on_screen = !this.split.is_collapsed() || !this.split.shows_content();
-            if !on_screen || this.viewer.is_open() || this.window.visible_dialog().is_some() || !this.overview.borrow().has_tabs() {
+            if !on_screen || this.is_covered() || !this.overview.borrow().has_tabs() {
                 return glib::Propagation::Proceed;
             }
             let to = {
@@ -935,11 +989,53 @@ impl MainWindow {
             glib::Propagation::Stop
         });
         self.sidebar_view.add_controller(keys);
+        // From the conversation it closes what is open there first. After that,
+        // the search of the list.
+        let keys = gtk::EventControllerKey::new();
+        let weak = self.me.clone();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            let Some(this) = weak.upgrade().filter(|_| key == gdk::Key::Escape) else { return glib::Propagation::Proceed };
+            if this.split.is_collapsed() || !this.search_bar.is_search_mode() {
+                return glib::Propagation::Proceed;
+            }
+            this.search_bar.set_search_mode(false);
+            glib::Propagation::Stop
+        });
+        self.split.add_controller(keys);
+    }
+
+    /// Whether something lies over the chats: a picture, a dialog, or the page
+    /// without any.
+    fn is_covered(&self) -> bool {
+        self.viewer.is_open() || self.window.visible_dialog().is_some() || self.is_first_run()
+    }
+
+    fn is_first_run(&self) -> bool {
+        self.whole.visible_child_name().as_deref() == Some("welcome")
+    }
+
+    /// Opens the chat after the one that is open, in the order of the list, or
+    /// the one before.
+    fn go_beside(&self, forward: bool) -> bool {
+        if self.is_covered() {
+            return false;
+        }
+        let rows = (0..).map_while(|at| self.list.row_at_index(at));
+        let listed: Vec<Key> = rows.filter(|row| self.is_listed(row)).filter_map(|row| row_key(&row)).collect();
+        let open = self.chat_view.key();
+        let Some(key) = neighbour(&listed, open.as_ref(), forward) else { return !listed.is_empty() };
+        self.open_chat(key);
+        // The row may be out of sight.
+        let row = self.open_row();
+        if let Some(place) = row.and_then(|row| row.compute_bounds(&self.lists)) {
+            self.list_scroll.vadjustment().clamp_page(f64::from(place.y()), f64::from(place.y() + place.height()));
+        }
+        true
     }
 
     /// Brings up the search of the list, unless something lies over it.
     fn show_search(&self) -> bool {
-        if self.viewer.is_open() || self.window.visible_dialog().is_some() {
+        if self.is_covered() {
             return false;
         }
         // Side by side with the list, the conversation stays the page to be
@@ -1053,14 +1149,11 @@ impl MainWindow {
     }
 
     /// Asks the service for something that shows by itself once it is done.
-    /// `toast` says why it does not do it.
+    /// `toast` says why it does not do it. That of a page about the chat has no
+    /// button for one more try.
     fn request(&self, request: Request, toast: &Toast) {
-        let (client, toast) = (self.client.clone(), toast.clone());
-        glib::spawn_future_local(async move {
-            if let Err(e) = client.request(request).await {
-                toast(tr_dyn(&format!("{e:#}")));
-            }
-        });
+        let again = Rc::ptr_eq(toast, &self.toast).then_some(&self.repeatable);
+        self.client.ask(request, "Could not change the chat", toast, again);
     }
 
     /// On a phone, pulling the list down brings up the search.
@@ -1354,6 +1447,7 @@ impl MainWindow {
             // No microphone stays open in a window nobody sees, and what was
             // recorded waits with the rest.
             this.chat_view.finish_recording();
+            this.keep_size();
             if unseen(&this.player.state()) != Unseen::Stays {
                 return glib::Propagation::Proceed;
             }
@@ -1897,8 +1991,9 @@ impl MainWindow {
         let none = self.hits.borrow().is_empty();
         self.chats_heading.set_visible(searching && !none);
 
-        self.nothing.set_icon_name(Some(choice.tab.as_deref().map_or(GENERIC_ICON, network::icon_of)));
-        self.nothing.set_title(&glib::markup_escape_text(&choice.nothing()));
+        self.nothing.set_icon(choice.tab.as_deref().map_or(GENERIC_ICON, network::icon_of));
+        self.nothing.set_title(&choice.nothing());
+        self.not_found.set_title(&trf("Nothing found for “{}”", self.search.text().trim()));
         let side = side(Known {
             chats: !chats.is_empty(),
             accounts: !accounts.is_empty(),
@@ -1925,18 +2020,7 @@ impl MainWindow {
 
     /// Shows a page of the sidebar, and what the header and the banner say.
     fn show_side(&self, side: Side, accounts: &[Account]) {
-        if matches!(side, Side::NoAccounts | Side::NoChats) {
-            if accounts.is_empty() {
-                self.empty.set_title(tr("No accounts yet"));
-                self.empty.set_description(Some(tr("Link a Matrix or WhatsApp account to start.")));
-            } else {
-                self.empty.set_title(tr("No chats yet"));
-                self.empty.set_description(Some(tr("Chats appear here as they sync.")));
-            }
-            if let Some(button) = self.empty.child() {
-                button.set_visible(accounts.is_empty());
-            }
-        }
+        self.welcome(side == Side::NoAccounts);
         self.turn_to(match side {
             Side::Loading => "loading",
             Side::OutOfReach => "away",
@@ -1963,14 +2047,28 @@ impl MainWindow {
             (format!("{} · {}", a.label, tr("Needs to be linked again")), Some(tr("Accounts")))
         } else if accounts.iter().any(|a| a.needs_verification) {
             (tr("Encrypted history is locked").to_string(), Some(tr("Unlock")))
-        } else if let Some(AccountState::Error { message }) = accounts.iter().map(|a| &a.state).find(|s| matches!(s, AccountState::Error { .. })) {
-            (message.clone(), Some(tr("Accounts")))
+        } else if let Some(a) = accounts.iter().find(|a| matches!(a.state, AccountState::Error { .. })) {
+            // What it is stands on its page.
+            (trf("Problem with {}", &network::short_name(a, accounts)), Some(tr("Accounts")))
         } else {
             (String::new(), None)
         };
         self.banner.set_title(&title);
         self.banner.set_button_label(button);
         self.banner.set_revealed(!title.is_empty());
+    }
+
+    /// Shows the welcome over the whole window, or the chats.
+    fn welcome(&self, first: bool) {
+        if self.is_first_run() == first {
+            return;
+        }
+        let focus = gtk::prelude::RootExt::focus(&self.window);
+        let had_focus = focus.is_none_or(|focus| focus.is_ancestor(&self.whole));
+        self.whole.set_visible_child_name(if first { "welcome" } else { "chats" });
+        if let Some(page) = self.whole.visible_child().filter(|_| had_focus) {
+            page.child_focus(gtk::DirectionType::TabForward);
+        }
     }
 
     /// Turns the sidebar to a page. The focus goes to it from the one before:
@@ -2096,22 +2194,46 @@ impl MainWindow {
     }
 
     pub fn show_login(&self) {
-        self.link_account(&self.window, None, self.toast.clone());
+        self.link_account(&self.window, At::Networks, self.toast.clone());
     }
 
-    /// Opens the login over `parent`: for a new account, or to link one
-    /// `again`. `toast` tells how it ended.
-    pub fn link_account(&self, parent: &impl IsA<gtk::Widget>, again: Option<&Account>, toast: Toast) {
+    /// Opens the login over `parent`, `at` one of its pages. `toast` tells what
+    /// is still to be told once it is closed.
+    pub fn link_account(&self, parent: &impl IsA<gtk::Widget>, at: At, toast: Toast) {
         if self.login_listener.borrow().is_some() {
             return;
         }
-        let weak = self.me.clone();
-        let listener = login::present(parent, self.client.clone(), again, toast, move || {
-            if let Some(this) = weak.upgrade() {
-                *this.login_listener.borrow_mut() = None;
+        let (weak, of) = (self.me.clone(), self.me.clone());
+        let known = move |id: &str| of.upgrade()?.accounts.borrow().iter().find(|a| a.id == id).cloned();
+        let listener = login::present(parent, self.client.clone(), at, toast, known, move |linked| {
+            let Some(this) = weak.upgrade() else { return };
+            this.login_listener.take();
+            if let Some(account) = linked {
+                this.unlock_new(&account);
             }
         });
         *self.login_listener.borrow_mut() = Some(listener);
+    }
+
+    /// Asks for the recovery key of an account of Beeper that was just linked:
+    /// its old messages are locked without it.
+    fn unlock_new(&self, id: &str) {
+        let locked = self.accounts.borrow().iter().any(|a| a.id == id && a.needs_verification && network::is_beeper(a));
+        if !locked {
+            return;
+        }
+        let (weak, id) = (self.me.clone(), id.to_string());
+        // Not from in here: the dialog is still closing.
+        glib::idle_add_local_once(move || {
+            if let Some(this) = weak.upgrade().filter(|this| this.window.visible_dialog().is_none()) {
+                settings::ask_recovery_key(&this.window, &this.client, &id, this.toast.clone());
+            }
+        });
+    }
+
+    /// Shows the keys there are.
+    pub fn show_shortcuts(&self) {
+        shortcuts::show(&self.window);
     }
 
     fn accounts_changed(&self, settings: Option<Rc<settings::Dialog>>) {
@@ -2239,6 +2361,23 @@ mod tests {
         assert!(is_to_search(K::k, M::CONTROL_MASK) && is_to_search(K::K, M::CONTROL_MASK | M::LOCK_MASK));
         assert!(!is_to_search(K::k, M::empty()) && !is_to_search(K::K, M::CONTROL_MASK | M::SHIFT_MASK));
         assert!(!is_to_search(K::j, M::CONTROL_MASK));
+        assert!(is_to_search(K::f, M::CONTROL_MASK) && !is_to_search(K::f, M::ALT_MASK));
+        assert_eq!(is_to_neighbour(K::Down, M::ALT_MASK), Some(true));
+        assert_eq!(is_to_neighbour(K::Up, M::ALT_MASK | M::LOCK_MASK), Some(false));
+        // With any other key, or none, the arrows are the field's.
+        assert_eq!((is_to_neighbour(K::Up, M::empty()), is_to_neighbour(K::Up, M::ALT_MASK | M::SHIFT_MASK)), (None, None));
+    }
+
+    #[test]
+    fn the_chat_beside_is_the_next_of_the_list() {
+        let listed = ["a", "b", "c"];
+        assert_eq!(neighbour(&listed, Some(&"b"), true), Some(&"c"));
+        assert_eq!(neighbour(&listed, Some(&"b"), false), Some(&"a"));
+        // It ends where the list does.
+        assert_eq!((neighbour(&listed, Some(&"c"), true), neighbour(&listed, Some(&"a"), false)), (None, None));
+        // One that is not listed has none beside it.
+        assert_eq!((neighbour(&listed, None, true), neighbour(&listed, Some(&"z"), false)), (Some(&"a"), Some(&"a")));
+        assert_eq!(neighbour::<&str>(&[], None, true), None);
     }
 
     #[test]

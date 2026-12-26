@@ -13,7 +13,8 @@ use confluence_core::model::*;
 use super::{Place, administer, refusals};
 use crate::client::Client;
 use crate::contacts::{Chips, People, over_list};
-use crate::i18n::{tr, tr_dyn, trf};
+use crate::explain::explain;
+use crate::i18n::{tr, trf};
 use crate::toasts::{self, Toast};
 use crate::{fit, motion};
 
@@ -173,7 +174,7 @@ impl Adding {
                         _ => {}
                     }
                 }
-                Err(e) => (this.as_ref().map_or(&beneath, |this| &this.toast))(tr_dyn(&format!("{e:#}"))),
+                Err(e) => (this.as_ref().map_or(&beneath, |this| &this.toast))(explain(&e, "Could not add the person")),
             }
         });
     }
@@ -252,7 +253,7 @@ impl Adding {
             glib::spawn_future_local(async move {
                 let refused = match administer(&client, &place, action).await {
                     Ok(result) => refusals(&result, |_| Some(name.clone())),
-                    Err(e) => Some(tr_dyn(&format!("{e:#}"))),
+                    Err(e) => Some(explain(&e, "Could not send the invitation")),
                 };
                 if refused.is_none() {
                     added();

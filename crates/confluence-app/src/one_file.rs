@@ -10,7 +10,8 @@ use confluence_core::model::*;
 use confluence_core::paths;
 
 use crate::client::Client;
-use crate::i18n::{tr, tr_dyn};
+use crate::explain::explain;
+use crate::i18n::tr;
 use crate::toasts::Toast;
 use crate::transfers::Key;
 use crate::viewer;
@@ -100,7 +101,7 @@ pub async fn drop_file(client: &Client, (account, chat, message): Key, toast: &T
     match client.request(Request::DropMedia { account, chat, message }).await {
         Ok(_) => true,
         Err(e) => {
-            toast(tr_dyn(&format!("{e:#}")));
+            toast(explain(&e, "Could not delete the file"));
             false
         }
     }

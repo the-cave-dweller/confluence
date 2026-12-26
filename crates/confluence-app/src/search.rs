@@ -14,7 +14,8 @@ use crate::bubbles::one_line;
 use crate::chat_row::{self, Mark, Measure, Preview, list_time};
 use crate::chat_search::{excerpt, marked};
 use crate::client::Client;
-use crate::i18n::{tr, tr_dyn};
+use crate::explain::explain;
+use crate::i18n::tr;
 use crate::message_menu::text_of;
 use crate::paging::{self, Back};
 use crate::toasts::Toast;
@@ -444,7 +445,7 @@ impl Found {
                     Ok(_) => this.state.borrow_mut().merge.gave_up(&account),
                     Err(e) => {
                         this.state.borrow_mut().merge.gave_up(&account);
-                        (this.toast)(tr_dyn(&format!("{e:#}")));
+                        (this.toast)(explain(&e, "Could not search"));
                     }
                 }
                 this.fill();

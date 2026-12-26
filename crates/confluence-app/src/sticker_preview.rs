@@ -11,7 +11,8 @@ use gtk::{gdk, glib};
 
 use crate::ask::{self, Question};
 use crate::client::Client;
-use crate::i18n::{tr, tr_dyn, trn};
+use crate::explain::explain;
+use crate::i18n::{tr, trn};
 use crate::sticker_shelf::reachable;
 use crate::toasts::{self, Toast};
 use crate::{motion, network, pictures, sheet, stage};
@@ -199,7 +200,7 @@ impl Preview {
                         then(&this);
                     }
                 }
-                Err(e) => toast(tr_dyn(&format!("{e:#}"))),
+                Err(e) => toast(explain(&e, "Could not change the stickers")),
             }
         });
     }

@@ -12,6 +12,7 @@ use confluence_core::model::{Account, Protocol, Sticker, StickerGrouping, Sticke
 use gtk::{gdk, gio, glib};
 
 use crate::client::Client;
+use crate::empty_state::Empty;
 use crate::i18n::{tr, trf, trn};
 use crate::sticker_library::{self, Loader};
 use crate::sticker_panel::GROUPINGS;
@@ -106,11 +107,12 @@ impl StickerManager {
             ways.add_css_class(class);
         }
 
-        let empty = adw::StatusPage::new();
-        empty.set_icon_name(Some("confluence-sticker-symbolic"));
-        empty.set_title(tr("No stickers here"));
-        empty.set_description(Some(tr("Save the ones you receive, or import pictures and packs from the sticker panel.")));
-        empty.add_css_class("compact");
+        let empty = Empty::new(
+            "confluence-sticker-symbolic",
+            tr("No stickers here"),
+            Some(tr("Save the ones you receive, or import pictures and packs from the sticker panel.")),
+        );
+        let empty = empty.scrolling();
 
         // What can be done with the selection.
         let count = gtk::Label::new(None);

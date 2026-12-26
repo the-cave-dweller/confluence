@@ -445,6 +445,16 @@ button.to-end:hover {
   color: @accent_fg_color;
   background-color: @accent_bg_color;
 }
+/* What is done most with the message under the pointer */
+.hover-bar {
+  padding: 2px;
+  border-radius: 16px;
+}
+.hover-bar button {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+}
 /* Where the messages begin that are new */
 .unread-strip {
   padding: 4px;
@@ -1122,6 +1132,23 @@ row.account-row {
   border-radius: 16px;
   -gtk-icon-size: 16px;
 }
+.network-circle.large {
+  min-width: 72px;
+  min-height: 72px;
+  border-radius: 36px;
+  -gtk-icon-size: 36px;
+}
+.network-row {
+  min-height: 64px;
+}
+/* Two of them beside the circle of the welcome. */
+.network-circle.tiny {
+  min-width: 28px;
+  min-height: 28px;
+  border-radius: 14px;
+  -gtk-icon-size: 14px;
+  box-shadow: 0 1px 4px alpha(black, 0.2);
+}
 .state-dot {
   min-width: 10px;
   min-height: 10px;
@@ -1193,4 +1220,66 @@ button.shared-link {
 }
 .narrow button.shared-link {
   min-height: 36px;
+}
+
+/* Linking an account */
+/* The pencil of a field looks like a button, and is none. */
+.linking row.entry image.edit-icon {
+  opacity: 0;
+}
+.number-prefix {
+  min-width: 14px;
+}
+.step-circle {
+  min-width: 28px;
+  min-height: 28px;
+  border-radius: 14px;
+  font-weight: bold;
+  color: @accent_fg_color;
+  background-color: @accent_bg_color;
+}
+.done .step-circle {
+  color: @accent_color;
+  background-color: alpha(@accent_bg_color, 0.15);
+}
+.later .step-circle {
+  color: inherit;
+  background-color: alpha(currentColor, 0.1);
+}
+.done label,
+.later label {
+  opacity: 0.6;
+}
+.later .step-circle {
+  opacity: 1;
+}
+/* White whatever the theme: it is read by a camera. */
+.qr-card {
+  padding: 12px;
+  border-radius: 16px;
+  background-color: white;
+  box-shadow: 0 1px 4px alpha(black, 0.25);
+}
+.code-box {
+  min-width: 40px;
+  min-height: 52px;
+  border-radius: 10px;
+  font-size: 1.6em;
+  font-weight: bold;
+  background-color: @card_bg_color;
+  box-shadow: inset 0 0 0 1px alpha(currentColor, 0.15);
+}
+/* Eight of them beside each other on the narrowest phone. */
+.narrow .code-box {
+  min-width: 36px;
+}
+.code-boxes.expired {
+  opacity: 0.4;
+}
+.linked-mark {
+  min-width: 28px;
+  min-height: 28px;
+  border-radius: 14px;
+  color: @accent_fg_color;
+  background-color: @accent_bg_color;
 }

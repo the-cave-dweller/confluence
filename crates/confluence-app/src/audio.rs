@@ -17,7 +17,8 @@ use confluence_core::model::*;
 use confluence_core::paths;
 
 use crate::client::Client;
-use crate::i18n::{tr, tr_dyn};
+use crate::explain::explain;
+use crate::i18n::tr;
 use crate::toasts::Toast;
 use crate::transfers::{self, Key};
 
@@ -1130,7 +1131,7 @@ fn refresh(track: &mut Track, m: &Message) {
 pub fn tell_failed_fetch(toast: &Toast, error: &anyhow::Error) {
     let text = format!("{error:#}");
     if text != "Cancelled" && text != "The file is no longer on the server" {
-        toast(tr_dyn(&text));
+        toast(explain(error, "Could not download"));
     }
 }
 

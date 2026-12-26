@@ -13,8 +13,10 @@ use confluence_core::model::*;
 
 use crate::audio::{self, Queue, Track};
 use crate::bubbles::{Action, Context, clock, day_label, duration, has_file, kind_name};
+use crate::empty_state::Empty;
+use crate::explain::explain;
 use crate::fit::{Fit, Size};
-use crate::i18n::{tr, tr_dyn};
+use crate::i18n::tr;
 use crate::paging::{self, Back};
 use crate::toasts::Toast;
 use crate::transfers::{self, View};
@@ -267,23 +269,21 @@ impl SharedMedia {
             items.set_margin_start(6);
             items.set_margin_end(6);
             let clamp = adw::Clamp::new();
-            clamp.set_maximum_size(760);
+            clamp.set_maximum_size(860);
             clamp.set_child(Some(&items));
             let scroll = gtk::ScrolledWindow::new();
             scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
             scroll.set_child(Some(&clamp));
-            let none = adw::StatusPage::new();
             let (label, icon) = match kind {
                 Kind::Looks => (tr("Photos and videos"), "folder-pictures-symbolic"),
                 Kind::Files => (tr("Files"), "text-x-generic-symbolic"),
                 Kind::Sounds => (tr("Voice and audio"), "audio-x-generic-symbolic"),
                 Kind::Links => (tr("Links"), "insert-link-symbolic"),
             };
-            none.set_icon_name(Some(icon));
-            none.set_title(tr("No results"));
+            let none = Empty::new(icon, tr("No results"), None);
             let pages = gtk::Stack::new();
             pages.add_named(&scroll, Some("items"));
-            pages.add_named(&none, Some("none"));
+            pages.add_named(&none.scrolling(), Some("none"));
             let page = stack.add_titled(&pages, None, label);
             page.set_icon_name(Some(icon));
             (Tab { kind, pages, items, messages: RefCell::default(), back: RefCell::default() }, scroll)
@@ -353,7 +353,7 @@ impl SharedMedia {
                 Ok(_) => tab.back.borrow_mut().end(),
                 Err(e) => {
                     tab.back.borrow_mut().failed();
-                    (this.toast)(tr_dyn(&format!("{e:#}")));
+                    (this.toast)(explain(&e, "Could not load the list"));
                 }
             }
         });

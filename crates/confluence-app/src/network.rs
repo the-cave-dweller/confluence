@@ -2,10 +2,15 @@
 //! table itself is the one all the programs share.
 
 use confluence_core::model::{Account, Chat, Protocol};
-use confluence_core::network::{GENERIC_COLOR, GENERIC_ICON, NETWORKS, Network, effective_network, known};
+use confluence_core::network::{BEEPER_COLOR, GENERIC_COLOR, GENERIC_ICON, NETWORKS, Network, effective_network, known};
 use gtk::gdk;
+use gtk::prelude::*;
 
 use crate::i18n::tr;
+
+/// What an account of Beeper goes by beside the networks. No chat is of it:
+/// they are of the networks it leads to.
+pub const BEEPER: &str = "beeper";
 
 /// The network an account of this kind connects to. The demo account has one
 /// of its own, which is in no table.
@@ -43,6 +48,13 @@ pub fn short_label(account: &Account, accounts: &[Account]) -> String {
     if is_beeper(account) && only { tr("Beeper").to_string() } else { account.label.clone() }
 }
 
+/// What to call an account in a sentence: its network, or its address where
+/// there are several accounts of it.
+pub fn short_name(account: &Account, accounts: &[Account]) -> String {
+    let only = accounts.iter().filter(|a| id_of(a) == id_of(account)).count() <= 1;
+    if only { account_name(account).to_string() } else { account.label.clone() }
+}
+
 pub fn icon(protocol: Protocol) -> &'static str {
     entry(protocol).map_or("applications-science-symbolic", |network| network.icon)
 }
@@ -62,19 +74,40 @@ pub fn readable(color: gdk::RGBA, text: gdk::RGBA) -> gdk::RGBA {
     gdk::RGBA::new(lighter(color.red()), lighter(color.green()), lighter(color.blue()), color.alpha())
 }
 
+/// The network of an account, as the functions below know it.
+pub fn id_of(account: &Account) -> &'static str {
+    if is_beeper(account) { BEEPER } else { account.protocol.as_str() }
+}
+
+/// The icon of a network in a circle of its colour. `size` is one of the
+/// classes for that, or nothing for the usual one.
+pub fn circle(id: &str, size: &str) -> gtk::Image {
+    let icon = gtk::Image::from_icon_name(if id == Protocol::Demo.as_str() { icon(Protocol::Demo) } else { icon_of(id) });
+    for class in ["network-circle", &class_of(id), size].into_iter().filter(|class| !class.is_empty()) {
+        icon.add_css_class(class);
+    }
+    icon.set_halign(gtk::Align::Center);
+    icon.set_valign(gtk::Align::Center);
+    icon
+}
+
 /// The icon of the network a chat counts as, by its id.
 pub fn icon_of(id: &str) -> &'static str {
+    if id == BEEPER {
+        return "confluence-beeper-symbolic";
+    }
     known(id).map_or(GENERIC_ICON, |network| network.icon)
 }
 
 /// The style class that fills a widget with the colour of a network.
 pub fn class_of(id: &str) -> String {
-    format!("network-{}", known(id).map_or("other", |network| network.id))
+    let of = known(id).map(|network| network.id).or((id == BEEPER).then_some(BEEPER));
+    format!("network-{}", of.unwrap_or("other"))
 }
 
 /// The style sheet with those classes.
 pub fn css() -> String {
-    let colors = NETWORKS.iter().map(|network| (network.id, network.color)).chain([("", GENERIC_COLOR)]);
+    let colors = NETWORKS.iter().map(|network| (network.id, network.color)).chain([(BEEPER, BEEPER_COLOR), ("", GENERIC_COLOR)]);
     colors.map(|(id, color)| format!(".{} {{ background-color: {color}; }}\n", class_of(id))).collect()
 }
 
@@ -123,9 +156,16 @@ pub(crate) mod tests {
         assert_eq!(short_label(&other, &accounts), "b@example");
         assert_eq!(name_for(Protocol::Matrix, &accounts), tr("Beeper"));
         assert_eq!(name_for(Protocol::Matrix, &accounts[1..]), "Matrix");
+        assert_eq!((short_name(&accounts[0], &accounts), short_name(&other, &accounts)), (tr("Beeper").into(), "Matrix".into()));
         // With two of them the name says nothing.
         let two = [beeper("a"), beeper("c")];
         assert_eq!(short_label(&two[1], &two), "@c:Beeper.com");
+        assert_eq!(short_name(&two[1], &two), "@c:Beeper.com");
+        // It has a mark of its own, which is no network's.
+        assert_eq!((id_of(&two[0]), id_of(&other)), (BEEPER, "matrix"));
+        assert_eq!(class_of(BEEPER), "network-beeper");
+        assert_ne!(icon_of(BEEPER), icon_of("matrix"));
+        assert!(css().contains(&format!(".network-beeper {{ background-color: {BEEPER_COLOR}; }}")));
     }
 
     #[test]
