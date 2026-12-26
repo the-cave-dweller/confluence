@@ -898,16 +898,87 @@ button.call-back {
   padding-top: 2px;
 }
 
-.sticker-panel button.flat {
-  min-height: 28px;
-  min-width: 28px;
-  padding: 2px 6px;
+.sticker-search {
+  padding: 0 6px;
 }
-
-.sticker-panel button.sticker-cell {
-  padding: 2px;
+.sticker-search entry {
+  min-height: 44px;
+}
+.sticker-search button {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+}
+/* What is in sight, or what is shown of it */
+button.sticker-tab {
+  min-width: 44px;
+  min-height: 41px;
+  padding: 0;
+  border-radius: 9px 9px 0 0;
+  border-bottom: 3px solid transparent;
+}
+button.sticker-tab.on {
+  border-bottom-color: @accent_bg_color;
+}
+button.sticker-tab.chosen {
+  background-color: alpha(@accent_bg_color, 0.25);
+}
+button.sticker-source {
+  min-height: 36px;
+  padding: 0 8px;
+}
+.narrow button.sticker-source {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 6px;
+}
+button.sticker-cell {
+  padding: 4px;
   min-width: 0;
   min-height: 0;
+}
+
+/* A pack or a folder, with how it is on each network */
+.sticker-heading {
+  min-height: 36px;
+  padding: 0 4px 0 10px;
+}
+.narrow .sticker-heading {
+  min-height: 44px;
+}
+.sticker-heading .heading {
+  font-size: 0.95em;
+}
+.sticker-heading.put-away,
+.sticker-gap.put-away,
+.put-away button.sticker-cell {
+  opacity: 0.55;
+}
+.sticker-subheading {
+  padding: 6px 10px 2px 10px;
+}
+button.network-mark {
+  min-width: 44px;
+  min-height: 36px;
+  padding: 0;
+}
+.narrow button.network-mark {
+  min-height: 44px;
+}
+.sticker-rest {
+  padding-top: 8px;
+}
+/* One that is not here yet */
+.sticker-gap {
+  margin: 6px;
+  border-radius: 12px;
+  background-color: alpha(currentColor, 0.09);
+}
+button.sticker-cell .sticker-gap {
+  margin: 2px;
+}
+.person-tick.over-sticker:not(.on) {
+  background-color: alpha(@window_bg_color, 0.7);
 }
 
 /* Emoji to write with */
@@ -927,10 +998,33 @@ button.call-back {
   font-size: 1.7em;
 }
 .sticker-badge {
-  opacity: 0.75;
-  padding: 1px;
-  border-radius: 6px;
-  background-color: alpha(@window_bg_color, 0.7);
+  min-width: 16px;
+  min-height: 16px;
+  border-radius: 8px;
+  color: white;
+  -gtk-icon-size: 10px;
+}
+
+/* A sticker seen large */
+.sticker-preview {
+  padding: 0 24px 18px 24px;
+}
+button.preview-act {
+  min-width: 48px;
+  min-height: 48px;
+}
+button.preview-act.on {
+  color: @accent_color;
+}
+
+.sticker-manager {
+  padding: 10px 10px 0 10px;
+}
+.sticker-manager .ways button {
+  padding: 4px 6px;
+}
+.narrow .sticker-manager .ways button {
+  min-height: 36px;
 }
 
 /* The page about the look: a few messages over it, and small conversations for
@@ -990,14 +1084,6 @@ button.theme-mini:checked .mini-chat {
   min-width: 44px;
   min-height: 44px;
   padding: 0;
-}
-
-button.sticker-pick {
-  padding: 4px;
-}
-
-button.sticker-pick:checked {
-  background-color: alpha(@accent_bg_color, 0.35);
 }
 
 /* Settings */

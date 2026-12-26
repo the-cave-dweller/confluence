@@ -232,11 +232,6 @@ pub fn pop(widget: &impl IsA<gtk::Widget>) {
     play(widget, "m-pop", NORMAL);
 }
 
-/// The large view of a sticker, growing out of the small one held down.
-pub fn grow(widget: &impl IsA<gtk::Widget>) {
-    play(widget, "m-grow", NORMAL);
-}
-
 /// A picture or a video taking the whole window.
 pub fn open(widget: &impl IsA<gtk::Widget>) {
     play(widget, "m-open", SLOW);

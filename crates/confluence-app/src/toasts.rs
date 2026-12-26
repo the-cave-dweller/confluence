@@ -7,8 +7,13 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 
+use crate::i18n::tr;
+
 /// Tells the user something in passing.
 pub type Toast = Rc<dyn Fn(String)>;
+
+/// Tells the user of something that the second argument takes back.
+pub type Undoable = Rc<dyn Fn(String, Box<dyn Fn()>)>;
 
 /// How long one stays, in seconds.
 pub const USUAL: u32 = 5;
@@ -58,6 +63,18 @@ pub fn on(overlay: &adw::ToastOverlay, seconds: u32) -> Toast {
         if let Some(overlay) = overlay.upgrade() {
             overlay.add_toast(plain(&text, seconds));
         }
+    })
+}
+
+/// Shows texts on an overlay with a button that takes back what they tell.
+pub fn undoable(overlay: &adw::ToastOverlay, seconds: u32) -> Undoable {
+    let overlay = overlay.downgrade();
+    Rc::new(move |text, undo| {
+        let Some(overlay) = overlay.upgrade() else { return };
+        let toast = plain(&text, seconds);
+        toast.set_button_label(Some(tr("Undo")));
+        toast.connect_button_clicked(move |_| undo());
+        overlay.add_toast(toast);
     })
 }
 

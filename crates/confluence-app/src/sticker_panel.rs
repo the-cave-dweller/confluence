@@ -1,197 +1,181 @@
 //! The panel under the composer, with emoji and stickers. The library of these
-//! lives in the daemon and is shared by every account; here it is browsed by
-//! the network each sticker comes from, by category and pack, or searched.
+//! lives in the daemon and is shared by every account; here it is scrolled
+//! through by pack, by folder or all together, for one network or for all of
+//! them, or searched.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
+use confluence_core::ipc::feature;
+use confluence_core::model::{Account, Sticker, StickerGrouping};
+use gtk::glib;
 use gtk::prelude::*;
-use gtk::{gdk, gio, glib};
-use confluence_core::ipc::{Reply, Request};
-use confluence_core::model::{Account, Protocol, Sticker};
 
 use crate::client::Client;
 use crate::emoji::EmojiGrid;
-use crate::i18n::{tr, trf};
-use crate::toasts::Toast;
-use crate::{motion, network, pictures, stage};
+use crate::i18n::tr;
+use crate::sticker_library::{self, Loader};
+use crate::sticker_preview;
+use crate::sticker_shelf::{Filter, Icon, Key, MOODS, Source, View, settle_source};
+use crate::sticker_view::{Manner, StickerView};
+use crate::toasts::{Toast, Undoable};
+use crate::{fit, sheet, sticker_files};
 
-/// Side of a sticker in the grid, in pixels.
-const CELL: i32 = 60;
-/// Pixels decoded per thumbnail; twice the cell for dense screens.
-const THUMB: u32 = 128;
-/// Height of the grid: two rows and a hint of the third.
-const GRID_HEIGHT: i32 = 164;
-/// Side of the large view a held sticker opens.
-const PREVIEW: i32 = 220;
-/// Recently used stickers shown in their tab.
-const RECENT_LIMIT: usize = 40;
+/// Side of a sticker on a phone, where four go in a line, and where there is
+/// more room.
+const CELLS: (i32, i32) = (84, 72);
+/// Height of all of it on a phone, close to that of the keyboard it takes the
+/// place of, and where there is more room.
+const HEIGHTS: (i32, i32) = (320, 260);
+/// The icon of a pack in the strip.
+const STRIP_ICON: i32 = 32;
+/// Pixels a notch of the wheel moves the strip.
+const STEP: f64 = 60.0;
 
-/// Emotion categories, told by the emojis a sticker stands for. Each has
-/// the emoji shown on its tab, its name and the emojis that belong to it.
-const MOODS: [(&str, &str, &str); 6] = [
-    ("❤", "Love", "❤😍🥰😘💕💖💗💓💞💘💝😻🫶💋♥🩷💜💙💚🧡💛🤍🖤💑💏"),
-    ("😂", "Happy", "😀😃😄😁😆😂🤣😊🙂😉😎🤩😋😛😜🤪😺😸😹🙃☺😇🤭😅"),
-    ("😢", "Sad", "😢😭😞😔😟🙁☹😿🥺😥😓😩😫💔😪🥲"),
-    ("😠", "Angry", "😠😡🤬😤👿💢😾🙄😒🖕"),
-    ("🎉", "Celebration", "🎉🥳🎊🎂🎈🍾🥂🎁🏆👏🙌💃🕺✨🎆🎇"),
-    ("👋", "Greetings", "👋🤗🙏🤝👍🫡✌🤙💪😴🌙☀🌅🫂"),
+/// The ways the stickers are grouped, with their icons and names.
+pub const GROUPINGS: [(StickerGrouping, &str, &str); 3] = [
+    (StickerGrouping::Pack, "view-list-symbolic", "By pack"),
+    (StickerGrouping::Folder, "folder-symbolic", "By folder"),
+    (StickerGrouping::All, "view-grid-symbolic", "All together"),
 ];
 
+/// Something in the strip.
 #[derive(Clone, PartialEq, Debug)]
-enum Source {
-    All,
-    Network(Protocol),
-    /// Imported by the user; no network holds them.
-    Own,
-}
-
-#[derive(Clone, PartialEq)]
 enum Tab {
     Emoji,
-    Recent,
-    Favorites,
-    Everything,
-    Mood(usize),
-    Pack(String),
+    /// Goes to a section.
+    Section(Key),
+    /// Shows only these.
+    Only(Filter),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum Face {
+    Icon(Icon),
+    Text(&'static str),
 }
 
 #[derive(Default)]
 struct State {
-    all: Vec<Sticker>,
     accounts: Vec<Account>,
     source: Option<Source>,
     /// The user picked `source`; otherwise it is only where the panel
     /// opened, and follows the library as it grows.
     source_chosen: bool,
-    tab: Option<Tab>,
+    grouping: StickerGrouping,
+    filter: Option<Filter>,
     query: String,
-    loaded: bool,
-    thumbs: HashMap<String, gdk::Texture>,
+    /// The emoji are on show. Undecided until the library is known.
+    emoji: Option<bool>,
 }
 
 pub struct StickerPanel {
     pub root: gtk::Box,
-    sources: gtk::Box,
-    tabs: gtk::Box,
-    second_row: gtk::Stack,
     search: gtk::SearchEntry,
-    grid: gtk::FlowBox,
+    /// How the stickers are grouped: a button for each way or, on a phone, one
+    /// that asks.
+    ways: gtk::Box,
+    way: gtk::Button,
+    strip: gtk::Box,
+    strip_scroll: gtk::ScrolledWindow,
+    tabs: RefCell<Vec<(Tab, Face, gtk::Button)>>,
+    /// The network whose stickers are on show, where there are several.
+    source: gtk::Button,
+    source_icon: gtk::Image,
+    source_name: gtk::Label,
+    view: Rc<StickerView>,
+    empty: gtk::Label,
     emoji: Rc<EmojiGrid>,
     pages: gtk::Stack,
-    empty: gtk::Label,
+    loader: Rc<Loader>,
     client: Client,
     toast: Toast,
     on_pick: Rc<dyn Fn(String)>,
     state: RefCell<State>,
-    /// A reload is on its way.
-    reloading: Cell<bool>,
-    /// The library changed again while that reload was on its way.
+    /// It was opened once, and the library changed since while it was closed.
+    loaded: Cell<bool>,
     stale: Cell<bool>,
-    /// Previews open right now. Each hangs from a cell of the grid.
-    previews: Cell<u32>,
-    /// The grid has to be filled again once the previews are closed.
-    refill: Cell<bool>,
     me: Weak<StickerPanel>,
 }
 
-fn flat_entry(icon: &str, label: &str) -> gtk::Button {
-    let content = adw::ButtonContent::new();
-    content.set_icon_name(icon);
-    content.set_label(label);
-    content.set_halign(gtk::Align::Start);
-    let button = gtk::Button::new();
-    button.set_child(Some(&content));
-    button.add_css_class("flat");
-    button
-}
-
-/// Emojis compare without the variation selector and skin tone they may
-/// carry, which networks add or leave out freely.
-fn plain(text: &str) -> String {
-    text.chars().filter(|c| *c != '\u{fe0f}' && !('\u{1f3fb}'..='\u{1f3ff}').contains(c)).collect()
-}
-
-fn in_mood(sticker: &Sticker, mood: usize) -> bool {
-    let members = MOODS[mood].2;
-    sticker.keywords.iter().any(|k| plain(k).chars().any(|c| members.contains(c)))
-}
-
-/// The source to show among `list`: the one the user picked while it is
-/// still there, else the first, which is all of them when there are
-/// several. A source that was never picked is not held on to: with one
-/// network linked it is the only one, and the stickers imported later
-/// would stay out of sight behind it.
-fn settle_source(current: Option<&Source>, chosen: bool, list: &[Source]) -> Option<Source> {
-    current.filter(|source| chosen && list.contains(source)).or(list.first()).cloned()
-}
-
-fn in_source(sticker: &Sticker, source: &Source) -> bool {
-    match source {
-        Source::All => true,
-        Source::Network(protocol) => sticker.networks.contains(protocol),
-        Source::Own => sticker.networks.is_empty(),
+/// What the strip offers for these sections. `moods` are those some sticker is
+/// of, and `favorites` tells whether there are any.
+fn strip(grouping: StickerGrouping, sections: &[(Key, Icon, String)], moods: &[usize], favorites: bool) -> Vec<(Tab, Face, String)> {
+    let named = |icon| Face::Icon(Icon::Name(icon));
+    let mut tabs = vec![(Tab::Emoji, named("face-smile-symbolic"), tr("Emoji").to_string())];
+    let section = |(key, icon, title): &(Key, Icon, String)| (Tab::Section(key.clone()), Face::Icon(icon.clone()), title.clone());
+    let is_first = |(key, ..): &&(Key, Icon, String)| matches!(key, Key::Recent | Key::Favorites);
+    if grouping == StickerGrouping::Folder {
+        tabs.extend(sections.iter().map(section));
+        return tabs;
     }
+    tabs.extend(sections.iter().filter(is_first).map(section));
+    if grouping == StickerGrouping::All && favorites {
+        tabs.push((Tab::Only(Filter::Favorites), named("starred-symbolic"), tr("Favourites").to_string()));
+    }
+    tabs.extend(moods.iter().map(|&mood| (Tab::Only(Filter::Mood(mood)), Face::Text(MOODS[mood].0), tr(MOODS[mood].1).to_string())));
+    if grouping == StickerGrouping::Pack {
+        tabs.extend(sections.iter().filter(|one| !is_first(one)).map(section));
+    }
+    tabs
 }
 
 impl StickerPanel {
     /// `on_pick` receives the id of the sticker to send, and `on_emoji` the
     /// emoji to write.
-    pub fn new(client: Client, toast: Toast, on_pick: Rc<dyn Fn(String)>, on_emoji: impl Fn(&str) + 'static) -> Rc<StickerPanel> {
-        let sources = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        // There may be more networks than fit on a phone.
-        let source_scroll = gtk::ScrolledWindow::new();
-        source_scroll.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
-        source_scroll.set_hexpand(true);
-        source_scroll.set_child(Some(&sources));
-
-        let search_toggle = gtk::ToggleButton::new();
-        search_toggle.set_icon_name("system-search-symbolic");
-        search_toggle.set_tooltip_text(Some(tr("Search stickers")));
-        search_toggle.add_css_class("flat");
-
-        let import_files = flat_entry("document-open-symbolic", tr("Import pictures or packs…"));
-        let import_folder = flat_entry("folder-open-symbolic", tr("Import a folder…"));
-        let import_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        import_box.append(&import_files);
-        import_box.append(&import_folder);
-        let import_menu = gtk::Popover::new();
-        import_menu.set_child(Some(&import_box));
-        let import = gtk::MenuButton::new();
-        import.set_icon_name("list-add-symbolic");
-        import.set_tooltip_text(Some(tr("Add stickers")));
-        import.add_css_class("flat");
-        import.set_popover(Some(&import_menu));
-
-        let first_row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        first_row.append(&source_scroll);
-        first_row.append(&search_toggle);
-        first_row.append(&import);
-
-        // The second row holds the categories, or the search entry.
-        let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        let tab_scroll = gtk::ScrolledWindow::new();
-        tab_scroll.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
-        tab_scroll.set_child(Some(&tabs));
+    pub fn new(
+        client: Client,
+        toast: Toast,
+        undoable: Undoable,
+        on_pick: Rc<dyn Fn(String)>,
+        on_emoji: impl Fn(&str) + 'static,
+    ) -> Rc<StickerPanel> {
         let search = gtk::SearchEntry::new();
         search.set_placeholder_text(Some(tr("Emoji, pack or word")));
         search.set_hexpand(true);
-        let second_row = gtk::Stack::new();
-        second_row.add_named(&tab_scroll, Some("tabs"));
-        second_row.add_named(&search, Some("search"));
+        let ways = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        ways.add_css_class("linked");
+        let way = gtk::Button::new();
+        way.set_tooltip_text(Some(tr("Group the stickers")));
+        way.add_css_class("flat");
+        let import = gtk::Button::from_icon_name("list-add-symbolic");
+        import.set_tooltip_text(Some(tr("Add stickers")));
+        import.add_css_class("flat");
+        let first_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        first_row.add_css_class("sticker-search");
+        for part in [search.upcast_ref::<gtk::Widget>(), ways.upcast_ref(), way.upcast_ref(), import.upcast_ref()] {
+            first_row.append(part);
+        }
 
-        let grid = gtk::FlowBox::new();
-        grid.set_selection_mode(gtk::SelectionMode::None);
-        grid.set_homogeneous(true);
-        grid.set_min_children_per_line(4);
-        grid.set_max_children_per_line(16);
-        grid.set_valign(gtk::Align::Start);
-        grid.set_row_spacing(0);
-        grid.set_column_spacing(0);
-        let grid_scroll = gtk::ScrolledWindow::new();
-        grid_scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
-        grid_scroll.set_child(Some(&grid));
+        let strip = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        // There are more packs than fit in a line.
+        let strip_scroll = gtk::ScrolledWindow::new();
+        strip_scroll.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
+        strip_scroll.set_child(Some(&strip));
+        let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let adjustment = strip_scroll.hadjustment();
+        wheel.connect_scroll(move |wheel, _, dy| {
+            if dy == 0.0 || adjustment.upper() <= adjustment.page_size() {
+                return glib::Propagation::Proceed;
+            }
+            let step = if wheel.unit() == gtk::gdk::ScrollUnit::Wheel { STEP } else { 1.0 };
+            adjustment.set_value(adjustment.value() + dy * step);
+            glib::Propagation::Stop
+        });
+        strip_scroll.add_controller(wheel);
+
+        let source_icon = gtk::Image::new();
+        let source_name = gtk::Label::new(None);
+        source_name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let source_content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        source_content.append(&source_icon);
+        source_content.append(&source_name);
+        source_content.append(&gtk::Image::from_icon_name("pan-down-symbolic"));
+        let source = gtk::Button::new();
+        source.set_child(Some(&source_content));
+        source.add_css_class("flat");
+        source.add_css_class("sticker-source");
 
         let empty = gtk::Label::new(None);
         empty.set_wrap(true);
@@ -199,91 +183,149 @@ impl StickerPanel {
         empty.add_css_class("dim-label");
         empty.set_margin_start(24);
         empty.set_margin_end(24);
-
-        let pages = gtk::Stack::new();
-        pages.add_named(&grid_scroll, Some("grid"));
-        pages.add_named(&empty, Some("empty"));
         let emoji = EmojiGrid::new(on_emoji);
-        pages.add_named(&emoji.root, Some("emoji"));
-        pages.set_height_request(GRID_HEIGHT);
 
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        root.add_css_class("sticker-panel");
-        root.append(&first_row);
-        root.append(&second_row);
-        root.append(&pages);
-
-        let this = Rc::new_cyclic(|me| StickerPanel {
-            root,
-            sources,
-            tabs,
-            second_row,
-            search,
-            grid,
-            emoji,
-            pages,
-            empty,
-            client,
-            toast,
-            on_pick,
-            state: RefCell::new(State::default()),
-            reloading: Cell::new(false),
-            stale: Cell::new(false),
-            previews: Cell::new(0),
-            refill: Cell::new(false),
-            me: me.clone(),
-        });
-
-        let weak = this.me.clone();
-        search_toggle.connect_toggled(move |toggle| {
-            let Some(this) = weak.upgrade() else { return };
-            if toggle.is_active() {
-                this.second_row.set_visible_child_name("search");
-                this.search.grab_focus();
-            } else {
-                this.second_row.set_visible_child_name("tabs");
-                // Leaving the search shows the chosen category again.
-                this.search.set_text("");
+        let this = Rc::new_cyclic(|me: &Weak<StickerPanel>| {
+            let with = |f: fn(&StickerPanel, &Rc<Sticker>)| {
+                let weak = me.clone();
+                Box::new(move |sticker: &Rc<Sticker>| {
+                    if let Some(this) = weak.upgrade() {
+                        f(&this, sticker);
+                    }
+                })
+            };
+            let weak = me.clone();
+            let manner = Manner {
+                sides: CELLS,
+                all_networks: false,
+                tapped: with(|this, sticker| (this.on_pick)(sticker.id.clone())),
+                held: with(StickerPanel::preview),
+                moved: Box::new(move |_| {
+                    if let Some(this) = weak.upgrade() {
+                        this.mark_tab();
+                    }
+                }),
+                select: None,
+            };
+            let view = StickerView::new(client.clone(), toast.clone(), undoable, &empty, manner);
+            let weak = me.clone();
+            let loader = Loader::new(client.clone(), toast.clone(), move || {
+                if let Some(this) = weak.upgrade() {
+                    this.refresh(false);
+                }
+            });
+            StickerPanel {
+                root: gtk::Box::new(gtk::Orientation::Vertical, 0),
+                search,
+                ways,
+                way,
+                strip,
+                strip_scroll,
+                tabs: RefCell::default(),
+                source,
+                source_icon,
+                source_name,
+                view,
+                empty,
+                emoji,
+                pages: gtk::Stack::new(),
+                loader,
+                client,
+                toast,
+                on_pick,
+                state: RefCell::default(),
+                loaded: Cell::new(false),
+                stale: Cell::new(false),
+                me: me.clone(),
             }
         });
+        this.view.top.append(&this.source);
+        this.pages.add_named(&this.view.root, Some("stickers"));
+        this.pages.add_named(&this.emoji.root, Some("emoji"));
+        this.pages.set_vexpand(true);
+        this.root.add_css_class("sticker-panel");
+        this.root.append(&first_row);
+        this.root.append(&this.strip_scroll);
+        this.root.append(&this.pages);
+
         let weak = this.me.clone();
         this.search.connect_search_changed(move |entry| {
-            if let Some(this) = weak.upgrade() {
-                this.state.borrow_mut().query = entry.text().trim().to_lowercase();
-                this.fill();
-            }
-        });
-        this.search.connect_stop_search(move |_| search_toggle.set_active(false));
-
-        let (weak, menu) = (this.me.clone(), import_menu.clone());
-        import_files.connect_clicked(move |_| {
-            menu.popdown();
-            if let Some(this) = weak.upgrade() {
-                this.pick_files();
+            let Some(this) = weak.upgrade() else { return };
+            let query = entry.text().trim().to_lowercase();
+            let before = std::mem::replace(&mut this.state.borrow_mut().query, query);
+            if this.state.borrow().query != before {
+                this.refresh(true);
             }
         });
         let weak = this.me.clone();
-        import_folder.connect_clicked(move |_| {
-            import_menu.popdown();
+        this.source.connect_clicked(move |button| {
             if let Some(this) = weak.upgrade() {
-                this.pick_folder();
+                this.choose_source(button);
             }
         });
+        let mut first: Option<gtk::ToggleButton> = None;
+        for (grouping, icon, name) in GROUPINGS {
+            let button = gtk::ToggleButton::new();
+            button.set_icon_name(icon);
+            button.set_tooltip_text(Some(tr(name)));
+            button.set_group(first.as_ref());
+            let weak = this.me.clone();
+            button.connect_clicked(move |button| {
+                if let Some(this) = weak.upgrade().filter(|_| button.is_active()) {
+                    this.group(grouping);
+                }
+            });
+            this.ways.append(&button);
+            first.get_or_insert(button);
+        }
+        let weak = this.me.clone();
+        this.way.connect_clicked(move |button| {
+            let Some(this) = weak.upgrade() else { return };
+            let current = this.state.borrow().grouping;
+            let choices = GROUPINGS.map(|(grouping, icon, name)| (icon, tr(name).to_string(), grouping == current));
+            let weak = this.me.clone();
+            sheet::choose(button, &choices, move |at| {
+                if let Some(this) = weak.upgrade() {
+                    this.group(GROUPINGS[at].0);
+                }
+            });
+        });
+        let weak = this.me.clone();
+        import.connect_clicked(move |button| {
+            let choices = [
+                ("document-open-symbolic", tr("Import pictures or packs…").to_string(), false),
+                ("folder-open-symbolic", tr("Import a folder…").to_string(), false),
+            ];
+            let weak = weak.clone();
+            sheet::choose(button, &choices, move |at| {
+                let Some(this) = weak.upgrade() else { return };
+                let import = if at == 0 { sticker_files::import_files } else { sticker_files::import_folder };
+                import(&this.root, &this.client, &this.toast);
+            });
+        });
+        this.refit();
         this
     }
 
-    /// Loads the library the first time the panel is shown.
+    /// Loads the library the first time the panel is shown, when it changed
+    /// since the last time, and when it could not be had then.
     pub fn ensure_loaded(&self) {
-        if !self.state.borrow().loaded {
-            self.reload();
+        let is_new = !self.loaded.replace(true);
+        if is_new {
+            self.refresh(true);
+        }
+        let is_stale = self.stale.replace(false);
+        if is_new || is_stale || self.loader.has_failed() {
+            self.loader.reload();
         }
     }
 
     /// The daemon reported a change in the library.
     pub fn changed(&self) {
-        if self.state.borrow().loaded {
-            self.reload();
+        if !self.loaded.get() {
+            return;
         }
+        if self.root.is_mapped() { self.loader.reload() } else { self.stale.set(true) }
     }
 
     /// The linked accounts changed: they decide which networks are offered.
@@ -292,499 +334,282 @@ impl StickerPanel {
             return;
         }
         self.state.borrow_mut().accounts = accounts.to_vec();
-        if self.state.borrow().loaded {
-            self.rebuild();
+        if self.loaded.get() {
+            self.refresh(false);
         }
     }
 
-    fn reload(&self) {
-        if self.reloading.replace(true) {
-            // One more reload after this one covers any number of changes.
-            self.stale.set(true);
+    /// The grouping that is kept, which may have been chosen somewhere else.
+    pub fn set_grouping(&self, grouping: StickerGrouping) {
+        if self.state.borrow().grouping == grouping {
             return;
         }
-        let (client, weak) = (self.client.clone(), self.me.clone());
-        glib::spawn_future_local(async move {
-            let reply = client.request(Request::ListStickers).await;
-            let Some(this) = weak.upgrade() else { return };
-            this.reloading.set(false);
-            if this.stale.replace(false) {
-                this.reload();
-                return;
+        {
+            let mut state = self.state.borrow_mut();
+            state.grouping = grouping;
+            state.filter = None;
+        }
+        if self.loaded.get() {
+            self.refresh(true);
+        }
+    }
+
+    /// The window became a phone's, or no longer is one.
+    pub fn refit(&self) {
+        let wide = fit::is_wide();
+        self.root.set_height_request(if wide { HEIGHTS.1 } else { HEIGHTS.0 });
+        self.source_name.set_visible(wide);
+        self.show_grouping();
+        self.view.refit();
+    }
+
+    /// Goes back one step within the panel. False when there is nothing to go
+    /// back from.
+    pub fn back(&self) -> bool {
+        let is_searching = !self.search.text().is_empty();
+        if is_searching {
+            self.search.set_text("");
+        }
+        is_searching
+    }
+
+    /// Runs `f` when Escape is pressed in the search.
+    pub fn on_stop(&self, f: impl Fn() + 'static) {
+        self.search.connect_stop_search(move |_| f());
+    }
+
+    /// Shows how the stickers are grouped, where that can be chosen.
+    fn show_grouping(&self) {
+        let can = self.client.has(feature::PACKS) && self.client.has(feature::SETTINGS);
+        let (wide, grouping) = (fit::is_wide(), self.state.borrow().grouping);
+        self.ways.set_visible(can && wide);
+        self.way.set_visible(can && !wide);
+        let mut next = self.ways.first_child();
+        for (one, icon, name) in GROUPINGS {
+            let Some(button) = next.and_downcast::<gtk::ToggleButton>() else { return };
+            button.set_active(one == grouping);
+            if one == grouping {
+                self.way.set_icon_name(icon);
+                self.way.set_tooltip_text(Some(&format!("{}: {}", tr("Group the stickers"), tr(name))));
             }
-            match reply {
-                Ok(Reply::Stickers { stickers }) => {
-                    {
-                        let mut st = this.state.borrow_mut();
-                        st.thumbs.retain(|id, _| stickers.iter().any(|s| s.id == *id));
-                        st.all = stickers;
-                        st.loaded = true;
-                    }
-                    this.rebuild();
-                }
-                Ok(_) => {}
-                Err(e) => (this.toast)(format!("{e:#}")),
+            next = button.next_sibling();
+        }
+    }
+
+    fn group(&self, grouping: StickerGrouping) {
+        let before = self.state.borrow().grouping;
+        if before == grouping {
+            return;
+        }
+        self.set_grouping(grouping);
+        let weak = self.me.clone();
+        sticker_library::keep_grouping(&self.client, grouping, &self.toast, move || {
+            if let Some(this) = weak.upgrade() {
+                this.set_grouping(before);
             }
         });
     }
 
-    /// The sources worth a button: every network that is linked or has
-    /// stickers, and the user's own imports when there are any.
-    fn source_list(&self) -> Vec<Source> {
-        let st = self.state.borrow();
-        let mut networks = network::linked(&st.accounts);
-        for protocol in st.all.iter().flat_map(|s| s.networks.iter()) {
-            if !networks.contains(protocol) {
-                networks.push(*protocol);
-            }
-        }
-        let mut list: Vec<Source> = networks.into_iter().map(Source::Network).collect();
-        if st.all.iter().any(|s| s.networks.is_empty()) {
-            list.push(Source::Own);
-        }
-        // With a single source there is nothing to tell apart.
-        if list.len() > 1 {
-            list.insert(0, Source::All);
-        }
-        list
-    }
-
-    fn in_view(&self) -> Vec<Sticker> {
-        let st = self.state.borrow();
-        let source = st.source.clone().unwrap_or(Source::All);
-        st.all.iter().filter(|s| in_source(s, &source)).cloned().collect()
-    }
-
-    fn matches(&self, sticker: &Sticker, query: &str) -> bool {
-        let query = plain(query);
-        if sticker.pack.as_ref().is_some_and(|p| p.to_lowercase().contains(&query)) {
-            return true;
-        }
-        if sticker.keywords.iter().any(|k| plain(&k.to_lowercase()).contains(&query)) {
-            return true;
-        }
-        // A category's name finds the stickers of that category.
-        let by_mood = MOODS.iter().enumerate().any(|(i, (_, name, _))| {
-            let named = name.to_lowercase().starts_with(&query) || tr(name).to_lowercase().starts_with(&query);
-            named && in_mood(sticker, i)
-        });
-        let accounts = &self.state.borrow().accounts;
-        by_mood || sticker.networks.iter().any(|n| network::name_for(*n, accounts).to_lowercase().starts_with(&query))
-    }
-
-    fn shown(&self) -> Vec<Sticker> {
-        let view = self.in_view();
-        let (tab, query) = {
-            let st = self.state.borrow();
-            (st.tab.clone().unwrap_or(Tab::Everything), st.query.clone())
+    fn choose_source(&self, button: &gtk::Button) {
+        let (sources, accounts, current) = {
+            let state = self.state.borrow();
+            (self.loader.library().sources(&state.accounts), state.accounts.clone(), state.source.clone())
         };
-        if !query.is_empty() {
-            return view.into_iter().filter(|s| self.matches(s, &query)).collect();
+        let choices: Vec<(&str, String, bool)> = sources
+            .iter()
+            .map(|source| {
+                let (icon, name) = source.face(&accounts);
+                (icon, name.to_string(), Some(source) == current.as_ref())
+            })
+            .collect();
+        let weak = self.me.clone();
+        sheet::choose(button, &choices, move |at| {
+            let Some(this) = weak.upgrade() else { return };
+            {
+                let mut state = this.state.borrow_mut();
+                state.source = Some(sources[at].clone());
+                state.source_chosen = true;
+                state.filter = None;
+            }
+            this.refresh(true);
+        });
+    }
+
+    /// Shows what the library has now. `anew` when something else is looked at,
+    /// from its beginning.
+    fn refresh(&self, anew: bool) {
+        let library = self.loader.library();
+        let mut state = self.state.borrow_mut();
+        let sources = library.sources(&state.accounts);
+        let settled = settle_source(state.source.as_ref(), state.source_chosen, &sources);
+        if settled != state.source {
+            state.source = settled;
+            state.source_chosen = false;
+        }
+        let source = state.source.clone().unwrap_or(Source::All);
+        let moods = library.moods(&source);
+        if matches!(state.filter, Some(Filter::Mood(mood)) if !moods.contains(&mood)) {
+            state.filter = None;
+        }
+        if library.is_known() && state.emoji.is_none() {
+            // There is nothing else to begin with.
+            state.emoji = Some(library.stickers().is_empty());
+        }
+        let is_emoji = state.emoji.unwrap_or(false);
+        let grouping = if library.has_packs() { state.grouping } else { StickerGrouping::Pack };
+        let (query, accounts, filter) = (state.query.clone(), state.accounts.clone(), state.filter);
+        drop(state);
+
+        // Where a sticker comes from only needs marking among several networks.
+        let badges = sources.len() > 1 && source == Source::All;
+        let (icon, name) = source.face(&accounts);
+        self.source_icon.set_icon_name(Some(icon));
+        self.source_name.set_text(name);
+        self.source.set_tooltip_text(Some(name));
+        self.source.update_property(&[gtk::accessible::Property::Label(name)]);
+        self.source.set_visible(sources.len() > 1);
+        self.empty.set_text(if query.is_empty() {
+            tr("No stickers yet. Save the ones you receive, or import pictures and packs with +.")
+        } else {
+            tr("No sticker matches.")
+        });
+        let view = |query, filter| View { source: &source, grouping, filter, query, accounts: &accounts, with_empty: false };
+        self.view.show(&library, &view(&query, filter), badges, anew);
+        self.show_grouping();
+
+        // The strip stays as it is while something is looked for, or only some
+        // are shown.
+        let favorites = library.stickers().iter().any(|sticker| sticker.favorite && source.holds(sticker));
+        let sections = library.sections(&view("", None));
+        let sections: Vec<_> =
+            sections.into_iter().filter(|s| s.key != Key::Loading).map(|s| (s.key, s.icon, s.title)).collect();
+        self.show_strip(strip(grouping, &sections, &moods, favorites));
+        if is_emoji {
+            self.emoji.look_for(&query);
+        }
+        self.pages.set_visible_child_name(if is_emoji { "emoji" } else { "stickers" });
+        self.mark_tab();
+    }
+
+    fn show_strip(&self, wanted: Vec<(Tab, Face, String)>) {
+        let same = {
+            let tabs = self.tabs.borrow();
+            tabs.len() == wanted.len() && tabs.iter().zip(&wanted).all(|((tab, face, _), (other, looks, _))| tab == other && face == looks)
+        };
+        if !same {
+            let had_focus = self.strip.focus_child().is_some();
+            for (_, _, button) in self.tabs.take() {
+                self.strip.remove(&button);
+            }
+            for (tab, face, _) in &wanted {
+                let button = gtk::Button::new();
+                match face {
+                    Face::Text(text) => button.set_label(text),
+                    Face::Icon(icon) => {
+                        let image = gtk::Image::new();
+                        if matches!(icon, Icon::File(_)) {
+                            image.set_pixel_size(STRIP_ICON);
+                        }
+                        self.view.show_icon(icon, &image);
+                        button.set_child(Some(&image));
+                    }
+                }
+                button.add_css_class("flat");
+                button.add_css_class("sticker-tab");
+                let (weak, target) = (self.me.clone(), tab.clone());
+                button.connect_clicked(move |_| {
+                    if let Some(this) = weak.upgrade() {
+                        this.turn_to(&target);
+                    }
+                });
+                self.strip.append(&button);
+                self.tabs.borrow_mut().push((tab.clone(), face.clone(), button));
+            }
+            if had_focus && let Some((_, _, button)) = self.tabs.borrow().first() {
+                button.grab_focus();
+            }
+        }
+        for ((_, _, button), (_, _, name)) in self.tabs.borrow().iter().zip(&wanted) {
+            button.set_tooltip_text(Some(name));
+            button.update_property(&[gtk::accessible::Property::Label(name)]);
+        }
+    }
+
+    fn turn_to(&self, tab: &Tab) {
+        // The rest of what is written is no longer looked for.
+        let was_searching = !self.state.borrow().query.is_empty() && *tab != Tab::Emoji;
+        let was_emoji = self.state.borrow().emoji == Some(true);
+        {
+            let mut state = self.state.borrow_mut();
+            state.emoji = Some(*tab == Tab::Emoji);
+            if was_searching {
+                state.query.clear();
+            }
+        }
+        if was_searching {
+            self.search.set_text("");
         }
         match tab {
-            // The daemon lists the most recently used first.
-            Tab::Recent => view.into_iter().filter(|s| s.last_used > 0).take(RECENT_LIMIT).collect(),
-            Tab::Favorites => view.into_iter().filter(|s| s.favorite).collect(),
-            Tab::Everything | Tab::Emoji => view,
-            Tab::Mood(mood) => view.into_iter().filter(|s| in_mood(s, mood)).collect(),
-            Tab::Pack(name) => view.into_iter().filter(|s| s.pack.as_ref() == Some(&name)).collect(),
+            Tab::Emoji => self.refresh(false),
+            Tab::Only(filter) => {
+                {
+                    let mut state = self.state.borrow_mut();
+                    // Again, it is taken off.
+                    state.filter = Some(*filter).filter(|filter| was_emoji || state.filter != Some(*filter));
+                }
+                self.refresh(true);
+            }
+            Tab::Section(key) => {
+                // One with nothing among those shown is gone to all the same.
+                let is_hidden = !was_searching && !self.view.has(key) && self.state.borrow_mut().filter.take().is_some();
+                if was_searching || was_emoji || is_hidden {
+                    self.refresh(was_searching || is_hidden);
+                }
+                self.view.go_to(key);
+            }
         }
     }
 
-    fn rebuild(&self) {
-        let list = self.source_list();
-        let source = {
-            let mut st = self.state.borrow_mut();
-            let settled = settle_source(st.source.as_ref(), st.source_chosen, &list);
-            if settled != st.source {
-                st.source = settled;
-                st.source_chosen = false;
-            }
-            st.source.clone().unwrap_or(Source::All)
+    /// Underlines what is in sight, in the strip.
+    fn mark_tab(&self) {
+        let (is_emoji, filter) = {
+            let state = self.state.borrow();
+            (state.emoji == Some(true), state.filter.filter(|_| state.query.is_empty()))
         };
-
-        while let Some(child) = self.sources.first_child() {
-            self.sources.remove(&child);
-        }
-        let accounts = self.state.borrow().accounts.clone();
-        let mut group: Option<gtk::ToggleButton> = None;
-        for item in &list {
-            let (icon, tip) = match item {
-                Source::All => ("view-app-grid-symbolic", tr("All networks")),
-                Source::Network(protocol) => (network::icon(*protocol), network::name_for(*protocol, &accounts)),
-                Source::Own => ("folder-pictures-symbolic", tr("My stickers")),
+        let current = self.view.current();
+        let mut seen = None;
+        for (tab, _, button) in self.tabs.borrow().iter() {
+            let is_on = match tab {
+                Tab::Emoji => is_emoji,
+                Tab::Section(key) => !is_emoji && current.as_ref() == Some(key),
+                Tab::Only(only) => !is_emoji && filter == Some(*only),
             };
-            let button = gtk::ToggleButton::new();
-            button.set_icon_name(icon);
-            button.set_tooltip_text(Some(tip));
-            button.add_css_class("flat");
-            button.set_group(group.as_ref());
-            button.set_active(*item == source);
-            let (weak, target) = (self.me.clone(), item.clone());
-            button.connect_toggled(move |b| {
-                if !b.is_active() {
-                    return;
-                }
-                if let Some(this) = weak.upgrade() {
-                    {
-                        let mut st = this.state.borrow_mut();
-                        st.source = Some(target.clone());
-                        st.source_chosen = true;
-                        // No emoji is of a network: these are its stickers.
-                        st.tab.take_if(|tab| *tab == Tab::Emoji);
-                    }
-                    this.rebuild_tabs();
-                }
-            });
-            self.sources.append(&button);
-            group.get_or_insert(button);
-        }
-        self.sources.set_visible(list.len() > 1);
-        self.rebuild_tabs();
-    }
-
-    fn rebuild_tabs(&self) {
-        let view = self.in_view();
-        let mut packs: Vec<String> = Vec::new();
-        for pack in view.iter().filter_map(|s| s.pack.as_ref()) {
-            if !packs.contains(pack) {
-                packs.push(pack.clone());
+            let class = if matches!(tab, Tab::Only(_)) { "chosen" } else { "on" };
+            if is_on { button.add_css_class(class) } else { button.remove_css_class(class) }
+            button.update_state(&[gtk::accessible::State::Selected(Some(is_on))]);
+            if is_on && class == "on" {
+                seen = Some(button.clone());
             }
         }
-        packs.sort_by_key(|p| p.to_lowercase());
-        let moods: Vec<usize> = (0..MOODS.len()).filter(|m| view.iter().any(|s| in_mood(s, *m))).collect();
-
-        let tab = {
-            let mut st = self.state.borrow_mut();
-            let keep = match &st.tab {
-                Some(Tab::Pack(name)) => packs.contains(name),
-                Some(Tab::Mood(mood)) => moods.contains(mood),
-                Some(_) => true,
-                None => false,
-            };
-            if !keep {
-                // Open on what is most likely wanted and not empty.
-                st.tab = Some(if view.iter().any(|s| s.last_used > 0) {
-                    Tab::Recent
-                } else if view.iter().any(|s| s.favorite) {
-                    Tab::Favorites
-                } else if view.is_empty() {
-                    Tab::Emoji
-                } else {
-                    Tab::Everything
-                });
-            }
-            st.tab.clone().unwrap_or(Tab::Everything)
-        };
-
-        while let Some(child) = self.tabs.first_child() {
-            self.tabs.remove(&child);
-        }
-        let mut group: Option<gtk::ToggleButton> = None;
-        let mut add = |button: gtk::ToggleButton, tip: &str, target: Tab| {
-            button.add_css_class("flat");
-            button.add_css_class("sticker-tab");
-            button.set_tooltip_text(Some(tip));
-            button.set_group(group.as_ref());
-            button.set_active(target == tab);
-            let weak = self.me.clone();
-            button.connect_toggled(move |b| {
-                if !b.is_active() {
-                    return;
-                }
-                if let Some(this) = weak.upgrade() {
-                    this.state.borrow_mut().tab = Some(target.clone());
-                    this.fill();
-                }
-            });
-            self.tabs.append(&button);
-            group.get_or_insert(button);
-        };
-        for (icon, tip, target) in [
-            ("face-smile-symbolic", tr("Emoji"), Tab::Emoji),
-            ("document-open-recent-symbolic", tr("Recent"), Tab::Recent),
-            ("starred-symbolic", tr("Favourites"), Tab::Favorites),
-            ("view-grid-symbolic", tr("All stickers"), Tab::Everything),
-        ] {
-            let button = gtk::ToggleButton::new();
-            button.set_icon_name(icon);
-            add(button, tip, target);
-        }
-        for mood in moods {
-            add(gtk::ToggleButton::with_label(MOODS[mood].0), tr(MOODS[mood].1), Tab::Mood(mood));
-        }
-        for pack in packs {
-            add(gtk::ToggleButton::with_label(&pack), &pack, Tab::Pack(pack.clone()));
-        }
-        self.fill();
-    }
-
-    fn fill(&self) {
-        if self.previews.get() > 0 {
-            // An open preview hangs from one of the cells: they stay until
-            // it closes, and the grid is filled then.
-            self.refill.set(true);
-            return;
-        }
-        while let Some(child) = self.grid.first_child() {
-            self.grid.remove(&child);
-        }
-        if self.state.borrow().tab == Some(Tab::Emoji) {
-            self.emoji.look_for(&self.state.borrow().query);
-            self.pages.set_visible_child_name("emoji");
-            return;
-        }
-        let stickers = self.shown();
-        if stickers.is_empty() {
-            let st = self.state.borrow();
-            self.empty.set_text(if !st.query.is_empty() {
-                tr("No sticker matches.")
-            } else {
-                match st.tab {
-                    Some(Tab::Recent) => tr("The stickers you send appear here."),
-                    Some(Tab::Favorites) => tr("Hold a sticker to add it to your favourites."),
-                    _ => tr("No stickers yet. Save the ones you receive, or import pictures and packs with +."),
-                }
-            });
-            self.pages.set_visible_child_name("empty");
-            return;
-        }
-        self.pages.set_visible_child_name("grid");
-        // Where a sticker comes from only needs marking among several networks.
-        let badges = self.state.borrow().source == Some(Source::All);
-        for sticker in stickers {
-            self.grid.insert(&self.cell(&sticker, badges), -1);
+        let bounds = seen.and_then(|button| button.compute_bounds(&self.strip));
+        if let Some(bounds) = bounds.filter(|bounds| bounds.width() > 0.0) {
+            let (left, right) = (bounds.x() as f64, (bounds.x() + bounds.width()) as f64);
+            self.strip_scroll.hadjustment().clamp_page(left, right);
         }
     }
 
-    fn cell(&self, sticker: &Sticker, badge: bool) -> gtk::Widget {
-        let picture = gtk::Picture::new();
-        picture.set_can_shrink(true);
-        picture.set_size_request(CELL, CELL);
-        let cached = self.state.borrow().thumbs.get(&sticker.id).cloned();
-        match cached {
-            Some(texture) => picture.set_paintable(Some(&texture)),
-            None => {
-                let (weak, shown, id, path) = (self.me.clone(), picture.downgrade(), sticker.id.clone(), sticker.path.clone());
-                glib::spawn_future_local(async move {
-                    let Some(texture) = pictures::thumbnail(path, THUMB).await else { return };
-                    if let Some(shown) = shown.upgrade() {
-                        shown.set_paintable(Some(&texture));
-                    }
-                    if let Some(this) = weak.upgrade() {
-                        this.state.borrow_mut().thumbs.insert(id, texture);
-                    }
-                });
-            }
-        }
-        let overlay = gtk::Overlay::new();
-        overlay.set_child(Some(&picture));
-        if let Some(protocol) = sticker.networks.first().filter(|_| badge) {
-            let mark = gtk::Image::from_icon_name(network::icon(*protocol));
-            mark.set_pixel_size(12);
-            mark.set_halign(gtk::Align::End);
-            mark.set_valign(gtk::Align::End);
-            mark.add_css_class("sticker-badge");
-            overlay.add_overlay(&mark);
-        }
-        let button = gtk::Button::new();
-        button.set_child(Some(&overlay));
-        button.add_css_class("flat");
-        button.add_css_class("sticker-cell");
+    /// The sticker seen large, with what can be done with it.
+    fn preview(&self, sticker: &Rc<Sticker>) {
         let (on_pick, id) = (self.on_pick.clone(), sticker.id.clone());
-        button.connect_clicked(move |_| on_pick(id.clone()));
-
-        // Holding or right-clicking opens the sticker's own menu.
-        let long_press = gtk::GestureLongPress::new();
-        let (weak, target, held) = (self.me.clone(), button.downgrade(), sticker.clone());
-        long_press.connect_pressed(move |gesture, _, _| {
-            gesture.set_state(gtk::EventSequenceState::Claimed);
-            if let (Some(this), Some(button)) = (weak.upgrade(), target.upgrade()) {
-                this.menu(&button, &held);
-            }
-        });
-        button.add_controller(long_press);
-        let right_click = gtk::GestureClick::new();
-        right_click.set_button(gdk::BUTTON_SECONDARY);
-        let (weak, target, held) = (self.me.clone(), button.downgrade(), sticker.clone());
-        right_click.connect_pressed(move |gesture, _, _, _| {
-            gesture.set_state(gtk::EventSequenceState::Claimed);
-            if let (Some(this), Some(button)) = (weak.upgrade(), target.upgrade()) {
-                this.menu(&button, &held);
-            }
-        });
-        button.add_controller(right_click);
-        button.upcast()
-    }
-
-    /// The sticker seen large, animated if it is, with what can be done
-    /// with it. It stays until an action is chosen or it is dismissed.
-    fn menu(&self, parent: &gtk::Button, sticker: &Sticker) {
-        let popover = gtk::Popover::new();
-        popover.set_parent(parent);
-        popover.set_position(gtk::PositionType::Top);
-        popover.add_css_class("sticker-preview");
-        let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
-
-        let picture = gtk::Picture::new();
-        picture.set_can_shrink(true);
-        // A picture asks for the size of its image; laid over a box of a
-        // fixed size it takes that size instead.
-        let area = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        area.set_size_request(PREVIEW, PREVIEW);
-        let frame = gtk::Overlay::new();
-        frame.set_child(Some(&area));
-        frame.add_overlay(&picture);
-        frame.set_halign(gtk::Align::Center);
-        // The small version shows at once; the full one replaces it.
-        if let Some(texture) = self.state.borrow().thumbs.get(&sticker.id) {
-            picture.set_paintable(Some(texture));
-        }
-        let (shown, path) = (picture.downgrade(), sticker.path.clone());
-        glib::idle_add_local_once(move || {
-            let Some(shown) = shown.upgrade() else { return };
-            if let Some(texture) = pictures::load(&path) {
-                shown.set_paintable(Some(&texture));
-            }
-            stage::animate(&shown, &path, stage::Role::Opened);
-        });
-        column.append(&frame);
-
-        // What it stands for and where it comes from.
-        let mut about: Vec<String> = sticker.keywords.iter().take(6).cloned().collect();
-        if let Some(pack) = &sticker.pack {
-            about.push(pack.clone());
-        }
-        if !about.is_empty() {
-            let caption = gtk::Label::new(Some(&about.join("  ")));
-            caption.add_css_class("caption");
-            caption.add_css_class("dim-label");
-            caption.set_wrap(true);
-            caption.set_max_width_chars(28);
-            caption.set_justify(gtk::Justification::Center);
-            column.append(&caption);
-        }
-
-        let send = flat_entry("confluence-send-symbolic", tr("Send"));
-        // The popover owns its buttons: holding it from them would keep it,
-        // the picture and its animation alive after it closed.
-        let (on_pick, pop, id) = (self.on_pick.clone(), popover.downgrade(), sticker.id.clone());
-        send.connect_clicked(move |_| {
-            if let Some(pop) = pop.upgrade() {
-                pop.popdown();
-            }
-            on_pick(id.clone());
-        });
-        column.append(&send);
-
-        let add = |button: gtk::Button, request: Request| {
-            let (client, pop) = (self.client.clone(), popover.downgrade());
-            button.connect_clicked(move |_| {
-                if let Some(pop) = pop.upgrade() {
-                    pop.popdown();
-                }
-                client.send(request.clone());
-            });
-            column.append(&button);
-        };
-        let favorite = if sticker.favorite {
-            flat_entry("non-starred-symbolic", tr("Remove from favourites"))
-        } else {
-            flat_entry("starred-symbolic", tr("Add to favourites"))
-        };
-        add(favorite, Request::SetStickerFavorite { sticker: sticker.id.clone(), favorite: !sticker.favorite });
-        // It can be kept in each linked network that does not hold it yet.
         let accounts = self.state.borrow().accounts.clone();
-        for protocol in network::linked(&accounts).into_iter().filter(|p| !sticker.networks.contains(p)) {
-            let label = trf("Save in {}", network::name_for(protocol, &accounts));
-            let request = Request::FileSticker { sticker: sticker.id.clone(), network: protocol, favorite: true };
-            add(flat_entry(network::icon(protocol), &label), request);
-        }
-        add(flat_entry("user-trash-symbolic", tr("Delete sticker")), Request::RemoveSticker { sticker: sticker.id.clone() });
-        popover.set_child(Some(&column));
-        self.previews.set(self.previews.get() + 1);
-        let weak = self.me.clone();
-        popover.connect_closed(move |p| {
-            // A popover parented by hand has to be detached by hand too.
-            p.unparent();
-            let Some(this) = weak.upgrade() else { return };
-            this.previews.set(this.previews.get().saturating_sub(1));
-            if this.previews.get() == 0 && this.refill.replace(false) {
-                // The library changed under the preview. The cell it hung
-                // from is still handling this very signal: fill afterwards.
-                let weak = this.me.clone();
-                glib::idle_add_local_once(move || {
-                    if let Some(this) = weak.upgrade() {
-                        this.fill();
-                    }
-                });
-            }
-        });
-        motion::grow(&frame);
-        popover.popup();
-    }
-
-    /// Asks the daemon to import each path and reports the total.
-    fn import(&self, paths: Vec<String>) {
-        let (client, toast) = (self.client.clone(), self.toast.clone());
-        glib::spawn_future_local(async move {
-            let mut total = 0;
-            let mut failed = false;
-            for path in paths {
-                match client.request(Request::ImportStickers { path }).await {
-                    Ok(Reply::Imported { count }) => total += count,
-                    Ok(_) => {}
-                    Err(e) => {
-                        log::warn!("[ui] importing stickers: {e:#}");
-                        failed = true;
-                    }
-                }
-            }
-            if total > 0 {
-                toast(trf("Stickers added: {}", &total.to_string()));
-            } else if failed {
-                toast(tr("Could not import the stickers").to_string());
-            } else {
-                toast(tr("No stickers found there").to_string());
-            }
-        });
-    }
-
-    fn pick_files(&self) {
-        let window = self.root.root().and_downcast::<gtk::Window>();
-        let filter = gtk::FileFilter::new();
-        filter.set_name(Some(tr("Pictures and sticker packs")));
-        for pattern in ["*.webp", "*.png", "*.jpg", "*.jpeg", "*.gif", "*.wastickers", "*.zip"] {
-            filter.add_pattern(pattern);
-            filter.add_pattern(&pattern.to_uppercase());
-        }
-        let filters = gio::ListStore::new::<gtk::FileFilter>();
-        filters.append(&filter);
-        let dialog = gtk::FileDialog::new();
-        dialog.set_filters(Some(&filters));
-        let weak = self.me.clone();
-        dialog.open_multiple(window.as_ref(), gio::Cancellable::NONE, move |result| {
-            let (Some(this), Ok(files)) = (weak.upgrade(), result) else { return };
-            let paths: Vec<String> = (0..files.n_items())
-                .filter_map(|i| files.item(i).and_downcast::<gio::File>())
-                .filter_map(|f| f.path())
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect();
-            if !paths.is_empty() {
-                this.import(paths);
-            }
-        });
-    }
-
-    fn pick_folder(&self) {
-        let window = self.root.root().and_downcast::<gtk::Window>();
-        let weak = self.me.clone();
-        gtk::FileDialog::new().select_folder(window.as_ref(), gio::Cancellable::NONE, move |result| {
-            let (Some(this), Ok(folder)) = (weak.upgrade(), result) else { return };
-            if let Some(path) = folder.path() {
-                this.import(vec![path.to_string_lossy().into_owned()]);
-            }
-        });
+        let about = sticker_preview::About {
+            client: &self.client,
+            toast: &self.toast,
+            accounts: &accounts,
+            small: self.view.thumb(&sticker.id),
+            send: Some(Box::new(move || on_pick(id.clone()))),
+        };
+        sticker_preview::open(&self.root, sticker, about);
     }
 }
 
@@ -793,21 +618,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn imported_stickers_show_next_to_a_single_network() {
-        let whatsapp = Source::Network(Protocol::Whatsapp);
-        // One network linked: it is the only source and nobody picked it.
-        let alone = [whatsapp.clone()];
-        let opened = settle_source(None, false, &alone);
-        assert_eq!(opened, Some(whatsapp.clone()));
-        // Stickers are imported: there are sources to tell apart now, and
-        // the panel moves to all of them instead of hiding the new ones.
-        let with_own = [Source::All, whatsapp.clone(), Source::Own];
-        assert_eq!(settle_source(opened.as_ref(), false, &with_own), Some(Source::All));
-        // A source the user picked stays.
-        assert_eq!(settle_source(Some(&whatsapp), true, &with_own), Some(whatsapp.clone()));
-        assert_eq!(settle_source(Some(&Source::Own), true, &with_own), Some(Source::Own));
-        // Until it is gone.
-        assert_eq!(settle_source(Some(&Source::Own), true, &alone), Some(whatsapp));
-        assert_eq!(settle_source(Some(&Source::All), true, &[]), None);
+    fn the_strip_offers_what_the_grouping_shows() {
+        let icon = || Icon::Name("folder-symbolic");
+        let one = |key: Key| (key, icon(), String::new());
+        let sections = [one(Key::Recent), one(Key::Favorites), one(Key::Pack("a".into())), one(Key::Loose)];
+        let tabs = |grouping, sections: &[_], favorites| {
+            strip(grouping, sections, &[1], favorites).into_iter().map(|(tab, ..)| tab).collect::<Vec<_>>()
+        };
+        let to = |key: Key| Tab::Section(key);
+        let mood = Tab::Only(Filter::Mood(1));
+        let by_pack = [Tab::Emoji, to(Key::Recent), to(Key::Favorites), mood.clone(), to(Key::Pack("a".into())), to(Key::Loose)];
+        assert_eq!(tabs(StickerGrouping::Pack, &sections, true), by_pack);
+        // Folders are all there is to go to.
+        let folders = [one(Key::Favorites), one(Key::Folder("mine".into()))];
+        assert_eq!(tabs(StickerGrouping::Folder, &folders, true), [Tab::Emoji, to(Key::Favorites), to(Key::Folder("mine".into()))]);
+        // All together the favourites have no section: only they are shown.
+        let all = [one(Key::Recent), one(Key::Everything)];
+        assert_eq!(tabs(StickerGrouping::All, &all, true), [Tab::Emoji, to(Key::Recent), Tab::Only(Filter::Favorites), mood.clone()]);
+        assert_eq!(tabs(StickerGrouping::All, &all, false), [Tab::Emoji, to(Key::Recent), mood]);
     }
 }

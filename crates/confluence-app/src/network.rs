@@ -3,6 +3,7 @@
 
 use confluence_core::model::{Account, Chat, Protocol};
 use confluence_core::network::{GENERIC_COLOR, GENERIC_ICON, NETWORKS, Network, effective_network, known};
+use gtk::gdk;
 
 use crate::i18n::tr;
 
@@ -44,6 +45,21 @@ pub fn short_label(account: &Account, accounts: &[Account]) -> String {
 
 pub fn icon(protocol: Protocol) -> &'static str {
     entry(protocol).map_or("applications-science-symbolic", |network| network.icon)
+}
+
+pub fn color(protocol: Protocol) -> &'static str {
+    entry(protocol).map_or(GENERIC_COLOR, |network| network.color)
+}
+
+/// The colour of a network as it can be told from what is behind a text of the
+/// colour `text`: some are nearly black, and hard to see on a dark window.
+pub fn readable(color: gdk::RGBA, text: gdk::RGBA) -> gdk::RGBA {
+    let light = |c: gdk::RGBA| 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue();
+    if light(text) < 0.5 || light(color) > 0.4 {
+        return color;
+    }
+    let lighter = |part: f32| part + (1.0 - part) * 0.45;
+    gdk::RGBA::new(lighter(color.red()), lighter(color.green()), lighter(color.blue()), color.alpha())
 }
 
 /// The icon of the network a chat counts as, by its id.
@@ -110,6 +126,18 @@ pub(crate) mod tests {
         // With two of them the name says nothing.
         let two = [beeper("a"), beeper("c")];
         assert_eq!(short_label(&two[1], &two), "@c:Beeper.com");
+    }
+
+    #[test]
+    fn a_dark_colour_is_lighter_on_a_dark_window() {
+        let (white, black) = (gdk::RGBA::WHITE, gdk::RGBA::BLACK);
+        let matrix = gdk::RGBA::parse(color(Protocol::Matrix)).unwrap();
+        assert_eq!(readable(matrix, black), matrix);
+        let seen = readable(matrix, white);
+        assert!(seen.red() > 0.5 && seen.green() > 0.5 && seen.blue() > 0.5, "{seen}");
+        let telegram = gdk::RGBA::parse(color(Protocol::Telegram)).unwrap();
+        assert_eq!(readable(telegram, white), telegram);
+        assert_eq!(color(Protocol::Demo), GENERIC_COLOR);
     }
 
     #[test]

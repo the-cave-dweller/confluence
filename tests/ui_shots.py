@@ -42,7 +42,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
-from daemon_smoke import Client, built, stage_sends, unstage_sends, write_png  # noqa: E402
+from daemon_smoke import Client, built, pack_becomes, pack_of, pack_state, stage_sends, unstage_sends, write_png  # noqa: E402
 import xwd2png  # noqa: E402
 
 
@@ -62,9 +62,6 @@ TEST_SOURCES = {
     "CONFLUENCE_MICROPHONE": "audiotestsrc is-live=true wave=pink-noise volume=0.3",
     "CONFLUENCE_AUDIO_SINK": "fakesink sync=true",
 }
-# Where the first sticker of the panel sits: from the left edge, and up
-# from the bottom edge.
-HELD = (58, 128)
 # The WhatsApp and Telegram rows of the protocol list, down from the top of
 # the dialog.
 ROWS = (200, 260)
@@ -152,11 +149,40 @@ COMPOSER = {
     "narrow": {"panel": 28, "attach": 308, "pause": 314, "discard": 28, "listen": 76},
     "wide": {"panel": 379, "attach": 942, "pause": 943, "discard": 380, "listen": 428},
 }
-# The panel that this opens, up from the bottom edge: its first tab, the first emoji
-# in it, its search, and the button that opened it.
+# The panel that this opens, from the left edge and up from the bottom one: its
+# search, the first of its tabs, which are the emoji, and how far apart they are,
+# the first emoji, the first sticker under the heading that stays, what is in that
+# heading, and the button that opened it. How the stickers are grouped is chosen
+# with a button for each way or, on a phone, in a sheet.
 PANEL = {
-    "narrow": {"emoji": 29, "tabs": 203, "first": 30, "grid": 110, "search": 326, "top": 249, "closes": 300},
-    "wide": {"emoji": 379, "tabs": 198, "first": 380, "grid": 110, "search": 964, "top": 234, "closes": 280},
+    "narrow": {
+        "search": (150, 307), "tabs": (33, 263), "pitch": 44, "emoji": (30, 128), "sticker": (58, 152), "closes": (28, 357),
+        "demo": (271, 216), "whatsapp": (315, 216), "network": (363, 216), "title": (80, 216),
+        "group": (313, 307), "pack": (200, 151), "folder": (200, 97), "all": (200, 43),
+    },
+    "wide": {
+        "search": (600, 247), "tabs": (380, 205), "pitch": 44, "emoji": (380, 122), "sticker": (394, 109), "closes": (379, 298),
+        "demo": (774, 163), "whatsapp": (818, 163), "network": (936, 163), "title": (430, 163),
+        "pack": (859, 247), "folder": (902, 247), "all": (945, 247),
+    },
+}
+# The sticker manager, with the demo account and one of WhatsApp: its menus, the
+# switch, how they are grouped, what is in the heading that stays, and the first two
+# stickers under it. Then the rows of the menu of a pack, and the answer that has
+# the sync begin.
+MANAGER = {
+    "narrow": {
+        "add": (33, 143), "menu": (317, 143), "sync": (353, 214), "select": (331, 275),
+        "pack": (77, 324), "folder": (197, 324), "all": (321, 324), "on whatsapp": (307, 378), "more": (359, 378),
+        "first": (76, 448), "second": (200, 448), "title": (90, 378),
+        "move": (200, 609), "new folder": (200, 663), "yes": (266, 513),
+    },
+    "wide": {
+        "add": (293, 63), "menu": (767, 63), "sync": (783, 123), "select": (760, 177),
+        "pack": (369, 221), "folder": (548, 221), "all": (729, 221), "on whatsapp": (742, 265), "more": (794, 265),
+        "first": (334, 332), "second": (442, 332), "title": (350, 265),
+        "move": (790, 323), "new folder": (790, 395), "yes": (616, 491),
+    },
 }
 # The button of a voice message of ours that is the last one, up from the bottom.
 VOICE = {"narrow": (82, 107), "wide": (686, 112)}
@@ -1279,34 +1305,48 @@ def main():
             write_png(os.path.join(pack, f"{i}.png"), 96 + 16 * i, 96, (r, g, b, 255))
         assert client.call("import_stickers", path=pack)["count"] == len(colours)
 
+        panel = PANEL["narrow" if narrow else "wide"]
+
+        def in_panel(name, tab=None):
+            """Touches something of the sticker panel, or one of its tabs."""
+            x, up = panel[name]
+            click(x + (panel["pitch"] * tab if tab else 0), height - up)
+
         if narrow:
-            click(28, height - 28)  # the sticker button
+            click(COMPOSER["narrow"]["panel"], height - 28)
             time.sleep(1)
             shot("06b-stickers")
             # Holding a sticker shows it large and sends nothing.
             before = held_by("ana")
-            xdo("mousemove", str(HELD[0]), str(height - HELD[1]), "mousedown", "1")
+            x, up = panel["sticker"]  # the saved one, among the favourites
+            xdo("mousemove", str(x), str(height - up), "mousedown", "1")
             time.sleep(1.2)
             xdo("mouseup", "1")
             time.sleep(1)
             shot("06b2-preview")
             assert held_by("ana").keys() == before.keys(), "holding a sticker sent it"
             xdo("key", "Escape")
-            time.sleep(0.5)
-            click(HELD[0], height - HELD[1])  # the saved sticker, in the favourites tab
+            time.sleep(0.6)
+            in_panel("sticker")
             time.sleep(1)
             shot("06c-sticker-sent")
             sent = [m for key, m in held_by("ana").items() if key not in before]
             assert len(sent) == 1 and sent[0]["outgoing"], "a tap on a sticker did not send it"
-            click(200, height - 203)  # the imported pack's tab
+            # After the emoji: the recent ones, the favourites, the pack.
+            in_panel("tabs", 3)
             shot("06d-pack")
-            click(326, height - 249)  # the search button of the panel
+            in_panel("search")
             xdo("type", "--delay", "20", "colo")
             time.sleep(0.8)
             shot("06e-search")
-            click(326, height - 249)
-            time.sleep(0.4)
-            click(28, height - 300)  # the button at the same place closes the panel
+            # One step back at a time: what is looked for, the panel, and only
+            # then the conversation.
+            xdo("key", "Escape")
+            time.sleep(0.6)
+            shot("06f-search-left")
+            click(24, 24)
+            time.sleep(0.5)
+            shot("06g-panel-left")
 
         # Video call button in the conversation header. With one camera there
         # is nothing to change it for.
@@ -1762,21 +1802,20 @@ def main():
             time.sleep(1)
 
             # The emoji, which go in the text.
-            panel = PANEL[kind]
             write("Vale ")
             click(place["panel"], row)
-            click(panel["emoji"], height - panel["tabs"])
+            in_panel("tabs")
             time.sleep(0.5)
             shot("58i-emoji")
-            click(panel["first"], height - panel["grid"])
-            click(*(panel["search"], height - panel["top"]))
+            in_panel("emoji")
+            in_panel("search")
             xdo("type", "--delay", "20", "corazon")
             time.sleep(0.8)
             shot("58j-emoji-search")
-            click(panel["first"], height - panel["grid"])
+            in_panel("emoji")
             shot("58k-emoji-chosen")
             before = len(texts())
-            click(place["panel"], height - panel["closes"])
+            in_panel("closes")
             time.sleep(0.5)
             write("")
             xdo("key", "ctrl+Return")
@@ -3774,6 +3813,338 @@ def main():
             shot("49c-older-service-look")
             leave_settings()
 
+        def second_service(name, hides=""):
+            """Another service in a folder of its own, where accounts of WhatsApp
+            and of Telegram can be linked as well, and the program with it. All
+            that is asked for from here on is asked of that one."""
+            nonlocal client, relay, account
+            place = os.path.join(home, name)
+            own = {f"XDG_{of}_HOME": os.path.join(place, of.lower()) for of in ("DATA", "CACHE", "CONFIG", "STATE")}
+            own |= {"XDG_RUNTIME_DIR": os.path.join(place, "run"), "CONFLUENCE_DEMO_LINKING": "1", "CONFLUENCE_HIDE_FEATURES": hides}
+            os.makedirs(own["XDG_RUNTIME_DIR"], mode=0o700)
+            procs.append(subprocess.Popen([daemon], env={**env, **own}))
+            theirs = os.path.join(own["XDG_RUNTIME_DIR"], "confluence", "daemon.sock")
+            client = Client(theirs)
+            relay = Relay(theirs, os.path.join(place, "relay", "confluence", "daemon.sock"))
+            start_program(XDG_RUNTIME_DIR=os.path.join(place, "relay"))
+            account = link_account()
+
+        def link(start, *answers):
+            """Links an account the demo makes for another network."""
+            flow, answers = client.call("login", start=start)["flow"], list(answers)
+            while True:
+                step = client.wait_event(lambda e: e["event"] == "login" and e["flow"] == flow, 20)["step"]
+                if step["step"] == "need_input":
+                    client.call("login_input", flow=flow, text=answers.pop(0))
+                elif step["step"] in ("done", "failed"):
+                    assert step["step"] == "done", step
+                    return
+
+        def say_packs():
+            """The packs of the demo: two of its account, one of them in a folder
+            of the user, and one that was imported."""
+            client.call("save_sticker", account=account, chat="family", message="demo-sticker")
+            client.call("send_text", account=account, chat="ana", body="/packs", reply_to=None)
+            until("the packs are there", lambda: pack_of(client, "Weather") and pack_of(client, "Fruit") and pack_of(client, "Shapes"))
+
+        def the_packs():
+            """The stickers by pack and by folder, in the panel and in the
+            manager, and packs that go to a network and leave it."""
+            kind = "narrow" if narrow else "wide"
+            grouping = lambda: client.call("get_settings")["settings"]["stickers"]["grouping"]
+            leave_program()
+            second_service("linked")
+            link({"kind": "whatsapp_qr"})
+
+            # What could not be had is asked for again the next time it is opened.
+            asked = lambda: len(relay.requests("list_sticker_packs"))
+            open_chat("ana")
+            relay.refused["list_sticker_packs"] = "the demo is busy"
+            click(COMPOSER[kind]["panel"], height - 28)
+            until("the packs were asked for", asked)
+            shot("n23-panel-not-had")
+            in_panel("closes")
+            relay.refused.clear()
+            before = asked()
+
+            # Until the library is known there are grey places.
+            slow = [True]
+
+            def late(body):
+                if body["method"] == "list_sticker_packs" and slow[0]:
+                    time.sleep(2.5)
+
+            relay.answers = late
+            click(COMPOSER[kind]["panel"], height - 28)
+            glance("n23-panel-loading")
+            until("the packs were asked for again", lambda: asked() > before)
+            slow[0] = False
+            say_packs()
+            pack_becomes(client, "Weather", "whatsapp", "working")
+            glance("n23-panel-working")
+            pack_becomes(client, "Weather", "whatsapp", "copied", 30)
+            pack_becomes(client, "Shapes", "whatsapp", "excluded")
+            time.sleep(1)
+            shot("n23-panel-by-pack")
+
+            # A tab goes to its pack: after the emoji come the favourites, two moods
+            # and the packs. The one that was not here came by then.
+            until("the pack came", lambda: pack_of(client, "Fruit")["have"] == 6)
+            asked = [asked["pack"] for asked in relay.requests("fetch_pack")]
+            assert asked.count(pack_of(client, "Fruit")["id"]) == 1 and len(set(asked)) == len(asked), asked
+            in_panel("tabs", 4)
+            shot("n23-panel-at-a-pack")
+            in_panel("tabs", 2)
+            shot("n23-panel-a-mood")
+            in_panel("tabs", 5)  # it has none of that mood
+            shot("n23-panel-mood-left")
+
+            # Three ways to group them, which the service keeps.
+            if narrow:
+                in_panel("group")
+                shot("n23-panel-grouping-menu")
+            in_panel("folder")
+            until("the folders were kept", lambda: grouping() == "folder")
+            shot("n23-panel-by-folder")
+            if narrow:
+                in_panel("group")
+            in_panel("all")
+            until("the grid was kept", lambda: grouping() == "all")
+            shot("n23-panel-all")
+            # Another program chooses, and this one follows.
+            client.call("set_settings", changes={"stickers": {"grouping": "pack"}})
+            time.sleep(1)
+            shot("n23-panel-followed")
+            assert len(relay.requests("set_settings")) == 2, relay.requests("set_settings")
+
+            # Of one network only.
+            in_panel("network")
+            shot("n23-panel-networks")
+            escape()
+
+            # A copy leaves at once, and can be brought back.
+            in_panel("tabs", 4)
+            in_panel("whatsapp")
+            shot("n23-removed-undo")
+            pack_becomes(client, "Weather", "whatsapp", "excluded", 30)
+            asked = relay.requests("set_pack_network")
+            assert [(one["network"], one["present"]) for one in asked] == [("whatsapp", False)], asked
+            time.sleep(1)
+            shot("n23-panel-taken-out")
+            in_panel("whatsapp")
+            pack_becomes(client, "Weather", "whatsapp", "copied", 30)
+            time.sleep(1)
+            # What the account itself has is asked about first.
+            in_panel("demo")
+            shot("n23-remove-native-ask")
+            escape()
+            assert len(relay.requests("set_pack_network")) == 2 and pack_state(client, "Weather", "demo") == "native"
+
+            # What can be done with a pack, from its heading.
+            x, up = panel["title"]
+            click(x, height - up, "3")
+            shot("n23-heading-menu")
+            escape()
+
+            # How else it may stand: a network that does not take it, one that is
+            # put away, and one of which nothing came.
+            here = client.call("list_sticker_packs")
+            weather, fruit = (next(pack for pack in here["packs"] if pack["title"] == title) for title in ("Weather", "Fruit"))
+            weather["on"][1] |= {"state": "refused", "count": 0, "reason": "the demo takes no more packs"}
+            weather["on"][0]["count"] = 4
+            weather["short_name"] = "https://example.org/weather"
+            fruit |= {"id": "telegram:dogs", "title": "Dogs of every kind and of every place", "have": 0, "count": 18, "archived": True}
+            relay.refused["fetch_pack"] = "the demo has no such pack"
+
+            def in_a_while(body):
+                if body["method"] == "list_sticker_packs":
+                    time.sleep(0.7)
+                    return here
+
+            def changes():
+                """As while stickers are copied: before an answer is there,
+                something else has changed."""
+                for _ in range(16):
+                    relay.tell("sticker_packs")
+                    time.sleep(0.5)
+
+            relay.answers = in_a_while
+            before = len(relay.requests("set_pack_network"))
+            copying = threading.Thread(target=changes)
+            copying.start()
+            time.sleep(3)
+            shot("n23-heading-states")
+            in_panel("whatsapp")
+            shot("n23-refused-why")
+            assert copying.is_alive(), "this has to be seen while it changes"
+            assert len(relay.requests("set_pack_network")) == before, "what is known is not shown while it changes"
+            copying.join()
+            in_panel("whatsapp")
+            assert len(relay.requests("set_pack_network")) == before + 1, "a second tap does not try again"
+            in_panel("tabs", 5)
+            shot("n23-panel-placeholders")
+            asked = lambda: [one["pack"] for one in relay.requests("fetch_pack")].count("telegram:dogs")
+            assert asked() == 1, asked()
+            x, up = panel["sticker"]
+            click(x + 60, height - up - 24)  # what failed is tried again
+            until("it was asked for again", lambda: asked() == 2)
+            shot("n23-panel-failed-again")
+            relay.answers = lambda body: None
+            relay.refused.clear()
+            relay.tell("sticker_packs")
+            time.sleep(1)
+            in_panel("closes")
+            the_manager(kind)
+
+            # A service that knows of no packs.
+            leave_program()
+            second_service("no-packs", "packs")
+            link({"kind": "whatsapp_qr"})
+            client.call("save_sticker", account=account, chat="family", message="demo-sticker")
+            assert client.call("import_stickers", path=os.path.join(home, "Colours"))["count"]
+            open_chat("ana")
+            click(COMPOSER[kind]["panel"], height - 28)
+            shot("n23-panel-without-packs")
+            action("stickers")
+            shot("n23-manager-without-packs")
+            assert not relay.requests("list_sticker_packs"), "it asks for what the service does not have"
+            escape()
+
+        def the_manager(kind):
+            """The same packs in the manager, where they go to folders and the
+            sync leaves out what the user took out."""
+            place = MANAGER[kind]
+            at = lambda name, button="1": click(*place[name], button)
+            folders = lambda: {folder["name"]: folder["id"] for folder in client.call("list_sticker_packs")["folders"] if not folder["fixed"]}
+            # With no favourites a pack is the first one.
+            for sticker in client.call("list_stickers")["stickers"]:
+                if sticker["favorite"]:
+                    client.call("set_sticker_favorite", sticker=sticker["id"], favorite=False)
+            action("stickers")
+            shot("n23-manager-by-pack")
+            for name in ("menu", "add"):
+                at(name)
+                shot(f"n23-manager-{name}")
+                escape()
+
+            # A tap shows it, and does not select it.
+            at("first")
+            shot("n23-manager-preview")
+            escape()
+            at("select")
+            at("first")
+            at("second")
+            shot("n23-manager-selected")
+            escape()
+            shot("n23-manager-nothing-selected")
+
+            # A pack goes to a folder that is made for it.
+            at("more")
+            shot("n23-manager-heading-menu")
+            at("move")
+            shot("n23-manager-move-to-folder")
+            at("new folder")
+            xdo("type", "--delay", "20", "Viajes")
+            shot("n23-manager-new-folder")
+            xdo("key", "Return")
+            until("the pack is in the new folder", lambda: pack_of(client, "Weather")["folder"] == folders().get("Viajes"))
+            client.call("set_pack_folder", pack=pack_of(client, "Fruit")["id"], folder=folders()["Viajes"])
+            time.sleep(1)
+            at("folder")
+            shot("n23-manager-by-folder")
+            xdo("mousemove", *map(str, place["second"]))
+            for _ in range(40):
+                xdo("click", "5")
+            shot("n23-folder-half")
+            assert pack_state(client, "Weather", "whatsapp") == "copied" and pack_state(client, "Fruit", "whatsapp") == "absent"
+            at("on whatsapp")
+            pack_becomes(client, "Fruit", "whatsapp", "copied", 30)
+            time.sleep(1)
+            shot("n23-folder-whole")
+            at("title", "3")
+            shot("n23-folder-menu")
+            escape()
+            at("all")
+            shot("n23-manager-all")
+            at("pack")
+
+            # What the user took out of a network the sync does not bring back.
+            client.call("set_pack_network", pack=pack_of(client, "Weather")["id"], network="whatsapp", present=False)
+            pack_becomes(client, "Weather", "whatsapp", "excluded", 30)
+            time.sleep(1)
+            at("sync")
+            shot("n23-manager-sync-ask")
+            at("yes")
+            status = lambda: client.call("sticker_sync_status")["status"]
+            glance("n23-manager-copying")
+            until("the sync ended", lambda: status()["enabled"] and not status()["running"] and not status()["asked"], 60)
+            time.sleep(1)
+            shot("n23-manager-alike")
+            for title in ("Weather", "Shapes"):
+                assert pack_state(client, title, "whatsapp") == "excluded", f"the sync brought {title} back"
+            escape()
+            open_chat("ana")
+
+            if narrow:
+                # On the narrowest phone, with one more network.
+                link({"kind": "telegram", "phone": ""}, "+1 555 0112", "12345")
+                xdo("windowsize", windows()[0], str(NARROWEST), str(height))
+                time.sleep(1)
+                click(COMPOSER[kind]["panel"], height - 28)
+                in_panel("tabs", 3)
+                shot("n23-narrowest-panel")
+                click(COMPOSER[kind]["panel"], height - panel["closes"][1])
+                action("stickers")
+                x, y = place["select"]
+                click(x - width + NARROWEST, y)
+                at("first")
+                shot("n23-narrowest-manager")
+                escape()
+                escape()
+                xdo("windowsize", windows()[0], str(width), str(height))
+                time.sleep(1)
+
+            # A step back at a time, also after a menu: out of the selection and
+            # then out of here.
+            def header():
+                """That of the conversation, which is darker under a dialog."""
+                _, lines = xwd2png.read(os.path.join(fbdir, "Xvfb_screen0"))
+                return [line[3 * (pane + 10) : 3 * (pane + 200)] for line in lines[8:50]]
+
+            bare = header()
+            action("stickers")
+            for name in ("select", "first", "more"):
+                at(name)
+            escape()
+            shot("n23-manager-menu-closed")
+            escape()
+            shot("n23-manager-still-open")
+            assert differ(header(), bare), "it was closed together with the selection"
+            escape()
+            time.sleep(0.5)
+            assert not differ(header(), bare), "after a menu Escape does not close it"
+
+            # A pack that was taken off its own network is among the loose ones,
+            # and the copies there are can be taken back while others wait.
+            fruit = pack_of(client, "Fruit")["id"]
+            client.call("set_pack_folder", pack=fruit, folder="")
+            client.call("set_pack_network", pack=fruit, network="demo", present=False)
+            until("the pack is loose", lambda: pack_of(client, "Fruit")["folder"] == "loose", 30)
+            action("stickers")
+            at("folder")
+            xdo("mousemove", *map(str, place["second"]))
+            for _ in range(5 if narrow else 3):
+                xdo("click", "5")
+            shot("n23-manager-loose-packs")
+            waits = {"enabled": False, "running": False, "pending": [], "copied": 12, "failed": 0, "removing": True, "asked": 0}
+            relay.tell("sticker_sync", status=waits)
+            time.sleep(0.5)
+            at("menu")
+            shot("n23-manager-copies-wait")
+            escape()
+            at("pack")
+            escape()
+
         def come_back():
             """The next time it starts where it was left, with the tab in
             sight: the last one of the row, which has no room for all of them.
@@ -3876,6 +4247,7 @@ def main():
             the_settings()
             settings_of_others()
             the_calls()
+            the_packs()
         return how_it_went()
     finally:
         for p in reversed(procs):

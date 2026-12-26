@@ -8,52 +8,50 @@ use std::rc::{Rc, Weak};
 use adw::prelude::*;
 use confluence_core::ipc::{Reply, Request};
 use confluence_core::model::{Account, StickerSyncStatus};
-use gtk::glib;
+use gtk::{gio, glib};
 
 use crate::client::Client;
-use crate::i18n::{tr, tr_dyn, trf, trn};
+use crate::i18n::{tr, tr_dyn, trn};
 use crate::network;
+use crate::sticker_shelf::{self, Progress};
 use crate::toasts::Toast;
 
 pub struct SyncRow {
     pub row: adw::SwitchRow,
-    /// Takes the copies back. There while there are any.
-    pub undo: gtk::Button,
+    /// How far it is with what it copies or removes. Hidden when that is
+    /// nothing.
+    pub progress: gtk::ProgressBar,
+    /// Takes the copies back. Disabled while there are none.
+    pub undo: gio::SimpleAction,
     client: Client,
     toast: Toast,
     accounts: RefCell<Vec<Account>>,
     status: RefCell<StickerSyncStatus>,
     /// Set while the program itself moves the switch.
     filling: Cell<bool>,
-    /// The sync was switched off here while it was copying: what it still
-    /// does is finish that copy.
-    stopping: Cell<bool>,
+    gone: Cell<Progress>,
     me: Weak<SyncRow>,
-}
-
-/// Whether the sync is taking its copies back rather than making them. It
-/// works with the switch off in two cases: while it removes the copies,
-/// and while it ends the copy it was making when the switch was turned
-/// off, which `stopped_here` tells apart when that was done in this window.
-fn removing(status: &StickerSyncStatus, stopped_here: bool) -> bool {
-    status.running && !status.enabled && !stopped_here
 }
 
 impl SyncRow {
     pub fn new(client: Client, accounts: &[Account], toast: Toast) -> Rc<SyncRow> {
         let row = adw::SwitchRow::new();
         row.set_title(tr("Keep all networks alike"));
-        let undo = gtk::Button::with_label(tr("Remove the copies"));
-        undo.set_visible(false);
+        let progress = gtk::ProgressBar::new();
+        progress.add_css_class("osd");
+        progress.set_visible(false);
+        let undo = gio::SimpleAction::new("remove-copies", None);
+        undo.set_enabled(false);
         let this = Rc::new_cyclic(|me| SyncRow {
             row,
+            progress,
             undo,
             client,
             toast,
             accounts: RefCell::new(accounts.to_vec()),
             status: RefCell::default(),
             filling: Cell::new(false),
-            stopping: Cell::new(false),
+            gone: Cell::default(),
             me: me.clone(),
         });
         let weak = this.me.clone();
@@ -69,7 +67,7 @@ impl SyncRow {
             }
         });
         let weak = this.me.clone();
-        this.undo.connect_clicked(move |_| {
+        this.undo.connect_activate(move |_, _| {
             if let Some(this) = weak.upgrade() {
                 this.confirm_undo();
             }
@@ -94,33 +92,12 @@ impl SyncRow {
 
     /// The daemon reported the state of the sticker sync.
     pub fn show(&self, status: StickerSyncStatus) {
-        let accounts = self.accounts.borrow().clone();
-        let left: u32 = status.pending.iter().map(|p| p.count).sum();
-        let removing = removing(&status, self.stopping.get());
-        if !status.running {
-            self.stopping.set(false);
-        }
-        let mut text = if removing {
-            // The copies still in place are the ones left to remove.
-            trf("Removing the copies… {} left", &status.copied.to_string())
-        } else if status.running {
-            trf("Copying… {} left", &left.to_string())
-        } else if left == 0 {
-            if status.enabled { tr("Up to date").to_string() } else { tr("Every network already has every sticker").to_string() }
-        } else {
-            let parts: Vec<String> = status
-                .pending
-                .iter()
-                .filter(|p| p.count > 0)
-                .map(|p| format!("{} {}", network::name_for(p.network, &accounts), p.count))
-                .collect();
-            trf("Missing: {}", &parts.join(", "))
-        };
-        if status.failed > 0 {
-            text = format!("{text} · {}", trf("{} could not be copied", &status.failed.to_string()));
-        }
-        self.row.set_subtitle(&text);
-        self.undo.set_visible(status.copied > 0 && !status.running);
+        self.row.set_subtitle(&sticker_shelf::sync_sentence(&status, &self.accounts.borrow()));
+        let gone = self.gone.get().after(sticker_shelf::sync_left(&status));
+        self.gone.set(gone);
+        self.progress.set_visible(gone.fraction().is_some());
+        self.progress.set_fraction(gone.fraction().unwrap_or_default());
+        self.undo.set_enabled(sticker_shelf::can_remove_copies(&status));
         self.filling.set(true);
         self.row.set_active(status.enabled);
         self.filling.set(false);
@@ -128,9 +105,6 @@ impl SyncRow {
     }
 
     fn set_sync(&self, enabled: bool) {
-        if !enabled && self.status.borrow().running {
-            self.stopping.set(true);
-        }
         self.request(Request::SetStickerSync { enabled });
     }
 
@@ -205,33 +179,14 @@ impl SyncRow {
         alert.add_response("cancel", tr("Cancel"));
         alert.add_response("undo", tr("Remove the copies"));
         alert.set_response_appearance("undo", adw::ResponseAppearance::Destructive);
+        alert.set_default_response(Some("cancel"));
         alert.set_close_response("cancel");
         let weak = self.me.clone();
         alert.connect_response(Some("undo"), move |_, _| {
             if let Some(this) = weak.upgrade() {
-                this.stopping.set(false);
                 this.request(Request::UndoStickerSync);
             }
         });
         alert.present(Some(&self.row));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn taking_the_copies_back_is_told_from_making_them() {
-        let status = |enabled, running| StickerSyncStatus { enabled, running, copied: 3, ..StickerSyncStatus::default() };
-        // Copying, with the sync on.
-        assert!(!removing(&status(true, true), false));
-        // "Remove the copies" switches the sync off and works on.
-        assert!(removing(&status(false, true), false));
-        // The switch was turned off here in the middle of a copy.
-        assert!(!removing(&status(false, true), true));
-        // Nothing going on.
-        assert!(!removing(&status(false, false), false));
-        assert!(!removing(&status(true, false), false));
     }
 }

@@ -24,6 +24,7 @@ use crate::search::{self, Found, Hit, Links, Place};
 use crate::settings::Page;
 use crate::tab_bar::{Pick, TabBar};
 use crate::tabs::{self, Choice, Overview, Trouble};
+use crate::sticker_manager::StickerManager;
 use crate::toasts::{self, Toast};
 use crate::transfers::Transfers;
 use crate::viewer::Viewer;
@@ -176,7 +177,7 @@ pub struct MainWindow {
     client: Client,
     accounts: RefCell<Vec<Account>>,
     /// The sticker manager, while its dialog is open.
-    sticker_manager: RefCell<Option<Rc<crate::sticker_manager::StickerManager>>>,
+    sticker_manager: RefCell<Option<Rc<StickerManager>>>,
     chats: Rc<RefCell<HashMap<Key, Chat>>>,
     rows: RefCell<HashMap<Key, Rc<ChatRow>>>,
     linked: Cell<bool>,
@@ -854,6 +855,9 @@ impl MainWindow {
         self.search_bar.set_key_capture_widget(wide.then_some(&self.split));
         self.refresh_status();
         self.chat_view.refit();
+        if let Some(manager) = self.sticker_manager.borrow().as_ref() {
+            manager.refit();
+        }
         self.viewer.refit();
         self.call_screen.refit();
     }
@@ -1596,6 +1600,7 @@ impl MainWindow {
             // What was on screen may have changed while the daemon was out
             // of reach, and none of it was reported.
             this.chat_view.reload();
+            this.apply(Event::Stickers);
             for event in this.held.release() {
                 this.apply(event);
             }
@@ -1638,6 +1643,10 @@ impl MainWindow {
         self.call_screen.settings(&settings.calls);
         self.chat_view.want_previews(settings.privacy.link_previews);
         self.chat_view.enter_sends(settings.composer.enter_sends);
+        self.chat_view.group_stickers(settings.stickers.grouping);
+        if let Some(manager) = self.sticker_manager.borrow().as_ref() {
+            manager.set_grouping(settings.stickers.grouping);
+        }
         *self.kept.borrow_mut() = Some(Choice::remembered(&settings.interface));
         *self.told.borrow_mut() = Some((settings, status));
         if changed {
@@ -2070,7 +2079,7 @@ impl MainWindow {
                 }
                 self.call_screen.update(&self.window, call);
             }
-            Event::Stickers => {
+            Event::Stickers | Event::StickerPacks => {
                 self.chat_view.stickers_changed();
                 if let Some(manager) = self.sticker_manager.borrow().as_ref() {
                     manager.changed();
@@ -2147,7 +2156,8 @@ impl MainWindow {
     }
 
     pub fn show_stickers(&self) {
-        let manager = crate::sticker_manager::StickerManager::new(self.client.clone(), &self.accounts.borrow(), self.toast.clone());
+        let grouping = self.told.borrow().as_ref().map(|(settings, _)| settings.stickers.grouping).unwrap_or_default();
+        let manager = StickerManager::new(self.client.clone(), &self.accounts.borrow(), grouping, self.toast.clone());
         let weak = self.me.clone();
         manager.on_closed(move || {
             if let Some(this) = weak.upgrade() {

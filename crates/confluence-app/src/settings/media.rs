@@ -155,9 +155,18 @@ impl Dialog {
         group.add(&self.switch(Row::ImportStickers, tr("Bring in my stickers from each network"), which));
         let sync = SyncRow::new(self.client.clone(), &self.accounts.borrow(), self.toast.clone());
         group.add(&sync.row);
-        sync.undo.set_halign(gtk::Align::Start);
-        sync.undo.add_css_class("settings-button");
-        group.add(&sync.undo);
+        group.add(&sync.progress);
+        let undo = gtk::Button::with_label(tr("Remove the copies"));
+        undo.set_halign(gtk::Align::Start);
+        undo.add_css_class("settings-button");
+        sync.undo.bind_property("enabled", &undo, "visible").sync_create().build();
+        let action = sync.undo.downgrade();
+        undo.connect_clicked(move |_| {
+            if let Some(action) = action.upgrade() {
+                action.activate(None);
+            }
+        });
+        group.add(&undo);
         *self.sync.borrow_mut() = Some(sync);
         group
     }

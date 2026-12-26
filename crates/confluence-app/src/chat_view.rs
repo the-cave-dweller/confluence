@@ -40,7 +40,7 @@ use crate::i18n::{tr, tr_dyn, trf};
 use crate::previews::Previews;
 use crate::shared_media::SharedMedia;
 use crate::sticker_panel::StickerPanel;
-use crate::toasts::Toast;
+use crate::toasts::{self, Toast};
 use crate::transfers::{self, Key, Transfers, View};
 use crate::viewer::{self, Viewer};
 use crate::{fit, links, motion, pictures, stage};
@@ -599,6 +599,7 @@ impl ChatView {
             let panel = StickerPanel::new(
                 client.clone(),
                 toast.clone(),
+                toasts::undoable(toasts, toasts::USUAL),
                 Rc::new(move |sticker| {
                     if let Some(view) = target.borrow().upgrade() {
                         view.send_sticker(sticker);
@@ -717,6 +718,40 @@ impl ChatView {
                 toggle.grab_focus();
             }
         });
+        let weak = this.me.clone();
+        this.stickers.on_stop(move || {
+            if let Some(this) = weak.upgrade() {
+                this.leave_stickers();
+            }
+        });
+        // The panel is closed before the conversation is left.
+        let keys = gtk::EventControllerKey::new();
+        let weak = this.me.clone();
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            let is_back = match key {
+                gdk::Key::Escape | gdk::Key::Back => true,
+                gdk::Key::Left | gdk::Key::KP_Left => modifiers.contains(gdk::ModifierType::ALT_MASK),
+                _ => false,
+            };
+            let leaves = |this: &Rc<ChatView>| is_back && this.leave_stickers();
+            glib::Propagation::from(weak.upgrade().as_ref().is_some_and(leaves))
+        });
+        this.view.add_controller(keys);
+        // On a phone the way back is the arrow of the header, which leaves by
+        // itself unless this takes the touch.
+        let arrow = gtk::GestureClick::new();
+        arrow.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = this.me.clone();
+        arrow.connect_pressed(move |gesture, _, x, y| {
+            let Some(this) = weak.upgrade().filter(|this| this.sticker_toggle.is_active()) else { return };
+            let touched = this.header.pick(x, y, gtk::PickFlags::DEFAULT);
+            let back = glib::Type::from_name("AdwBackButton").and_then(|back| touched?.ancestor(back));
+            if back.is_some() {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                this.leave_stickers();
+            }
+        });
+        this.header.add_controller(arrow);
         // Only when it is the user who goes back to the keyboard.
         let weak = this.me.clone();
         this.sticker_toggle.connect_clicked(move |toggle| {
@@ -1207,6 +1242,7 @@ impl ChatView {
     /// size, and the page about the chat another place.
     pub fn refit(&self) {
         self.place_aside();
+        self.stickers.refit();
         motion::each(self.list.upcast_ref(), fit::FIT, &mut |widget| widget.queue_resize());
     }
 
@@ -1587,6 +1623,24 @@ impl ChatView {
     /// The sticker library changed in the daemon.
     pub fn stickers_changed(&self) {
         self.stickers.changed();
+    }
+
+    /// How the stickers are grouped, from the settings.
+    pub fn group_stickers(&self, grouping: StickerGrouping) {
+        self.stickers.set_grouping(grouping);
+    }
+
+    /// Goes back one step in the sticker panel, or closes it. False when it is
+    /// not open.
+    fn leave_stickers(&self) -> bool {
+        if !self.sticker_toggle.is_active() {
+            return false;
+        }
+        if !self.stickers.back() {
+            self.sticker_toggle.set_active(false);
+            self.sticker_toggle.grab_focus();
+        }
+        true
     }
 
     /// Applies new or changed messages reported by the daemon.

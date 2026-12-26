@@ -1,6 +1,8 @@
 //! A few choices about something on screen: a sheet from below on a phone,
 //! in reach of the thumb, and a popover beside it on a wide window.
 
+use std::rc::Rc;
+
 use adw::prelude::*;
 use gtk::gdk;
 
@@ -24,6 +26,33 @@ pub fn row(icon: &str, label: &str) -> gtk::Button {
     button.add_css_class("flat");
     button.add_css_class("sheet-row");
     button
+}
+
+/// Marks the choice that is in force.
+pub fn tick(row: &gtk::Button) {
+    if let Some(content) = row.child().and_downcast::<gtk::Box>() {
+        content.append(&gtk::Image::from_icon_name("object-select-symbolic"));
+        row.update_state(&[gtk::accessible::State::Selected(Some(true))]);
+    }
+}
+
+/// Shows a few choices at `anchor`, each with an icon, its words and whether it
+/// is in force. `chosen` is told the place of the one that is picked.
+pub fn choose(anchor: &impl IsA<gtk::Widget>, choices: &[(&str, String, bool)], chosen: impl Fn(usize) + 'static) {
+    let (column, chosen) = (column(), Rc::new(chosen));
+    for (at, (icon, label, is_on)) in choices.iter().enumerate() {
+        let row = row(icon, label);
+        if *is_on {
+            tick(&row);
+        }
+        let chosen = chosen.clone();
+        row.connect_clicked(move |row| {
+            dismiss(row);
+            chosen(at);
+        });
+        column.append(&row);
+    }
+    open(anchor, None, column.upcast_ref(), || {});
 }
 
 /// A column of choices, for `open`.
@@ -52,6 +81,7 @@ pub fn open(anchor: &impl IsA<gtk::Widget>, at: Option<(f64, f64)>, content: &gt
         dialog.present(Some(anchor));
         return;
     }
+    let had_focus = anchor.root().and_then(|root| root.focus()).map(|widget| widget.downgrade());
     let popover = gtk::Popover::new();
     popover.set_parent(anchor);
     popover.set_child(Some(content));
@@ -59,16 +89,31 @@ pub fn open(anchor: &impl IsA<gtk::Widget>, at: Option<(f64, f64)>, content: &gt
         popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
     }
     popover.connect_closed(move |popover| {
+        // The focus goes with what is in it, and the keyboard would reach nothing.
+        // It goes back to where it was, unless something else has it by now.
+        let is_lost = |root: &gtk::Root| root.focus().is_none_or(|focus| focus.is_ancestor(popover));
+        let root = popover.root().filter(is_lost);
         // One parented by hand has to be detached by hand too.
         popover.unparent();
+        if let Some(root) = root
+            && let Some(widget) = had_focus.as_ref().and_then(|widget| widget.upgrade())
+            && widget.root().as_ref() == Some(&root)
+            && widget.is_mapped()
+        {
+            root.set_focus(Some(&widget));
+        }
         closed();
     });
     popover.popup();
 }
 
 /// Has a sheet take the height of `content`, once that shows something else: it
-/// keeps the one it opened with.
+/// keeps the one it opened with. A popover does so by itself, and the dialog
+/// that one may be over is not to change.
 pub fn refit(content: &impl IsA<gtk::Widget>) {
+    if content.ancestor(gtk::Popover::static_type()).is_some() {
+        return;
+    }
     if let Some(dialog) = content.ancestor(adw::Dialog::static_type()).and_downcast::<adw::Dialog>() {
         let (_, height, ..) = content.measure(gtk::Orientation::Vertical, content.width());
         dialog.set_content_height(height);
