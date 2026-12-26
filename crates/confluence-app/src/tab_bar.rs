@@ -172,7 +172,10 @@ impl Line {
                 && let Some(place) = on.button.compute_bounds(&line)
             {
                 let (from, to) = (f64::from(place.x()), f64::from(place.x() + place.width()));
-                scroll.hadjustment().clamp_page(from - BESIDE, to + BESIDE);
+                let row = scroll.hadjustment();
+                // The focus has the toolkit scroll here too, slowly and only as
+                // far as the edge: to set the value ends that, `clamp_page` does not.
+                row.set_value(row.value().max(to + BESIDE - row.page_size()).min(from - BESIDE));
             }
             glib::ControlFlow::Break
         });

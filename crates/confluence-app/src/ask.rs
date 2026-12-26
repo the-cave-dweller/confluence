@@ -122,7 +122,20 @@ pub fn ask(parent: &impl IsA<gtk::Widget>, question: Question, accepted: impl Fn
             accepted(tick.as_ref().is_some_and(|tick| tick.is_active()));
         }
     });
-    dialog.present(Some(parent));
+    present(&dialog, parent);
+}
+
+/// Shows a question with the focus on the answer that loses nothing, which is
+/// the default one: the last one would have it otherwise, and with it the
+/// Return key.
+pub fn present(question: &adw::AlertDialog, parent: &impl IsA<gtk::Widget>) {
+    // Once before it is shown, for when something else closes at the same
+    // moment, and once more when it knows whether its answers are in a row.
+    question.set_focus(question.default_widget().as_ref());
+    question.present(Some(parent));
+    if let Some(answer) = question.default_widget() {
+        answer.grab_focus();
+    }
 }
 
 #[cfg(test)]

@@ -23,7 +23,7 @@ use crate::ring::Ring;
 use crate::seek_line::{SeekLine, Shape, Touch};
 use crate::toasts::Toast;
 use crate::transfers::{self, Key, Transfers, View};
-use crate::{fit, motion, one_file, pictures, stage};
+use crate::{crossfade, fit, motion, one_file, pictures, stage};
 
 /// The bars go away after this long without the user doing anything.
 const REST: Duration = Duration::from_secs(3);
@@ -47,6 +47,35 @@ const TURN_SPEED: f64 = 500.0;
 const PAGES_LEFT: usize = 3;
 /// Movement below this is a tap that trembled.
 const SLOP: f64 = 8.0;
+/// A picture that was dragged down so many pixels goes away.
+const FALL: f64 = 80.0;
+
+/// What a finger does to a picture that is not enlarged. It is one thing from
+/// the first pixels to the last.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pull {
+    Nothing,
+    Aside,
+    Down,
+}
+
+/// What a finger does that has moved so far.
+fn pull_of(x: f64, y: f64) -> Pull {
+    if x.abs().max(y.abs()) <= SLOP {
+        Pull::Nothing
+    } else if x.abs() >= y.abs() {
+        Pull::Aside
+    } else if y > 0.0 {
+        Pull::Down
+    } else {
+        Pull::Nothing
+    }
+}
+
+/// How much of the black is there behind a picture that is so far down.
+fn shade_at(fallen: f64, height: f64) -> f64 {
+    (1.0 - fallen.max(0.0) / (height / 2.0).max(1.0)).clamp(0.0, 1.0)
+}
 
 /// Which page a finger turns to: 1 the next, -1 the one before, 0 stays.
 fn turned(moved: f64, took: Duration, width: f64) -> isize {
@@ -182,7 +211,13 @@ pub struct Viewer {
     /// The page over everything, there while something is open.
     over: gtk::Overlay,
     beneath: gtk::Widget,
+    /// The black behind the picture.
+    shade: gtk::Box,
     holder: adw::Bin,
+    /// Takes a picture back to its place that a finger let go of.
+    returns: RefCell<Option<adw::Animation>>,
+    /// A finger has the picture off its place, away from the bars.
+    falls: Cell<bool>,
     centre: gtk::Box,
     button: gtk::Button,
     ring: Ring,
@@ -406,8 +441,11 @@ impl Viewer {
         trouble.append(&elsewhere);
         let bars = Bars::new();
 
+        let shade = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        shade.add_css_class("viewer-shade");
         let over = gtk::Overlay::new();
-        over.set_child(Some(&holder));
+        over.set_child(Some(&shade));
+        over.add_overlay(&holder);
         over.add_overlay(&centre);
         over.add_overlay(&trouble);
         over.add_overlay(&bars.before);
@@ -426,7 +464,10 @@ impl Viewer {
             root,
             over,
             beneath: content.clone().upcast(),
+            shade,
             holder,
+            returns: RefCell::new(None),
+            falls: Cell::new(false),
             centre,
             button,
             ring,
@@ -585,8 +626,10 @@ impl Viewer {
         let (weak, start, two) = (self.me.clone(), from.clone(), pinched.clone());
         pinch.connect_begin(move |_, _| {
             two.set(true);
-            if let Some(canvas) = weak.upgrade().and_then(|this| this.canvas()) {
-                canvas.slide(0.0);
+            let Some(this) = weak.upgrade() else { return };
+            this.falls.set(false);
+            if let Some(canvas) = this.canvas() {
+                this.straighten(&canvas);
                 start.set(canvas.zoom());
             }
         });
@@ -600,36 +643,64 @@ impl Viewer {
 
         let drag = gtk::GestureDrag::new();
         let (began, off) = (Rc::new(Cell::new(Instant::now())), Rc::new(Cell::new((0.0, 0.0))));
+        let pull = Rc::new(Cell::new(Pull::Nothing));
         let (weak, two, start, from) = (self.me.clone(), pinched.clone(), began.clone(), off.clone());
+        let pulls = pull.clone();
         drag.connect_drag_begin(move |_, _, _| {
             two.set(false);
+            pulls.set(Pull::Nothing);
             start.set(Instant::now());
             if let Some(canvas) = weak.upgrade().and_then(|this| this.canvas()) {
                 from.set(canvas.offset());
             }
         });
-        let (weak, two) = (self.me.clone(), pinched.clone());
+        let (weak, two, pulls) = (self.me.clone(), pinched.clone(), pull.clone());
         drag.connect_drag_update(move |_, x, y| {
             let Some(this) = weak.upgrade() else { return };
             let Some(canvas) = this.canvas().filter(|_| !two.get()) else { return };
             if canvas.is_close() {
                 let (from_x, from_y) = off.get();
-                canvas.move_to((from_x + x, from_y + y));
-            } else if x.abs() > SLOP {
-                // Where there is no other page it gives way only a little.
-                let there = this.neighbour(if x < 0.0 { 1 } else { -1 }).is_some();
-                canvas.slide(if there { x } else { x / 4.0 });
+                return canvas.move_to((from_x + x, from_y + y));
             }
+            if pulls.get() == Pull::Nothing {
+                pulls.set(pull_of(x, y));
+                match pulls.get() {
+                    Pull::Nothing => return,
+                    Pull::Aside => this.straighten(&canvas),
+                    Pull::Down => {
+                        this.straighten(&canvas);
+                        this.falls.set(true);
+                        this.bars.show(false);
+                    }
+                }
+            }
+            if pulls.get() == Pull::Down {
+                return this.fall(&canvas, y.max(0.0));
+            }
+            // Where there is no other page it gives way only a little.
+            let there = this.neighbour(if x < 0.0 { 1 } else { -1 }).is_some();
+            canvas.slide(if there { x } else { x / 4.0 });
         });
         let weak = self.me.clone();
         drag.connect_drag_end(move |_, x, y| {
             let Some(this) = weak.upgrade() else { return };
+            this.falls.set(false);
             let Some(canvas) = this.canvas() else { return };
-            canvas.slide(0.0);
-            if pinched.get() || canvas.is_close() || x.abs() <= y.abs() {
-                return;
+            if pinched.get() || canvas.is_close() {
+                return this.straighten(&canvas);
             }
-            this.go(turned(x, began.get().elapsed(), canvas.width() as f64));
+            match pull.replace(Pull::Nothing) {
+                Pull::Nothing => {}
+                Pull::Down if y >= FALL => this.close(),
+                Pull::Down => {
+                    this.let_go(&canvas);
+                    this.stir();
+                }
+                Pull::Aside => {
+                    let way = turned(x, began.get().elapsed(), canvas.width() as f64);
+                    if this.neighbour(way).is_some_and(|_| way != 0) { this.go(way) } else { this.let_go(&canvas) }
+                }
+            }
         });
         self.holder.add_controller(drag);
 
@@ -647,6 +718,43 @@ impl Viewer {
             }
         });
         self.holder.add_controller(tap);
+    }
+
+    /// Has a picture be so far down, with less black behind it and without the
+    /// button that stands in its middle otherwise.
+    fn fall(&self, canvas: &Canvas, by: f64) {
+        canvas.fall(by);
+        self.shade.set_opacity(shade_at(by, self.over.height() as f64));
+        self.centre.set_opacity(if by > 0.0 { 0.0 } else { 1.0 });
+    }
+
+    /// A picture is in its place at once, wherever a finger had it.
+    fn straighten(&self, canvas: &Canvas) {
+        if let Some(returns) = self.returns.take() {
+            returns.pause();
+        }
+        canvas.slide(0.0);
+        self.fall(canvas, 0.0);
+    }
+
+    /// A finger let go of a picture, which goes back to its place.
+    fn let_go(&self, canvas: &Canvas) {
+        let (aside, down) = (canvas.slid(), canvas.fallen());
+        let far = if aside.abs() > down { aside } else { down };
+        if let Some(before) = self.returns.take() {
+            before.pause();
+        }
+        let (weak, of) = (self.me.clone(), canvas.downgrade());
+        let step = move |at: f64| {
+            // The black behind it may be of another page by now.
+            let (Some(this), Some(canvas)) = (weak.upgrade(), of.upgrade()) else { return };
+            if aside.abs() > down {
+                canvas.slide(at);
+            } else if this.canvas().as_ref() == Some(&canvas) {
+                this.fall(&canvas, at.max(0.0));
+            }
+        };
+        self.returns.replace(Some(motion::spring_back(canvas, far, step)));
     }
 
     /// Has the viewer take the keys of its window while it is open.
@@ -859,6 +967,7 @@ impl Viewer {
             starts: Cell::new(tapped),
             asked: Cell::new(false),
         });
+        self.fall(&page.canvas, 0.0);
         self.holder.set_child(Some(&page.canvas));
         motion::fade(&page.canvas);
         // The one before goes, and with it its video.
@@ -1064,7 +1173,7 @@ impl Viewer {
                 return toast(tr("Could not open the file").to_string());
             };
             page.canvas.set_own_size(picture.width as f64, picture.height as f64);
-            page.canvas.picture().set_paintable(Some(&picture.texture));
+            crossfade::show(&page.canvas.picture(), None, &picture.texture);
             if pictures::is_animated(&path) {
                 stage::animate_at(&page.canvas.picture(), &path, stage::Role::Opened, FRAME_SIDE);
             }
@@ -1179,7 +1288,7 @@ impl Viewer {
 
     /// The user did something: the bars are there for a while.
     fn stir(&self) {
-        if !self.is_open() {
+        if !self.is_open() || self.falls.get() {
             return;
         }
         self.bars.show(true);
@@ -1301,6 +1410,24 @@ mod tests {
         assert_eq!(turned(50.0, quick, 400.0), -1);
         assert_eq!(turned(-20.0, quick, 400.0), 0);
         assert_eq!(turned(0.0, Duration::ZERO, 400.0), 0);
+    }
+
+    #[test]
+    fn a_finger_does_one_thing_to_a_picture() {
+        assert_eq!(pull_of(3.0, 6.0), Pull::Nothing);
+        assert_eq!(pull_of(-20.0, 5.0), Pull::Aside);
+        assert_eq!(pull_of(5.0, 20.0), Pull::Down);
+        // There is nothing above it.
+        assert_eq!(pull_of(5.0, -20.0), Pull::Nothing);
+    }
+
+    #[test]
+    fn the_black_goes_with_the_picture() {
+        assert_eq!(shade_at(0.0, 760.0), 1.0);
+        assert_eq!(shade_at(-10.0, 760.0), 1.0);
+        assert_eq!(shade_at(190.0, 760.0), 0.5);
+        assert_eq!(shade_at(900.0, 760.0), 0.0);
+        assert!(shade_at(FALL, 760.0) > 0.7);
     }
 
     #[test]

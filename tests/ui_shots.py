@@ -21,7 +21,10 @@ service has no samples and tells nothing of its downloads; what is tried then
 is that a file it lacks comes at a tap, that the menu of a message offers only
 what that service can do, and that the settings say how to get a newer one.
 CONFLUENCE_SHOTS_MOTION=off|on sets the animations; without it they follow the
-system.
+system. With `off` each step is looked at twice, a moment after it was taken and
+once more at the usual time: whatever does not go on by itself is there at
+once. A step whose first picture is another one is left as NAME-early beside the
+usual one, and is an error unless it is one of LATE.
 
 Needs Xvfb, xdotool, xprop, dbus-run-session and PyGObject with GTK 4.
 """
@@ -62,6 +65,41 @@ TEST_SOURCES = {
     "CONFLUENCE_MICROPHONE": "audiotestsrc is-live=true wave=pink-noise volume=0.3",
     "CONFLUENCE_AUDIO_SINK": "fakesink sync=true",
 }
+# The steps that are not the same a second later without anything that moves in
+# between, by what goes on in them.
+LATE = {
+    "an answer came": ("05-typing", "07-calling", "54b-calling-again"),
+    "the clock of a call goes on, and what its cameras see": (
+        "08-in-call", "08c-rotate-with-one-camera", "51-video-call", "51b-back-camera", "51c-cameras", "51d-third-camera",
+        "51e-turned", "51f-camera-off", "52-call-bar", "52b-muted-from-the-bar", "52c-back-in-the-call", "53-two-cameras",
+        "53b-held", "53c-did-not-start", "53d-stopped", "57-speaker", "57b-speaker-on", "57c-every-button", "n24-called-again",
+    ),
+    "something plays or is recorded": (
+        "16-voice-playing", "17-voice-list", "18-voice-next", "18b-faster", "19b-next-page", "20-video-viewer", "29-back-again",
+        "59g-goes-on", "59k-heard-further", "59l-goes-on-again", "59o-from-a-tap", "59u-narrowest-locked",
+    ),
+    "a file is on its way": ("26-progress",),
+    "a time is counted down": ("35-waiting", "99-on-the-way", "99b-failed", "99c-failed-dark", "linking-whatsapp-code"),
+    "the buttons beside a message, and what a button says, wait for the pointer to stay": (
+        "08b-call-ended", "14c-narrowest-110", "n23-folder-menu", "n23-removed-undo",
+    ),
+    "the line that says how far a list is scrolled goes away, and most of it is covered": ("14e-pattern", "34b-failed-menu"),
+    "the frame round what has the focus goes away, and the pointer cuts a piece off it": ("87e-renamed-by-another",),
+    "the light at the end of a list that was turned further goes away": ("n23-folder-half",),
+    "what is older is asked for once more": ("81f-followed",),
+    "the service copied the last sticker": ("n23-narrowest-manager",),
+    "everything was restored, and that the program does not move with it": ("14j-restored",),
+    "a note was there long enough": ("63-search-archived",),
+    "the day over the messages goes away once they stand still": (
+        "63e-at-the-message", "70b-plain-photo", "71d-menu-of-a-part", "72d-albums-dark", "80-away-from-the-end", "96b-group-above",
+        "96c-group-further-up", "96d-group-further-up", "96e-group-further-up", "96g-group-dark", "hover-after-a-scroll",
+    ),
+    "the list hears that somebody stopped writing": ("76-online", "78i-found", "78k-recorded-before-the-restart"),
+    "the chats of the other networks go one by one": ("44-one-network",),
+}
+# With nothing to be seen that moves the program takes no more of a processor than
+# this, in seconds of ten.
+AT_REST = 0.1
 # The narrowest phone, and what its window leaves for a conversation: no message
 # may ask for more width than that.
 NARROWEST = 360
@@ -586,7 +624,61 @@ def main():
     procs = []
     app_log = os.path.join(home, "app.log")
 
+    # The steps of a run without movement whose first picture was another one.
+    uneven = []
+
+    def apart(one, other):
+        """The parts of the screen that are not the same in two pictures of it, each
+        from the left, the top, the right and the bottom. Three things come and go
+        by themselves and are none of it: the cursor of a text, the line that says
+        how far a list is scrolled and the frame, in a colour, round what has the
+        focus."""
+        left = set()
+        for y, (a, b) in enumerate(zip(one, other)):
+            if a != b:
+                left.update((i // 3, y) for i in range(0, len(a), 3) if a[i : i + 3] != b[i : i + 3])
+
+        def box(points):
+            columns, rows = [x for x, _ in points], [y for _, y in points]
+            return min(columns), min(rows), max(columns), max(rows)
+
+        parts = []
+        while left:
+            # All that hangs together.
+            piece = [left.pop()]
+            for x, y in piece:
+                near = [(x + i, y + j) for i in (-1, 0, 1) for j in (-1, 0, 1) if (x + i, y + j) in left]
+                left.difference_update(near)
+                piece += near
+            x0, y0, x1, y1 = box(piece)
+            within = sum(x0 + 10 <= x <= x1 - 10 and y0 + 10 <= y <= y1 - 10 for x, y in piece)
+            tint = sum(abs(one[y][3 * x + 2] - one[y][3 * x]) for x, y in piece) / len(piece)
+            is_line = x1 - x0 < 8 and y1 - y0 >= 15 or y1 - y0 < 8 and x1 - x0 >= 100
+            is_frame = min(x1 - x0, y1 - y0) >= 28 and within * 20 < len(piece) and tint > 20
+            # The round ends of such a line are apart from it.
+            if not (is_line or is_frame or len(piece) < 6):
+                parts.append((x0, y0, x1, y1))
+
+        # The letters of a word are one part.
+        joined = []
+        for part in sorted(parts, key=lambda part: (part[1], part[0])):
+            for i, (x0, y0, x1, y1) in enumerate(joined):
+                if part[0] <= x1 + 12 and part[2] >= x0 - 12 and part[1] <= y1 + 12 and part[3] >= y0 - 12:
+                    joined[i] = (min(x0, part[0]), min(y0, part[1]), max(x1, part[2]), max(y1, part[3]))
+                    break
+            else:
+                joined.append(part)
+        return joined
+
     def shot(name):
+        early = None
+        if motion == "off":
+            for by in ("1", "-1"):
+                time.sleep(0.1)
+                subprocess.run(["xdotool", "mousemove_relative", "--", by, by], env=env, check=True)
+            time.sleep(0.05)
+            early = os.path.join(home, "early")
+            shutil.copy(os.path.join(fbdir, "Xvfb_screen0"), early)
         # Without a window manager GTK only paints a new frame on input.
         time.sleep(0.4)
         subprocess.run(["xdotool", "mousemove_relative", "--", "1", "1"], env=env, check=True)
@@ -594,6 +686,11 @@ def main():
         subprocess.run(["xdotool", "mousemove_relative", "--", "-1", "-1"], env=env, check=True)
         time.sleep(0.3)
         xwd2png.main(os.path.join(fbdir, "Xvfb_screen0"), os.path.join(out, f"{name}-{size}.png"))
+        if early:
+            parts = apart(xwd2png.read(early)[1], xwd2png.read(os.path.join(fbdir, "Xvfb_screen0"))[1])
+            if parts:
+                xwd2png.main(early, os.path.join(out, f"{name}-early-{size}.png"))
+                uneven.append((name, parts))
         held = [path for p in procs if p.poll() is None for path in real_devices(p.pid)]
         assert not held, f"a real device is open: {held}"
         # The toolkit says so of what gets less room than what is in it needs,
@@ -840,6 +937,23 @@ def main():
             os.rename(file + ".new", file)
             time.sleep(1)
 
+        def rests(what):
+            """With nothing in sight that plays or moves, the program has nothing to
+            do."""
+            pid = next(p.pid for p in reversed(procs) if p.args == [app])
+
+            def spent():
+                with open(f"/proc/{pid}/stat") as f:
+                    told = f.read().rsplit(")", 1)[1].split()
+                return (int(told[11]) + int(told[12])) / os.sysconf("SC_CLK_TCK")
+
+            time.sleep(12)  # the cursor of a text blinks for ten after a key
+            before = spent()
+            time.sleep(10)
+            took = spent() - before
+            print(f"ui shots: {took:.2f} s of a processor in ten, with {what}", flush=True)
+            assert took <= AT_REST, f"the program does not rest with {what}"
+
         def tabs():
             """The tabs of the list, the toggles beside them, the accounts of
             a tab, and what is left when there is little to choose from."""
@@ -855,10 +969,15 @@ def main():
                 if narrow:
                     click(24, 24)
 
+            click(40, row)  # the focus is in the row, and goes along
             for key, tab in enumerate(("whatsapp", "telegram", "matrix", "signal"), 2):
                 xdo("key", f"ctrl+{key}")
                 shot(f"40-tab-{tab}")
                 assert interface()["tab"] == tab, interface()
+                if narrow and tab in ("matrix", "signal"):
+                    _, lines = xwd2png.read(os.path.join(fbdir, "Xvfb_screen0"))
+                    edge = lines[row][3 * (width - 12) :][:3]
+                    assert max(edge) - min(edge) <= 25, f"{tab} is on, and nothing is to be seen of the one after it"
             xdo("key", "ctrl+Tab")  # after the last one comes the first
             time.sleep(0.5)
             assert interface()["tab"] == "all", interface()
@@ -1285,8 +1404,13 @@ def main():
         def how_it_went():
             client.call("hello")
             ok = all(p.poll() is None for p in procs)
-            print("ui shots:", "ok" if ok else "A PROCESS DIED", "->", out)
-            return 0 if ok else 1
+            explained = True
+            for name, parts in uneven:
+                why = next((why for why, names in LATE.items() if name in names), None)
+                print(f"ui shots: {name} was another one at first, {why or 'AND NOBODY KNOWS WHY'}: {parts[:4]}", flush=True)
+                explained = explained and why is not None
+            print("ui shots:", "A PROCESS DIED" if not ok else "ok" if explained else "SOMETHING MOVED", "->", out)
+            return 0 if ok and explained else 1
 
         if width >= VERY_WIDE:
             the_third_pane()
@@ -1552,6 +1676,35 @@ def main():
             shot("19b-next-page")
             xdo("key", "Escape")
             time.sleep(0.5)
+            tap("m-photo")
+            time.sleep(0.5)
+
+            def drag(down):
+                """A picture is taken down so far, and let go of."""
+                xdo("mousemove", str(width // 2), str(height // 2), "mousedown", "1")
+                for _ in range(down // 10):
+                    xdo("mousemove_relative", "--", "0", "10")
+                    time.sleep(0.03)
+                time.sleep(0.2)
+                glance(f"19c-dragged-down-{down}")
+                xdo("mouseup", "1")
+
+            def is_black():
+                """Whether what is around a picture is all there is beside it. The line
+                of the focus is at the edge of the window."""
+                _, lines = xwd2png.read(os.path.join(fbdir, "Xvfb_screen0"))
+                return not any(lines[height * 9 // 10][3 * 10 : 3 * 40])
+
+            drag(60)
+            shot("19d-came-back")
+            assert is_black(), "a picture that was let go of too early is gone"
+            xdo("mousemove", str(width // 2), str(height // 2), "click", "--repeat", "2", "--delay", "60", "1")
+            shot("19e-looked-at-closely")
+            xdo("click", "--repeat", "2", "--delay", "60", "1")
+            time.sleep(0.5)
+            drag(120)
+            shot("19f-taken-away")
+            assert not is_black(), "a picture that was dragged down is still there"
             tap("m-video")
             shot("20-video-viewer")
             xdo("key", "Escape")
@@ -1855,7 +2008,7 @@ def main():
             time.sleep(0.5)
             write("")
             xdo("key", "ctrl+a", "BackSpace")  # what may be there from before
-            time.sleep(0.3)
+            rests("a conversation on screen")
             before = len(media())
             hold(1.6)
             glance("59-held")
@@ -1946,6 +2099,7 @@ def main():
             click(place["discard"], row)
             time.sleep(0.6)
             shot("59r-discarded")
+            rests("a recorder that was closed")
 
             # All of it on the narrowest phone.
             if narrow:
@@ -2670,6 +2824,8 @@ def main():
             }
             assert look() == {**first, "of_another_version": "kept"}, look()
             leave_settings()
+            if motion:
+                restyle(motion=motion)
 
         def the_bubbles():
             """What is in the bubbles: faces and names in their colours, what
@@ -2818,6 +2974,28 @@ def main():
             rows = [{**row, "id": "told-long", "ts": now, "content": view(5, "Las vistas desde la ventana, la primera de las tardes"), "reactions": given(many)}]
             tells("luis", rows)
             shot("97e-long-caption")
+            # What was tapped is gone and had the focus: the list stays at its
+            # end all the same, and goes there with what comes next.
+            _, lines = xwd2png.read(os.path.join(fbdir, "Xvfb_screen0"))
+            disc = [lines[height - 103 + y][3 * (width - 39 + x) :][:3] for x in (-13, 13) for y in (-5, 5)]
+            assert any(min(pixel) < 252 for pixel in disc), "the button to the end is there, at the end"
+            rows.append({**rows[0], "id": "told-after", "ts": now + 1, "content": text("Y otra después"), "reactions": []})
+            tells("luis", rows[-1:])
+            before = on_screen()
+            wheel("5", 12)
+            assert not differ(on_screen(), before), "the last message was not in view"
+            takes_back("luis", rows)
+
+            # Stickers that are on their way, over a preview and without one.
+            waits = {**held_by("family")["demo-sticker"]["content"], "path": None, "state": "remote", "thumbnail": None}
+            relay.answers = lambda body: {"reply": "ok"} if body["method"] == "fetch_media" else None
+            rows = [
+                {**row, "id": f"told-sticker-{i}", "ts": now + i, "content": {**waits, "thumbnail": preview}}
+                for i, preview in enumerate((view(2)["path"] or view(2)["thumbnail"], None))
+            ]
+            tells("luis", rows)
+            shot("97f-stickers-on-their-way")
+            relay.answers = lambda body: None
             takes_back("luis", rows)
 
             # A reaction of others is joined with a tap, and left with another.
@@ -3370,7 +3548,7 @@ def main():
             press(row_middle, 310)
             xdo("key", "Down", "Return")
             until("the camera was chosen", lambda: sent()[-1] == {"calls": {"camera": "test.front"}})
-            assert kept()["calls"]["camera"] == "test.front"
+            until("it is kept", lambda: kept()["calls"]["camera"] == "test.front")
             shot("46g-camera-chosen")
             client.call("set_settings", changes={"calls": {"camera": "usb.1"}})
             shot("46h-camera-gone")

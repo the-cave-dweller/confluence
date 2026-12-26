@@ -10,6 +10,7 @@ use gtk::{cairo, gio, glib};
 use confluence_core::model::*;
 
 use super::{Appearance, MOST_DIM, Manner, PRESETS, RADIUS, Scheme, Tails, Theme, grounds, seen};
+use crate::ask;
 use crate::backdrop::Pattern;
 use crate::bubbles;
 use crate::fit::{Lies, Wrap};
@@ -514,11 +515,7 @@ impl Theme {
                     theme.choose(|look| *look = look.restored());
                 }
             });
-            alert.present(Some(row));
-            // The last answer would have the focus, and with it the Return key.
-            if let Some(cancel) = alert.default_widget() {
-                cancel.grab_focus();
-            }
+            ask::present(&alert, row);
         });
         row
     }

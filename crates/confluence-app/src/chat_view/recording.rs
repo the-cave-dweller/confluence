@@ -249,7 +249,11 @@ impl RecordRow {
         self.listen.set_tooltip_text(Some(if playing { tr("Pause") } else { tr("Listen before sending") }));
         self.tell_time(if loaded { state.position_ms } else { recorded_ms });
         if let Some(line) = self.line.borrow().as_ref() {
-            line.set(if loaded { state.fraction() } else { 0.0 });
+            if loaded {
+                line.follow(state.playhead());
+            } else {
+                line.rest();
+            }
         }
     }
 }

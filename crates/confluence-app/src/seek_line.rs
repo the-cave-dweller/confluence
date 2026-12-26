@@ -3,8 +3,12 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Instant;
 
-use gtk::prelude::*;
+use adw::prelude::*;
+use gtk::glib;
+
+use crate::motion::{self, Playhead};
 
 /// Width of a bar and the room to the next one.
 const BAR: f64 = 3.0;
@@ -15,6 +19,10 @@ const BAR_HIGH: f64 = 26.0;
 /// How strong what was not played yet is drawn.
 const REST: f64 = 0.35;
 const KNOB: f64 = 6.0;
+/// How much larger the knob is under a finger, and the room it needs for that
+/// at the ends of the line.
+const HELD: f64 = 1.3;
+const INSET: f64 = KNOB * HELD;
 /// Movement after which a finger drags and no longer taps.
 const SLOP: f64 = 8.0;
 
@@ -46,6 +54,9 @@ type OnSeek = RefCell<Option<Box<dyn Fn(f64, Touch)>>>;
 pub struct SeekLine {
     pub area: gtk::DrawingArea,
     fraction: Rc<Cell<f64>>,
+    /// What plays, and whether something looks at it between its reports.
+    head: Rc<Cell<Option<Playhead>>>,
+    looks: Rc<Cell<bool>>,
     /// Whether the position can be changed.
     active: Rc<Cell<bool>>,
     hold: Rc<Cell<Hold>>,
@@ -112,9 +123,10 @@ fn draw_bars(cr: &gtk::cairo::Context, color: gtk::gdk::RGBA, samples: &[u8], fr
     }
 }
 
-fn draw_line(cr: &gtk::cairo::Context, color: gtk::gdk::RGBA, fraction: f64, knob: bool, width: f64, height: f64) {
+/// `knob` is how large its knob is, when it has one.
+fn draw_line(cr: &gtk::cairo::Context, color: gtk::gdk::RGBA, fraction: f64, knob: Option<f64>, width: f64, height: f64) {
     let y = height / 2.0;
-    let (from, to) = (KNOB, (width - KNOB).max(KNOB));
+    let (from, to) = (INSET, (width - INSET).max(INSET));
     let at = from + (to - from) * fraction;
     let paint = |alpha| cr.set_source_rgba(color.red() as f64, color.green() as f64, color.blue() as f64, alpha);
     cr.set_line_width(BAR);
@@ -129,8 +141,8 @@ fn draw_line(cr: &gtk::cairo::Context, color: gtk::gdk::RGBA, fraction: f64, kno
         cr.line_to(at, y);
         let _ = cr.stroke();
     }
-    if knob {
-        cr.arc(at, y, KNOB, 0.0, std::f64::consts::TAU);
+    if let Some(knob) = knob {
+        cr.arc(at, y, KNOB * knob, 0.0, std::f64::consts::TAU);
         let _ = cr.fill();
     }
 }
@@ -146,11 +158,32 @@ impl SeekLine {
         let (shown, can) = (fraction.clone(), active.clone());
         // The knob is a point and not a stretch: its middle goes from end to
         // end of the line.
-        let inset = if matches!(shape, Shape::Line) { KNOB } else { 0.0 };
+        let has_knob = matches!(shape, Shape::Line);
+        let inset = if has_knob { INSET } else { 0.0 };
+        let knob = Rc::new(Cell::new(1.0));
+        let size = knob.clone();
         area.set_draw_func(move |area, cr, width, height| match &shape {
             Shape::Bars(samples) => draw_bars(cr, area.color(), samples, shown.get(), width as f64, height as f64),
-            Shape::Line => draw_line(cr, area.color(), shown.get(), can.get(), width as f64, height as f64),
+            Shape::Line => draw_line(cr, area.color(), shown.get(), can.get().then(|| size.get()), width as f64, height as f64),
         });
+        let grow = {
+            let (area, under_way) = (area.downgrade(), RefCell::new(None::<adw::Animation>));
+            Rc::new(move |to: f64| {
+                let Some(area) = area.upgrade().filter(|_| has_knob && knob.get() != to) else { return };
+                if let Some(before) = under_way.take() {
+                    before.pause();
+                }
+                let (knob, weak) = (knob.clone(), area.downgrade());
+                let from = knob.get();
+                let step = move |size| {
+                    knob.set(size);
+                    if let Some(area) = weak.upgrade() {
+                        area.queue_draw();
+                    }
+                };
+                under_way.replace(Some(motion::between(&area, from, to, motion::QUICK, step)));
+            })
+        };
 
         let drag = gtk::GestureDrag::new();
         let start = Rc::new(Cell::new(0.0));
@@ -160,10 +193,13 @@ impl SeekLine {
             (width > 0.0).then(|| ((began.get() + moved - inset) / width).clamp(0.0, 1.0))
         };
         {
-            let (hold, active) = (hold.clone(), active.clone());
+            let (hold, active, grow) = (hold.clone(), active.clone(), grow.clone());
             drag.connect_drag_begin(move |_, x, _| {
                 start.set(x);
                 hold.set(if active.get() { Hold::Down } else { Hold::Lost });
+                if active.get() && motion::is_on() {
+                    grow(HELD);
+                }
             });
         }
         {
@@ -200,6 +236,7 @@ impl SeekLine {
             let (hold, on_seek) = (hold.clone(), on_seek.clone());
             drag.connect_drag_end(move |g, x, _| {
                 let was = hold.replace(Hold::None);
+                grow(1.0);
                 if matches!(was, Hold::Down | Hold::Dragging)
                     && let (Some(at), Some(f)) = (place(g, x), on_seek.borrow().as_ref())
                 {
@@ -208,7 +245,7 @@ impl SeekLine {
             });
         }
         area.add_controller(drag);
-        SeekLine { area, fraction, active, hold, on_seek }
+        SeekLine { area, fraction, head: Rc::default(), looks: Rc::default(), active, hold, on_seek }
     }
 
     /// Sets who is told where the finger is, as a part of the length.
@@ -218,9 +255,58 @@ impl SeekLine {
 
     /// Moves the position. The finger, while it is on it, knows better.
     pub fn set(&self, fraction: f64) {
+        self.head.set(None);
+        self.show(fraction);
+    }
+
+    fn show(&self, fraction: f64) {
         if self.hold.get() != Hold::Dragging && self.fraction.replace(fraction) != fraction {
             self.area.queue_draw();
         }
+    }
+
+    /// Nothing plays any more: goes back to the start.
+    pub fn rest(&self) {
+        let away = self.fraction.get() > 0.0;
+        self.set(0.0);
+        if away {
+            motion::fade(&self.area);
+        }
+    }
+
+    /// Goes with what plays, evenly from one report to the next. Without
+    /// movement it is where the last report says.
+    pub fn follow(&self, head: Playhead) {
+        let now = Instant::now();
+        if !head.is_playing() || !motion::is_on() {
+            return self.set(head.fraction(now));
+        }
+        self.head.set(Some(head));
+        self.show(head.after(self.fraction.get(), now));
+        if self.looks.replace(true) {
+            return;
+        }
+        let every = head.interval(self.area.width());
+        let (head, looks, fraction, hold) = (self.head.clone(), self.looks.clone(), self.fraction.clone(), self.hold.clone());
+        let weak = self.area.downgrade();
+        glib::timeout_add_local(every, move || {
+            // It ends by itself out of sight, and the next report has it go on.
+            let area = weak.upgrade().filter(|area| area.is_mapped() && motion::is_on());
+            let (Some(area), Some(head)) = (area, head.get()) else {
+                looks.set(false);
+                return glib::ControlFlow::Break;
+            };
+            let to = head.after(fraction.get(), Instant::now());
+            if hold.get() != Hold::Dragging && fraction.replace(to) != to {
+                area.queue_draw();
+            }
+            // Another speed has another rhythm.
+            if head.interval(area.width()) == every {
+                return glib::ControlFlow::Continue;
+            }
+            looks.set(false);
+            glib::ControlFlow::Break
+        });
     }
 
     pub fn set_active(&self, active: bool) {

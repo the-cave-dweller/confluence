@@ -31,7 +31,7 @@ use crate::toasts::{self, Repeatable, Toast};
 use crate::transfers::Transfers;
 use crate::viewer::Viewer;
 use crate::window_file::{self, WindowSize};
-use crate::{ask, chat_menu, fit, forward, motion, mpris, network, player_bar, settings, shortcuts, stage, welcome};
+use crate::{ask, chat_menu, crossfade, fit, forward, motion, mpris, network, player_bar, settings, shortcuts, stage, welcome};
 
 type Key = (String, String);
 
@@ -1370,8 +1370,10 @@ impl MainWindow {
         if next != before {
             self.stays.take();
             *self.choice.borrow_mut() = next.clone();
-            self.refresh_list();
-            self.list_scroll.vadjustment().set_value(0.0);
+            crossfade::change(&self.sidebar, || {
+                self.refresh_list();
+                self.list_scroll.vadjustment().set_value(0.0);
+            });
         }
         if !self.client.has(feature::SETTINGS) {
             return;
@@ -1410,7 +1412,7 @@ impl MainWindow {
         };
         if *self.choice.borrow() != next {
             *self.choice.borrow_mut() = next;
-            self.refresh_list();
+            crossfade::change(&self.sidebar, || self.refresh_list());
         }
     }
 

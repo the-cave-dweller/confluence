@@ -1420,6 +1420,7 @@ const ES: &[(&str, &str)] = &[
     ("The creator of a group cannot be changed", "No se puede cambiar al creador de un grupo"),
     ("A group has only one invitation link", "Un grupo solo tiene un enlace de invitación"),
     ("This invitation is not valid or has expired", "Esta invitación no es válida o caducó"),
+    ("Loading…", "Cargando…"),
 ];
 
 /// Whether the interface is in Spanish.

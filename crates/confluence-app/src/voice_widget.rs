@@ -142,7 +142,11 @@ impl Voice {
         }
         let times = open.then_some((state.position_ms, state.duration_ms));
         self.caption.set_text(&caption(view, times, broken, &self.media));
-        self.line.set(if open { state.fraction() } else { 0.0 });
+        if open {
+            self.line.follow(state.playhead());
+        } else {
+            self.line.rest();
+        }
         self.line.set_active(open || (matches!(view, View::Here | View::NotHere) && !broken));
         self.side.set_visible_child_name(if loaded { "speed" } else { "face" });
         self.pill.set_label(&speed_label(state.speed, decimal_mark()));

@@ -553,6 +553,18 @@ fn delivery_mark(status: Delivery) -> (&'static str, &'static str, &'static str)
     }
 }
 
+/// Whether all that happened to a message is that it got further: its mark is
+/// another, and the rest of its bubble stays as it is. What did not leave, or
+/// waits, or is on its way out with a file, has more to show than the mark.
+pub fn is_further(before: &Message, now: &Message) -> bool {
+    let shows_more = |m: &Message| m.status == Delivery::Failed || wait_of(m.send.as_ref(), 0).is_some() || transfers::goes_up(m);
+    if shows_more(before) || shows_more(now) {
+        return false;
+    }
+    let same = Message { status: now.status, send: now.send.clone(), replaces: now.replaces.clone(), ..before.clone() };
+    same == *now
+}
+
 /// Has a picture show that sign, in place of the one it had.
 pub fn show_delivery(mark: &gtk::Image, status: Delivery) {
     let (icon, class, says) = delivery_mark(status);
@@ -800,6 +812,12 @@ fn opens_menu(widget: &impl IsA<gtk::Widget>, ctx: &Context, parts: &[&Message])
     widget.add_controller(right_click);
 }
 
+/// The reactions that were not there before, or not as many times.
+fn new_reactions<'a>(before: &[Reaction], now: &'a [Reaction]) -> Vec<&'a str> {
+    let count = |emoji: &str| before.iter().find(|r| r.emoji == emoji).map_or(0, |r| r.count);
+    now.iter().filter(|r| r.count > count(&r.emoji)).map(|r| r.emoji.as_str()).collect()
+}
+
 /// One reaction and how many gave it.
 fn reaction(r: &Reaction) -> gtk::Button {
     let face = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -828,6 +846,7 @@ fn reaction(r: &Reaction) -> gtk::Button {
     let pressed = if r.mine { gtk::AccessibleTristate::True } else { gtk::AccessibleTristate::False };
     button.update_state(&[gtk::accessible::State::Pressed(pressed)]);
     button.add_css_class("reaction");
+    button.set_widget_name(&r.emoji);
     if r.mine {
         button.add_css_class("mine");
     }
@@ -899,7 +918,8 @@ fn link_card(ctx: &Context, link: &str, card: &Card) -> gtk::Widget {
     button.upcast()
 }
 
-/// What of a bubble depends on those around it.
+/// What of a bubble depends on those around it, and what changes in it without
+/// another one being built.
 pub struct Grouped {
     /// The bubble itself: a row has a face beside it, or a line below.
     pub bubble: gtk::Box,
@@ -907,11 +927,43 @@ pub struct Grouped {
     stamp: Stamp,
     tail: Option<Tailed>,
     /// What became of the message.
-    pub status: Delivery,
+    status: Cell<Delivery>,
+    reactions: Vec<Reaction>,
     now: Cell<Option<(Place, Shows)>>,
 }
 
 impl Grouped {
+    pub fn status(&self) -> Delivery {
+        self.status.get()
+    }
+
+    /// The message got further. Nothing but its mark is another.
+    pub fn becomes(&self, status: Delivery) {
+        if self.status.replace(status) == status {
+            return;
+        }
+        if let Some(mark) = &self.stamp.mark {
+            show_delivery(mark, status);
+            motion::fade(mark);
+        }
+    }
+
+    /// It took the place of the bubble that showed the message before: what is
+    /// new in it is seen to be.
+    pub fn follows(&self, before: &Grouped) {
+        if let Some(mark) = self.stamp.mark.as_ref().filter(|_| before.status != self.status) {
+            motion::fade(mark);
+        }
+        let new = new_reactions(&before.reactions, &self.reactions);
+        if !new.is_empty() {
+            motion::each(self.bubble.upcast_ref(), "reaction", &mut |pill| {
+                if new.contains(&pill.widget_name().as_str()) {
+                    motion::pop(pill);
+                }
+            });
+        }
+    }
+
     /// Whether it is made for another place, and will have another height.
     pub fn changes(&self, place: Place, shows: Shows) -> bool {
         self.now.get() != Some((place, shows))
@@ -1003,6 +1055,28 @@ pub fn sample(m: &Message, quoted: Option<&Message>, place: Place, manner: Manne
     let tail = Tailed::new(&held, m.outgoing, false);
     tail.show_tail(place.ends());
     tail.upcast()
+}
+
+/// The bubble of somebody who is writing: three dots, at the left where the
+/// message will be.
+pub fn writing(ctx: &Context) -> gtk::Widget {
+    let bubble = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    for class in ["bubble", "theirs", Place::Single.class()] {
+        bubble.add_css_class(class);
+    }
+    bubble.append(&motion::typing_dots());
+    let held: gtk::Widget = Snug::new(&bubble).upcast();
+    let tail = ctx.tails.then(|| Tailed::new(&held, false, false));
+    if let Some(tail) = &tail {
+        tail.show_tail(true);
+    }
+    let held = tail.map_or(held, |tail| tail.upcast());
+    held.set_halign(gtk::Align::Start);
+    held.set_margin_top(8);
+    if ctx.faces {
+        held.set_margin_start(FACE + FACE_GAP);
+    }
+    held
 }
 
 /// Builds what shows a message, or the album of several. `quoted` is the
@@ -1111,7 +1185,8 @@ pub fn build(parts: &[&Message], ctx: &Rc<Context>, quoted: &Quoted) -> Shown {
         stamp.whole.set_halign(gtk::Align::End);
         bubble.append(&stamp.whole);
     }
-    let group = Some(Grouped { bubble, name, stamp, tail, status: m.status, now: Cell::new(None) });
+    let (status, reactions) = (Cell::new(m.status), m.reactions.clone());
+    let group = Some(Grouped { bubble, name, stamp, tail, status, reactions, now: Cell::new(None) });
     let beneath = match m.status {
         Delivery::Failed if m.outgoing => Some(not_sent(ctx, parts)),
         _ => waiting(m),
@@ -1185,6 +1260,56 @@ mod tests {
             replaces: None,
             ..Default::default()
         }
+    }
+
+    fn sent(status: Delivery) -> Message {
+        Message { outgoing: true, status, ..picture_message(Some("/files/one.png")) }
+    }
+
+    #[test]
+    fn a_tick_changes_nothing_but_the_mark() {
+        assert!(is_further(&sent(Delivery::Sent), &sent(Delivery::Delivered)));
+        assert!(is_further(&sent(Delivery::Delivered), &sent(Delivery::Read)));
+        // The same message is told again under the name it had before.
+        let named = Message { replaces: Some("local-1".into()), ..sent(Delivery::Sent) };
+        assert!(is_further(&named, &sent(Delivery::Read)));
+        assert!(is_further(&sent(Delivery::Sent), &Message { status: Delivery::Read, ..named }));
+        // What comes with another thing to show is another bubble.
+        let edited = Message { edited: true, ..sent(Delivery::Read) };
+        assert!(!is_further(&sent(Delivery::Sent), &edited));
+        let liked = Message { reactions: vec![given("👍", 1)], ..sent(Delivery::Read) };
+        assert!(!is_further(&sent(Delivery::Sent), &liked));
+    }
+
+    #[test]
+    fn what_replaces_a_message_under_way_is_built_again() {
+        let text = |id: &str, status| Message { id: id.into(), content: Content::Text { body: "Hi".into() }, ..sent(status) };
+        // It is another message for all that works the bubble.
+        let arrived = Message { replaces: Some("local-1".into()), ..text("m1", Delivery::Sent) };
+        assert!(!is_further(&text("local-1", Delivery::Pending), &arrived));
+        // The clock goes in its place when the name was known.
+        assert!(is_further(&text("m1", Delivery::Pending), &text("m1", Delivery::Sent)));
+        // A file on its way out has its ring, and one that failed its line.
+        assert!(!is_further(&sent(Delivery::Pending), &sent(Delivery::Sent)));
+        assert!(!is_further(&text("m1", Delivery::Pending), &text("m1", Delivery::Failed)));
+        assert!(!is_further(&text("m1", Delivery::Failed), &text("m1", Delivery::Sent)));
+        let waits = SendState { phase: SendPhase::Waiting, at: None, attempts: 1, code: String::new(), retry: false };
+        let waits = Message { send: Some(waits), ..text("m1", Delivery::Pending) };
+        assert!(!is_further(&text("m1", Delivery::Pending), &waits));
+    }
+
+    fn given(emoji: &str, count: u32) -> Reaction {
+        Reaction { emoji: emoji.into(), count, ..Default::default() }
+    }
+
+    #[test]
+    fn only_reactions_that_grew_are_new() {
+        let before = [given("👍", 2), given("❤️", 1)];
+        assert_eq!(new_reactions(&before, &[given("👍", 2), given("❤️", 1), given("😂", 1)]), ["😂"]);
+        assert_eq!(new_reactions(&before, &[given("👍", 3), given("❤️", 1)]), ["👍"]);
+        assert!(new_reactions(&before, &[given("👍", 1)]).is_empty());
+        assert!(new_reactions(&before, &before).is_empty());
+        assert_eq!(new_reactions(&[], &before), ["👍", "❤️"]);
     }
 
     #[test]

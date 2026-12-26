@@ -18,7 +18,7 @@ use crate::fit::{Fit, Lies, Mosaic, Size, Wrap};
 use crate::i18n::{tr, trf2};
 use crate::ring::Ring;
 use crate::transfers::{self, Key, View};
-use crate::{motion, pictures, stage};
+use crate::{crossfade, motion, pictures, stage};
 
 /// Longest side a picture is kept at here, enough for screens of twice and
 /// more pixels per point.
@@ -54,7 +54,7 @@ fn percent_text(view: View) -> Option<String> {
 fn note(view: View, media: &Media) -> String {
     match view {
         View::Here => String::new(),
-        View::Waiting | View::Downloading { .. } => percent_text(view).unwrap_or_default(),
+        View::Waiting | View::Downloading { .. } => percent_text(view).unwrap_or_else(|| tr("Downloading…").to_string()),
         View::NotHere => media.size.filter(|bytes| *bytes > 0).map(size_text).unwrap_or_default(),
         View::Failed => tr("Could not download").to_string(),
         View::Gone => tr("No longer on the server").to_string(),
@@ -165,7 +165,7 @@ impl Tile {
             return;
         }
         if let Some(picture) = pictures::kept(path, PICTURE_SIDE) {
-            self.set(path, &picture);
+            self.set(path, &picture, true);
             return;
         }
         let (weak, path) = (Rc::downgrade(self), path.to_string());
@@ -173,21 +173,20 @@ impl Tile {
             let picture = pictures::fitted(&path, PICTURE_SIDE).await;
             let Some(this) = weak.upgrade() else { return };
             match picture {
-                Some(picture) => {
-                    this.set(&path, &picture);
-                    // A better copy takes the place of the plain one unseen.
-                    if !this.follows {
-                        motion::fade(&this.picture);
-                    }
-                }
+                // A better copy takes the place of the plain one unseen.
+                Some(picture) => this.set(&path, &picture, this.follows),
                 // Then it is a file like any other.
                 None => (this.ctx.on_action)(Action::Unreadable(this.key.2.clone())),
             }
         });
     }
 
-    fn set(&self, path: &str, picture: &pictures::Fitted) {
-        self.picture.set_paintable(Some(&picture.texture));
+    fn set(&self, path: &str, picture: &pictures::Fitted, at_once: bool) {
+        if at_once {
+            self.picture.set_paintable(Some(&picture.texture));
+        } else {
+            crossfade::show(&self.picture, None, &picture.texture);
+        }
         SHOWN.with_borrow_mut(|shown| {
             shown.retain(|_, texture| texture.upgrade().is_some());
             shown.insert(self.key.clone(), picture.texture.downgrade());
@@ -561,10 +560,15 @@ pub fn file(ctx: &Rc<Context>, m: &Message, media: &Media, fallback: &str, stamp
     row.upcast()
 }
 
-/// A sticker that is here, at its own size.
-fn sticker_here(ctx: &Context, id: &str, path: &str) -> Option<gtk::Widget> {
+/// A sticker that is here, at its own size. `came`: it takes the place of what
+/// stood in for it, `preview` or nothing.
+fn sticker_here(ctx: &Context, id: &str, path: &str, came: bool, preview: Option<&str>) -> Option<gtk::Widget> {
     let texture = pictures::load(path)?;
     let picture = gtk::Picture::for_paintable(&texture);
+    if came {
+        picture.set_paintable(gdk::Paintable::NONE);
+        crossfade::show(&picture, preview.and_then(pictures::load).map(|preview| preview.upcast()), &texture);
+    }
     picture.set_can_shrink(true);
     let framed = sticker_frame(&picture, texture.width() as f64, texture.height() as f64);
     let click = gtk::GestureClick::new();
@@ -602,9 +606,10 @@ fn sticker_frame(picture: &gtk::Picture, width: f64, height: f64) -> gtk::Overla
 /// fetches every sticker, so there is nothing to press but to try again; only
 /// one of an older daemon waits to be asked for.
 fn sticker_waits(ctx: &Context, id: &str, media: &Media, view: View) -> gtk::Widget {
-    let framed = match media.thumbnail.as_deref().and_then(pictures::load) {
+    let preview = media.thumbnail.as_deref().and_then(pictures::load);
+    let framed = match &preview {
         Some(preview) => {
-            let picture = gtk::Picture::for_paintable(&preview);
+            let picture = gtk::Picture::for_paintable(preview);
             let (width, height) = (preview.width() as f64, preview.height() as f64);
             // A preview is small: it takes the place of what is to come.
             let grown = STICKER_SIDE / width.max(height).max(1.0);
@@ -638,14 +643,35 @@ fn sticker_waits(ctx: &Context, id: &str, media: &Media, view: View) -> gtk::Wid
         button.connect_clicked(move |_| on_action(Action::Open(id.clone())));
         button.upcast()
     } else {
-        let busy = motion::busy(32);
-        busy.set_can_target(false);
-        busy
+        on_its_way(&framed, preview.is_some()).upcast()
     };
     over.set_halign(gtk::Align::Center);
     over.set_valign(gtk::Align::Center);
     framed.add_overlay(&over);
     framed.upcast()
+}
+
+/// The sign that a sticker comes. Over a preview, which may have any color, it
+/// has a ground of its own, and says it in words only where there is room for
+/// them.
+fn on_its_way(framed: &gtk::Overlay, on_preview: bool) -> gtk::Box {
+    let words = tr("Downloading…");
+    let busy = motion::busy_with(24, words, gtk::Orientation::Vertical);
+    busy.add_css_class("caption");
+    busy.set_can_target(false);
+    framed.set_tooltip_text(Some(words));
+    if on_preview {
+        busy.add_css_class("media-note");
+        let around = framed.downgrade();
+        // Only there the letters have the size they are drawn with.
+        busy.connect_map(move |busy| {
+            let (Some(around), Some(words)) = (around.upgrade(), busy.last_child()) else { return };
+            words.set_visible(true);
+            let fits = |way| busy.measure(way, -1).1 <= around.measure(way, -1).0;
+            words.set_visible(fits(gtk::Orientation::Horizontal) && fits(gtk::Orientation::Vertical));
+        });
+    }
+    busy
 }
 
 /// Builds a sticker, or what stands in for it. `None` when its file is here
@@ -656,19 +682,19 @@ pub fn sticker(ctx: &Rc<Context>, m: &Message, media: &Media) -> Option<gtk::Wid
     let shown = Rc::new(Cell::new(ctx.transfers.view(&key, media)));
     let make = {
         let (ctx, id, media) = (ctx.clone(), m.id.clone(), media.clone());
-        move |view| match media.path.as_deref().filter(|_| view == View::Here) {
-            Some(path) => sticker_here(&ctx, &id, path),
+        move |view, came| match media.path.as_deref().filter(|_| view == View::Here) {
+            Some(path) => sticker_here(&ctx, &id, path, came, media.thumbnail.as_deref()),
             None => Some(sticker_waits(&ctx, &id, &media, view)),
         }
     };
-    holder.append(&make(shown.get())?);
+    holder.append(&make(shown.get(), false)?);
     let (transfers, media, of) = (ctx.transfers.clone(), media.clone(), key.clone());
     ctx.transfers.listen(key, &holder, move |holder| {
         let view = transfers.view(&of, &media);
         // How far it is does not show; that it waits does.
         let same = |a: View, b: View| a == b || a.is_coming() && b.is_coming();
         if !same(shown.replace(view), view)
-            && let Some(new) = make(view)
+            && let Some(new) = make(view, true)
         {
             while let Some(old) = holder.first_child() {
                 holder.remove(&old);
@@ -751,7 +777,7 @@ mod tests {
         let media = Media { size: Some(300_000), ..Default::default() };
         assert_eq!(note(View::NotHere, &media), "300 kB");
         assert_eq!(note(View::Downloading { done: 1, total: Some(3) }, &media), "33 %");
-        assert_eq!(note(View::Waiting, &media), "");
+        assert_eq!(note(View::Waiting, &media), tr("Downloading…"));
         assert_eq!(note(View::Here, &media), "");
         assert_eq!(note(View::Gone, &media), tr("No longer on the server"));
     }

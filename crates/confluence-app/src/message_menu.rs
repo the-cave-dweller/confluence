@@ -11,7 +11,7 @@ use confluence_core::model::*;
 
 use crate::bubbles::{self, LOCAL};
 use crate::i18n::{tr, trf};
-use crate::{network, one_file, sheet};
+use crate::{ask, network, one_file, sheet};
 
 const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
 
@@ -400,7 +400,7 @@ pub fn ask_delete(m: &Message, for_everyone: bool, over: &impl IsA<gtk::Widget>,
             chosen(response == "everyone");
         }
     });
-    dialog.present(Some(over));
+    ask::present(&dialog, over);
 }
 
 /// Whether a message is deleted at once: nobody else has one that did not

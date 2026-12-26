@@ -13,7 +13,7 @@ use gtk::{gio, glib};
 use crate::client::Client;
 use crate::explain::explain;
 use crate::i18n::{tr, trn};
-use crate::network;
+use crate::{ask, network};
 use crate::sticker_shelf::{self, Progress};
 use crate::toasts::Toast;
 
@@ -155,6 +155,7 @@ impl SyncRow {
         alert.add_response("cancel", tr("Cancel"));
         alert.add_response("sync", tr("Synchronise"));
         alert.set_response_appearance("sync", adw::ResponseAppearance::Suggested);
+        alert.set_default_response(Some("cancel"));
         alert.set_close_response("cancel");
         let weak = self.me.clone();
         alert.connect_response(None, move |_, response| {
@@ -167,7 +168,7 @@ impl SyncRow {
                 this.filling.set(false);
             }
         });
-        alert.present(Some(&self.row));
+        ask::present(&alert, &self.row);
     }
 
     fn confirm_undo(&self) {
@@ -188,6 +189,6 @@ impl SyncRow {
                 this.request(Request::UndoStickerSync);
             }
         });
-        alert.present(Some(&self.row));
+        ask::present(&alert, &self.row);
     }
 }

@@ -105,7 +105,7 @@ impl GroupPage {
         self.name.set_sensitive(!busy);
         self.create.set_sensitive(!busy && can_create(&self.name.text(), self.people.chosen().len()));
         if busy {
-            self.create.set_child(Some(&motion::busy(16)));
+            self.create.set_child(Some(&motion::busy_with(16, tr("Create"), gtk::Orientation::Horizontal)));
         } else {
             self.create.set_label(tr("Create"));
         }

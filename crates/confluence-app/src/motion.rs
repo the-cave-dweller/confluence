@@ -96,6 +96,9 @@ struct Shared {
     provider: RefCell<Option<gtk::CssProvider>>,
     #[allow(clippy::type_complexity)]
     listeners: RefCell<Vec<Rc<dyn Fn()>>>,
+    /// The same for widgets. Each says whether its own is still there.
+    #[allow(clippy::type_complexity)]
+    widgets: RefCell<Vec<Rc<dyn Fn(bool) -> bool>>>,
 }
 
 thread_local! {
@@ -107,6 +110,7 @@ thread_local! {
         applying: Cell::new(false),
         provider: RefCell::new(None),
         listeners: RefCell::new(Vec::new()),
+        widgets: RefCell::new(Vec::new()),
     } };
 }
 
@@ -176,16 +180,19 @@ fn apply(settings: &gtk::Settings) {
             settings.set_property_from_value(REDUCED, &none);
         }
     }
-    let listeners = SHARED.with(|s| {
+    let (listeners, widgets) = SHARED.with(|s| {
         s.applying.set(false);
         s.on.set(on);
         if let Some(provider) = s.provider.borrow().as_ref() {
             provider.load_from_string(if on { CSS } else { "" });
         }
-        s.listeners.borrow().clone()
+        (s.listeners.borrow().clone(), s.widgets.borrow().clone())
     });
     for f in listeners {
         f();
+    }
+    for f in widgets {
+        f(true);
     }
 }
 
@@ -203,6 +210,23 @@ pub fn media() -> MediaMotion {
 /// program: widgets that come and go must hold themselves weakly in it.
 pub fn on_change(f: impl Fn() + 'static) {
     SHARED.with(|s| s.listeners.borrow_mut().push(Rc::new(f)));
+}
+
+/// The same for as long as a widget is there, which is given to it.
+pub fn follow<W: IsA<gtk::Widget>>(widget: &W, f: impl Fn(&W) + 'static) {
+    let weak = widget.downgrade();
+    let told = move |changed: bool| {
+        let widget = weak.upgrade();
+        if let Some(widget) = widget.as_ref().filter(|_| changed) {
+            f(widget);
+        }
+        widget.is_some()
+    };
+    SHARED.with(|s| {
+        let mut widgets = s.widgets.borrow_mut();
+        widgets.retain(|f| f(false));
+        widgets.push(Rc::new(told));
+    });
 }
 
 // ---------------------------------------------------------------- one-shots
@@ -247,6 +271,26 @@ pub fn flash(widget: &impl IsA<gtk::Widget>) {
     play(widget, "m-flash", 1000);
 }
 
+/// Something laid over an overlay goes, and is taken from there.
+pub fn leave(widget: &impl IsA<gtk::Widget>) {
+    // It cannot be seen without the class that lets it go slowly.
+    widget.add_css_class("leaving");
+    play(widget, "m-leave", QUICK);
+    let weak = widget.upcast_ref::<gtk::Widget>().downgrade();
+    glib::timeout_add_local_once(Duration::from_millis(QUICK as u64), move || {
+        if let Some(widget) = weak.upgrade()
+            && let Some(over) = widget.parent().and_downcast::<gtk::Overlay>()
+        {
+            over.remove_overlay(&widget);
+        }
+    });
+}
+
+/// Another icon in the place of one that was there: it turns in.
+pub fn turn(widget: &impl IsA<gtk::Widget>) {
+    play(widget, "m-swap", QUICK);
+}
+
 /// Changes the icon of a button, turning the new one in.
 pub fn swap_icon(button: &impl IsA<gtk::Button>, icon: &str) {
     let button = button.as_ref();
@@ -257,8 +301,13 @@ pub fn swap_icon(button: &impl IsA<gtk::Button>, icon: &str) {
     if button.is_mapped()
         && let Some(image) = button.child()
     {
-        play(&image, "m-swap", QUICK);
+        turn(&image);
     }
+}
+
+/// A large picture that comes out of a small one below it.
+pub fn grow(widget: &impl IsA<gtk::Widget>) {
+    play(widget, "m-grow", NORMAL);
 }
 
 /// Runs `f` on a widget and everything in it that has a style class.
@@ -273,10 +322,27 @@ pub fn each(widget: &gtk::Widget, class: &str, f: &mut dyn FnMut(&gtk::Widget)) 
     }
 }
 
-/// Says that something is being waited for. Spinners keep turning when the
-/// toolkit's animations are off, so the still version is another widget. Give
-/// it words nearby: a still picture alone says little.
+/// Says that something is being waited for. Give it words nearby: while
+/// nothing moves it is a still picture, and that alone says little.
 pub fn busy(size: i32) -> gtk::Widget {
+    let holder = adw::Bin::new();
+    holder.set_child(Some(&waits(size)));
+    follow(&holder, move |holder| holder.set_child(Some(&waits(size))));
+    holder.upcast()
+}
+
+/// The same with its words, beside it or under it.
+pub fn busy_with(size: i32, words: &str, towards: gtk::Orientation) -> gtk::Box {
+    let holder = gtk::Box::new(towards, 8);
+    holder.set_halign(gtk::Align::Center);
+    holder.append(&busy(size));
+    holder.append(&gtk::Label::new(Some(words)));
+    holder
+}
+
+/// Spinners keep turning when the toolkit's animations are off, so the still
+/// version is another widget.
+fn waits(size: i32) -> gtk::Widget {
     if is_on() {
         let spinner = gtk::Spinner::new();
         spinner.set_size_request(size, size);
@@ -301,6 +367,28 @@ pub fn typing_dots() -> gtk::Box {
         dots.append(&dot);
     }
     dots
+}
+
+// ---------------------------------------------------------------- numbers
+
+/// Takes a number from one value to another, and tells `step` of every one on
+/// the way. While nothing moves, or the widget is out of sight, it is there at
+/// once: `step` then runs before this returns, and must find nothing borrowed.
+pub fn between(widget: &impl IsA<gtk::Widget>, from: f64, to: f64, ms: u32, step: impl Fn(f64) + 'static) -> adw::Animation {
+    let animation = adw::TimedAnimation::new(widget, from, to, ms, adw::CallbackAnimationTarget::new(step));
+    animation.set_easing(adw::Easing::EaseOutCubic);
+    animation.play();
+    animation.upcast()
+}
+
+/// The same for something that a finger let go of so many pixels from its
+/// place. It goes back like a spring that does not swing, in less than 250 ms.
+pub fn spring_back(widget: &impl IsA<gtk::Widget>, from: f64, step: impl Fn(f64) + 'static) -> adw::Animation {
+    // The last thousandth of the way takes this one to 220 ms.
+    let spring = adw::SpringParams::new(1.0, 1.0, 1000.0);
+    let animation = adw::SpringAnimation::new(widget, from, 0.0, spring, adw::CallbackAnimationTarget::new(step));
+    animation.play();
+    animation.upcast()
 }
 
 // ---------------------------------------------------------------- scrolling
@@ -381,6 +469,10 @@ impl Glide {
 
 // ---------------------------------------------------------------- voice notes
 
+/// How far behind what is shown a player may be without that being a place it
+/// was sent to.
+const WAITS_MS: f64 = 300.0;
+
 /// Where a sound is between two reports of the player, which come a few times
 /// a second.
 #[derive(Clone, Copy, Debug)]
@@ -409,6 +501,14 @@ impl Playhead {
 
     pub fn is_playing(&self) -> bool {
         self.playing
+    }
+
+    /// The share to show at a moment when `shown` was the last one. A report
+    /// that is a little behind it does not take the bars back: they wait there.
+    pub fn after(&self, shown: f64, now: Instant) -> f64 {
+        let at = self.fraction(now);
+        let behind = (shown - at) * self.length_ms;
+        if behind > 0.0 && behind < WAITS_MS { shown } else { at }
     }
 
     /// Time between redraws of a waveform that many pixels wide: one for each
@@ -609,6 +709,17 @@ mod tests {
         assert!((paused.fraction(later(400)) - 0.1).abs() < 1e-9);
         assert_eq!(Playhead::new(5, 0, 1.0, true, t).fraction(t), 0.0);
         assert_eq!(Playhead::new(9_990, 10_000, 1.0, true, t).fraction(later(400)), 1.0);
+    }
+
+    #[test]
+    fn a_report_a_little_behind_does_not_take_the_bars_back() {
+        let t = Instant::now();
+        let head = |position| Playhead::new(position, 10_000, 1.0, true, t);
+        assert_eq!(head(1100).after(0.1, t), 0.11);
+        assert_eq!(head(900).after(0.1, t), 0.1);
+        // Further back is where somebody sent it, and the start of another.
+        assert_eq!(head(600).after(0.1, t), 0.06);
+        assert_eq!(head(0).after(0.9, t), 0.0);
     }
 
     #[test]

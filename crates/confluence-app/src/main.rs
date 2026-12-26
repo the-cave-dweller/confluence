@@ -18,6 +18,7 @@ mod chat_view;
 mod client;
 mod clip;
 mod contacts;
+mod crossfade;
 mod details;
 mod emoji;
 mod empty_state;
@@ -29,8 +30,6 @@ mod links;
 mod login;
 mod media_tile;
 mod message_menu;
-// Not every movement it has is used yet.
-#[allow(dead_code)]
 mod motion;
 mod mpris;
 mod network;

@@ -415,7 +415,9 @@ impl People {
         } else if !waiting {
             // A new one each time: a spinner that was hidden for a while does
             // not draw anything any more.
-            self.nobody.set_child(Some(&motion::busy(24)));
+            let busy = motion::busy_with(24, tr("Loading…"), gtk::Orientation::Vertical);
+            busy.add_css_class("dim-label");
+            self.nobody.set_child(Some(&busy));
         }
     }
 

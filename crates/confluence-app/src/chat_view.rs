@@ -70,6 +70,10 @@ const RETRY_LIMIT: Duration = Duration::from_secs(60);
 /// How often such a page is asked for again by itself. Every try may reach
 /// the network, or the user's phone: it is not asked without end.
 const RETRY_TRIES: u32 = 5;
+/// More messages than this that come at once are there without rising.
+const RISE_AT_ONCE: usize = 3;
+/// The list grows this soon after something came that it goes to smoothly.
+const LANDS: Duration = Duration::from_millis(500);
 /// The messages and the field are no wider than this.
 const LIST_WIDTH: i32 = 860;
 /// Holds what waits to be sent, in the folder with the state of the programs.
@@ -92,6 +96,9 @@ struct Item {
     /// Holds the optional day header and the bubble. That of a message shown
     /// in the bubble of another one is hidden.
     row: swipe::Row,
+    /// What moves of it: the bubble, and not the day. It is the same one for as
+    /// long as the row is, whichever bubble is in it.
+    holder: adw::Bin,
     header: Option<gtk::Label>,
     bubble: Option<Bubble>,
     /// Whether the media's file was there when the bubble was built.
@@ -317,7 +324,11 @@ pub struct ChatView {
     /// All that is scrolled, and the messages in it.
     canvas: adw::Clamp,
     list: gtk::Box,
+    /// Under the last message, somebody who is writing.
+    writing: adw::Bin,
     glide: Rc<motion::Glide>,
+    /// Something came at the end a moment ago, and the list glides there.
+    smooth: Cell<Option<Instant>>,
     entry: gtk::TextView,
     action: gtk::Button,
     composer: gtk::Stack,
@@ -455,8 +466,11 @@ impl ChatView {
         whole.set_margin_start(8);
         whole.set_margin_end(8);
         whole.set_valign(gtk::Align::End);
+        let writing = adw::Bin::new();
+        writing.set_visible(false);
         whole.append(&places.begins);
         whole.append(&list);
+        whole.append(&writing);
         let canvas = adw::Clamp::new();
         canvas.set_maximum_size(LIST_WIDTH);
         canvas.set_child(Some(&whole));
@@ -672,7 +686,9 @@ impl ChatView {
             scroller,
             canvas,
             list,
+            writing,
             glide: motion::Glide::new(),
+            smooth: Cell::new(None),
             entry,
             action,
             composer,
@@ -723,7 +739,7 @@ impl ChatView {
             let Some(this) = weak.upgrade() else { return };
             let open = toggle.is_active();
             this.sticker_reveal.set_reveal_child(open);
-            toggle.set_icon_name(if open { "input-keyboard-symbolic" } else { "confluence-sticker-symbolic" });
+            motion::swap_icon(toggle, if open { "input-keyboard-symbolic" } else { "confluence-sticker-symbolic" });
             if open {
                 this.stickers.ensure_loaded();
                 // Takes the focus off the entry so an on-screen keyboard
@@ -961,10 +977,18 @@ impl ChatView {
             this.moving.set(this.moving.get() + 1);
             let (adj, weak) = (adj.clone(), weak.clone());
             glib::idle_add_local_once(move || {
-                adj.set_value(to.unwrap_or(adj.upper() - adj.page_size()));
-                if let Some(this) = weak.upgrade() {
-                    this.moving.set(this.moving.get() - 1);
+                let Some(this) = weak.upgrade() else { return };
+                if let Some(to) = to {
+                    adj.set_value(to);
+                } else {
+                    // Whatever moved it since then, that is where it is to be.
+                    this.stick.set(true);
+                    this.look_at_end();
+                    // One that is on its way goes on, to where the end is now.
+                    let smooth = this.smooth.take().is_some_and(|since| since.elapsed() < LANDS) || this.glide.is_running();
+                    this.glide.to_end(&this.scroller, smooth);
                 }
+                this.moving.set(this.moving.get() - 1);
             });
         });
         this
@@ -1146,15 +1170,18 @@ impl ChatView {
             let mut st = self.state.borrow_mut();
             let parts = st.items[run.clone()].iter().map(|i| i.msg.id.clone()).collect();
             let bubbles::Shown { widget, face, quote, group } = bubble;
+            let before = st.items[first].bubble.as_ref().and_then(|bubble| bubble.group.as_ref());
+            if let (Some(group), Some(before)) = (&group, before) {
+                group.follows(before);
+            }
             for (at, item) in st.items[run].iter_mut().enumerate() {
-                if let Some(old) = item.bubble.take() {
-                    item.row.remove(&old.widget);
-                }
+                item.bubble = None;
+                item.holder.set_child(gtk::Widget::NONE);
                 item.row.set_visible(at == 0);
                 item.has_file = bubbles::has_file(&item.msg);
                 item.stale = false;
             }
-            st.items[first].row.append(&widget);
+            st.items[first].holder.set_child(Some(&widget));
             st.items[first].bubble = Some(Bubble { widget, parts, face, quote, group });
         }
         self.fix_groups();
@@ -1240,6 +1267,8 @@ impl ChatView {
             for item in &mut self.state.borrow_mut().items {
                 item.stale |= !self.player.holds(&transfers::key_of(&item.msg));
             }
+            self.writing.set_child(gtk::Widget::NONE);
+            self.show_writing();
         }
         self.draw();
     }
@@ -1296,9 +1325,9 @@ impl ChatView {
         self.go_on_with(draft);
         self.dress_action();
         self.write_drafts();
-        self.stick.set(true);
-        self.prepend_from.set(None);
+        self.rest_at_end();
         self.look_at_end();
+        self.show_writing();
         self.calls.set(can_call(account, &chat));
         self.renew_aside();
         self.update_header(&chat);
@@ -1397,7 +1426,19 @@ impl ChatView {
                 popover.unparent();
             }
         }
+        self.leave_focus(row);
         self.list.remove(row);
+    }
+
+    /// Nothing in there has the focus any more, before it is taken away. The
+    /// toolkit would look for another place for it, anywhere in the list, and
+    /// the list would go there.
+    fn leave_focus(&self, within: &impl IsA<gtk::Widget>) {
+        if let Some(root) = self.scroller.root()
+            && root.focus().is_some_and(|focused| focused.is_ancestor(within))
+        {
+            root.set_focus(gtk::Widget::NONE);
+        }
     }
 
     /// Asks the store for the newest messages of the chat, down to those that
@@ -1447,8 +1488,7 @@ impl ChatView {
                     if again {
                         this.hold_place();
                     } else {
-                        this.stick.set(true);
-                        this.prepend_from.set(None);
+                        this.rest_at_end();
                     }
                     this.add_page(messages);
                     if again {
@@ -1457,6 +1497,9 @@ impl ChatView {
                     }
                     if this.mark_new() && first && this.state.borrow().target.is_none() {
                         this.go_to_new();
+                    } else if before.is_empty() {
+                        // The chat was opened: they come all together.
+                        motion::fade(&this.list);
                     }
                     this.check_about();
                     short
@@ -1485,7 +1528,7 @@ impl ChatView {
             };
             for reported in early {
                 match reported {
-                    Early::Messages(messages) => this.report(messages),
+                    Early::Messages(messages) => this.report(messages, false),
                     Early::Removed(id) => this.forget(&id),
                 }
             }
@@ -1520,6 +1563,8 @@ impl ChatView {
             st.early.clear();
             st.generation += 1;
         }
+        self.rest_at_end();
+        self.show_writing();
         self.renew_aside();
         self.say();
         self.dress_action();
@@ -1613,6 +1658,37 @@ impl ChatView {
         }
         note(&mut self.state.borrow_mut());
         self.show_status();
+        self.show_writing();
+    }
+
+    /// Somebody who writes has a bubble at the end, where what they write goes.
+    /// Who that is stands in the header.
+    fn show_writing(&self) {
+        let writes = {
+            let st = self.state.borrow();
+            st.chat.is_some() && !st.typing_users.is_empty()
+        };
+        if writes == self.writing.child().is_some() {
+            return;
+        }
+        if self.stick.get() {
+            self.smooth.set(Some(Instant::now()));
+        }
+        // A new one each time: its dots do not move for ever.
+        let bubble = writes.then(|| bubbles::writing(&self.context()));
+        self.writing.set_child(bubble.as_ref());
+        self.writing.set_visible(writes);
+        if let Some(bubble) = &bubble {
+            motion::arrive(bubble, false);
+        }
+    }
+
+    /// The end is where the list is, without anything on its way there.
+    fn rest_at_end(&self) {
+        self.glide.stop();
+        self.smooth.set(None);
+        self.stick.set(true);
+        self.prepend_from.set(None);
     }
 
     /// The linked accounts changed.
@@ -1677,7 +1753,7 @@ impl ChatView {
             self.state.borrow_mut().early.push(Early::Messages(messages));
             return;
         }
-        self.report(messages);
+        self.report(messages, true);
     }
 
     pub fn remove(&self, account: &str, chat: &str, id: &str) {
@@ -1698,8 +1774,15 @@ impl ChatView {
     }
 
     /// Shows what the daemon reported, except messages that lie before the
-    /// loaded window: those come, as they are by then, with their page.
-    fn report(&self, messages: Vec<Message>) {
+    /// loaded window: those come, as they are by then, with their page. `live`:
+    /// it happens in front of the user.
+    fn report(&self, messages: Vec<Message>, live: bool) {
+        let live = live && messages.len() <= RISE_AT_ONCE && {
+            // The first ones on an empty list may be its history.
+            let st = self.state.borrow();
+            !(st.items.is_empty() && st.fetching)
+        };
+        let mut came = Vec::new();
         for m in messages {
             let outside = {
                 let st = self.state.borrow();
@@ -1713,11 +1796,28 @@ impl ChatView {
                     self.forget(id);
                 }
             } else {
-                self.place(m, Way::Reported);
+                let id = m.id.clone();
+                if self.place(m, Way::Reported) {
+                    came.push(id);
+                }
             }
         }
         self.draw();
+        if live && !came.is_empty() && self.stick.get() {
+            self.rise(&came);
+        }
         self.say();
+    }
+
+    /// Has the messages rise that came at the end of the list, and the list
+    /// glide there.
+    fn rise(&self, came: &[String]) {
+        self.smooth.set(Some(Instant::now()));
+        let st = self.state.borrow();
+        // One that joined an album is in a bubble that was there.
+        for item in st.items.iter().filter(|item| item.bubble.is_some() && came.contains(&item.msg.id)) {
+            motion::arrive(&item.holder, item.msg.outgoing);
+        }
     }
 
     /// Takes a message off the list.
@@ -1782,8 +1882,8 @@ impl ChatView {
 
     /// Puts a message in the list, with its bubble still to be drawn. One that
     /// is loaded already, or that takes the place of a pending one, keeps its
-    /// row.
-    fn place(&self, m: Message, way: Way) {
+    /// row. Returns whether it is a new one at the end.
+    fn place(&self, m: Message, way: Way) -> bool {
         let (id, has_file) = (m.id.clone(), bubbles::has_file(&m));
         // Some networks keep a deleted message as a line that says so.
         if !acts::is_text(&m) {
@@ -1802,28 +1902,33 @@ impl ChatView {
         };
         let (from, to) = match put {
             Put::New(at) => {
-                let news = way == Way::Reported && rows::is_received(&m) && at == self.state.borrow().items.len();
+                let last = at == self.state.borrow().items.len();
+                let news = way == Way::Reported && rows::is_received(&m) && last;
                 self.insert(at, m, has_file);
                 self.requote(&id);
                 if news {
                     self.came();
                 }
-                return;
+                return last;
             }
             Put::Stays(at) => (at, at),
             Put::Moves { from, to } => (from, to),
         };
-        {
+        let further = {
             let st = self.state.borrow();
+            let item = &st.items[from];
             // A download ends with the very same message: only its file has come.
-            if st.items[from].msg == m && st.items[from].has_file == has_file {
-                return;
+            if item.msg == m && item.has_file == has_file {
+                return false;
             }
-        }
+            item.has_file == has_file && bubbles::is_further(&item.msg, &m)
+        };
         {
             let mut st = self.state.borrow_mut();
             let mut item = st.items.remove(from);
-            (item.msg, item.stale) = (m, true);
+            item.msg = m;
+            // Its bubble only gets another mark, with those around it.
+            item.stale |= !further;
             if from != to {
                 let after = to.checked_sub(1).map(|at| st.items[at].row.clone());
                 self.list.reorder_child_after(&item.row, after.as_ref());
@@ -1833,13 +1938,18 @@ impl ChatView {
         for at in [from, from + 1, to, to + 1] {
             self.fix_header(at);
         }
-        self.requote(&id);
+        if !further {
+            self.requote(&id);
+        }
+        false
     }
 
     /// Gives a new message its row.
     fn insert(&self, at: usize, m: Message, has_file: bool) {
         let row = swipe::Row::new();
         row.add_css_class("message");
+        let holder = adw::Bin::new();
+        row.append(&holder);
         {
             let mut st = self.state.borrow_mut();
             if at < st.items.len() && self.is_out_above(&st.items[..at]) {
@@ -1847,7 +1957,7 @@ impl ChatView {
             }
             let after = at.checked_sub(1).map(|at| st.items[at].row.clone());
             self.list.insert_child_after(&row, after.as_ref());
-            st.items.insert(at, Item { msg: m, row, header: None, bubble: None, has_file, stale: true });
+            st.items.insert(at, Item { msg: m, row, holder, header: None, bubble: None, has_file, stale: true });
             st.fruitless = 0;
             log::debug!("[ui] the list holds {} messages", st.items.len());
         }

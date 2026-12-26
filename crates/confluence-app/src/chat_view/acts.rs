@@ -394,8 +394,16 @@ impl ChatView {
         }
     }
 
+    /// How much of the bar under the messages is still on its way: it slides
+    /// in when a search is left, and takes that room from them.
+    fn bar_to_come(&self) -> f64 {
+        let whole = self.bottom.parent().map_or(0, |bar| bar.height());
+        (whole - self.view.bottom_bar_height()).max(0) as f64
+    }
+
     /// Brings a row to the middle of the view once it has a place.
     fn show_row(&self, row: gtk::Box, id: String, tries: u32) {
+        self.glide.stop();
         self.stick.set(false);
         let weak = self.me.clone();
         glib::timeout_add_local_once(PLACE_AGAIN.0, move || {
@@ -409,7 +417,7 @@ impl ChatView {
             }
             let Some(place) = place else { return };
             let middle = (place.y() + place.height() / 2.0) as f64;
-            adjustment.set_value(middle - adjustment.page_size() / 2.0);
+            adjustment.set_value(middle - (adjustment.page_size() - this.bar_to_come()) / 2.0);
             // Nobody tells when that is where it was already.
             this.stick.set(is_at_end(&adjustment));
             log::debug!("[ui] went to a message");

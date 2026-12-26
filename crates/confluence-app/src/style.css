@@ -208,6 +208,8 @@ button.player-title {
 /* A picture or a video over the whole window */
 .viewer {
   color: white;
+}
+.viewer-shade {
   background-color: black;
 }
 .viewer-bar {
@@ -510,6 +512,21 @@ button.media-cell .media-tile {
 }
 .bubble.sticker .bubble-footer {
   padding: 2px 8px;
+}
+/* What goes from over something else. motion.css lets it go slowly. */
+.leaving {
+  opacity: 0;
+}
+/* Somebody is writing */
+.typing-dots {
+  padding: 6px 2px;
+}
+.typing-dot {
+  min-width: 7px;
+  min-height: 7px;
+  border-radius: 4px;
+  background-color: currentColor;
+  opacity: 0.45;
 }
 /* The day that stays over the messages while they are scrolled */
 .date-chip {

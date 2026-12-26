@@ -321,6 +321,9 @@ impl View {
         }
         self.leave.set_visible(look.phase == Phase::Going);
         self.status.set_text(&look.status);
+        if before.as_ref().is_some_and(|before| is_other_state(&before.status, &look.status)) {
+            motion::fade(&self.status);
+        }
         // Its place is kept: nothing moves when it comes.
         self.again.set_visible(look.again || !look.pictures);
         self.again.set_opacity(if look.again { 1.0 } else { 0.0 });
@@ -331,6 +334,9 @@ impl View {
         put_class(&self.name, "title-1", !look.pictures);
         put_class(&self.name, "title-4", look.pictures);
         self.stage.set_visible(look.pictures);
+        if look.pictures && before.as_ref().is_some_and(|before| !before.pictures) {
+            motion::fade(&self.stage);
+        }
         self.own.set_visible(look.own);
         for ring in &self.rings {
             put_class(ring, "m-live", look.pulses);
@@ -354,6 +360,13 @@ impl View {
         // Five of them just fit on the narrowest phone.
         self.controls.set_spacing([28, 24, 14, 6][there - 2]);
     }
+}
+
+/// Whether what is said of a call is another thing, and not only its length a
+/// second later.
+fn is_other_state(before: &str, now: &str) -> bool {
+    let is_length = |text: &str| text.starts_with(|c: char| c.is_ascii_digit());
+    before != now && !(is_length(before) && is_length(now))
 }
 
 /// What the microphone does, and what a tap would change.
@@ -413,5 +426,19 @@ impl Bar {
         let Some(look) = look else { return };
         self.text.set_text(&trf2("Call with {} · {}", &look.name, &look.status));
         show_mute(&self.mute, look);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_length_of_a_call_is_no_other_state() {
+        assert!(is_other_state("Calling…", "Connecting…"));
+        assert!(is_other_state("Connecting…", "0:00"));
+        assert!(!is_other_state("0:59", "1:00"));
+        assert!(!is_other_state("Calling…", "Calling…"));
+        assert!(is_other_state("1:00", "Call ended"));
     }
 }

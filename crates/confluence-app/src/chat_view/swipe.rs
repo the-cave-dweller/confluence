@@ -139,7 +139,7 @@ pub fn mark() -> gtk::Image {
 
 impl ChatView {
     /// The message at a point of the list that can be answered, with its row
-    /// and its bubble. That of an album is its first one.
+    /// and what holds its bubble. That of an album is its first one.
     fn at(&self, x: f64, y: f64) -> Option<(String, Row, gtk::Widget)> {
         if !self.writes() {
             return None;
@@ -148,7 +148,7 @@ impl ChatView {
         let row = picked.ancestor(Row::static_type())?.downcast::<Row>().ok()?;
         let st = self.state.borrow();
         let item = st.items.iter().find(|item| item.row == row).filter(|item| message_menu::can_reply(&item.msg))?;
-        Some((item.msg.id.clone(), row, item.bubble.as_ref()?.widget.clone()))
+        Some((item.msg.id.clone(), row, item.holder.clone().upcast()))
     }
 
     /// Whether the card of a link is at a point of the list. It is a button,

@@ -25,7 +25,7 @@ use crate::i18n::tr;
 use crate::sticker_sync::SyncRow;
 use crate::toasts::{self, Toast};
 use crate::window::MainWindow;
-use crate::motion;
+use crate::{ask, motion};
 use keeper::Keeper;
 use rows::{Facts, Line, Row, Sheet};
 
@@ -501,10 +501,9 @@ impl Dialog {
             Sheet::Away => self.status_page("network-offline-symbolic", tr("Background service not reachable")).upcast(),
             Sheet::Older => return self.show_older(),
             Sheet::Waiting => {
-                let busy = motion::busy(32);
-                busy.set_halign(gtk::Align::Center);
+                let busy = motion::busy_with(32, tr("Loading…"), gtk::Orientation::Vertical);
                 busy.set_valign(gtk::Align::Center);
-                busy
+                busy.upcast()
             }
             Sheet::Rows(_) => match page {
                 Page::General => self.general(),
@@ -676,11 +675,7 @@ impl Dialog {
         alert.set_default_response(Some("cancel"));
         alert.set_close_response("cancel");
         alert.connect_response(None, move |_, response| answered(response == "yes"));
-        alert.present(Some(&self.dialog));
-        // The last answer would have the focus, and with it the Return key.
-        if let Some(cancel) = alert.default_widget() {
-            cancel.grab_focus();
-        }
+        ask::present(&alert, &self.dialog);
         alert
     }
 }

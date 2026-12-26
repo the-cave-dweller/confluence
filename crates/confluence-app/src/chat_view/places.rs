@@ -232,7 +232,7 @@ impl Places {
             while let Some(old) = self.loading.first_child() {
                 self.loading.remove(&old);
             }
-            self.loading.append(&motion::busy(24));
+            self.loading.append(&motion::busy_with(24, tr("Loading…"), gtk::Orientation::Horizontal));
         }
         shows(self.loading.upcast_ref(), says == Says::Loading);
         shows(self.failed.upcast_ref(), says == Says::Failed);

@@ -1090,8 +1090,8 @@ fn ask_name(parent: &impl IsA<gtk::Widget>, title: &str, name: &str, accept: &st
             named(name);
         }
     });
+    alert.set_focus(Some(&entry));
     alert.present(Some(parent));
-    entry.grab_focus();
 }
 
 #[cfg(test)]

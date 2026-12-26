@@ -1,11 +1,13 @@
 //! A picture that can be looked at closely: fitted to its place, enlarged
 //! and moved about.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
-use gtk::prelude::*;
+use adw::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{glib, graphene, gsk};
+
+use crate::motion;
 
 /// How many times larger than fitted a picture can be made.
 pub const CLOSEST: f64 = 8.0;
@@ -42,8 +44,11 @@ mod imp {
         pub own: Cell<(f64, f64)>,
         pub zoom: Cell<f64>,
         pub off: Cell<(f64, f64)>,
-        /// Moved aside by a finger that turns the page.
+        /// Moved by a finger: aside to turn the page, or down to close.
         pub slide: Cell<f64>,
+        pub fall: Cell<f64>,
+        /// On its way to another size.
+        pub goes: RefCell<Option<adw::Animation>>,
     }
 
     impl Default for Canvas {
@@ -54,6 +59,8 @@ mod imp {
                 zoom: Cell::new(1.0),
                 off: Cell::new((0.0, 0.0)),
                 slide: Cell::new(0.0),
+                fall: Cell::new(0.0),
+                goes: RefCell::new(None),
             }
         }
     }
@@ -94,7 +101,7 @@ mod imp {
             let off = (held(self.off.get().0, wide, room.0), held(self.off.get().1, tall, room.1));
             self.off.set(off);
             let x = (room.0 - wide) / 2.0 + off.0 + self.slide.get();
-            let y = (room.1 - tall) / 2.0 + off.1;
+            let y = (room.1 - tall) / 2.0 + off.1 + self.fall.get();
             let to = gsk::Transform::new().translate(&graphene::Point::new(x as f32, y as f32));
             self.picture.allocate(wide.round().max(1.0) as i32, tall.round().max(1.0) as i32, -1, Some(to));
         }
@@ -138,32 +145,66 @@ impl Canvas {
     /// Enlarges to `zoom` times the fitted size, around a point of the
     /// widget; without one, around the middle of the picture.
     pub fn set_zoom(&self, zoom: f64, point: Option<(f64, f64)>) {
-        let imp = self.imp();
+        self.stop();
         let to = zoom.clamp(1.0, CLOSEST);
-        let from = imp.zoom.replace(to);
-        let (x, y) = imp.off.get();
-        let off = match point {
+        self.put(to, self.placed(to, point));
+    }
+
+    /// Where the middle of the picture is once it is enlarged like that.
+    fn placed(&self, to: f64, point: Option<(f64, f64)>) -> (f64, f64) {
+        let (from, (x, y)) = (self.zoom(), self.offset());
+        match point {
             Some((px, py)) => {
                 let (px, py) = (px - self.width() as f64 / 2.0, py - self.height() as f64 / 2.0);
                 (about(px, x, from, to), about(py, y, from, to))
             }
             None => (x * to / from, y * to / from),
-        };
-        imp.off.set(off);
+        }
+    }
+
+    fn put(&self, zoom: f64, off: (f64, f64)) {
+        self.imp().zoom.set(zoom);
+        self.imp().off.set(off);
         self.queue_allocate();
+    }
+
+    /// The same on the way there: the size and the place change together.
+    fn go_to_zoom(&self, zoom: f64, point: Option<(f64, f64)>) {
+        self.stop();
+        let to = zoom.clamp(1.0, CLOSEST);
+        let room = (self.width() as f64, self.height() as f64);
+        let (wide, tall) = fitted(self.imp().own.get(), room);
+        let (x, y) = self.placed(to, point);
+        let end = (held(x, wide * to, room.0), held(y, tall * to, room.1));
+        let (from, start) = (self.zoom(), self.offset());
+        let weak = self.downgrade();
+        let step = move |part: f64| {
+            let between = |from: f64, to: f64| from + (to - from) * part;
+            if let Some(canvas) = weak.upgrade() {
+                canvas.put(between(from, to), (between(start.0, end.0), between(start.1, end.1)));
+            }
+        };
+        self.imp().goes.replace(Some(motion::between(self, 0.0, 1.0, motion::SLOW, step)));
+    }
+
+    /// It stays as it is now.
+    fn stop(&self) {
+        if let Some(goes) = self.imp().goes.take() {
+            goes.pause();
+        }
     }
 
     /// Between fitted and one pixel of the picture for each of the screen.
     /// One that is not larger than its place goes to twice its size.
     pub fn toggle_zoom(&self, point: (f64, f64)) {
         if self.is_close() {
-            self.set_zoom(1.0, None);
+            self.go_to_zoom(1.0, None);
             return;
         }
         let own = self.imp().own.get();
         let (wide, _) = fitted(own, (self.width() as f64, self.height() as f64));
         let whole = if wide > 0.0 { own.0 / self.scale_factor() as f64 / wide } else { 1.0 };
-        self.set_zoom(if whole > 1.1 { whole } else { 2.0 }, Some(point));
+        self.go_to_zoom(if whole > 1.1 { whole } else { 2.0 }, Some(point));
     }
 
     pub fn offset(&self) -> (f64, f64) {
@@ -172,6 +213,7 @@ impl Canvas {
 
     /// Moves an enlarged picture; its edges stop at those of the place.
     pub fn move_to(&self, off: (f64, f64)) {
+        self.stop();
         self.imp().off.set(off);
         self.queue_allocate();
     }
@@ -181,6 +223,21 @@ impl Canvas {
         if self.imp().slide.replace(by) != by {
             self.queue_allocate();
         }
+    }
+
+    pub fn slid(&self) -> f64 {
+        self.imp().slide.get()
+    }
+
+    /// Moves it down while a finger takes it away.
+    pub fn fall(&self, by: f64) {
+        if self.imp().fall.replace(by) != by {
+            self.queue_allocate();
+        }
+    }
+
+    pub fn fallen(&self) -> f64 {
+        self.imp().fall.get()
     }
 }
 

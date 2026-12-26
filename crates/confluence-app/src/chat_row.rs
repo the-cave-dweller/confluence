@@ -11,7 +11,7 @@ use confluence_core::model::*;
 
 use crate::i18n::tr;
 use crate::tabs::is_unread;
-use crate::{bubbles, network};
+use crate::{bubbles, motion, network};
 
 /// Longest that somebody is said to be typing without that being told again.
 const TYPING_LIMIT: Duration = Duration::from_secs(30);
@@ -229,6 +229,8 @@ struct Unread {
     badge: gtk::Label,
     /// For a chat that was marked by hand, where there is nothing to count.
     dot: gtk::Box,
+    /// The number it showed last.
+    count: Cell<Option<u32>>,
 }
 
 impl Unread {
@@ -240,7 +242,7 @@ impl Unread {
         dot.add_css_class("unread-dot");
         dot.set_valign(gtk::Align::Center);
         dot.set_visible(false);
-        Unread { badge, dot }
+        Unread { badge, dot, count: Cell::new(None) }
     }
 
     fn show(&self, chat: &Chat) {
@@ -249,6 +251,10 @@ impl Unread {
         self.dot.set_visible(chat.unread == 0 && chat.marked_unread);
         for widget in [self.badge.upcast_ref::<gtk::Widget>(), self.dot.upcast_ref()] {
             set_class(widget, "muted", chat.muted);
+        }
+        // One that is seen for the first time has not got any more.
+        if self.count.replace(Some(chat.unread)).is_some_and(|before| chat.unread > before) {
+            motion::pop(&self.badge);
         }
     }
 }

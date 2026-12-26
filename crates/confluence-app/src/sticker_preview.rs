@@ -172,6 +172,7 @@ pub fn open(parent: &impl IsA<gtk::Widget>, sticker: &Rc<Sticker>, about: About)
         }
     });
     this.dialog.present(Some(parent));
+    motion::grow(&frame);
 }
 
 impl Preview {

@@ -21,7 +21,7 @@ use crate::sticker_shelf::{Source, View, reachable};
 use crate::sticker_sync::SyncRow;
 use crate::sticker_view::{Manner, StickerView};
 use crate::toasts::{self, Toast};
-use crate::{fit, network, sheet, sticker_files};
+use crate::{ask, fit, motion, network, sheet, sticker_files};
 
 /// Side of a sticker in the grid.
 const CELL: i32 = 96;
@@ -135,6 +135,7 @@ impl StickerManager {
         let bar = gtk::Revealer::new();
         bar.set_child(Some(&bar_line));
         bar.set_transition_type(gtk::RevealerTransitionType::SlideUp);
+        bar.set_transition_duration(motion::NORMAL);
 
         let import = gio::SimpleAction::new("import", None);
         let import_folder = gio::SimpleAction::new("import-folder", None);
@@ -555,7 +556,7 @@ impl StickerManager {
                 this.apply(ids.iter().map(|id| Request::RemoveSticker { sticker: id.clone() }).collect());
             }
         });
-        alert.present(Some(&self.dialog));
+        ask::present(&alert, &self.dialog);
     }
 
     /// Sends one request per selected sticker, and then nothing is selected.

@@ -37,10 +37,12 @@ impl ChatView {
             let gap = if place.begins() { APART } else { JOINED };
             let group = item.bubble.as_ref().and_then(|bubble| bubble.group.as_ref());
             let shows = group.map(|group| {
+                // One that got further is still in the bubble it had.
+                group.becomes(album::worst(&messages[run.clone()]));
                 if place.ends() {
-                    last = group.status;
+                    last = group.status();
                 }
-                (group, bubbles::shows(place, always, group.status, last))
+                (group, bubbles::shows(place, always, group.status(), last))
             });
             let other = shows.filter(|(group, shows)| group.changes(place, *shows));
             if other.is_none() && item.row.margin_top() == gap {

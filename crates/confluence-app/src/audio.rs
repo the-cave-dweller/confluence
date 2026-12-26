@@ -19,6 +19,7 @@ use confluence_core::paths;
 use crate::client::Client;
 use crate::explain::explain;
 use crate::i18n::tr;
+use crate::motion::Playhead;
 use crate::toasts::Toast;
 use crate::transfers::{self, Key};
 
@@ -453,6 +454,9 @@ pub struct PlayState {
     /// The file of the track is still being fetched.
     pub waiting: bool,
     pub position_ms: u64,
+    /// Since when it goes on from there. Not while its file is being opened, nor
+    /// under a finger.
+    pub since: Option<Instant>,
     pub duration_ms: u64,
     /// In percent.
     pub speed: u32,
@@ -471,6 +475,7 @@ impl Default for PlayState {
             playing: false,
             waiting: false,
             position_ms: 0,
+            since: None,
             duration_ms: 0,
             speed: SPEEDS[0],
             has_next: false,
@@ -497,6 +502,13 @@ impl PlayState {
             return 0.0;
         }
         (self.position_ms as f64 / self.duration_ms as f64).clamp(0.0, 1.0)
+    }
+
+    /// The same, to tell where it is until the next report.
+    pub fn playhead(&self) -> Playhead {
+        let now = Instant::now();
+        let runs = self.playing && !self.waiting && self.since.is_some();
+        Playhead::new(self.position_ms, self.duration_ms, f64::from(self.speed) / 100.0, runs, self.since.unwrap_or(now))
     }
 }
 
@@ -682,6 +694,7 @@ impl Player {
             let mut state = self.state.borrow_mut();
             state.duration_ms = track.duration_ms;
             state.position_ms = (track.duration_ms as f64 * from) as u64;
+            state.since = None;
             state.track = Some(track);
             state.playing = playing;
             state.waiting = false;
@@ -721,6 +734,7 @@ impl Player {
                 state.duration_ms = length.mseconds();
             }
             state.position_ms = (state.duration_ms as f64 * from) as u64;
+            state.since = Some(Instant::now());
             (state.speed, state.playing)
         };
         if from > 0.0 || speed != 100 {
@@ -786,6 +800,7 @@ impl Player {
                 return;
             }
             state.position_ms = (state.duration_ms as f64 * fraction) as u64;
+            state.since = (!held && self.opening.get().is_none()).then(Instant::now);
             if !held {
                 state.jumps = state.jumps.wrapping_add(1);
             }
@@ -828,6 +843,14 @@ impl Player {
         now.map_or(state.position_ms, |p| p.mseconds())
     }
 
+    /// Notes where it is right now, unless its file is still being opened.
+    fn look_at_position(&self) {
+        let position = self.position_ms();
+        let mut state = self.state.borrow_mut();
+        state.position_ms = position;
+        state.since = self.opening.get().is_none().then(Instant::now);
+    }
+
     /// Goes on after a pause.
     pub fn resume(self: &Rc<Self>) {
         self.set_playing(true);
@@ -847,6 +870,8 @@ impl Player {
     }
 
     fn set_playing(self: &Rc<Self>, playing: bool) {
+        // What is told now is where it stops, and not the last report.
+        self.look_at_position();
         {
             let mut state = self.state.borrow_mut();
             if state.track.is_none() || state.playing == playing {
@@ -958,6 +983,7 @@ impl Player {
         {
             let mut state = self.state.borrow_mut();
             state.position_ms = 0;
+            state.since = None;
             state.duration_ms = track.duration_ms;
             state.track = Some(track);
             state.playing = true;
@@ -999,7 +1025,8 @@ impl Player {
         if self.state.borrow().speed == speed {
             return;
         }
-        let position = self.position_ms();
+        self.look_at_position();
+        let position = self.state.borrow().position_ms;
         let open = {
             let mut state = self.state.borrow_mut();
             state.speed = speed;
@@ -1102,8 +1129,7 @@ impl Player {
             if player.opening.get().is_some() || player.dragging.get().is_some() {
                 return glib::ControlFlow::Continue;
             }
-            let position = player.position_ms();
-            player.state.borrow_mut().position_ms = position;
+            player.look_at_position();
             player.publish();
             glib::ControlFlow::Continue
         });

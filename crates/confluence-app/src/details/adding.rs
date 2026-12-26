@@ -132,7 +132,7 @@ impl Adding {
     fn set_busy(&self, busy: bool) {
         self.busy.set(busy);
         if busy {
-            self.add.set_child(Some(&motion::busy(16)));
+            self.add.set_child(Some(&motion::busy_with(16, tr("Add members"), gtk::Orientation::Horizontal)));
         } else {
             self.add.set_label(tr("Add members"));
         }
@@ -245,7 +245,7 @@ impl Adding {
             if busy.replace(true) {
                 return;
             }
-            send.set_child(Some(&motion::busy(16)));
+            send.set_child(Some(&motion::busy_with(16, tr("Send invitation"), gtk::Orientation::Horizontal)));
             let action = AdminAction::Invite { users: vec![contact.id.clone()] };
             let (client, place, toast, name) = (client.clone(), place.clone(), toast.clone(), contact.name.clone());
             let (send, answer, busy) = (send.downgrade(), answer.clone(), busy.clone());
