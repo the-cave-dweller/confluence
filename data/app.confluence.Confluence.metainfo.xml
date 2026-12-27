@@ -12,6 +12,20 @@
   </description>
   <launchable type="desktop-id">app.confluence.Confluence.desktop</launchable>
   <releases>
+    <release version="0.2.2" date="2026-12-27">
+      <description>
+        <p>WhatsApp has three connections to choose from, and linking an account again keeps its history.</p>
+        <p xml:lang="es">WhatsApp tiene tres conexiones a elegir, y volver a vincular una cuenta conserva su historial.</p>
+        <ul>
+          <li>WhatsApp Web, a Matrix bridge or the native app: one works at a time and the others stay linked</li>
+          <li xml:lang="es">WhatsApp Web, un puente de Matrix o la app nativa: funciona una a la vez y las demás siguen vinculadas</li>
+          <li>An account that is linked again goes on as the one it was, with both histories</li>
+          <li xml:lang="es">Una cuenta que se vuelve a vincular sigue siendo la misma, con los dos historiales</li>
+          <li>Video calls show the other person on more phones, and the own picture keeps its shape</li>
+          <li xml:lang="es">Las videollamadas muestran a la otra persona en más teléfonos, y la imagen propia conserva su proporción</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-24">
       <description>
         <p>Chats are sorted by network and can be managed, and everything the app does by itself has a switch.</p>
