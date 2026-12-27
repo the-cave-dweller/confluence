@@ -362,6 +362,10 @@ Base.ApplicationWindow {
             function onClosed() { Qt.callLater(() => { if (!screen.item?.visible) screen.active = false; }); }
         }
     }
+    function official(action, file) {
+        if (!androidView.active) androidView.start({action: action, file: file});
+    }
+    Screen { id: androidView; sourceComponent: Component { OfficialDialog {} } }
     Screen { id: addAccount; sourceComponent: Component { AddAccount {} } }
     Screen {
         id: settings

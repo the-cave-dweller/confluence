@@ -9,6 +9,15 @@ Scroller {
     signal added()
 
     Group {
+        ActionRow {
+            title: T.of("WhatsApp")
+            subtitle: T.of("Choose a WhatsApp connection")
+            arrow: true
+            name: "confluence-whatsapp-symbolic"
+            onClicked: Ui.host.show("add-account", "whatsapp")
+        }
+    }
+    Group {
         Repeater {
             model: Preferences.accountIds
             ActionRow {
@@ -35,6 +44,7 @@ Scroller {
                 Toggle {
                     objectName: "accounts.connect." + row.modelData
                     visible: row.connected !== undefined
+                    enabled: !row.about.inactive
                     anchors.verticalCenter: parent.verticalCenter
                     on: row.connected?.on ?? false
                     Accessible.name: T.of("Connected") + ", " + row.title

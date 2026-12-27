@@ -65,6 +65,9 @@ public:
     bool loaded() const { return loaded_; }
     void setLoaded();
     Q_INVOKABLE void remove(const QString &id);
+    // The user went to the accounts from the notice that one needs to be
+    // linked again: it is not said again, until it happens again.
+    Q_INVOKABLE void relinkSeen();
     Q_INVOKABLE void unlock(const QString &id, const QString &recoveryKey);
     // What comes of it is told as a state of the account.
     Q_INVOKABLE void reconnect(const QString &id);
@@ -84,6 +87,7 @@ private:
     QSet<QString> reported_;
     QStringList leaving_;
     QString notice_, noticeAction_, noticeLocked_;
+    QSet<QString> relinkSeen_;
     Trouble trouble_;
     bool loaded_ = false;
 };

@@ -113,8 +113,10 @@ QVariantMap Preferences::row(const pages::Line &line, const QJsonObject &setting
 QVariantMap Preferences::account(const QJsonObject &account, const pages::Facts &facts) const
 {
     const QString id = account["id"].toString(), name = account["display_name"].toString(), network = networks::accountName(account);
-    const bool paused = !pages::connects(id, facts.settings);
+    const bool inactive = account["protocol"].toString() == "whatsapp" && facts.settings["accounts"]["whatsapp"].toString() != "bridge";
+    const bool paused = inactive || !pages::connects(id, facts.settings);
     QVariantMap out = lampOf(Lamp::of(account, paused));
+    out.insert("inactive",inactive);
     out.insert({{"name", name.isEmpty() ? network : name}, {"address", account["label"].toString()}, {"network", network}, {"icon", networks::icon(account["protocol"].toString())},
         {"color", networks::colorOf(account["protocol"].toString())}, {"signIn", networks::signInPage(account)}});
     if (account["state"]["state"].toString() == QLatin1String("error"))

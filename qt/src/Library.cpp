@@ -26,6 +26,7 @@ QList<StickerPack> packsOf(const QJsonObject &reply)
     for (const QJsonValue &p : told) {
         StickerPack pack{p["id"].toString(), p["title"].toString(), p["short_name"].toString(), p["origin"].toString(), p["folder"].toString(), p["kind"].toString(),
             p["icon"].toString(), p["count"].toInt(), p["have"].toInt(), p["archived"].toBool()};
+        pack.hasAlias = p["original_title"].isString();
         const QJsonArray on = p["on"].toArray();
         for (const QJsonValue &o : on)
             pack.on.append({o["network"].toString(), o["state"].toString(), o["reason"].toString(), o["count"].toInt()});
@@ -76,6 +77,7 @@ Library::Library(Link *link, Accounts *accounts, Settings *settings, QObject *pa
     // Only now it is known whether there are packs.
     connect(link, &Link::greeted, this, [this] {
         groupable_ = link_->has(QStringLiteral("packs")) && link_->has(QStringLiteral("settings"));
+        follow();
         Q_EMIT groupingChanged();
         Q_EMIT cameBack();
         renew();
@@ -93,11 +95,29 @@ Library::Library(Link *link, Accounts *accounts, Settings *settings, QObject *pa
 // the one there was.
 void Library::follow()
 {
+    const bool direct = !link_->has(QStringLiteral("whatsapp_mode"))
+        || settings_->value(QStringLiteral("accounts.whatsapp")).toString() == QLatin1String("bridge");
+    if (direct_ != direct) {
+        direct_ = direct;
+        if (wanted_)
+            Q_EMIT changed();
+    }
     const QString now = settings_->value(QStringLiteral("stickers.grouping")).toString();
     if (now.isEmpty() || now == grouping_)
         return;
     grouping_ = now;
     Q_EMIT groupingChanged();
+}
+
+// Keep saved sessions visible in settings without offering inactive sync targets.
+QJsonArray Library::stickerAccounts() const
+{
+    QJsonArray accounts = accounts_->raw();
+    if (!direct_)
+        for (qsizetype i = accounts.size(); i > 0; --i)
+            if (accounts.at(i - 1)["protocol"].toString() == QLatin1String("whatsapp"))
+                accounts.removeAt(i - 1);
+    return accounts;
 }
 
 void Library::setGrouping(const QString &grouping)
@@ -267,7 +287,7 @@ void Library::setFavorite(const QString &sticker, bool favorite)
 
 void Library::saveIn(const QString &sticker, const QString &network)
 {
-    if (!shelf::reachable(accounts_->raw(), network)) {
+    if (!shelf::reachable(stickerAccounts(), network)) {
         Q_EMIT toast(text("No account of that network is connected"));
         return;
     }
@@ -309,6 +329,23 @@ void Library::fetchPack(const QString &pack, QObject *context, std::function<voi
 {
     link_->request({{"method", "fetch_pack"}, {"pack", pack}}, context,
         [over = std::move(over)](const QJsonObject &, const QString &error) { over(error.isEmpty() ? QString() : explain(error, "Could not load the stickers")); });
+}
+
+bool Library::canRenamePacks() const
+{
+    return link_->has(QStringLiteral("pack_aliases"));
+}
+
+void Library::renamePack(const QString &pack, const QString &name)
+{
+    if (canRenamePacks())
+        ask({{"method", "set_pack_alias"}, {"pack", pack}, {"name", name.trimmed()}});
+}
+
+void Library::restorePackName(const QString &pack)
+{
+    if (canRenamePacks())
+        ask({{"method", "set_pack_alias"}, {"pack", pack}, {"name", QJsonValue::Null}});
 }
 
 void Library::movePack(const QString &pack, const QString &folder)
@@ -381,15 +418,20 @@ void Library::exportTo(const QStringList &stickers, const QUrl &file)
 
 bool Library::addTo(const QStringList &stickers, const QString &network)
 {
-    const QJsonArray &accounts = accounts_->raw();
+    const QJsonArray accounts = stickerAccounts();
     if (!shelf::reachable(accounts, network)) {
         Q_EMIT toast(textWith("{} is not connected: the stickers were not added", networks::nameFor(network, accounts)));
         return false;
     }
+    const QSet<QString> selected(stickers.cbegin(), stickers.cend());
     QStringList missing;
     for (const Sticker &s : all())
-        if (stickers.contains(s.id) && !s.networks.contains(network))
+        if (selected.contains(s.id) && !s.networks.contains(network))
             missing.append(s.id);
+    if (missing.isEmpty()) {
+        Q_EMIT toast(text("These stickers are already on this network"));
+        return false;
+    }
     applyToAll(missing, QStringLiteral("file_sticker"), network);
     return true;
 }

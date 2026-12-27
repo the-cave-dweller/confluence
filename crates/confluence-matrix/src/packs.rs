@@ -847,6 +847,7 @@ impl Session {
         let now = StickerPack {
             id: format!("{NETWORK}{}", pack.id),
             title: pack.title.clone(),
+            original_title: None,
             short_name: pack.short_name().map(str::to_string),
             origin: Some(Protocol::Matrix),
             folder: pack.folder().into(),

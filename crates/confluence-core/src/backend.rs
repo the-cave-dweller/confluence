@@ -232,6 +232,12 @@ pub trait Host: Send + Sync + 'static {
         Settings::default()
     }
 
+    /// Whether contacts, packs and new conversations may use this bridge.
+    /// Hosts without a route selector keep their previous behaviour.
+    fn uses_bridge(&self, _network: &str) -> bool {
+        true
+    }
+
     /// The networks a Beeper account reaches and their state, replacing what
     /// was known. Shown as `Account::bridges`.
     fn account_bridges(&self, _account: &str, _bridges: Vec<BridgeState>) {}

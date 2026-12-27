@@ -118,6 +118,7 @@ not a sticker pack	No es un paquete de stickers
 no such pack	Ese paquete no existe
 no such folder	Esa carpeta no existe
 A folder needs a name	La carpeta necesita un nombre
+Use a single line of 1 to 80 characters for the pack name	Escribe un nombre de 1 a 80 caracteres en una sola línea
 Bringing in stickers is turned off	Traer stickers está desactivado
 Its stickers are not here, and no account that has them is connected	Sus stickers no están aquí y ninguna cuenta que los tenga está conectada
 Packs of emoji and masks can only be used on their own network	Los paquetes de emojis y de máscaras solo se pueden usar en su propia red
@@ -224,3 +225,6 @@ transcripts are not supported here	aquí no se admiten transcripciones
 translation is not supported here	aquí no se puede traducir
 verification is not supported here	aquí no se admite la verificación
 viewers are not supported here	aquí no se puede ver quién lo vio
+Choose the matching WhatsApp connection in Settings	Elige la conexión de WhatsApp correspondiente en Ajustes
+Wait for the WhatsApp call or transfer to finish	Espera a que termine la llamada o la transferencia de WhatsApp
+Could not switch the local mautrix-whatsapp.service	No se pudo cambiar el estado del puente local mautrix-whatsapp.service

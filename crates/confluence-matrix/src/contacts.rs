@@ -131,6 +131,7 @@ impl Session {
             let person = Person::read(user.as_str(), &Value::Null);
             book.add(self.contact(person, None));
         }
+        book.0.retain(|id, _| self.contact_allowed(id));
         Ok(book.sorted())
     }
 
@@ -156,6 +157,9 @@ impl Session {
                 continue;
             }
             let network = self.bridge(&room).await.network;
+            if network.as_ref().is_some_and(|name| !self.host.uses_bridge(name)) {
+                continue;
+            }
             let shown = detail(&person, network.as_deref());
             if is_wanted(&person, &shown, wanted) {
                 let avatar = self.host.get_chat(&self.account, &chat).and_then(|chat| chat.avatar);
@@ -191,6 +195,9 @@ impl Session {
     /// The direct chat with somebody, a new one when there is none.
     pub async fn start_chat(&self, contact: &str) -> Result<String> {
         let contact = contact.trim();
+        if !self.contact_allowed(contact) {
+            return Err(Refused(say::NOT_HERE.into()).into());
+        }
         let person = UserId::parse(contact).ok();
         if let Some(person) = &person
             && let Some(room) = self.direct_room(person).await
@@ -207,6 +214,13 @@ impl Session {
         let room = self.client.create_dm(&person).await;
         let room = room.map_err(errors::refused).context(say::NOT_CHANGED)?;
         Ok(self.arrival(room.room_id()).await)
+    }
+
+    fn contact_allowed(&self, contact: &str) -> bool {
+        if let Some((bridge, _)) = contact.strip_prefix(NET).and_then(|rest| rest.split_once(':')) {
+            return self.host.uses_bridge(bridge);
+        }
+        !self.beeper || network_of_user(contact).is_none_or(|name| self.host.uses_bridge(&name))
     }
 
     /// Whether only a bridge reaches a contact.
@@ -244,7 +258,8 @@ impl Session {
     /// Makes a group. Returns the id of its chat.
     pub async fn new_chat(self: &Arc<Self>, wanted: &Wanted<'_>) -> Result<String> {
         let refused = |why: &str| Err(Refused(why.into()).into());
-        if wanted.kind != "group" || wanted.parent.is_some() || has_others(wanted.settings) {
+        if wanted.kind != "group" || wanted.parent.is_some() || has_others(wanted.settings)
+            || wanted.members.iter().any(|member| !self.contact_allowed(member)) {
             return refused(say::NOT_HERE);
         }
         let picture = match wanted.picture {

@@ -142,6 +142,7 @@ mod tests {
     async fn an_account_of_a_network_is_linked_only_when_it_is_asked_for() {
         let _guard = lock(&ENV);
         let (hub, _dir) = hub("linking");
+        crate::hub::tests::set(&hub, json!({"accounts":{"whatsapp":"bridge"}})).await.unwrap();
         let qr = json!({"kind": "whatsapp_qr"});
         assert_eq!(through(&hub, qr.clone(), Vec::new()).await, (Vec::new(), "this build has no whatsapp support".to_string()));
 

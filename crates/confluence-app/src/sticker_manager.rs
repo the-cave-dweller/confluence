@@ -4,6 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::path::Path;
 use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
@@ -30,6 +31,7 @@ struct State {
     accounts: Vec<Account>,
     source: Source,
     grouping: StickerGrouping,
+    official: bool,
     /// Those that are selected, while some can be.
     selected: Option<HashSet<String>>,
 }
@@ -46,6 +48,7 @@ pub struct StickerManager {
     bar_line: gtk::Box,
     count: gtk::Label,
     export: gio::SimpleAction,
+    whatsapp_pack: gio::SimpleAction,
     select_all: gio::SimpleAction,
     client: Client,
     toast: Toast,
@@ -67,6 +70,32 @@ fn additions(all: &[Rc<Sticker>], selected: &HashSet<String>, network: Protocol)
         .collect()
 }
 
+// WhatsApp's Android provider measures names in UTF-16 code units.
+fn valid_pack_name(name: &str) -> bool {
+    (1..=128).contains(&name.trim().encode_utf16().count())
+}
+
+fn pack_title<'a>(all: &'a [Rc<Sticker>], ids: &[String]) -> Result<&'a str, &'static str> {
+    let wanted: HashSet<_> = ids.iter().collect();
+    if !(3..=30).contains(&wanted.len()) || wanted.len() != ids.len() {
+        return Err(tr("Select 3 to 30 different stickers for one WhatsApp pack."));
+    }
+    let stickers: Vec<_> = all.iter().filter(|s| wanted.contains(&s.id)).collect();
+    let missing = stickers.iter().any(|s| {
+        let path = Path::new(&s.path);
+        !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("webp")) || !path.is_file()
+    });
+    if stickers.len() != ids.len() || missing {
+        return Err(tr("Some stickers are unavailable. Wait for the WebP files to download or select other stickers."));
+    }
+    let first = stickers[0];
+    if stickers.iter().any(|s| s.animated != first.animated) {
+        return Err(tr("Select only static stickers or only animated stickers for each WhatsApp pack."));
+    }
+    let shared = first.pack.as_deref().filter(|s| !s.trim().is_empty() && stickers.iter().all(|other| other.pack == first.pack));
+    Ok(shared.unwrap_or("Confluence"))
+}
+
 /// Something to do with the selection: its icon and its name under it.
 fn act(icon: &str, name: &str) -> gtk::Button {
     let label = gtk::Label::new(Some(name));
@@ -86,7 +115,7 @@ fn act(icon: &str, name: &str) -> gtk::Button {
 impl StickerManager {
     /// `behind` shows a text in the window, for what ends after the dialog was
     /// closed.
-    pub fn new(client: Client, accounts: &[Account], grouping: StickerGrouping, behind: Toast) -> Rc<StickerManager> {
+    pub fn new(client: Client, accounts: &[Account], grouping: StickerGrouping, official: bool, behind: Toast) -> Rc<StickerManager> {
         let sync_list = gtk::ListBox::new();
         sync_list.set_selection_mode(gtk::SelectionMode::None);
         sync_list.add_css_class("boxed-list");
@@ -118,7 +147,8 @@ impl StickerManager {
         let count = gtk::Label::new(None);
         count.set_hexpand(true);
         count.set_margin_start(12);
-        let add_to = act("list-add-symbolic", tr("Add to…"));
+        let add_to = act("emblem-synchronizing-symbolic", tr("Sync to…"));
+        add_to.set_tooltip_text(Some(tr("Sync selected stickers to a network")));
         let take_out = act("list-remove-symbolic", tr("Take out of…"));
         let delete = act("user-trash-symbolic", tr("Delete"));
         delete.set_tooltip_text(Some(tr("Delete from the library")));
@@ -140,12 +170,16 @@ impl StickerManager {
         let import = gio::SimpleAction::new("import", None);
         let import_folder = gio::SimpleAction::new("import-folder", None);
         let export = gio::SimpleAction::new("export", None);
+        let whatsapp_pack = gio::SimpleAction::new("whatsapp-pack", None);
         let select_all = gio::SimpleAction::new("select-all", None);
         let adding = gio::Menu::new();
         adding.append(Some(tr("Import pictures or packs…")), Some("stickers.import"));
         adding.append(Some(tr("Import a folder…")), Some("stickers.import-folder"));
         let menu = gio::Menu::new();
         menu.append(Some(tr("Export to a file…")), Some("stickers.export"));
+        let pack = gio::MenuItem::new(Some(tr("Add pack to WhatsApp…")), Some("stickers.whatsapp-pack"));
+        pack.set_attribute_value("hidden-when", Some(&"action-disabled".to_variant()));
+        menu.append_item(&pack);
         menu.append(Some(tr("Select all shown")), Some("stickers.select-all"));
         let copies = gio::MenuItem::new(Some(tr("Remove the copies")), Some("stickers.remove-copies"));
         copies.set_attribute_value("hidden-when", Some(&"action-disabled".to_variant()));
@@ -214,11 +248,12 @@ impl StickerManager {
                 bar_line,
                 count,
                 export,
+                whatsapp_pack,
                 select_all,
                 client,
                 toast,
                 loader,
-                state: RefCell::new(State { accounts: accounts.to_vec(), source: Source::All, grouping, selected: None }),
+                state: RefCell::new(State { accounts: accounts.to_vec(), source: Source::All, grouping, official, selected: None }),
                 filling: Cell::new(false),
                 me: me.clone(),
             }
@@ -238,7 +273,7 @@ impl StickerManager {
         overlay.set_child(Some(&page));
 
         let actions = gio::SimpleActionGroup::new();
-        for action in [&import, &import_folder, &this.export, &this.select_all, &this.sync.undo] {
+        for action in [&import, &import_folder, &this.export, &this.whatsapp_pack, &this.select_all, &this.sync.undo] {
             actions.add_action(action);
         }
         this.dialog.insert_action_group("stickers", Some(&actions));
@@ -253,6 +288,7 @@ impl StickerManager {
         run(&import, |this| sticker_files::import_files(&this.dialog, &this.client, &this.toast));
         run(&import_folder, |this| sticker_files::import_folder(&this.dialog, &this.client, &this.toast));
         run(&this.export, StickerManager::export);
+        run(&this.whatsapp_pack, StickerManager::add_whatsapp_pack);
         run(&this.select_all, StickerManager::select_all);
 
         let mut first: Option<gtk::ToggleButton> = None;
@@ -329,6 +365,11 @@ impl StickerManager {
         self.loader.reload();
     }
 
+    pub fn set_official(&self, official: bool) {
+        self.state.borrow_mut().official = official;
+        self.whatsapp_pack.set_enabled(official && self.export.is_enabled());
+    }
+
     pub fn set_accounts(&self, accounts: &[Account]) {
         self.state.borrow_mut().accounts = accounts.to_vec();
         self.sync.set_accounts(accounts);
@@ -373,14 +414,7 @@ impl StickerManager {
 
     /// There is another library.
     fn loaded(&self) {
-        let library = self.loader.library();
-        let selected = {
-            let state = self.state.borrow();
-            let still_there = |id: &&String| library.stickers().iter().any(|sticker| sticker.id == **id);
-            state.selected.as_ref().map(|selected| selected.iter().filter(still_there).cloned().collect())
-        };
         self.rebuild(false);
-        self.select(selected);
         self.sync.ask();
     }
 
@@ -435,10 +469,19 @@ impl StickerManager {
             let state = self.state.borrow();
             (state.accounts.clone(), state.source.clone(), state.grouping)
         };
-        let view = View { source: &source, grouping, filter: None, query: "", accounts: &accounts, with_empty: true };
+        let view = View { source: &source, grouping, filter: None, query: "", accounts: &accounts, managing: true };
         self.view.show(&library, &view, library.sources(&accounts).len() > 1, anew);
-        let is_empty = self.view.stickers().is_empty();
+        // A selection follows a change of grouping, but never includes
+        // stickers hidden by another network filter or removed meanwhile.
+        let visible: HashSet<_> = self.view.stickers().into_iter().collect();
+        let is_empty = visible.is_empty();
+        let selected = self.state.borrow().selected.clone();
+        if let Some(mut selected) = selected {
+            selected.retain(|id| visible.contains(id));
+            self.select((!is_empty).then_some(selected));
+        }
         self.export.set_enabled(!is_empty);
+        self.whatsapp_pack.set_enabled(!is_empty && self.state.borrow().official);
         self.select_all.set_enabled(!is_empty);
         self.select.set_visible(!is_empty);
     }
@@ -455,6 +498,7 @@ impl StickerManager {
             toast: &self.toast,
             accounts: &accounts,
             small: self.view.thumb(&sticker.id),
+            official: self.state.borrow().official,
             send: None,
         };
         sticker_preview::open(&self.dialog, sticker, about);
@@ -511,11 +555,46 @@ impl StickerManager {
         sticker_files::export(&self.dialog, &self.client, &self.toast, ids, &name);
     }
 
+    /// Preserve the order in the grid, including when selection came from a set.
+    fn add_whatsapp_pack(&self) {
+        let mut ids = self.view.stickers();
+        if let Some(picked) = self.state.borrow().selected.as_ref().filter(|s| !s.is_empty()) {
+            ids.retain(|id| picked.contains(id));
+        }
+        let library = self.loader.library();
+        let name = match pack_title(library.stickers(), &ids) {
+            Ok(name) => name,
+            Err(message) => return (self.toast)(message.to_string()),
+        };
+        let weak = self.me.clone();
+        crate::sticker_view::ask_name_checked(
+            &self.dialog,
+            &trf("Add {} stickers to WhatsApp", &ids.len().to_string()),
+            tr("Pack name (1–128 characters)"),
+            name,
+            tr("Continue"),
+            valid_pack_name,
+            move |name| {
+                if let Some(this) = weak.upgrade() {
+                    if this.state.borrow().official {
+                        crate::official::add_pack(&this.dialog, &name, ids.clone());
+                    } else {
+                        (this.toast)(tr("Choose the matching WhatsApp connection in Settings").to_string());
+                    }
+                }
+            },
+        );
+    }
+
     /// Asks which network the selection goes to, or is taken out of.
     fn choose_network(&self, button: &gtk::Button, add: bool) {
         let accounts = self.state.borrow().accounts.clone();
         // Only a linked network can take a sticker in.
-        let networks = if add { network::linked(&accounts) } else { self.loader.library().networks(&accounts) };
+        let mut networks = if add { network::linked(&accounts) } else { self.loader.library().networks(&accounts) };
+        networks.retain(|n| *n != Protocol::Whatsapp || accounts.iter().any(|a| a.protocol == *n));
+        if networks.is_empty() {
+            return (self.toast)(tr("No linked network is available for this action").to_string());
+        }
         let choices: Vec<_> = networks.iter().map(|&n| (network::icon(n), network::name_for(n, &accounts).to_string(), false)).collect();
         let weak = self.me.clone();
         sheet::choose(button, &choices, move |at| {
@@ -530,7 +609,11 @@ impl StickerManager {
                 return (this.toast)(trf("{} is not connected: the stickers were not added", network::name_for(network, &accounts)));
             }
             let selected = this.selected().into_iter().collect();
-            this.apply(additions(this.loader.library().stickers(), &selected, network));
+            let requests = additions(this.loader.library().stickers(), &selected, network);
+            if requests.is_empty() {
+                return (this.toast)(tr("These stickers are already on this network").to_string());
+            }
+            this.apply(requests);
         });
     }
 
@@ -590,6 +673,43 @@ mod tests {
         serde_json::from_value(serde_json::json!({ "id": id, "path": format!("/stickers/{id}.webp"), "networks": networks }))
             .map(Rc::new)
             .unwrap()
+    }
+
+    #[test]
+    fn whatsapp_pack_name_fits_an_android_string() {
+        assert!(!valid_pack_name("   "));
+        assert!(valid_pack_name("  A "));
+        assert!(valid_pack_name(&"a".repeat(128)));
+        assert!(valid_pack_name(&"🌍".repeat(64)));
+        assert!(!valid_pack_name(&"🌍".repeat(65)));
+    }
+
+    #[test]
+    fn whatsapp_pack_requires_distinct_available_stickers_of_one_kind() {
+        let path = Path::new("/var/tmp").join(format!("confluence-pack-{}.webp", std::process::id()));
+        let ids = ["1", "2", "3"].map(String::from);
+        let mut all = ids.each_ref().map(|id| {
+            let mut item = sticker(id, &[]);
+            let s = Rc::get_mut(&mut item).unwrap();
+            s.path = path.to_string_lossy().into_owned();
+            s.pack = Some("Faces".into());
+            item
+        });
+        // Only file availability is checked by the UI. Conversion checks the actual bytes.
+        std::fs::File::create_new(&path).unwrap();
+        let name = pack_title(&all, &ids).map(str::to_owned);
+        let too_few = pack_title(&all, &ids[..2]).is_err();
+        let duplicate = pack_title(&all, &["1".into(), "1".into(), "2".into()]).is_err();
+        Rc::get_mut(&mut all[1]).unwrap().pack = Some("Other".into());
+        let combined = pack_title(&all, &ids).map(str::to_owned);
+        Rc::get_mut(&mut all[2]).unwrap().animated = true;
+        let mixed = pack_title(&all, &ids).is_err();
+        std::fs::remove_file(&path).unwrap();
+        Rc::get_mut(&mut all[2]).unwrap().animated = false;
+        assert!(pack_title(&all, &ids).is_err());
+        assert_eq!(name.as_deref(), Ok("Faces"));
+        assert_eq!(combined.as_deref(), Ok("Confluence"));
+        assert!(too_few && duplicate && mixed);
     }
 
     #[test]

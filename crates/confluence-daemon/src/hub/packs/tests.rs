@@ -104,7 +104,7 @@ async fn all_done(hub: &Hub) {
 #[test]
 fn the_sentences_can_be_translated() {
     let texts = include_str!("../../../TEXTS.md");
-    for said in [NO_PACK, NO_FOLDER, NO_NAME, NOT_WANTED, NOT_HERE, BROKE_OFF, KEEPS_TO_ITS_OWN, NOBODY_THERE] {
+    for said in [NO_PACK, NO_FOLDER, NO_NAME, BAD_PACK_NAME, NOT_WANTED, NOT_HERE, BROKE_OFF, KEEPS_TO_ITS_OWN, NOBODY_THERE] {
         assert!(texts.contains(&format!("\n{said}\t")), "{said}");
     }
 }
@@ -152,6 +152,47 @@ async fn have_follows_the_library() {
     // Another title is that of its stickers as well.
     hub.sync_pack("telegram-1", StickerPack { title: "Cats".into(), ..cats.clone() });
     assert!(hub.sticker_list().unwrap().iter().all(|s| s.pack.as_deref() == Some("Cats")));
+}
+
+#[tokio::test]
+async fn a_pack_alias_is_private_persistent_and_independent_of_the_source_name() {
+    let _guard = lock(&ENV);
+    let dir = scratch("pack-alias");
+    let start = || hub_on(Store::open(&dir.join("confluence.db")).unwrap(), &dir, outbox::Timing::default());
+    let cats = StickerPack { short_name: Some("CatsByAna".into()), ..pack(1, 1) };
+    let dogs = StickerPack { title: cats.title.clone(), ..pack(2, 1) };
+    let alias = |name: Option<&str>| Request::SetPackAlias { pack: cats.id.clone(), name: name.map(Into::into) };
+    {
+        let hub = start();
+        let fake = telegram(&hub, &dir, &[cats.clone(), dogs.clone()]);
+        for bad in ["  ", "bad\nname", "a\0b", &"x".repeat(81)] {
+            assert_eq!(refusal(hub.handle(alias(Some(bad))).await), BAD_PACK_NAME);
+        }
+        let missing = Request::SetPackAlias { pack: "unknown".into(), name: Some("Other".into()) };
+        assert_eq!(refusal(hub.handle(missing).await), NO_PACK);
+        assert!(matches!(hub.handle(alias(Some("  Mis gatos 🐈  "))).await, Reply::Ok));
+        assert_eq!(seen(&hub, &cats).title, "Mis gatos 🐈");
+        assert_eq!(seen(&hub, &dogs).title, dogs.title);
+        hub.sync_pack("telegram-1", StickerPack { title: "Kittens".into(), ..cats.clone() });
+        let shown = seen(&hub, &cats);
+        assert_eq!(shown.short_name, cats.short_name);
+        assert_eq!(shown.original_title.as_deref(), Some("Kittens"));
+        assert_eq!(shown.title, "Mis gatos 🐈");
+        let stickers = hub.sticker_list().unwrap();
+        let first = stickers.iter().find(|s| s.pack_id.as_ref() == Some(&cats.id)).unwrap();
+        assert_eq!(first.pack.as_deref(), Some("Mis gatos 🐈"));
+        // Only the views know the alias, never the data used for a copy.
+        let store = lock(&hub.store);
+        assert_eq!(store.pack(&cats.id).unwrap().unwrap().pack.title, "Kittens");
+        assert_eq!(store.sticker(&first.id).unwrap().unwrap().pack.as_deref(), Some("Kittens"));
+        assert!(fake.asked().is_empty());
+    }
+    let hub = start();
+    assert_eq!(seen(&hub, &cats).title, "Mis gatos 🐈");
+    assert!(matches!(hub.handle(alias(None)).await, Reply::Ok));
+    assert_eq!(seen(&hub, &cats).title, "Kittens");
+    assert!(seen(&hub, &cats).original_title.is_none());
+    assert!(lock(&hub.store).pack_aliases().unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -145,10 +145,10 @@ private Q_SLOTS:
         QCOMPARE(request["favorite"].toBool(true), false);
         // Nothing left to ask is no failure.
         peer_->forget();
-        QVERIFY(library_->addTo({"native"}, "telegram"));
+        QVERIFY(!library_->addTo({"native"}, "telegram"));
         QTest::qWait(30);
         QCOMPARE(askedFor("file_sticker"), QStringList{});
-        QCOMPARE(toasts_, QStringList{});
+        QCOMPARE(toasts_, QStringList{text("These stickers are already on this network")});
     }
 
     void stickersAreOnlyAddedToANetworkThatIsConnected()
@@ -559,6 +559,60 @@ private Q_SLOTS:
         QTRY_COMPARE(toasts_.last(), text("Could not change the stickers"));
         QCOMPARE(peer_->asked("set_pack_network").last()["folder"].toString(), "mine");
         QCOMPARE(off.size(), 1);
+    }
+
+    void onlyTheDirectRouteOffersWhatsappAsASyncTarget()
+    {
+        peer_->hello["features"] = QJsonArray{"transfers", "settings", "storage", "packs", "whatsapp_mode"};
+        QSignalSpy greeted(link_.get(), &Link::greeted);
+        peer_->drop();
+        QVERIFY(greeted.wait(3000));
+        accounts_->replace({account("telegram", "online"), account("whatsapp", "offline", "b")});
+        load({sticker("one", {"telegram"}), sticker("two", {"whatsapp"})});
+        StickerView manager;
+        manager.setManaging(true);
+        see(manager);
+        for (const char *route : {"arton", "bridge", "matrix", "none"}) {
+            peer_->say({{"event", "settings"}, {"settings", QJsonObject{{"accounts", QJsonObject{{"whatsapp", route}}}}}, {"status", QJsonObject{}}});
+            QTRY_COMPARE(settings_->value("accounts.whatsapp").toString(), route);
+            const auto n = QLatin1String(route) == QLatin1String("bridge") ? 2 : 1;
+            QCOMPARE(manager.targets(true).size(), n);
+            QCOMPARE(manager.targets(false).size(), n);
+            QCOMPARE(manager.describe("one")["networks"].toList().size(), n - 1);
+            QCOMPARE(manager.shown().size(), 2);
+        }
+    }
+
+    void localNamesAndSelectionOnlyApplyToVisibleStickers()
+    {
+        knowPacks();
+        QVERIFY(!library_->canRenamePacks());
+        peer_->hello["features"] = QJsonArray{"transfers", "settings", "storage", "packs", "pack_aliases"};
+        QSignalSpy greeted(link_.get(), &Link::greeted);
+        peer_->drop();
+        QVERIFY(greeted.wait(3000));
+        QVERIFY(library_->canRenamePacks());
+        accounts_->replace({account("telegram", "online"), account("whatsapp", "online", "b")});
+        QJsonObject named = pack("a", 1, 1);
+        named["original_title"] = "Source";
+        packs_ = {named, pack("b", 1, 1)};
+        load({of("a", 0, sticker("a1", {"telegram"})), of("b", 0, sticker("b1", {"whatsapp"}))});
+        StickerView manager;
+        manager.setManaging(true);
+        see(manager);
+        QVERIFY(manager.about("pack:a")["acts"].toStringList().contains("restore-pack"));
+        QVERIFY(!manager.about("pack:b")["acts"].toStringList().contains("restore-pack"));
+        library_->renamePack("a", " New name ");
+        library_->restorePackName("a");
+        QTRY_COMPARE(peer_->asked("set_pack_alias").size(), 2);
+        QCOMPARE(peer_->asked("set_pack_alias").first()["name"].toString(), "New name");
+        QVERIFY(peer_->asked("set_pack_alias").last()["name"].isNull());
+        manager.pickShown();
+        QCOMPARE(manager.picked().size(), 2);
+        manager.setSource("telegram");
+        QCOMPARE(manager.picked(), QStringList{"a1"});
+        manager.setSource("whatsapp");
+        QVERIFY(manager.picked().isEmpty());
     }
 
     void aPackGoesIntoAFolderThatIsMadeForIt()

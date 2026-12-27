@@ -5,6 +5,7 @@
 #include "Networks.h"
 #include "Texts.h"
 
+#include <QFileInfo>
 #include <algorithm>
 #include <cmath>
 
@@ -124,7 +125,7 @@ void StickerView::setTop(qreal top)
 
 shelf::Look StickerView::look() const
 {
-    return {source_, shelf::groupingOf(grouping()), filter_, query_, library_->accounts()->raw(), managing_};
+    return {source_, shelf::groupingOf(grouping()), filter_, query_, library_->stickerAccounts(), managing_};
 }
 
 void StickerView::refresh(bool anew)
@@ -141,7 +142,7 @@ void StickerView::refresh(bool anew)
         return;
     }
     const shelf::Stock &stock = library_->stock();
-    const QJsonArray &accounts = library_->accounts()->raw();
+    const QJsonArray &accounts = library_->stickerAccounts();
 
     const QStringList ids = stock.sources(accounts);
     QVariantList sources;
@@ -169,7 +170,7 @@ void StickerView::refresh(bool anew)
     shelf::Look all = look();
     all.filter.clear();
     all.query.clear();
-    all.withEmpty = false;
+    all.managing = false;
     const QList<int> moods = stock.moods(source_);
     const bool favorites = std::any_of(stock.stickers.begin(), stock.stickers.end(), [this](const Sticker &s) { return s.favorite && shelf::holds(source_, s); });
     // What the strip has no longer cannot be taken off there.
@@ -185,12 +186,13 @@ void StickerView::refresh(bool anew)
         strip_->show(tabs);
     }
 
-    QSet<QString> alive;
-    for (const Sticker &sticker : stock.stickers)
-        alive.insert(sticker.id);
-    picked_.intersect(alive);
-    if (alive.isEmpty())
-        selecting_ = false;
+    // Only stickers still visible in this network may be acted on.
+    if (selecting_) {
+        const QStringList visible = shown();
+        picked_.intersect(QSet<QString>(visible.cbegin(), visible.cend()));
+        if (visible.isEmpty())
+            selecting_ = false;
+    }
     if (stock.known)
         bringing_.lookAt(stock);
 
@@ -299,8 +301,10 @@ QVariantMap StickerView::face(int section) const
     QVariantList marks;
     for (const shelf::Mark &mark : one.marks)
         marks.append(QVariantMap{{"network", mark.network}, {"icon", networks::icon(mark.network)}, {"color", networks::colorOf(mark.network)}, {"look", mark.look}, {"tip", mark.tip}});
+    const bool offers = (one.key.startsWith(QLatin1String("pack:")) || one.key.startsWith(QLatin1String("folder:")))
+        && !shelf::acts(one.about(), managing_, library_->canRenamePacks()).isEmpty();
     return {{"key", one.key}, {"title", one.archived ? one.title + QStringLiteral(" · ") + text("In the archive") : one.title}, {"name", one.title}, {"icon", one.icon},
-        {"picture", one.picture}, {"count", one.count}, {"archived", one.archived}, {"marks", marks}, {"offers", !shelf::acts(one.about(), managing_).isEmpty()}};
+        {"picture", one.picture}, {"count", one.count}, {"ready", one.ready}, {"archived", one.archived}, {"marks", marks}, {"offers", offers}};
 }
 
 void StickerView::showHead()
@@ -408,7 +412,7 @@ void StickerView::tryAgain(const QString &section)
 
 QVariantMap StickerView::sourceFace() const
 {
-    return library_ ? sourceOf(source_, library_->accounts()->raw()) : QVariantMap();
+    return library_ ? sourceOf(source_, library_->stickerAccounts()) : QVariantMap();
 }
 
 void StickerView::setSource(const QString &source)
@@ -558,7 +562,7 @@ QVariantMap StickerView::about(const QString &section, int part) const
     const QList<StickerFolder> own = library_->stock().ownFolders();
     for (const StickerFolder &folder : own)
         folders.append(QVariantMap{{"id", folder.id}, {"title", folder.name}});
-    return {{"acts", shelf::acts(about, managing_)}, {"pack", about.key.startsWith(QLatin1String("pack:")) ? about.key.mid(5) : QString()}, {"folder", about.folder.value_or(QString())},
+    return {{"acts", shelf::acts(about, managing_, library_->canRenamePacks())}, {"pack", about.key.startsWith(QLatin1String("pack:")) ? about.key.mid(5) : QString()}, {"folder", about.folder.value_or(QString())},
         {"link", about.link}, {"title", part < 0 ? sections_[at].title : sections_[at].parts.value(part).title}, {"stickers", about.stickers}, {"folders", folders}};
 }
 
@@ -624,12 +628,14 @@ QVariantMap StickerView::describe(const QString &sticker) const
         if (!s.pack.isEmpty())
             about.append(s.pack);
         QVariantList free;
-        const QJsonArray &accounts = library_->accounts()->raw();
+        const QJsonArray &accounts = library_->stickerAccounts();
         const QStringList linked = networks::linked(accounts);
         for (const QString &id : linked)
             if (!s.networks.contains(id))
                 free.append(network(id, accounts));
-        return {{"path", s.path}, {"animated", s.animated}, {"favorite", s.favorite}, {"about", about.join(QStringLiteral("  "))}, {"networks", free}};
+        const bool share = managing_ && s.path.endsWith(QLatin1String(".webp"), Qt::CaseInsensitive) && QFileInfo(s.path).isFile();
+        return {{"path", s.path}, {"animated", s.animated}, {"favorite", s.favorite}, {"packName", s.pack},
+                {"about", about.join(QStringLiteral("  "))}, {"networks", free}, {"share", share}};
     }
     return {};
 }
@@ -637,10 +643,12 @@ QVariantMap StickerView::describe(const QString &sticker) const
 QVariantList StickerView::targets(bool add) const
 {
     QVariantList out;
-    const QJsonArray &accounts = library_->accounts()->raw();
+    const QJsonArray &accounts = library_->stickerAccounts();
     // Only a linked network can take a sticker in.
-    const QStringList offered = add ? networks::linked(accounts) : library_->stock().networks(accounts);
+    const QStringList linked = networks::linked(accounts);
+    const QStringList offered = add ? linked : library_->stock().networks(accounts);
     for (const QString &id : offered)
-        out.append(network(id, accounts));
+        if (id != QLatin1String("whatsapp") || linked.contains(id))
+            out.append(network(id, accounts));
     return out;
 }

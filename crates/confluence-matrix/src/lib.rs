@@ -1,4 +1,5 @@
 //! Matrix backend (matrix-rust-sdk), including Beeper's login.
+#![recursion_limit = "256"]
 
 mod addresses;
 mod admin;

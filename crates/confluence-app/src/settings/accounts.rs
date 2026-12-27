@@ -144,6 +144,21 @@ struct Listed {
 impl Dialog {
     pub(super) fn accounts_page(&self) -> adw::PreferencesPage {
         let page = empty(Page::Accounts);
+        let route = adw::ActionRow::new();
+        route.set_title(tr("WhatsApp"));
+        route.set_subtitle(tr("Choose a WhatsApp connection"));
+        route.add_prefix(&network::circle("whatsapp", "small"));
+        route.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+        route.set_activatable(true);
+        let weak = self.me.clone();
+        route.connect_activated(move |_| {
+            if let Some(this) = weak.upgrade() && let Some(window) = this.window.upgrade() {
+                window.link_account(&this.dialog, At::Network("whatsapp"), this.toast.clone());
+            }
+        });
+        let routes = adw::PreferencesGroup::new();
+        routes.add(&route);
+        page.add(&routes);
         let group = adw::PreferencesGroup::new();
         let add = adw::ActionRow::new();
         add.set_title(tr("Add account"));
@@ -177,7 +192,10 @@ impl Dialog {
             for ((id, listed), account) in rows.iter().zip(&view.accounts) {
                 listed.row.set_title(name(account));
                 listed.row.set_subtitle(&account.label);
-                listed.lamp.show(state_of(account, !view.settings.connects(id)));
+                let inactive = account.protocol == confluence_core::model::Protocol::Whatsapp &&
+                    view.settings.accounts.whatsapp != confluence_core::model::WhatsappMode::Bridge;
+                listed.lamp.show(state_of(account, inactive || !view.settings.connects(id)));
+                listed.connected.set_sensitive(!inactive);
                 let connected = Row::Connected(id.clone());
                 listed.connected.set_visible(view.line(&connected).is_some());
                 listed.connected.set_active(view.is_on(&connected));

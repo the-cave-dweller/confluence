@@ -114,7 +114,7 @@ private Q_SLOTS:
         // Where nothing can be done with an empty one it is not there, and nor
         // is it among the stickers of one network.
         Look plain = look(Grouping::Folder);
-        plain.withEmpty = false;
+        plain.managing = false;
         QVERIFY(!titles(all.sections(plain)).contains("Nothing"));
         QVERIFY(!titles(all.sections(look(Grouping::Folder, "telegram"))).contains("Nothing"));
         QCOMPARE(all.ownFolders().size(), 2);
@@ -150,7 +150,13 @@ private Q_SLOTS:
     void allTogetherIsOneGridInTheOrderOfThePacks()
     {
         const Stock all = stock();
-        const QList<Section> sections = all.sections(look(Grouping::All));
+        const QList<Section> manager = all.sections(look(Grouping::All, "telegram"));
+        QCOMPARE(lies(manager), Lies{text("All stickers") + " = a1 a2 . . . c1"});
+        QCOMPARE(manager[0].ready, 3);
+        QCOMPARE(manager[0].about().stickers, (QStringList{"a1", "a2", "c1"}));
+        Look panel = look(Grouping::All);
+        panel.managing = false;
+        const QList<Section> sections = all.sections(panel);
         QCOMPARE(lies(sections), (Lies{text("Recent") + " = a2", text("All stickers") + " = a1 a2 . . . c1 loose"}));
         QVERIFY(sections[1].headless && !sections[0].headless);
         QVERIFY(sections[0].marks.isEmpty() && sections[1].marks.isEmpty());
@@ -315,6 +321,7 @@ private Q_SLOTS:
         const QList<Section> byPack = all.sections(look(Grouping::Pack)), byFolder = all.sections(look(Grouping::Folder));
         QCOMPARE(acts(byPack[2].about(), true), (QStringList{"move", "all"}));
         QCOMPARE(acts(byPack[2].about(), false), QStringList{"move"});
+        QCOMPARE(acts(byPack[2].about(), true, true), (QStringList{"move", "all", "rename-pack"}));
         QCOMPARE(byPack[2].about().stickers, (QStringList{"a1", "a2"}));
         // One that is not here has nothing to select.
         QCOMPARE(acts(byPack[3].about(), true), QStringList{"move"});
@@ -326,6 +333,9 @@ private Q_SLOTS:
         QCOMPARE(inside.key, "pack:a");
         QCOMPARE(inside.folder.value_or("-"), "user:1");
         QCOMPARE(acts(inside, true), (QStringList{"move", "all"}));
+        About namedPack = inside;
+        namedPack.hasAlias = true;
+        QCOMPARE(acts(namedPack, false, true), (QStringList{"move", "rename-pack", "restore-pack"}));
         QCOMPARE(byFolder[2].about(0).folder.value_or("-"), "");
         // By name alone a pack cannot be moved.
         Stock named;
@@ -444,7 +454,9 @@ private Q_SLOTS:
         const Stock all = stock();
         const auto tabs = [&](Grouping grouping, bool favorites = true) {
             QStringList out;
-            for (const Tab &tab : strip(grouping, all.sections(look(grouping)), all.moods("all"), favorites))
+            Look panel = look(grouping);
+            panel.managing = grouping != Grouping::All;
+            for (const Tab &tab : strip(grouping, all.sections(panel), all.moods("all"), favorites))
                 out.append(tab.id);
             return out;
         };

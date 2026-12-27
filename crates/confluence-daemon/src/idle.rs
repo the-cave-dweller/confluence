@@ -73,7 +73,7 @@ impl Presence {
     /// Lets nobody in from now on.
     pub fn close(&self) {
         lock(&self.state).closed = true;
-        self.closing.notify_one();
+        self.closing.notify_waiters();
     }
 
     /// The same, unless one is there or was since there had been none for
@@ -85,15 +85,17 @@ impl Presence {
             state.closed
         };
         if unused {
-            self.closing.notify_one();
+            self.closing.notify_waiters();
         }
         unused
     }
 
-    /// Returns once nobody is let in any more. Only one may wait for it.
+    /// Both listeners and any active Android streams must see shutdown.
+    /// Subscribe before looking at the flag to avoid missing the broadcast.
     pub async fn closed(&self) {
-        while !lock(&self.state).closed {
-            self.closing.notified().await;
+        let closing = self.closing.notified();
+        if !lock(&self.state).closed {
+            closing.await;
         }
     }
 
@@ -136,6 +138,25 @@ mod tests {
     use crate::stickers::tests::ENV;
 
     const PATIENCE: Duration = Duration::from_millis(100);
+
+    #[tokio::test]
+    async fn shutdown_wakes_every_listener_even_if_a_view_is_open() {
+        for idle in [true, false] {
+            let presence = Presence::default();
+            let close = async {
+                tokio::task::yield_now().await;
+                if idle {
+                    assert!(presence.close_unused(Duration::ZERO));
+                } else {
+                    presence.close();
+                }
+            };
+            let all = async { tokio::join!(presence.closed(), presence.closed(), presence.closed(), close) };
+            tokio::time::timeout(PATIENCE, all).await.unwrap();
+            // Also safe for a handler that only starts after the broadcast.
+            tokio::time::timeout(PATIENCE, presence.closed()).await.unwrap();
+        }
+    }
 
     /// Whether the service has ended after a while.
     async fn ends(ending: &mut (impl Future<Output = ()> + Unpin), after: Duration) -> bool {

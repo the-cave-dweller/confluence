@@ -15,6 +15,7 @@ mod idle;
 mod links;
 mod network;
 mod notify;
+mod official;
 mod outbox;
 mod outgoing;
 mod packs;
@@ -130,7 +131,13 @@ async fn run(by_session: bool) -> Result<()> {
     let (network, transfers) = (network::Network::of_this_device(), transfers::Transfers::new());
     let hub = hub::Hub::new(store, notes_tx, settings, network, transfers, outgoing::Converter::of_this_device());
     tokio::spawn(notify::run(hub.clone(), notes_rx));
+    hub.restore_local_bridge().await;
     hub.start();
+    let android = paths::runtime_dir().join("official.sock");
+    match server::bind(&android).await {
+        Ok(views) => { tokio::spawn(official::serve(hub.clone(), views)); }
+        Err(e) => log::warn!("[official] cannot open the ARTON channel: {e}"),
+    }
     let serving = tokio::spawn(server::serve(hub.clone(), listener));
     log::info!("[main] listening on {}", paths::socket_path().display());
 
@@ -153,6 +160,7 @@ async fn run(by_session: bool) -> Result<()> {
     let listener = serving.await;
     hub.stop().await;
     let _ = std::fs::remove_file(paths::socket_path());
+    let _ = std::fs::remove_file(android);
     drop(listener);
     Ok(())
 }

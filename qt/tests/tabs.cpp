@@ -30,7 +30,7 @@ class TabsTest : public QObject
     static QJsonArray linked() { return {account("wa", "whatsapp"), account("mx", "matrix")}; }
     static QList<QJsonObject> chats()
     {
-        return {chat("mx", "room"), unread(chat("mx", "noor", "signal")), unread(group(chat("mx", "bridged", "whatsappgo"))), unread(group(chat("mx", "climbing", "whatsapp"))),
+        return {chat("mx", "room"), unread(chat("mx", "noor", "signal")), unread(group(chat("mx", "bridged", "carrier-pigeon"))), unread(group(chat("mx", "climbing", "whatsapp"))),
             unread(chat("wa", "ana")), with(unread(group(chat("wa", "loud"))), "muted", true), with(chat("wa", "later"), "marked_unread", true),
             with(unread(chat("mx", "old", "telegram")), "archived", true)};
     }
@@ -90,7 +90,7 @@ private Q_SLOTS:
         const Overview overview = Overview::of(linked(), chats());
         // In the order of the table, one it does not have at the end, and none
         // for a network with nothing but archived chats.
-        QCOMPARE(names(overview), QStringList({"whatsapp", "matrix", "signal", "whatsappgo"}));
+        QCOMPARE(names(overview), QStringList({"whatsapp", "matrix", "signal", "carrier-pigeon"}));
         QVERIFY(overview.hasTabs() && overview.hasToggles());
         // The accounts in the order linked, whichever chat came first.
         QCOMPARE(overview.sharing("whatsapp"), QStringList({"wa", "mx"}));
@@ -255,6 +255,8 @@ private Q_SLOTS:
 
     void aBridgedChatIsNotOfItsAccountsOwnNetwork()
     {
+        QCOMPARE(networkOf(chat("mx", "a", "whatsappgo")), "whatsapp");
+        QCOMPARE(networkOf(chat("mx", "a", "mautrix-whatsapp")), "whatsapp");
         QVERIFY(networks::isBridged("matrix", chat("mx", "a", "signal")));
         QVERIFY(!networks::isBridged("matrix", chat("mx", "a")));
         // Whatever the chat says, that is what the account is.
@@ -267,12 +269,12 @@ private Q_SLOTS:
         const Overview overview = Overview::of(linked(), chats());
         QCOMPARE(overview.at(0), std::optional(QString()));
         QCOMPARE(overview.at(1), std::optional(QString("whatsapp")));
-        QCOMPARE(overview.at(4), std::optional(QString("whatsappgo")));
+        QCOMPARE(overview.at(4), std::optional(QString("carrier-pigeon")));
         QCOMPARE(overview.at(5), std::nullopt);
         QCOMPARE(overview.beside("", true), "whatsapp");
         QCOMPARE(overview.beside("whatsapp", true), "matrix");
-        QCOMPARE(overview.beside("whatsappgo", true), "");
-        QCOMPARE(overview.beside("", false), "whatsappgo");
+        QCOMPARE(overview.beside("carrier-pigeon", true), "");
+        QCOMPARE(overview.beside("", false), "carrier-pigeon");
         QCOMPARE(overview.beside("whatsapp", false), "");
         QCOMPARE(Overview().beside("", true), "");
     }

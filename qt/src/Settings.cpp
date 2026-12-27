@@ -166,3 +166,17 @@ void Settings::hint()
     if (metered_ && link_->has(FEATURE))
         link_->send({{"method", "network_hint"}, {"metered", *metered_}});
 }
+
+void Settings::chooseWhatsapp(const QString &mode)
+{
+    if (!link_->has(QStringLiteral("whatsapp_mode"))) {
+        Q_EMIT whatsappChoice(false);
+        return;
+    }
+    const QJsonObject changes{{"accounts", QJsonObject{{"whatsapp",mode}}}};
+    link_->request({{"method","set_settings"},{"changes",changes}},this,[this](const QJsonObject &reply,const QString &error) {
+        if (error.isEmpty()) take(reply);
+        else Q_EMIT toast(explain(error,"Could not save the settings"));
+        Q_EMIT whatsappChoice(error.isEmpty());
+    });
+}

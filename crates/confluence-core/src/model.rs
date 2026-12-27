@@ -1361,10 +1361,28 @@ impl Default for StickerSettings {
     }
 }
 
+/// Sole route for WhatsApp in this user profile. Matrix keeps its other
+/// rooms connected even when its WhatsApp portals are not in use.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WhatsappMode {
+    #[default]
+    None,
+    Matrix,
+    /// The WhatsApp Web backend linked directly as a companion.
+    Bridge,
+    /// The official Android application, delegated through ARTON.
+    Arton,
+}
+
 /// Switches of each account.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 #[serde(default)]
 pub struct AccountSettings {
+    /// None until the user explicitly chooses how to use WhatsApp.
+    pub whatsapp: WhatsappMode,
+    /// Manage a dedicated local mautrix-whatsapp user unit on mode changes.
+    pub whatsapp_service: bool,
     /// Per account, by account id; an id that is absent counts as `true`.
     /// `false` = paused: not connected at start, disconnected if running,
     /// shown as `Offline`, no notifications, no sticker copies; a send answers
@@ -3855,6 +3873,9 @@ pub struct StickerPack {
     /// network, "local:<slug>" for an imported one. Stable.
     pub id: String,
     pub title: String,
+    /// Present in library replies only, when `title` is a local alias.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_title: Option<String>,
     /// The pack's public short name or link, when it has one.
     pub short_name: Option<String>,
     /// Where it came from; `None` for an imported pack.
@@ -4160,7 +4181,7 @@ mod tests {
             },
             "service": { "background": true, "autostart": true },
             "stickers": { "import": true, "grouping": "pack" },
-            "accounts": { "connect": {} },
+            "accounts": { "connect": {}, "whatsapp": "none", "whatsapp_service": false },
             "calls": {
                 "camera": "last", "last_camera": null, "rotation": {},
                 "voice_route": null, "video_route": null, "microphone": null, "ringtone": true,

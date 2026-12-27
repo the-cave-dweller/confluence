@@ -102,6 +102,13 @@ Base.Popup {
                     Chat.sendSticker(preview.sticker);
                 }
             }
+            TextButton {
+                objectName: "preview-share-whatsapp"
+                visible: preview.about.share === true && Settings.values.accounts?.whatsapp === "arton"
+                width: parent.width
+                text: T.of("Share on WhatsApp · ARTON")
+                onClicked: Ui.shareWhatsapp(preview.about.path)
+            }
             Row {
                 anchors.horizontalCenter: parent.horizontalCenter
                 CaptionButton {

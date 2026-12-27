@@ -279,6 +279,9 @@ impl<D: Desktop> Board<D> {
             Target::Chat(account, chat) => {
                 self.shown.remove(&Target::Chat(account.clone(), chat.clone()));
                 // What is behind a lock is opened there, not from here.
+                if !self.hub.active_chat(&account, &chat) {
+                    return;
+                }
                 let locked = self.hub.get_chat(&account, &chat).is_some_and(|chat| chat.locked);
                 self.open_app((!locked).then_some((account.as_str(), chat.as_str()))).await;
             }

@@ -71,7 +71,8 @@ Item {
     Txt {
         id: count
         anchors { left: title.right; leftMargin: 8; verticalCenter: parent.verticalCenter }
-        text: head.section.count > 0 ? head.section.count : ""
+        text: head.section.ready >= 0 && head.section.ready < head.section.count
+            ? head.section.ready + " / " + head.section.count : head.section.count > 0 ? head.section.count : ""
         color: Theme.dim
         wrapMode: Text.NoWrap
     }

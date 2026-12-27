@@ -112,7 +112,7 @@ public:
     // Everything shown, or nothing when all of it is picked already.
     Q_INVOKABLE void pickShown();
     Q_INVOKABLE QStringList shown() const;
-    // {path, animated, favorite, about, networks: [{id, title, icon}]}: the
+    // {path, animated, favorite, about, packName, share, networks: [{id, title, icon}]}: the
     // networks are the ones it can still be saved in. Empty when it is gone.
     Q_INVOKABLE QVariantMap describe(const QString &sticker) const;
     // Networks a selection can be added to, or taken out of.

@@ -6,6 +6,7 @@ import Confluence
 // after another.
 Scroller {
     id: page
+    property bool fromArton: false
     property bool narrow: false
     readonly property string step: SignIn.step
     readonly property bool android: SignIn.android
@@ -131,6 +132,7 @@ Scroller {
         visible: page.step === "code"
         width: parent.width
         spacing: 12
+        Middle { objectName: "arton-pair"; visible: page.fromArton && !SignIn.expired; suggested: true; text: T.of("Open WhatsApp in ARTON"); onClicked: Ui.host.official("pair", "") }
         Middle { objectName: "android-open"; visible: page.android && !SignIn.expired; suggested: true; text: T.of("Open WhatsApp for Android"); onClicked: SignIn.openAndroid() }
         Middle { objectName: "android-type"; visible: page.android && !SignIn.expired; enabled: !SignIn.typing; text: T.of("Type it for me"); onClicked: SignIn.typeInAndroid() }
         // The button says so itself: a note would lie over it.

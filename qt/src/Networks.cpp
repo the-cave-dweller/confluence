@@ -50,6 +50,9 @@ struct Spelling {
 };
 constexpr Spelling SPELLINGS[] = {
     {"facebookgo", "facebook"},
+    {"mautrix-whatsapp", "whatsapp"},
+    {"whatsappcloud", "whatsapp"},
+    {"whatsappgo", "whatsapp"},
     {"instagramgo", "instagram"},
     {"slackgo", "slack"},
     {"discordgo", "discord"},

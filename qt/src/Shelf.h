@@ -33,6 +33,7 @@ struct StickerPack {
     int count = 0, have = 0;
     bool archived = false;
     QList<PackPresence> on = {};
+    bool hasAlias = false;
 };
 
 struct StickerFolder {
@@ -79,8 +80,8 @@ struct Look {
     // What is looked for; empty for nothing.
     QString query = {};
     QJsonArray accounts = {};
-    // Folders of the user with nothing in them are there too.
-    bool withEmpty = false;
+    // The manager includes empty folders and omits the recent section when combined.
+    bool managing = false;
 };
 
 // A place in a grid: a sticker, or a gap for one that is not here yet, of the
@@ -101,6 +102,7 @@ struct Part {
     // can be had from.
     QString pack, link;
     QList<Tile> tiles;
+    bool hasAlias = false;
 
     QStringList stickers() const;
     // The packs of which something is not here, and where they are among the
@@ -141,6 +143,7 @@ struct About {
     std::optional<QString> folder;
     // The ids of what is shown of it.
     QStringList stickers;
+    bool hasAlias = false;
 };
 
 struct Section {
@@ -151,6 +154,7 @@ struct Section {
     QString icon, picture = {};
     QList<Part> parts = {};
     int count = 0;
+    int ready = -1;
     bool archived = false;
     // It goes on where the one before ended, without a heading.
     bool headless = false;
@@ -164,7 +168,7 @@ struct Section {
 
 // What the menu of a pack or a folder offers: `move`, `link`, `all`, `rename`
 // and `delete`. `selects` where stickers can be selected.
-QStringList acts(const About &about, bool selects);
+QStringList acts(const About &about, bool selects, bool aliases = false);
 
 // The stickers and their packs, as the daemon told them last.
 struct Stock {

@@ -383,6 +383,7 @@ impl Hub {
             bail!(NOT_ON_ACCOUNT);
         }
         let mut found = backend.contacts(query.map(str::trim).filter(|query| !query.is_empty())).await?;
+        found.retain(|c| c.chat.as_ref().is_none_or(|id| self.active_chat(account, id)));
         found.truncate(MOST_CONTACTS);
         for contact in &mut found {
             contact.account = account.to_string();
@@ -396,6 +397,7 @@ impl Hub {
             bail!(NOT_ON_ACCOUNT);
         }
         let chat = backend.start_chat(contact).await?;
+        self.require_chat(account, &chat)?;
         self.come_back(account, &chat);
         self.get_chat(account, &chat).ok_or_else(|| anyhow!(NO_CHAT))
     }
@@ -411,6 +413,7 @@ impl Hub {
         }
         let _pending = self.is_pending();
         let chat = backend.create_group(name, members).await?;
+        self.require_chat(account, &chat)?;
         self.come_back(account, &chat);
         self.get_chat(account, &chat).ok_or_else(|| anyhow!(NO_CHAT))
     }
@@ -545,6 +548,7 @@ impl Hub {
 
     async fn give_draft(&self, (account, chat): &(String, String)) -> Result<()> {
         let backend = self.backend(account)?;
+        self.require_chat(account, chat)?;
         let draft = self.get_chat(account, chat).and_then(|c| c.draft);
         tokio::time::timeout(DRAFT_PATIENCE, backend.set_draft(chat, draft.as_deref())).await?
     }

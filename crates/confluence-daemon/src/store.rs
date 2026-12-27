@@ -478,6 +478,49 @@ impl Store {
         })
     }
 
+    /// Gives what is stored of account `from` to account `into`, the same
+    /// person linked anew, and leaves nothing of `from`. A message both have
+    /// stays as `into` has it, with the file it may have fetched; a chat both
+    /// have is as `from` saw it last. `dirs` are the folders of their files,
+    /// each with its last slash: the rows that move name them.
+    pub fn join_account(&self, from: &str, into: &str, dirs: (&str, &str)) -> Result<()> {
+        self.together(|s| {
+            for (table, how) in [("messages", "IGNORE"), ("chats", "REPLACE")] {
+                let mut columns = s.db.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?;
+                let columns = columns.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                let names: Vec<String> = columns.iter().map(|c| format!("\"{c}\"")).collect();
+                let values: Vec<String> = columns
+                    .iter()
+                    .map(|c| match c.as_str() {
+                        "account" => "?2".into(),
+                        "data" => {
+                            "CASE WHEN json_valid(data) THEN replace(json_set(data, '$.account', ?2), ?3, ?4) ELSE data END".into()
+                        }
+                        other => format!("\"{other}\""),
+                    })
+                    .collect();
+                s.db.execute(
+                    &format!(
+                        "INSERT OR {how} INTO {table}({}) SELECT {} FROM {table} WHERE account = ?1",
+                        names.join(", "),
+                        values.join(", ")
+                    ),
+                    params![from, into, dirs.0, dirs.1],
+                )?;
+            }
+            // What `into` has of these stands; its network says the rest anew.
+            const KEPT: [&str; 7] =
+                ["aliases", "hidden", "chat_local", "repaired", "sticker_removals", "starred_copies", "pack_accounts"];
+            for table in KEPT {
+                s.db.execute(&format!("UPDATE OR IGNORE {table} SET account = ?2 WHERE account = ?1"), params![from, into])?;
+            }
+            // The session that works is the one of `from`.
+            s.db.execute("UPDATE OR REPLACE secrets SET account = ?2 WHERE account = ?1", params![from, into])?;
+            s.db.execute("UPDATE pack_on SET account = ?2 WHERE account = ?1", params![from, into])?;
+            s.delete_account(from)
+        })
+    }
+
     pub fn chats(&self, account: Option<&str>) -> Result<Vec<Chat>> {
         let mut out = Vec::new();
         let mut push = |data: String| {
@@ -604,6 +647,25 @@ impl Store {
                  AND json_type(data, '$.muted_until') = 'integer' END",
         )?;
         Ok(st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Only the portal metadata is needed on startup, before any account
+    /// connects or the outgoing queue resumes. Avoid loading entire chats.
+    pub fn whatsapp_portals(&self) -> Result<HashMap<String, HashSet<String>>> {
+        let mut st = self.db.prepare(
+            "SELECT account, id, json_extract(data,'$.network'), json_extract(data,'$.mirror.network')
+             FROM chats WHERE CASE WHEN json_valid(data) THEN
+             json_type(data,'$.network') = 'text' OR json_type(data,'$.mirror.network') = 'text' END",
+        )?;
+        let mut rows = st.query([])?;
+        let mut portals: HashMap<String, HashSet<String>> = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let is_whatsapp = |at| row.get::<_, String>(at).is_ok_and(|id| confluence_core::network::normalize(&id) == "whatsapp");
+            if is_whatsapp(2) || is_whatsapp(3) {
+                portals.entry(row.get(0)?).or_default().insert(row.get(1)?);
+            }
+        }
+        Ok(portals)
     }
 
     /// The networks that the chats of each account say they are of.
@@ -1101,6 +1163,7 @@ impl Store {
 
     /// Up to `limit` messages whose text or caption contains `query`, newest
     /// first, of one chat or of the whole account, and whether there are more.
+    #[cfg(test)]
     pub fn search(
         &self,
         account: &str,
@@ -1108,6 +1171,19 @@ impl Store {
         query: &str,
         before: &Before,
         limit: usize,
+    ) -> Result<(Vec<Message>, bool)> {
+        self.search_visible(account, chat, query, before, limit, |_| true)
+    }
+
+    /// Exclude inactive portals before counting the results for this page.
+    pub fn search_visible(
+        &self,
+        account: &str,
+        chat: Option<&str>,
+        query: &str,
+        before: &Before,
+        limit: usize,
+        visible: impl Fn(&str) -> bool,
     ) -> Result<(Vec<Message>, bool)> {
         // Said this way, one chat is found by the index.
         let place = if chat.is_some() { "chat = ?2" } else { "?2 IS NULL" };
@@ -1129,7 +1205,7 @@ impl Store {
                 Content::Media(media) => media.caption.as_ref(),
                 _ => None,
             };
-            if !text.is_some_and(|text| text.to_lowercase().contains(&wanted)) {
+            if !text.is_some_and(|text| text.to_lowercase().contains(&wanted)) || !visible(&m.chat) {
                 continue;
             }
             if out.len() == limit {
@@ -1678,6 +1754,23 @@ impl Store {
         Ok(())
     }
 
+    /// Local names live outside the network's pack data. A refresh cannot
+    /// overwrite them, and they never become the titles of remote copies.
+    pub fn pack_aliases(&self) -> Result<HashMap<String, String>> {
+        let mut st = self.db.prepare_cached("SELECT substr(key, length('pack-alias:') + 1), value FROM meta WHERE key GLOB 'pack-alias:*'")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_pack_alias(&self, pack: &str, name: Option<&str>) -> Result<()> {
+        let key = format!("pack-alias:{pack}");
+        if let Some(name) = name {
+            return self.set_meta(&key, name);
+        }
+        self.db.execute("DELETE FROM meta WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
     /// Forgets the packs that are nowhere: those no account has, and those that
     /// were imported, once none of their stickers is in the library and no
     /// network has a copy. Returns whether anything changed.
@@ -1698,6 +1791,7 @@ impl Store {
                 for table in ["pack_stickers", "pack_accounts", "pack_on"] {
                     s.db.execute(&format!("DELETE FROM {table} WHERE pack = ?1"), [pack])?;
                 }
+                s.set_pack_alias(pack, None)?;
                 s.db.execute("DELETE FROM packs WHERE id = ?1", [pack])?;
             }
             changed += nowhere.len();

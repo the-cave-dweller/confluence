@@ -277,6 +277,7 @@ fn present(pack: &Pack, tally: Tally, first: Option<String>) -> StickerPack {
     StickerPack {
         id: name(pack.id),
         title: pack.title.clone(),
+        original_title: None,
         short_name: pack.short_name.clone(),
         origin: Some(Protocol::Telegram),
         folder: folder(pack).into(),

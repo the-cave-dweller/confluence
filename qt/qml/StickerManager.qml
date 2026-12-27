@@ -9,6 +9,8 @@ import Confluence
 AppDialog {
     id: manager
     readonly property var view: shelf.view
+    readonly property bool official: Settings.values.accounts?.whatsapp === "arton"
+    property string packDraft
     title: T.of("Sticker manager")
     wide: 560
     tall: 640
@@ -33,7 +35,12 @@ AppDialog {
         Library.applyToAll(chosen, method, network ?? "");
     }
     function places(button, add) {
-        Ui.menu(button, view.targets(add).map(place => ({
+        const targets = view.targets(add);
+        if (targets.length === 0) {
+            App.toast(T.of("No linked network is available for this action"));
+            return;
+        }
+        Ui.menu(button, targets.map(place => ({
             text: place.title, icon: place.icon, run: () => {
                 if (!add)
                     manager.apply("unfile_sticker", place.id);
@@ -50,6 +57,55 @@ AppDialog {
         Ui.files("save", { name: name }, files => Library.exportTo(chosen, files[0]));
     }
 
+    function addWhatsappPack() {
+        // shown() de-duplicates the IDs and preserves their grid order.
+        const picked = new Set(view.picked);
+        const chosen = view.shown().filter(id => !picked.size || picked.has(id));
+        if (chosen.length < 3 || chosen.length > 30) {
+            App.toast(T.of("Select 3 to 30 different stickers for one WhatsApp pack."));
+            return;
+        }
+        const stickers = chosen.map(id => view.describe(id));
+        if (stickers.some(s => !s.share)) {
+            App.toast(T.of("Some stickers are unavailable. Wait for the WebP files to download or select other stickers."));
+            return;
+        }
+        if (stickers.some(s => s.animated !== stickers[0].animated)) {
+            App.toast(T.of("Select only static stickers or only animated stickers for each WhatsApp pack."));
+            return;
+        }
+        const title = stickers[0].packName;
+        packDraft = title?.trim() && stickers.every(s => s.packName === title) ? title : "Confluence";
+        Ui.askWith(packName, T.fill("Add {} stickers to WhatsApp", chosen.length), "", T.of("Continue"), false, name => {
+            if (!manager.official) {
+                App.toast(T.of("Choose the matching WhatsApp connection in Settings"));
+                return;
+            }
+            Ui.host.official("stickers", JSON.stringify({ name: name, ids: chosen }));
+        });
+    }
+
+    Component {
+        id: packName
+        Group {
+            id: prompt
+            readonly property string answer: entry.text.trim()
+            readonly property bool ready: answer.length > 0 && answer.length <= 128
+            Field {
+                id: entry
+                objectName: "whatsapp-pack-name"
+                label: T.of("Pack name (1–128 characters)")
+                last: true
+                Component.onCompleted: {
+                    text = manager.packDraft;
+                    selectAll();
+                    forceActiveFocus();
+                }
+                onAccepted: if (prompt.ready) Ui.host.asker.accept()
+            }
+        }
+    }
+
     actions: Row {
         IconButton {
             id: add
@@ -63,7 +119,9 @@ AppDialog {
             readonly property var entries: (manager.view.empty ? [] : [
                 { text: T.of("Export to a file…"), icon: "export", run: () => manager.exportThem() },
                 { text: T.of("Select all shown"), icon: "select-all", run: () => manager.view.pickShown() },
-            ]).concat(Library.syncCopies > 0 ? [{ text: T.of("Remove the copies"), icon: "undo", run: () => Pack.takeBack() }] : [])
+            ]).concat(manager.official && !manager.view.empty ? [
+                { text: T.of("Add pack to WhatsApp…"), icon: "confluence-whatsapp-symbolic", run: () => manager.addWhatsappPack() },
+            ] : []).concat(Library.syncCopies > 0 ? [{ text: T.of("Remove the copies"), icon: "undo", run: () => Pack.takeBack() }] : [])
             objectName: "manager-more"
             visible: entries.length > 0
             name: "more"
@@ -148,7 +206,7 @@ AppDialog {
             anchors.bottom: parent.bottom
             anchors.bottomMargin: 4
             x: manager.narrow ? (parent.width - width) / 2 : parent.width - width - 8
-            CaptionButton { id: addTo; objectName: "add-to"; width: tools.each; name: "plus"; text: T.of("Add to…"); onClicked: manager.places(addTo, true) }
+            CaptionButton { id: addTo; objectName: "add-to"; width: tools.each; name: "retry"; text: T.of("Sync selected stickers to a network"); caption: T.of("Sync to…"); onClicked: manager.places(addTo, true) }
             CaptionButton { id: takeOut; objectName: "take-out"; width: tools.each; name: "minus"; text: T.of("Take out of…"); onClicked: manager.places(takeOut, false) }
             CaptionButton {
                 objectName: "delete-picked"

@@ -150,8 +150,8 @@ pub struct View<'a> {
     /// What is looked for, in lower case; empty for nothing.
     pub query: &'a str,
     pub accounts: &'a [Account],
-    /// Folders of the user with nothing in them are there too.
-    pub with_empty: bool,
+    /// The manager includes empty folders and never duplicates recent stickers in its combined view.
+    pub managing: bool,
 }
 
 /// What a section is.
@@ -204,6 +204,7 @@ pub struct Part {
     pub is_archived: bool,
     /// The pack these are of, by its id, when it is only one.
     pub pack: Option<String>,
+    pub has_alias: bool,
     /// Address that pack can be had from.
     pub link: Option<String>,
     pub tiles: Vec<Tile>,
@@ -211,7 +212,7 @@ pub struct Part {
 
 impl Part {
     fn of(stickers: Vec<Rc<Sticker>>) -> Part {
-        Part { title: None, is_archived: false, pack: None, link: None, tiles: stickers.into_iter().map(Tile::Sticker).collect() }
+        Part { title: None, is_archived: false, pack: None, has_alias: false, link: None, tiles: stickers.into_iter().map(Tile::Sticker).collect() }
     }
 
     pub fn stickers(&self) -> impl Iterator<Item = &Rc<Sticker>> {
@@ -278,12 +279,16 @@ impl Section {
         match part {
             Some(part) => About {
                 key: part.pack.clone().map_or(self.key.clone(), Key::Pack),
+                title: part.title.clone().unwrap_or_else(|| self.title.clone()),
+                has_alias: part.has_alias,
                 link: part.link.clone(),
                 folder: self.folder.clone().or(part.pack.as_ref().map(|_| String::new())),
                 stickers: ids(part),
             },
             None => About {
                 key: self.key.clone(),
+                title: self.title.clone(),
+                has_alias: self.parts.first().is_some_and(|part| part.has_alias),
                 link: self.parts.first().filter(|_| matches!(self.key, Key::Pack(_))).and_then(|part| part.link.clone()),
                 folder: self.folder.clone(),
                 stickers: self.parts.iter().flat_map(ids).collect(),
@@ -306,6 +311,8 @@ impl Section {
 #[derive(Clone, PartialEq, Debug)]
 pub struct About {
     pub key: Key,
+    pub title: String,
+    pub has_alias: bool,
     pub link: Option<String>,
     /// Where a pack is, or the folder of the user this is. None where nothing
     /// is known of packs and folders.
@@ -322,6 +329,8 @@ pub enum Act {
     SelectAll,
     Rename,
     DeleteFolder,
+    RenamePack,
+    RestorePack,
 }
 
 impl Act {
@@ -331,6 +340,8 @@ impl Act {
             Act::CopyLink => ("edit-copy-symbolic", tr("Copy link")),
             Act::SelectAll => ("edit-select-all-symbolic", tr("Select all of this pack")),
             Act::Rename => ("document-edit-symbolic", tr("Rename…")),
+            Act::RenamePack => ("document-edit-symbolic", tr("Rename pack…")),
+            Act::RestorePack => ("edit-undo-symbolic", tr("Restore original name")),
             Act::DeleteFolder => ("user-trash-symbolic", tr("Delete folder")),
         }
     }
@@ -338,12 +349,14 @@ impl Act {
 
 /// What can be done with a pack or a folder. `selects` where stickers can be
 /// selected.
-pub fn acts(about: &About, selects: bool) -> Vec<Act> {
+pub fn acts(about: &About, selects: bool, aliases: bool) -> Vec<Act> {
     match about.key {
         Key::Pack(_) => [
             (about.folder.is_some(), Act::Move),
             (about.link.is_some(), Act::CopyLink),
             (selects && !about.stickers.is_empty(), Act::SelectAll),
+            (aliases && about.folder.is_some(), Act::RenamePack),
+            (aliases && about.folder.is_some() && about.has_alias, Act::RestorePack),
         ]
         .into_iter()
         .filter_map(|(can, act)| can.then_some(act))
@@ -542,7 +555,13 @@ impl Library {
                 let mut stickers = of.remove(pack.id.as_str()).unwrap_or_default();
                 stickers.sort_by_key(|sticker| sticker.position);
                 let missing = if with_gaps && source.has_pack(pack) { pack.count.saturating_sub(pack.have) } else { 0 };
-                let mut part = Part { pack: Some(pack.id.clone()), is_archived: pack.archived, link: link_of(pack), ..Part::of(stickers) };
+                let mut part = Part {
+                    pack: Some(pack.id.clone()),
+                    has_alias: pack.original_title.is_some(),
+                    is_archived: pack.archived,
+                    link: link_of(pack),
+                    ..Part::of(stickers)
+                };
                 let gap = Tile::Gap(pack.id.as_str().into());
                 part.tiles.extend(std::iter::repeat_n(gap, missing as usize));
                 (!part.tiles.is_empty()).then(|| (pack.clone(), part))
@@ -569,7 +588,8 @@ impl Library {
         let first = part.stickers().next().map(|sticker| sticker.path.clone());
         let icon = pack.icon.clone().or(first).map_or(Icon::Name("confluence-sticker-symbolic"), Icon::File);
         let marks = if self.can_be_marked(&pack, accounts) {
-            pack.on.iter().map(|on| mark_of_pack(&pack, on, network::name_for(on.network, accounts))).collect()
+            let linked = network::linked(accounts);
+            pack.on.iter().filter(|on| linked.contains(&on.network)).map(|on| mark_of_pack(&pack, on, network::name_for(on.network, accounts))).collect()
         } else {
             Vec::new()
         };
@@ -628,6 +648,9 @@ impl Library {
                 let parts = packs.into_iter().flat_map(|(_, part)| part.tiles);
                 let tiles = parts.chain(loose.parts.into_iter().flat_map(|part| part.tiles)).collect();
                 let all = Section::new(Key::Everything, tr("All stickers"), "view-grid-symbolic", vec![Part { tiles, ..Part::of(Vec::new()) }]);
+                if view.managing {
+                    return some(all).into_iter().collect();
+                }
                 [recent, Section { is_headless: true, ..all }].into_iter().filter_map(some).collect()
             }
         }
@@ -658,7 +681,7 @@ impl Library {
             let is_empty = parts.is_empty();
             // One of the user that holds nothing at all can still be renamed
             // and deleted.
-            let stays = is_own && view.with_empty && view.filter.is_none() && *view.source == Source::All && !self.packs().iter().any(there);
+            let stays = is_own && view.managing && view.filter.is_none() && *view.source == Source::All && !self.packs().iter().any(there);
             if is_empty && !stays {
                 continue;
             }
@@ -888,7 +911,7 @@ mod tests {
     }
 
     fn view<'a>(source: &'a Source, grouping: StickerGrouping, accounts: &'a [Account]) -> View<'a> {
-        View { source, grouping, filter: None, query: "", accounts, with_empty: true }
+        View { source, grouping, filter: None, query: "", accounts, managing: true }
     }
 
     /// The title of each section, and its stickers with a dot for each that is
@@ -951,7 +974,7 @@ mod tests {
         // Where nothing can be done with an empty one it is not there, and nor
         // is it among the stickers of one network.
         let names = |view: &View| library.sections(view).into_iter().map(|section| section.title).collect::<Vec<_>>();
-        assert!(!names(&View { with_empty: false, ..by_folder }).contains(&"Nothing".to_string()));
+        assert!(!names(&View { managing: false, ..by_folder }).contains(&"Nothing".to_string()));
         assert!(!names(&view(&Source::Network(TELEGRAM), StickerGrouping::Folder, &accounts)).contains(&"Nothing".to_string()));
         assert_eq!(library.own_folders(), [("user:1".into(), "For work".into()), ("user:2".into(), "Nothing".to_string())]);
     }
@@ -975,8 +998,8 @@ mod tests {
         assert_eq!(lie(&sections), lies(&[(tr("Loose stickers"), "alone | OFF: o1 | SEEN: . . | LOST: l1")]));
         assert_eq!((&sections[0].key, sections[0].count, sections[0].marks.len()), (&Key::Loose, 5, 0));
         // Each pack has its menu, the section and the stickers of no pack none.
-        assert_eq!(acts(&sections[0].about(None), true), []);
-        assert_eq!(acts(&sections[0].about(sections[0].parts.get(1)), true), [Act::Move, Act::SelectAll]);
+        assert_eq!(acts(&sections[0].about(None), true, false), []);
+        assert_eq!(acts(&sections[0].about(sections[0].parts.get(1)), true, false), [Act::Move, Act::SelectAll]);
         // There may be only packs.
         let library = Library::new(in_packs(), Some((packs(), Vec::new())));
         assert_eq!(lie(&library.sections(&by_folder)), lies(&[(tr("Loose stickers"), "OFF: o1 | SEEN: . . | LOST: l1")]));
@@ -988,7 +1011,13 @@ mod tests {
     #[test]
     fn all_together_is_one_grid_in_the_order_of_the_packs() {
         let (library, accounts) = (library(), both());
-        let sections = library.sections(&view(&Source::All, StickerGrouping::All, &accounts));
+        let manager = view(&Source::Network(TELEGRAM), StickerGrouping::All, &accounts);
+        let sections = library.sections(&manager);
+        assert_eq!(lie(&sections), lies(&[(tr("All stickers"), "a1 a2 . . . c1")]));
+        assert_eq!(sections[0].about(None).stickers, ["a1", "a2", "c1"]);
+        assert_eq!(sections[0].parts[0].lacking(), [("b".to_string(), 2..5)]);
+        // In the composer the shortcut to recent stickers remains.
+        let sections = library.sections(&View { managing: false, ..view(&Source::All, StickerGrouping::All, &accounts) });
         assert_eq!(lie(&sections), lies(&[(tr("Recent"), "a2"), (tr("All stickers"), "a1 a2 . . . c1 loose")]));
         assert!(sections[1].is_headless && sections.iter().all(|section| section.marks.is_empty()));
         // What is not here is still known by its pack.
@@ -1122,6 +1151,9 @@ mod tests {
         let all = library();
         assert_eq!(marks(&all, StickerGrouping::Pack, &both()), 6);
         assert_eq!(marks(&all, StickerGrouping::Folder, &both()), 6);
+        // Stale network marks must not offer an inactive WhatsApp route.
+        let routed = [account("t", TELEGRAM), account("m", Protocol::Matrix)];
+        assert_eq!(marks(&all, StickerGrouping::Pack, &routed), 3);
         // With one network there is nothing to choose.
         assert_eq!(marks(&all, StickerGrouping::Pack, &both()[..1]), 0);
         assert_eq!(marks(&all, StickerGrouping::Folder, &both()[..1]), 0);
@@ -1156,25 +1188,29 @@ mod tests {
         let (library, accounts) = (library(), both());
         let sections = |grouping| library.sections(&view(&Source::All, grouping, &accounts));
         let by_pack = sections(StickerGrouping::Pack);
-        assert_eq!(acts(&by_pack[2].about(None), true), [Act::Move, Act::SelectAll]);
-        assert_eq!(acts(&by_pack[2].about(None), false), [Act::Move]);
+        assert_eq!(acts(&by_pack[2].about(None), true, false), [Act::Move, Act::SelectAll]);
+        assert_eq!(acts(&by_pack[2].about(None), false, false), [Act::Move]);
         assert_eq!(by_pack[2].about(None).stickers, ["a1", "a2"]);
+        assert_eq!(acts(&by_pack[2].about(None), true, true), [Act::Move, Act::SelectAll, Act::RenamePack]);
         // One that is not here has nothing to select.
-        assert_eq!(acts(&by_pack[3].about(None), true), [Act::Move]);
-        assert_eq!(acts(&by_pack[0].about(None), true), []);
+        assert_eq!(acts(&by_pack[3].about(None), true, false), [Act::Move]);
+        assert_eq!(acts(&by_pack[0].about(None), true, false), []);
         // A folder of the user, a fixed one, and a pack in each.
         let by_folder = sections(StickerGrouping::Folder);
-        assert_eq!(acts(&by_folder[5].about(None), true), [Act::Rename, Act::DeleteFolder]);
-        assert_eq!(acts(&by_folder[2].about(None), true), []);
+        assert_eq!(acts(&by_folder[5].about(None), true, false), [Act::Rename, Act::DeleteFolder]);
+        assert_eq!(acts(&by_folder[2].about(None), true, false), []);
         let inside = by_folder[5].about(by_folder[5].parts.first());
         assert_eq!((&inside.key, inside.folder.as_deref()), (&Key::Pack("a".into()), Some("user:1")));
-        assert_eq!(acts(&inside, true), [Act::Move, Act::SelectAll]);
+        assert_eq!(acts(&inside, true, false), [Act::Move, Act::SelectAll]);
+        assert_eq!(inside.title, "A");
+        let named = About { has_alias: true, ..inside };
+        assert_eq!(acts(&named, false, true), [Act::Move, Act::RenamePack, Act::RestorePack]);
         assert_eq!(by_folder[2].about(by_folder[2].parts.first()).folder.as_deref(), Some(""));
         // By name alone a pack cannot be moved.
         let named = Library::new(vec![sticker("z1", Some("z"), 0, &[])], None);
         let named = named.sections(&view(&Source::All, StickerGrouping::Pack, &accounts));
-        assert_eq!(acts(&named[0].about(None), true), [Act::SelectAll]);
-        assert_eq!(acts(&named[0].about(None), false), []);
+        assert_eq!(acts(&named[0].about(None), true, false), [Act::SelectAll]);
+        assert_eq!(acts(&named[0].about(None), false, false), []);
     }
 
     #[test]

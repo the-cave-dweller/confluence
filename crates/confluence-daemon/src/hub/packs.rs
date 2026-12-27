@@ -33,6 +33,7 @@ const LISTS: Duration = Duration::from_secs(3600);
 pub(crate) const NO_PACK: &str = "no such pack";
 pub(crate) const NO_FOLDER: &str = "no such folder";
 pub(crate) const NO_NAME: &str = "A folder needs a name";
+const BAD_PACK_NAME: &str = "Use a single line of 1 to 80 characters for the pack name";
 /// A pack was asked for, and its account does as the settings say.
 pub(super) const NOT_WANTED: &str = "Bringing in stickers is turned off";
 /// Nothing of a pack is here that could be copied.
@@ -159,16 +160,27 @@ impl Hub {
     pub(crate) fn sticker_list(&self) -> Result<Vec<Sticker>> {
         let store = lock(&self.store);
         let (mut stickers, shelf) = (store.stickers()?, self.shelf(&store)?);
-        stickers.iter_mut().for_each(|sticker| shelf.seen_sticker(sticker));
+        let aliases = store.pack_aliases()?;
+        for sticker in &mut stickers {
+            shelf.seen_sticker(sticker);
+            if let Some(name) = sticker.pack_id.as_ref().and_then(|id| aliases.get(id)) {
+                sticker.pack = Some(name.clone());
+            }
+        }
         Ok(stickers)
     }
 
     pub(super) fn sticker_packs(&self) -> Result<Reply> {
-        let (shelf, all, user) = {
+        let (shelf, all, user, mut aliases) = {
             let store = lock(&self.store);
-            (self.shelf(&store)?, library(&store)?, store.sticker_folders()?)
+            (self.shelf(&store)?, library(&store)?, store.sticker_folders()?, store.pack_aliases()?)
         };
-        let packs: Vec<StickerPack> = shelf.packs.iter().map(|p| shelf.seen(p, &all)).collect();
+        let mut packs: Vec<StickerPack> = shelf.packs.iter().map(|p| shelf.seen(p, &all)).collect();
+        for pack in &mut packs {
+            if let Some(name) = aliases.remove(&pack.id) {
+                pack.original_title = Some(std::mem::replace(&mut pack.title, name));
+            }
+        }
         let folders = shelf.folders(&packs, &all, user);
         Ok(Reply::StickerPacks { packs, folders, next: None })
     }
@@ -191,6 +203,20 @@ impl Hub {
         for (_, backend) in accounts {
             tokio::spawn(async move { backend.install_pack("", true).await });
         }
+    }
+
+    pub(super) fn set_pack_alias(&self, pack: &str, name: Option<&str>) -> Result<Reply> {
+        let name = name.map(str::trim);
+        if name.is_some_and(|s| s.is_empty() || s.chars().count() > 80 || s.contains(['\u{2028}', '\u{2029}']) || s.chars().any(char::is_control)) {
+            bail!(BAD_PACK_NAME);
+        }
+        {
+            let store = lock(&self.store);
+            let known = store.pack(pack)?.ok_or_else(|| anyhow!(NO_PACK))?;
+            store.set_pack_alias(pack, name.filter(|s| *s != known.pack.title))?;
+        }
+        self.tell_stickers();
+        Ok(Reply::Ok)
     }
 
     pub(super) fn set_pack_folder(&self, pack: &str, folder: &str) -> Result<Reply> {

@@ -349,7 +349,7 @@ mod tests {
         vec![
             chat("mx", "room", ""),
             unread(chat("mx", "noor", "signal")),
-            unread(group(chat("mx", "bridged", "whatsappgo"))),
+            unread(group(chat("mx", "bridged", "carrier-pigeon"))),
             unread(group(chat("mx", "climbing", "whatsapp"))),
             unread(chat("wa", "ana", "")),
             Chat { muted: true, ..unread(group(chat("wa", "loud", ""))) },
@@ -399,7 +399,7 @@ mod tests {
         let overview = Overview::of(&linked(), &chats());
         // In the order of the table, one it does not have at the end, and
         // none for a network with nothing but archived chats.
-        assert_eq!(names(&overview), ["whatsapp", "matrix", "signal", "whatsappgo"]);
+        assert_eq!(names(&overview), ["whatsapp", "matrix", "signal", "carrier-pigeon"]);
         assert!(overview.has_tabs() && overview.has_toggles());
         // The accounts in the order linked, whichever chat came first.
         assert_eq!(overview.sharing(Some("whatsapp")), ["wa", "mx"]);
@@ -590,12 +590,12 @@ mod tests {
         let overview = Overview::of(&linked(), &chats());
         assert_eq!(overview.at(0), Some(None));
         assert_eq!(overview.at(1), Some(Some("whatsapp".into())));
-        assert_eq!(overview.at(4), Some(Some("whatsappgo".into())));
+        assert_eq!(overview.at(4), Some(Some("carrier-pigeon".into())));
         assert_eq!(overview.at(5), None);
         assert_eq!(overview.beside(None, true).as_deref(), Some("whatsapp"));
         assert_eq!(overview.beside(Some("whatsapp"), true).as_deref(), Some("matrix"));
-        assert_eq!(overview.beside(Some("whatsappgo"), true), None);
-        assert_eq!(overview.beside(None, false).as_deref(), Some("whatsappgo"));
+        assert_eq!(overview.beside(Some("carrier-pigeon"), true), None);
+        assert_eq!(overview.beside(None, false).as_deref(), Some("carrier-pigeon"));
         assert_eq!(overview.beside(Some("whatsapp"), false), None);
         assert_eq!(Overview::default().beside(None, true), None);
     }

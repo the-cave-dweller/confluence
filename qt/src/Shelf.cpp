@@ -298,15 +298,15 @@ About Section::about(int part) const
     if (part >= 0 && part < parts.size()) {
         const Part &one = parts[part];
         const bool packed = !one.pack.isEmpty();
-        return {packed ? QStringLiteral("pack:") + one.pack : key, one.link, folder ? folder : packed ? std::optional(QString()) : std::nullopt, one.stickers()};
+        return {packed ? QStringLiteral("pack:") + one.pack : key, one.link, folder ? folder : packed ? std::optional(QString()) : std::nullopt, one.stickers(), one.hasAlias};
     }
     QStringList stickers;
     for (const Part &one : parts)
         stickers += one.stickers();
-    return {key, key.startsWith(QLatin1String("pack:")) && !parts.isEmpty() ? parts.first().link : QString(), folder, stickers};
+    return {key, key.startsWith(QLatin1String("pack:")) && !parts.isEmpty() ? parts.first().link : QString(), folder, stickers, !parts.isEmpty() && parts.first().hasAlias};
 }
 
-QStringList acts(const About &about, bool selects)
+QStringList acts(const About &about, bool selects, bool aliases)
 {
     if (about.key.startsWith(QLatin1String("folder:")) && about.folder)
         return {QStringLiteral("rename"), QStringLiteral("delete")};
@@ -319,6 +319,11 @@ QStringList acts(const About &about, bool selects)
         offered.append(QStringLiteral("link"));
     if (selects && !about.stickers.isEmpty())
         offered.append(QStringLiteral("all"));
+    if (aliases && about.folder) {
+        offered.append(QStringLiteral("rename-pack"));
+        if (about.hasAlias)
+            offered.append(QStringLiteral("restore-pack"));
+    }
     return offered;
 }
 
@@ -380,7 +385,7 @@ QList<Stock::Packed> Stock::byPack(const QList<Sticker> &shown, bool withGaps, c
         for (const StickerPack &pack : *packs) {
             QList<Sticker> own = of.take(pack.id);
             std::stable_sort(own.begin(), own.end(), [](const Sticker &a, const Sticker &b) { return a.position < b.position; });
-            Part part{{}, pack.archived, pack.id, linkOf(pack), tilesOf(own)};
+            Part part{{}, pack.archived, pack.id, linkOf(pack), tilesOf(own), pack.hasAlias};
             if (withGaps && hasPack(source, pack))
                 for (int i = pack.have; i < pack.count; ++i)
                     part.tiles.append({{}, pack.id, true});
@@ -422,9 +427,12 @@ Section Stock::sectionOf(const Packed &packed, const QJsonArray &accounts) const
             break;
         section.picture = tile.sticker.path;
     }
-    if (canBeMarked(pack, accounts))
+    if (canBeMarked(pack, accounts)) {
+        const QStringList linked = networks::linked(accounts);
         for (const PackPresence &on : pack.on)
-            section.marks.append(markOf(pack, on, networks::nameFor(on.network, accounts)));
+            if (linked.contains(on.network))
+                section.marks.append(markOf(pack, on, networks::nameFor(on.network, accounts)));
+    }
     section.archived = pack.archived;
     if (packs)
         section.folder = pack.folder;
@@ -483,8 +491,11 @@ QList<Section> Stock::sections(const Look &look) const
             all.tiles += one.part.tiles;
         all.tiles += rest.parts.first().tiles;
         Section everything = sectionWith(QStringLiteral("everything"), text("All stickers"), "grid", {all});
-        everything.headless = true;
-        out = {recent, everything};
+        everything.ready = int(shown.size());
+        everything.headless = !look.managing;
+        if (!look.managing)
+            out.append(recent);
+        out.append(everything);
         break;
     }
     }
@@ -549,7 +560,7 @@ QList<Section> Stock::byFolder(const Look &look, const QList<Packed> &packed, QL
         }
         // One of the user that holds nothing at all can still be renamed and
         // deleted.
-        const bool stays = one.isOwn && look.withEmpty && look.filter.isEmpty() && look.source == QLatin1String("all") && !holdsSome;
+        const bool stays = one.isOwn && look.managing && look.filter.isEmpty() && look.source == QLatin1String("all") && !holdsSome;
         if (parts.isEmpty() && !stays)
             continue;
         Section section = sectionWith(QStringLiteral("folder:") + one.id, one.title, one.icon, parts);

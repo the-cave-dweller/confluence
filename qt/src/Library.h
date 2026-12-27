@@ -46,6 +46,10 @@ public:
     QString grouping() const { return grouping_; }
     bool groupable() const { return groupable_; }
     void setGrouping(const QString &grouping);
+    bool canRenamePacks() const;
+    QJsonArray stickerAccounts() const;
+    Q_INVOKABLE void renamePack(const QString &pack, const QString &name);
+    Q_INVOKABLE void restorePackName(const QString &pack);
     bool syncOn() const { return sync_["enabled"].toBool(); }
     QString syncText() const;
     qreal syncDone() const { return progress_.fraction(); }
@@ -119,6 +123,7 @@ private:
     shelf::Progress progress_;
     QString grouping_ = QStringLiteral("pack");
     bool groupable_ = false;
+    bool direct_ = true;
     QSet<QObject *> lookers_;
     // It was asked for once; it changed since; it is being read; it changed
     // while it was.

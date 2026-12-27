@@ -40,6 +40,8 @@ use crate::transfers::{NO_MESSAGE, Transfers, UploadEnd};
 
 pub(crate) mod copies;
 pub(crate) mod identity;
+mod twins;
+mod whatsapp;
 pub(crate) mod packs;
 
 use copies::Copies;
@@ -89,11 +91,13 @@ pub const FEATURES: &[&str] = &[
     feature::REPLACES,
     feature::MUTE,
     feature::SWITCHES,
+    feature::WHATSAPP_MODE,
     feature::CHATS,
     feature::CONTACTS,
     feature::DETAILS,
     feature::LINK_PREVIEWS,
     feature::PACKS,
+    feature::PACK_ALIASES,
     feature::CAPS,
     feature::CHAT_ACTIONS,
     feature::IDENTITY,
@@ -326,6 +330,8 @@ pub struct Hub {
     settings_file: SettingsFile,
     /// One change of the settings at a time.
     settings_turn: Mutex<()>,
+    mode_turn: tokio::sync::Mutex<()>,
+    routes: Mutex<whatsapp::Routes>,
     pub(crate) network: Network,
     pub(crate) transfers: Transfers,
     converter: Converter,
@@ -461,6 +467,8 @@ impl Hub {
             focus: Mutex::new(None),
             calls: Mutex::new(HashMap::new()),
             notes,
+            routes: Mutex::new(whatsapp::Routes::new(settings.accounts.whatsapp)),
+            mode_turn: tokio::sync::Mutex::new(()),
             settings: Mutex::new(settings),
             settings_file,
             settings_turn: Mutex::new(()),
@@ -501,7 +509,10 @@ impl Hub {
         self.events.subscribe()
     }
 
-    pub fn emit(&self, event: Event) {
+    pub fn emit(&self, mut event: Event) {
+        if !lock(&self.routes).publish(&mut event) {
+            return;
+        }
         // No receivers just means no client is connected.
         let _ = self.events.send(event);
     }
@@ -521,7 +532,7 @@ impl Hub {
 
     /// Whether the user wants an account to stay disconnected.
     pub(crate) fn is_paused(&self, account: &str) -> bool {
-        self.settings_now(|settings| !settings.connects(account))
+        !self.active_chat(account, "") || self.settings_now(|settings| !settings.connects(account))
     }
 
     pub(crate) fn backend(&self, account: &str) -> Result<BackendRef> {
@@ -717,11 +728,20 @@ impl Hub {
 
     /// Puts settings in place of the old ones, and has everything follow them.
     fn apply_settings(&self, old: &Settings, settings: Settings) -> Reply {
+        let switched = old.accounts.whatsapp != settings.accounts.whatsapp;
+        if switched {
+            let mut routes = lock(&self.routes);
+            routes.mode = settings.accounts.whatsapp;
+            routes.changing = false;
+        }
         let status = self.tell(Some(settings.clone()));
         if (&old.notifications, &old.accounts) != (&settings.notifications, &settings.accounts) {
             self.note(Note::Recheck { settings: Box::new(settings.clone()) });
         }
         self.pause_and_go_on(old, &settings);
+        if switched {
+            self.refresh_routes(old.accounts.whatsapp);
+        }
         // It may be that the service is not to run any more once it is alone.
         self.presence.look_again();
         let backends: Vec<BackendRef> = lock(&self.accounts).iter().filter_map(|e| e.backend.clone()).collect();
@@ -770,6 +790,13 @@ impl Hub {
 
     /// Loads the stored accounts and connects each in the background.
     pub fn start(&self) {
+        let stored = match self.restore_routes() {
+            Ok(s) => s,
+            Err(e) => {
+                log::error!("[hub] reading accounts: {e:#}");
+                return;
+            }
+        };
         tokio::spawn(self.arc().sync_worker());
         let at_start = std::env::var("CONFLUENCE_CLEAN_START").ok().as_deref() != Some("0");
         tokio::spawn(self.arc().clean_from_time_to_time(at_start));
@@ -779,13 +806,6 @@ impl Hub {
         self.repair_once();
         self.resume_outbox();
         tokio::spawn(self.arc().keep_house());
-        let stored = match lock(&self.store).accounts() {
-            Ok(s) => s,
-            Err(e) => {
-                log::error!("[hub] reading accounts: {e:#}");
-                return;
-            }
-        };
         for s in stored {
             let mut account = Account {
                 label: s.label,
@@ -846,11 +866,14 @@ impl Hub {
     /// Has the accounts follow their switches: one that was paused stops at
     /// once, and one that is not any more is connected as at the start.
     fn pause_and_go_on(&self, old: &Settings, new: &Settings) {
+        let connects = |s: &Settings, a: &Account| {
+            s.connects(&a.id) && (a.protocol != Protocol::Whatsapp || s.accounts.whatsapp == WhatsappMode::Bridge)
+        };
         let moved: Vec<(String, bool, Arc<Link>)> = lock(&self.accounts)
             .iter_mut()
-            .filter(|e| !e.provisional && old.connects(&e.account.id) != new.connects(&e.account.id))
+            .filter(|e| !e.provisional && connects(old, &e.account) != connects(new, &e.account))
             .map(|e| {
-                let goes_on = new.connects(&e.account.id);
+                let goes_on = connects(new, &e.account);
                 if !goes_on {
                     e.let_go();
                 }
@@ -1026,6 +1049,7 @@ impl Hub {
         lock(&self.drafts).retain(|(of, _), _| of != account);
         lock(&self.renames).retain(|(of, _, _)| of != account);
         lock(&self.albums).retain(|(of, _, _, _), _| of != account);
+        lock(&self.routes).forget(account);
         self.outbox.forget_account(account);
         self.forget_copies_of(account);
         let kept = lock(&self.store).removals(None).unwrap_or_default();
@@ -1049,6 +1073,7 @@ impl Hub {
         let protocol = start.protocol();
         let flow = self.next_flow.fetch_add(1, Ordering::Relaxed);
         let account = self.new_account_id(protocol);
+        lock(&self.routes).account(&account, protocol);
         lock(&self.accounts).push(Entry::new(new_account(&account, protocol), true));
         let (tx, rx) = async_channel::unbounded();
         lock(&self.flows).insert(flow, Flow { account: account.clone(), input: tx, task: None });
@@ -1059,7 +1084,12 @@ impl Hub {
             // Whoever had this id before, its switches are not for this account.
             hub.forget_switches(&account).await;
             let result = login(ctx, hub.me.clone(), start).await;
-            lock(&hub.flows).remove(&flow);
+            // A direct login is either still cancellable by a change of
+            // route, or already a linked device that the change can pause.
+            let registration = if protocol == Protocol::Whatsapp { Some(hub.mode_turn.lock().await) } else { None };
+            if lock(&hub.flows).remove(&flow).is_none() {
+                return;
+            }
             hub.presence.look_again();
             match result {
                 Ok(backend) => {
@@ -1090,6 +1120,7 @@ impl Hub {
                     // Each of them is on one network more, or not.
                     hub.tell_packs();
                     hub.login_step(flow, LoginStep::Done { account: account.clone() });
+                    drop(registration);
                     hub.connect(&account, &backend).await;
                     if hub.is_paused(&account) {
                         hub.set_state(&account, AccountState::Offline);
@@ -1551,6 +1582,12 @@ impl Hub {
     }
 
     async fn dispatch(&self, request: Request) -> Result<Reply> {
+        let _login = if matches!(&request, Request::Login { start } if start.protocol() == Protocol::Whatsapp) {
+            Some(self.mode_turn.lock().await)
+        } else {
+            None
+        };
+        self.check_route(&request)?;
         Ok(match request {
             Request::Hello { .. } => {
                 let features = features_but(std::env::var("CONFLUENCE_HIDE_FEATURES").ok().as_deref());
@@ -1562,16 +1599,7 @@ impl Hub {
                 Reply::Settings { settings: self.settings(), status }
             }
             Request::SetSettings { changes } => {
-                let reply = self
-                    .blocking(move |hub| {
-                        hub.change_settings(|current| {
-                            settings::merged(current, &changes).map_err(|e| {
-                                log::warn!("[hub] a change of the settings was refused: {e:#}");
-                                anyhow!("This is not a valid setting")
-                            })
-                        })
-                    })
-                    .await?;
+                let reply = self.set_settings(changes).await?;
                 self.look_at_network();
                 reply
             }
@@ -1582,7 +1610,11 @@ impl Hub {
                 Reply::Ok
             }
             Request::ListAccounts => Reply::Accounts {
-                accounts: lock(&self.accounts).iter().filter(|e| !e.provisional).map(|e| e.account.clone()).collect(),
+                accounts: lock(&self.accounts).iter().filter(|e| !e.provisional).map(|e| {
+                    let mut account = e.account.clone();
+                    lock(&self.routes).project(&mut account);
+                    account
+                }).collect(),
             },
             Request::RemoveAccount { account } => {
                 self.remove_account(&account).await?;
@@ -1608,7 +1640,7 @@ impl Hub {
             }
             Request::ListChats { account } => {
                 let mut chats = lock(&self.store).chats(account.as_deref())?;
-                chats.retain(|c| !self.is_provisional(&c.account));
+                chats.retain(|c| !self.is_provisional(&c.account) && self.active_chat(&c.account, &c.id));
                 Reply::Chats { chats, next: None }
             }
             Request::GetMessages { account, chat, before, limit } => {
@@ -1664,7 +1696,7 @@ impl Hub {
                 }
                 // It may have to look through all there is.
                 let (messages, more) =
-                    self.blocking(move |hub| lock(&hub.store).search(&account, chat.as_deref(), &query, &before, limit)).await?;
+                    self.blocking(move |hub| lock(&hub.store).search_visible(&account, chat.as_deref(), &query, &before, limit, |id| hub.active_chat(&account, id))).await?;
                 Reply::Messages { messages, more }
             }
             Request::ListMedia { account, chat, kinds, before, before_id, limit } => {
@@ -1815,6 +1847,7 @@ impl Hub {
                 self.set_pack_network(pack.as_deref(), folder.as_deref(), network, present)?
             }
             Request::SetPackFolder { pack, folder } => self.set_pack_folder(&pack, &folder)?,
+            Request::SetPackAlias { pack, name } => self.set_pack_alias(&pack, name.as_deref())?,
             Request::EditStickerFolder { id, name } => self.edit_sticker_folder(&id, name.as_deref())?,
             Request::SaveSticker { account, chat, message, network } => {
                 let file = self.sticker_source(&account, &chat, &message).await?;
@@ -2018,6 +2051,9 @@ impl Hub {
         let (now, answers_me, mirrored) = (now_ms(), answered.is_some_and(|m| m.outgoing), self.is_mirrored(chat));
         let (focused, invited_before) = (self.is_on_screen(&message.account, &message.chat), self.was_invited_before(message, chat));
         let decide = |settings: &Settings| {
+            if !self.active_chat(&message.account, &message.chat) {
+                return None;
+            }
             let album_shown = !first;
             rules::notify_decision(&Facts { message, chat, settings, now, focused, answers_me, mirrored, album_shown, invited_before })
         };
@@ -2112,8 +2148,12 @@ impl Hub {
     /// Changes the state of an account, and what follows from it.
     fn set_state(&self, account: &str, state: AccountState) {
         let online = state == AccountState::Online;
+        let may_have_a_twin = online || state == AccountState::NeedsLogin;
         let was_online = self.is_online(account);
         self.update_able(account, |a| a.state = state);
+        if may_have_a_twin {
+            self.look_for_twins();
+        }
         if online != was_online {
             self.account_moved(account, online);
         }
@@ -2200,10 +2240,15 @@ impl Host for Hub {
             },
             true,
         );
+        self.look_for_twins();
     }
 
     fn account_needs_verification(&self, account: &str, needed: bool) {
         self.update_account(account, |a| a.needs_verification = needed, false);
+    }
+
+    fn uses_bridge(&self, network: &str) -> bool {
+        confluence_core::network::normalize(network) != "whatsapp" || self.whatsapp_mode() == WhatsappMode::Matrix
     }
 
     fn account_bridges(&self, account: &str, bridges: Vec<BridgeState>) {
@@ -2263,6 +2308,15 @@ impl Host for Hub {
             if let Err(e) = store.save_chat(&chat) {
                 log::error!("[hub] saving chat: {e:#}");
                 return;
+            }
+            let mut routing = lock(&self.routes);
+            let was_visible = old.is_some() && routing.allowed(&chat.account, &chat.id);
+            routing.remember(&chat);
+            let hidden = was_visible && !routing.allowed(&chat.account, &chat.id);
+            drop(routing);
+            if hidden {
+                self.withdraw(&chat.account, &chat.id);
+                self.emit(Event::ChatRemoved { account: chat.account.clone(), chat: chat.id.clone() });
             }
             if let Some(was) = goes_on {
                 // It is told once everything of that one is in it.
@@ -2439,6 +2493,9 @@ impl Host for Hub {
 
     fn call(&self, call: CallInfo) {
         let ended = matches!(call.state, CallState::Ended { .. });
+        if !ended && !self.active_chat(&call.account, &call.chat) {
+            return;
+        }
         let is_first = {
             let mut calls = lock(&self.calls);
             if ended {
@@ -2470,6 +2527,9 @@ impl Host for Hub {
     }
 
     fn sync_sticker(&self, account: &str, file: &std::path::Path, info: StickerInfo) {
+        if !self.active_chat(account, "") {
+            return;
+        }
         let Some(network) = self.protocol_of(account) else { return };
         match self.take_sticker(file, &info, (&[account.to_string()], network), false) {
             // A sync that changes nothing must not make clients reload.
@@ -2500,6 +2560,9 @@ impl Host for Hub {
     }
 
     fn sync_pack(&self, account: &str, pack: StickerPack) {
+        if !self.active_chat(account, "") {
+            return;
+        }
         let id = pack.id.clone();
         if let Err(e) = self.take_pack(account, pack) {
             log::error!("[hub] saving the pack {id}: {e:#}");
@@ -3029,6 +3092,13 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn link(hub: &Hub, id: &str, protocol: Protocol, backend: Option<Arc<Fake>>) {
+        // A fake linked WhatsApp account represents the user choosing the
+        // direct connection in tests of that backend.
+        if protocol == Protocol::Whatsapp && lock(&hub.settings).accounts.whatsapp == WhatsappMode::None {
+            lock(&hub.settings).accounts.whatsapp = WhatsappMode::Bridge;
+            lock(&hub.routes).mode = WhatsappMode::Bridge;
+        }
+        lock(&hub.routes).account(id, protocol);
         let features = backend.as_ref().map(|b| b.features()).unwrap_or_default();
         let can = backend.as_ref().map(|b| b.caps()).unwrap_or_default();
         let new = Account { state: AccountState::Online, calls: false, ..new_account(id, protocol) };
@@ -3570,6 +3640,7 @@ pub(crate) mod tests {
     async fn the_title_names_the_network_when_there_are_several() {
         let _guard = lock(&ENV);
         let (hub, mut notes, _dir) = hub_and_notes("title");
+        set(&hub, json!({"accounts":{"whatsapp":"matrix"}})).await.unwrap();
         link(&hub, "demo-1", Protocol::Demo, None);
         let chat = |account: &str, id: &str, network: Option<&str>| Chat {
             account: account.into(),
@@ -3599,7 +3670,8 @@ pub(crate) mod tests {
         hub.upsert_chat(chat("whatsapp-1", "w", None));
         lock(&hub.accounts).remove(1);
         lock(&hub.store).delete_account("telegram-1").unwrap();
-        assert_eq!((title("demo-1", "c"), title("whatsapp-1", "w")), ("Ana".into(), "Ana".into()));
+        assert_eq!(title("demo-1", "c"), "Ana");
+        assert_eq!(hub.title_of(&hub.get_chat("whatsapp-1", "w").unwrap()), "Ana");
     }
 
     #[tokio::test]
@@ -4513,6 +4585,7 @@ pub(crate) mod tests {
         let _none = NoConverter::new();
         let fake = Arc::new(Fake::default());
         link(&hub, "demo-1", Protocol::Demo, Some(fake.clone()));
+        set(&hub, json!({"accounts":{"whatsapp":"matrix"}})).await.unwrap();
         // Behind a bridge it is WhatsApp all the same.
         for (id, network) in [("bridged", Some("whatsapp")), ("plain", None), ("other", Some("telegram"))] {
             let network = network.map(str::to_string);

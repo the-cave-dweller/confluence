@@ -136,7 +136,7 @@ DEFAULT_SETTINGS = {
     "notifications": {"enabled": True, "preview": True, "sound": True, "groups": "all", "calls": True, "accounts": {}},
     "service": {"background": True, "autostart": True},
     "stickers": {"import": True, "grouping": "pack"},
-    "accounts": {"connect": {}},
+    "accounts": {"connect": {}, "whatsapp":"none", "whatsapp_service":False},
     "calls": {"camera": "last", "last_camera": None, "rotation": {}, "voice_route": None, "video_route": None,
               "microphone": None, "ringtone": True},
     "composer": {"enter_sends": "auto"},
@@ -1536,6 +1536,7 @@ def main():
         "XDG_CONFIG_HOME": os.path.join(home, "config"),
         "PATH": os.environ["PATH"],
         "CONFLUENCE_LOG": "info",
+        "CONFLUENCE_DEMO": "1",
         # No session bus: the daemon must run without notifications.
         "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent",
         # Nor does the run depend on the connection of the machine, or start
@@ -1802,6 +1803,7 @@ def main():
         os.remove(os.path.join(env["XDG_CONFIG_HOME"], "confluence", "daemon.json"))
         proc = start(daemon, env)
         c = Client(sock)
+        c.call("set_settings", changes={"accounts":{"whatsapp":"matrix"}})
         account, note = downloads_and_storage(c, env)
         link_previews(c, account, env)
         # What was listened to and what is kept is known after a restart.
@@ -1959,6 +1961,7 @@ def main():
 
         # The networks, where this daemon plays them.
         if linking:
+            c.call("set_settings", changes={"accounts":{"whatsapp":"bridge"}})
             linked = accounts_are_linked(c)
             packs_go_to_other_networks(c, account)
             stop(proc)
@@ -1971,6 +1974,8 @@ def main():
                     time.sleep(0.05)
                 assert len(c.call("list_chats", account=other)["chats"]) == 2
                 c.call("remove_account", account=other)
+            # The last upload below uses the demo account's Matrix portal.
+            c.call("set_settings", changes={"accounts": {"whatsapp": "matrix"}})
 
         # When the service runs. Whoever needs it now gets it in any case.
         usage = subprocess.run([daemon, "--help"], env=env, capture_output=True, timeout=10)

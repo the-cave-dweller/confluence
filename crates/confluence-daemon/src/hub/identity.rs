@@ -1606,18 +1606,23 @@ mod tests {
         let mirror = Some(Mirror { network: "whatsapp".into(), remote: "34600@s".into() });
         hub.upsert_chat(Chat { mirror, ..chat("c") });
         let tell = |n: i64| hub.upsert_message(fresh(&format!("m{n}"), text("hello")), true);
-        // The other account does not have that conversation.
+        // In direct mode, never fall back to a portal, even if the other
+        // account does not have that conversation yet.
         tell(1);
-        assert_eq!(raised(&mut notes), ["hello"]);
+        assert!(raised(&mut notes).is_empty());
         hub.upsert_chat(Chat { account: "wa".into(), ..chat("34600@s") });
         tell(2);
         assert!(raised(&mut notes).is_empty());
         let native = Message { account: "wa".into(), chat: "34600@s".into(), ..fresh("w1", text("hi")) };
         hub.upsert_message(native, true);
         assert_eq!(raised(&mut notes), ["hi"]);
-        // Without its connection the bridge is the only one that tells.
         set_state(&hub, "wa", AccountState::Offline);
         tell(3);
+        assert!(raised(&mut notes).is_empty());
+        crate::hub::tests::set(&hub, serde_json::json!({"accounts":{"whatsapp":"matrix"}})).await.unwrap();
+        // Switching routes clears the notification from the direct device.
+        assert_eq!(raised(&mut notes), ["no 34600@s"]);
+        tell(4);
         assert_eq!(raised(&mut notes), ["hello"]);
     }
 
@@ -1645,8 +1650,14 @@ mod tests {
             hub.upsert_chat(Chat { mirror, ..chat(&of) });
             let tell = |id: &str| hub.upsert_message(Message { chat: of.clone(), ..fresh(id, text("hello")) }, true);
             tell("m1");
-            assert_eq!(raised(&mut notes), ["hello"], "{remote}");
+            if network == "whatsapp" {
+                assert!(raised(&mut notes).is_empty(), "{remote}");
+            } else {
+                assert_eq!(raised(&mut notes), ["hello"], "{remote}");
+            }
+            assert!(!hub.is_mirrored(&hub.get_chat("demo-1", &of).unwrap()));
             hub.upsert_chat(Chat { account: if network == "telegram" { "tg" } else { "wa" }.into(), ..chat(native) });
+            assert!(hub.is_mirrored(&hub.get_chat("demo-1", &of).unwrap()));
             tell("m2");
             assert!(raised(&mut notes).is_empty(), "{remote}");
         }

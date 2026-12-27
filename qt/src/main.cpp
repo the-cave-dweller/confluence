@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
+#include "OfficialView.h"
 #include "Accounts.h"
 #include "Activation.h"
 #include "Adding.h"
@@ -226,6 +227,7 @@ int main(int argc, char **argv)
     qmlRegisterUncreatableType<People>(uri, 1, 0, "People", QStringLiteral("NewChat has them"));
     qmlRegisterUncreatableType<Rows>(uri, 1, 0, "KeyedRows", QStringLiteral("StickerView has them"));
     qmlRegisterType<StickerView>(uri, 1, 0, "StickerView");
+    qmlRegisterType<OfficialView>(uri, 1, 0, "OfficialView");
     qmlRegisterType<EmojiView>(uri, 1, 0, "EmojiView");
     qmlRegisterType<DropSpot>(uri, 1, 0, "DropSpot");
     qmlRegisterType<EnterKey>(uri, 1, 0, "EnterKey");

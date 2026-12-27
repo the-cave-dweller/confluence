@@ -41,6 +41,8 @@ const UNDERSTANDS: &[&str] = &[
     feature::DETAILS,
     feature::LINK_PREVIEWS,
     feature::PACKS,
+    feature::WHATSAPP_MODE,
+    feature::PACK_ALIASES,
 ];
 
 /// Where the package puts the programs. Only from there is the systemd unit

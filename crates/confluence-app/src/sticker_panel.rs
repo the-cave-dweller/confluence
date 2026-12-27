@@ -473,7 +473,7 @@ impl StickerPanel {
         } else {
             tr("No sticker matches.")
         });
-        let view = |query, filter| View { source: &source, grouping, filter, query, accounts: &accounts, with_empty: false };
+        let view = |query, filter| View { source: &source, grouping, filter, query, accounts: &accounts, managing: false };
         self.view.show(&library, &view(&query, filter), badges, anew);
         self.show_grouping();
 
@@ -607,6 +607,7 @@ impl StickerPanel {
             toast: &self.toast,
             accounts: &accounts,
             small: self.view.thumb(&sticker.id),
+            official: false,
             send: Some(Box::new(move || on_pick(id.clone()))),
         };
         sticker_preview::open(&self.root, sticker, about);

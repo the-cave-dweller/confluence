@@ -33,10 +33,13 @@ Rectangle {
         // sorted out in the list of accounts.
         onClicked: {
             const locked = Accounts.noticeLocked;
-            if (locked)
+            if (locked) {
                 Ui.unlock(locked);
-            else
+            } else {
+                // The accounts say it from here on.
+                Accounts.relinkSeen();
                 banner.accountsWanted();
+            }
         }
     }
 }

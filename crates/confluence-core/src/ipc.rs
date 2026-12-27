@@ -46,6 +46,8 @@ pub mod feature {
     /// `stickers`, `accounts`, and `privacy.online`, are honoured. Also
     /// `ReconnectAccount`.
     pub const SWITCHES: &str = "switches";
+    /// Exclusive WhatsApp routes in accounts.whatsapp and accounts.whatsapp_service.
+    pub const WHATSAPP_MODE: &str = "whatsapp_mode";
     /// `SetChatPinned`, `SetChatArchived`, `DeleteChat`.
     pub const CHATS: &str = "chats";
     /// `ListContacts`, `StartChat`, `CreateGroup`.
@@ -92,6 +94,8 @@ pub mod feature {
     /// `ListStickerPacks`, `FetchPack`, `SetPackNetwork`, `SetPackFolder`,
     /// `EditStickerFolder`, `Sticker::pack_id`, `stickers.grouping`.
     pub const PACKS: &str = "packs";
+    /// Local pack names, `SetPackAlias`, `StickerPack::original_title`.
+    pub const PACK_ALIASES: &str = "pack_aliases";
     /// The additions to `CallInfo`, `CallSettings` and `CallAction`, and
     /// `SetCallRoute`.
     pub const CALL_DETAIL: &str = "call_detail";
@@ -1239,6 +1243,8 @@ pub enum Request {
         present: bool,
     },
     SetPackFolder { pack: String, folder: String },
+    /// The name shown in Confluence only. `None` restores the current source title.
+    SetPackAlias { pack: String, name: Option<String> },
     /// Creates (`id` empty), renames or (`name == None`) removes a
     /// user-made folder; its packs go back to their fixed folder.
     EditStickerFolder { id: String, name: Option<String> },

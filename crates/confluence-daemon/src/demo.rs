@@ -1404,6 +1404,7 @@ pub(crate) mod tests {
     /// The demo account, connected to a hub that has nothing else.
     async fn demo(name: &str) -> (Arc<Hub>, BackendRef, Folder) {
         let (hub, dir) = hub(name);
+        crate::hub::tests::set(&hub, serde_json::json!({"accounts":{"whatsapp":"matrix"}})).await.unwrap();
         let backend = restore(hub.clone(), Arc::downgrade(&hub), ACCOUNT).await.unwrap();
         backend.connect().await.unwrap();
         (hub, backend, dir)
@@ -1776,6 +1777,7 @@ pub(crate) mod tests {
 
     /// Links a demo account and waits for its conversations.
     pub(crate) async fn link(hub: &Arc<Hub>) -> String {
+        set(hub, serde_json::json!({"accounts":{"whatsapp":"matrix"}})).await.unwrap();
         let mut events = hub.subscribe();
         let account = login(hub).await;
         loop {

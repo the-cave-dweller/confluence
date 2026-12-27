@@ -58,6 +58,7 @@ pub fn normalize(id: &str) -> String {
     let id = id.trim().to_ascii_lowercase();
     let id = id.strip_prefix("sh-").unwrap_or(&id);
     match id {
+        "whatsappgo" | "whatsappcloud" | "mautrix-whatsapp" => "whatsapp",
         "facebookgo" => "facebook",
         "instagramgo" => "instagram",
         "slackgo" => "slack",

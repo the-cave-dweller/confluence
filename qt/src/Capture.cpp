@@ -12,7 +12,8 @@ namespace {
 
 // How often a camera that is waited for, or in use, is looked after.
 constexpr int LOOK_MS = 50, LOOK_AFTER_MS = 500;
-constexpr QSize PREVIEW(320, 240);
+// The longer side of the pictures sent, and of the ones shown here.
+constexpr int SENT = 640, PREVIEW = 320;
 
 // The first H.264 encoder this system has, with low-latency settings.
 // WhatsApp takes Constrained Baseline with the parameter sets repeated.
@@ -218,17 +219,18 @@ GstElement *Capture::pipeline(const Shot &shot, QString *problem)
     }
     static const char *const TURNS[] = {"", " ! videoflip method=clockwise", " ! videoflip method=rotate-180", " ! videoflip method=counterclockwise"};
     // Turned once they are small, which costs less.
-    const QSize own = shot.turns % 2 ? PREVIEW.transposed() : PREVIEW;
-    const QString description = QStringLiteral("videoconvert name=in ! videoscale ! videorate ! video/x-raw,width=640,height=480,framerate=15/1%1 ! tee name=t"
+    // As large as fits into a square with the proportion of the camera, which
+    // on a phone is higher than wide, in square pixels and even numbers, as the
+    // encoders want them. Naming a width and a height would press every camera
+    // into that shape.
+    static const QString FIT = QStringLiteral("pixel-aspect-ratio=1/1,width=[2,%1,2],height=[2,%1,2]");
+    const QString description = QStringLiteral("videoconvert name=in ! videoscale ! videorate ! video/x-raw,%1,framerate=15/1%2 ! tee name=t"
                                                " t. ! queue leaky=downstream max-size-buffers=2 ! videoconvert ! videoscale"
-                                               " ! video/x-raw,format=BGRx,width=%2,height=%3 ! appsink name=seen max-buffers=1 drop=true sync=false"
+                                               " ! video/x-raw,format=BGRx,%3 ! appsink name=seen max-buffers=1 drop=true sync=false"
                                                " t. ! queue leaky=downstream max-size-buffers=4 ! videoconvert ! video/x-raw,format=I420 ! %4"
                                                " ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au"
                                                " ! appsink name=encoded max-buffers=30 sync=false")
-                                    .arg(QLatin1String(TURNS[shot.turns & 3]))
-                                    .arg(own.width())
-                                    .arg(own.height())
-                                    .arg(codec);
+                                    .arg(FIT.arg(SENT), QLatin1String(TURNS[shot.turns & 3]), FIT.arg(PREVIEW), codec);
     GError *error = nullptr;
     GstElement *made = gst_parse_launch(description.toUtf8().constData(), &error);
     if (error) {

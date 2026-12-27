@@ -41,6 +41,7 @@ public:
     // Has the daemon tell them again. That is when it looks at the machine
     // once more: a converter may have been installed.
     Q_INVOKABLE void ask();
+    Q_INVOKABLE void chooseWhatsapp(const QString &mode);
     // One of them, by its group and key: `storage.images_days`.
     Q_INVOKABLE QVariant value(const QString &name) const;
     // Changes that one and no other.
@@ -55,6 +56,7 @@ public:
 
 Q_SIGNALS:
     void changed();
+    void whatsappChoice(bool success);
     void toast(const QString &text);
 
 private:

@@ -35,6 +35,7 @@ mod mpris;
 mod network;
 mod new_chat;
 mod one_file;
+mod official;
 mod paging;
 mod pictures;
 mod player_bar;
@@ -182,6 +183,11 @@ fn main() -> glib::ExitCode {
             let id = parameter.and_then(|p| p.get::<String>()).unwrap_or_default();
             show_settings(Page::by_id(&id));
         });
+        let whatsapp = gio::SimpleAction::new("whatsapp", None);
+        let weak = Rc::downgrade(&main);
+        whatsapp.connect_activate(move |_, _| {
+            if let Some(main) = weak.upgrade() { main.show_whatsapp(); }
+        });
         let stickers = gio::SimpleAction::new("stickers", None);
         let weak = Rc::downgrade(&main);
         stickers.connect_activate(move |_, _| {
@@ -231,7 +237,7 @@ fn main() -> glib::ExitCode {
         let quit = gio::SimpleAction::new("quit", None);
         let target = app.clone();
         quit.connect_activate(move |_, _| target.quit());
-        for action in [&add_account, &accounts, &stickers, &all_settings, &look, &settings_page, &about, &open_chat, &new_chat, &shortcuts, &quit] {
+        for action in [&add_account, &accounts, &whatsapp, &stickers, &all_settings, &look, &settings_page, &about, &open_chat, &new_chat, &shortcuts, &quit] {
             app.add_action(action);
         }
         app.set_accels_for_action("app.quit", &["<Control>q"]);

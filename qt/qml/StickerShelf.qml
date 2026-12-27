@@ -41,6 +41,11 @@ Item {
             } };
         case "all":
             return { text: T.of("Select all of this pack"), icon: "select-all", run: () => view.pickAll(about.stickers) };
+        case "rename-pack":
+            return { text: T.of("Rename pack…"), icon: "edit", run: () => Ui.prompt(T.of("Rename in Confluence"), "", T.of("Pack name"), false, T.of("Rename"),
+                name => Library.renamePack(about.pack, name), about.title) };
+        case "restore-pack":
+            return { text: T.of("Restore original name"), icon: "undo", run: () => Library.restorePackName(about.pack) };
         case "rename":
             return { text: T.of("Rename…"), icon: "edit", run: () => Ui.prompt(T.of("Rename the folder"), "", T.of("Name of the folder"), false, T.of("Rename"),
                 name => Library.renameFolder(about.folder, name.trim()), about.title) };

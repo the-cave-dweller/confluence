@@ -114,6 +114,7 @@ fn in_order(request: &Request) -> bool {
             | Request::SetDraft { .. }
             | Request::SetPackNetwork { .. }
             | Request::SetPackFolder { .. }
+            | Request::SetPackAlias { .. }
             | Request::EditStickerFolder { .. }
     )
 }
@@ -347,6 +348,7 @@ mod tests {
             of_chat("set_draft", json!({"text": "half a"})),
             json!({"method": "set_pack_network", "pack": "demo:1", "network": "demo", "present": false}),
             json!({"method": "set_pack_folder", "pack": "demo:1", "folder": ""}),
+            json!({"method": "set_pack_alias", "pack": "demo:1", "name": "Pets"}),
             json!({"method": "edit_sticker_folder", "id": "", "name": "Work"}),
         ];
         for request in requests {

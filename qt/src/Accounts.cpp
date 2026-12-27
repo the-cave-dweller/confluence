@@ -115,15 +115,21 @@ void Accounts::refresh()
     noticeAction_.clear();
     noticeLocked_.clear();
     QString relink, locked, error;
+    QSet<QString> unlinked;
     for (const QJsonValue &a : std::as_const(accounts_)) {
         const QJsonObject state = a["state"].toObject();
-        if (relink.isEmpty() && state["state"].toString() == QLatin1String("needs_login"))
+        const bool needsLogin = state["state"].toString() == QLatin1String("needs_login");
+        if (needsLogin)
+            unlinked.insert(a["id"].toString());
+        if (relink.isEmpty() && needsLogin && !relinkSeen_.contains(a["id"].toString()))
             relink = a["label"].toString();
         if (locked.isEmpty() && a["needs_verification"].toBool())
             locked = a["id"].toString();
         if (error.isEmpty() && state["state"].toString() == QLatin1String("error"))
             error = networks::shortName(a.toObject(), accounts_);
     }
+    // One that is linked, or gone, is told of when it happens again.
+    relinkSeen_.intersect(unlinked);
     // What is known of the accounts is of when the daemon was there.
     trouble_ = link_->up() ? Trouble::of(accounts_) : Trouble();
     if (unreachable()) {
@@ -153,6 +159,14 @@ void Accounts::act(const QJsonObject &request, const QString &action, const std:
         if (done)
             done();
     });
+}
+
+void Accounts::relinkSeen()
+{
+    for (const QJsonValue &a : std::as_const(accounts_))
+        if (a["state"]["state"].toString() == QLatin1String("needs_login"))
+            relinkSeen_.insert(a["id"].toString());
+    refresh();
 }
 
 void Accounts::remove(const QString &id)

@@ -130,9 +130,17 @@ impl Heading {
         let title = if section.is_archived { format!("{} · {}", section.title, tr("In the archive")) } else { section.title.clone() };
         self.title.set_text(&title);
         self.title.set_tooltip_text(Some(&title));
-        self.count.set_text(&if section.count > 0 { section.count.to_string() } else { String::new() });
+        let ready = section.parts.iter().flat_map(Part::stickers).count();
+        self.count.set_text(&if section.key == Key::Everything && ready < section.count {
+            format!("{ready} / {}", section.count)
+        } else if section.count > 0 {
+            section.count.to_string()
+        } else {
+            String::new()
+        });
         self.show_marks(section);
-        self.more.set_visible(view.manner.select.is_some() && !acts(&section.about(None), true).is_empty());
+        self.more.set_visible(view.manner.select.is_some() && matches!(section.key, Key::Pack(_) | Key::Folder(_))
+            && !acts(&section.about(None), true, view.client.has(feature::PACK_ALIASES)).is_empty());
         if section.is_archived { self.root.add_css_class("put-away") } else { self.root.remove_css_class("put-away") }
         *self.shown.borrow_mut() = Some(section.clone());
     }
@@ -912,7 +920,7 @@ impl StickerView {
 
     /// Opens the menu of a pack or a folder at a point of `from`, if it has one.
     fn menu(&self, about: About, from: &impl IsA<gtk::Widget>, x: f64, y: f64) -> bool {
-        let offered = acts(&about, self.manner.select.is_some());
+        let offered = acts(&about, self.manner.select.is_some(), self.client.has(feature::PACK_ALIASES));
         if offered.is_empty() {
             return false;
         }
@@ -1004,10 +1012,19 @@ impl StickerView {
                     select(about.stickers.clone());
                 }
             }
+            (Act::RestorePack, Key::Pack(id)) => self.send(Request::SetPackAlias { pack: id.clone(), name: None }),
+            (Act::RenamePack, Key::Pack(id)) => {
+                let (weak, id) = (self.me.clone(), id.clone());
+                ask_name(&self.root, tr("Rename in Confluence"), tr("Pack name"), &about.title, tr("Rename"), move |name| {
+                    if let Some(this) = weak.upgrade() {
+                        this.send(Request::SetPackAlias { pack: id.clone(), name: Some(name) });
+                    }
+                });
+            }
             (Act::Rename, Key::Folder(id)) => {
                 let name = self.folders.borrow().iter().find(|(known, _)| known == id).map(|(_, name)| name.clone());
                 let (weak, id) = (self.me.clone(), id.clone());
-                ask_name(&self.root, tr("Rename the folder"), &name.unwrap_or_default(), tr("Rename"), move |name| {
+                ask_name(&self.root, tr("Rename the folder"), tr("Name of the folder"), &name.unwrap_or_default(), tr("Rename"), move |name| {
                     if let Some(this) = weak.upgrade() {
                         this.send(Request::EditStickerFolder { id: id.clone(), name: Some(name) });
                     }
@@ -1038,7 +1055,7 @@ impl StickerView {
     /// Makes a folder and puts a pack in it.
     fn new_folder(&self, pack: String) {
         let weak = self.me.clone();
-        ask_name(&self.root, tr("New folder"), "", tr("Create"), move |name| {
+        ask_name(&self.root, tr("New folder"), tr("Name of the folder"), "", tr("Create"), move |name| {
             let Some(this) = weak.upgrade() else { return };
             let known: Vec<String> = this.folders.borrow().iter().map(|(id, _)| id.clone()).collect();
             let (client, toast, pack) = (this.client.clone(), this.toast.clone(), pack.clone());
@@ -1062,11 +1079,23 @@ fn new_among(folders: &[StickerFolder], known: &[String]) -> Option<String> {
     new.max_by_key(|folder| folder.position).map(|folder| folder.id.clone())
 }
 
-/// Asks for the name of a folder. `named` is told of one that is not empty.
-fn ask_name(parent: &impl IsA<gtk::Widget>, title: &str, name: &str, accept: &str, named: impl Fn(String) + 'static) {
+/// Asks for the name of a folder or pack. `named` is told of one that is not empty.
+fn ask_name(parent: &impl IsA<gtk::Widget>, title: &str, label: &str, name: &str, accept: &str, named: impl Fn(String) + 'static) {
+    ask_name_checked(parent, title, label, name, accept, |s| !s.is_empty(), named);
+}
+
+pub(super) fn ask_name_checked(
+    parent: &impl IsA<gtk::Widget>,
+    title: &str,
+    label: &str,
+    name: &str,
+    accept: &str,
+    valid: fn(&str) -> bool,
+    named: impl Fn(String) + 'static,
+) {
     let alert = adw::AlertDialog::new(Some(title), None);
     let entry = adw::EntryRow::new();
-    entry.set_title(tr("Name of the folder"));
+    entry.set_title(label);
     entry.set_text(name);
     entry.set_activates_default(true);
     let group = adw::PreferencesGroup::new();
@@ -1074,19 +1103,19 @@ fn ask_name(parent: &impl IsA<gtk::Widget>, title: &str, name: &str, accept: &st
     alert.set_extra_child(Some(&group));
     alert.add_responses(&[("cancel", tr("Cancel")), ("accept", accept)]);
     alert.set_response_appearance("accept", adw::ResponseAppearance::Suggested);
-    alert.set_response_enabled("accept", !name.trim().is_empty());
+    alert.set_response_enabled("accept", valid(name.trim()));
     alert.set_default_response(Some("accept"));
     alert.set_close_response("cancel");
     let weak = alert.downgrade();
     entry.connect_changed(move |entry| {
         if let Some(alert) = weak.upgrade() {
-            alert.set_response_enabled("accept", !entry.text().trim().is_empty());
+            alert.set_response_enabled("accept", valid(entry.text().trim()));
         }
     });
     let of = entry.downgrade();
     alert.connect_response(Some("accept"), move |_, _| {
         let name = of.upgrade().map(|entry| entry.text().trim().to_string()).unwrap_or_default();
-        if !name.is_empty() {
+        if valid(&name) {
             named(name);
         }
     });

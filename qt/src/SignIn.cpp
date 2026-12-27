@@ -10,6 +10,7 @@
 
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDir>
 #include <QFileInfo>
 #include <QProcess>
 #include <QStandardPaths>
@@ -57,6 +58,20 @@ SignIn::SignIn(Link *link, Accounts *accounts, QObject *parent)
     connect(&done_, &QTimer::timeout, this, &SignIn::over);
 }
 
+// Where the service looks for it.
+bool SignIn::artonHere() const
+{
+    if (qEnvironmentVariableIsSet("CONFLUENCE_DEMO_ARTON"))
+        return true;
+    if (qEnvironmentVariableIsSet("CONFLUENCE_ARTON"))
+        return QFileInfo(qEnvironmentVariable("CONFLUENCE_ARTON")).isFile();
+    for (const QString &file : {QDir::homePath() + QStringLiteral("/.local/bin/arton"), QDir::homePath() + QStringLiteral("/.local/opt/arton/arton/arton"),
+             QStringLiteral("/usr/bin/arton")})
+        if (QFileInfo(file).isFile())
+            return true;
+    return false;
+}
+
 bool SignIn::androidHere() const
 {
     return !androidHelper().isEmpty();
@@ -68,7 +83,7 @@ QVariantList SignIn::networks() const
     const auto add = [&out](const char *id, const QString &name, const QString &help) {
         out.append(QVariantMap{{"id", id}, {"name", name}, {"help", help}, {"icon", networks::iconOf(id)}, {"color", networks::colorOf(id)}});
     };
-    add("whatsapp", text("WhatsApp"), text("Direct, as a linked device"));
+    add("whatsapp", text("WhatsApp"), text("Choose a WhatsApp connection"));
     add("telegram", text("Telegram"), text("Direct, with your phone number or a QR code"));
     add("beeper", text("Beeper"), text("Matrix with Beeper's bridges"));
     add("matrix", text("Matrix"), text("Any Matrix homeserver"));

@@ -1,6 +1,7 @@
 //! The "add account" dialog: pick a protocol, then follow its linking steps.
 
 mod number;
+mod routes;
 mod parts;
 mod steps;
 
@@ -85,6 +86,8 @@ struct Dialog {
     toast: Toast,
     /// The code being asked for goes to the WhatsApp of the Android container.
     android: Cell<bool>,
+    arton: Cell<bool>,
+    pairing: RefCell<Option<adw::Dialog>>,
     /// The way of the flow under way, and the step of it the user is at.
     route: Cell<Option<Route>>,
     at: Cell<Option<usize>>,
@@ -108,6 +111,20 @@ fn android_helper() -> Option<PathBuf> {
         .into_iter()
         .flatten()
         .find(|p| p.exists())
+}
+
+/// Whether ARTON, which runs the WhatsApp of Android on this system, is where
+/// the service looks for it.
+fn arton_here() -> bool {
+    if std::env::var_os("CONFLUENCE_DEMO_ARTON").is_some() {
+        return true;
+    }
+    if let Some(file) = std::env::var_os("CONFLUENCE_ARTON") {
+        return PathBuf::from(file).is_file();
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let local = home.iter().flat_map(|home| [".local/bin/arton", ".local/opt/arton/arton/arton"].map(|file| home.join(file)));
+    local.chain([PathBuf::from("/usr/bin/arton")]).any(|file| file.is_file())
 }
 
 /// Runs the helper and reports whether it succeeded.
@@ -231,6 +248,7 @@ impl Dialog {
     }
 
     fn cancel(&self) {
+        if let Some(view) = self.pairing.take() { view.close(); }
         if let Some(Flow { id: Some(flow), .. }) = self.flow.borrow_mut().take() {
             self.client.send(Request::LoginCancel { flow });
         }
@@ -329,6 +347,7 @@ impl Dialog {
                 Some(_) => {}
             }
         }
+        if let Some(view) = self.pairing.take() { view.close(); }
         if !matches!(step, LoginStep::Working { .. }) {
             self.at.set(self.route.get().and_then(|route| route.at(step)));
         }
@@ -477,6 +496,17 @@ impl Dialog {
             buttons.append(&open);
             buttons.append(&type_it);
         }
+        if self.arton.get() {
+            let open = pill(tr("Open WhatsApp in ARTON"), true);
+            let (weak, code) = (self.me.clone(), code.to_string());
+            open.connect_clicked(move |button| {
+                if let Some(this) = weak.upgrade() {
+                    let view = crate::official::pair(button, code.clone());
+                    this.pairing.replace(Some(view));
+                }
+            });
+            buttons.append(&open);
+        }
         copy.connect_clicked(move |copy| copied(copy));
         buttons.append(&copy);
         let mut widgets: Vec<gtk::Widget> = self.steps().into_iter().collect();
@@ -509,6 +539,7 @@ impl Dialog {
                 let (Some(this), Some(boxes), Some(buttons)) = (weak.upgrade(), boxes.upgrade(), buttons.upgrade()) else {
                     return false;
                 };
+                if let Some(view) = this.pairing.take() { view.close(); }
                 boxes.add_css_class("expired");
                 while let Some(button) = buttons.first_child() {
                     buttons.remove(&button);
@@ -616,7 +647,7 @@ impl Dialog {
     fn networks(&self) -> adw::NavigationPage {
         let protocols = adw::PreferencesGroup::new();
         for (tag, title, subtitle) in [
-            ("whatsapp", tr("WhatsApp"), tr("Direct, as a linked device")),
+            ("whatsapp", tr("WhatsApp"), tr("Choose a WhatsApp connection")),
             ("telegram", tr("Telegram"), tr("Direct, with your phone number or a QR code")),
             ("beeper", tr("Beeper"), tr("Matrix with Beeper's bridges")),
             ("matrix", tr("Matrix"), tr("Any Matrix homeserver")),
@@ -734,37 +765,67 @@ impl Dialog {
         page(tr("Beeper"), "beeper", &body)
     }
 
-    /// WhatsApp: QR code or phone number, and where it is on this very device,
-    /// that one before all others.
+    /// WhatsApp Web: Confluence as a linked device. Where the WhatsApp of the
+    /// phone is on this very device there are two ways that need no second
+    /// screen, each under its own name and only where its Android is; the ways
+    /// for another phone come after them.
     fn whatsapp(&self) -> adw::NavigationPage {
         let body = column();
-        body.append(&head("whatsapp", tr("WhatsApp"), tr("Direct, as a linked device")));
-        if android_helper().is_some() {
-            let by_android = choice("whatsapp", tr("Link from Android on this device"), tr("Uses WhatsApp inside Waydroid or Andromeda"));
+        body.append(&head("whatsapp", tr("WhatsApp Web"), tr("Confluence as a linked device of the WhatsApp on your phone.")));
+        let here = group(&[]);
+        here.set_title(tr("With the WhatsApp on this device"));
+        let ways = [
+            (arton_here(), "whatsapp-arton", tr("Take the session from WhatsApp in ARTON"), tr("Opens the app in a view of its own and types the code there.")),
+            (android_helper().is_some(), ANDROID, tr("Sync with WhatsApp in Andromeda"), tr("Only to link: types the code into the app in Andromeda or Waydroid.")),
+        ];
+        let mut any = false;
+        for (_, tag, title, help) in ways.into_iter().filter(|way| way.0) {
+            let way = choice("whatsapp", title, help);
             let weak = self.me.clone();
-            by_android.connect_activated(move |_| {
+            way.connect_activated(move |_| {
                 if let Some(this) = weak.upgrade() {
-                    this.nav.push_by_tag(ANDROID);
+                    this.nav.push_by_tag(tag);
                 }
             });
-            body.append(&group(&[&by_android]));
+            here.add(&way);
+            any = true;
+        }
+        if any {
+            body.append(&here);
+            let elsewhere = hint(tr("With another phone"));
+            elsewhere.add_css_class("heading");
+            body.append(&elsewhere);
         }
         let qr = |this: &Dialog| {
             this.android.set(false);
+            this.arton.set(false);
             this.begin(LoginStart::WhatsappQr);
         };
         self.two_ways(&body, tr("Link with a QR code"), qr, |this, phone| {
             this.android.set(false);
+            this.arton.set(false);
             this.begin(LoginStart::WhatsappCode { phone });
         });
-        page(tr("WhatsApp"), "whatsapp", &body)
+        page(tr("WhatsApp"), "whatsapp-web", &body)
+    }
+
+    fn whatsapp_arton(&self) -> adw::NavigationPage {
+        let body = column();
+        body.append(&head("whatsapp", tr("Take the session from WhatsApp in ARTON"), tr("Opens the app in a view of its own and types the code there.")));
+        body.append(&self.number(true, |this, phone| {
+            this.android.set(false);
+            this.arton.set(true);
+            this.begin(LoginStart::WhatsappCode { phone });
+        }));
+        page(tr("WhatsApp"), "whatsapp-arton", &body)
     }
 
     fn whatsapp_android(&self) -> adw::NavigationPage {
         let body = column();
-        body.append(&head("whatsapp", tr("WhatsApp"), tr("Uses WhatsApp inside Waydroid or Andromeda")));
+        body.append(&head("whatsapp", tr("Sync with WhatsApp in Andromeda"), tr("Only to link: types the code into the app in Andromeda or Waydroid.")));
         body.append(&self.number(true, |this, phone| {
             this.android.set(true);
+            this.arton.set(false);
             this.begin(LoginStart::WhatsappCode { phone });
         }));
         page(tr("WhatsApp"), ANDROID, &body)
@@ -879,6 +940,8 @@ pub fn present(
         last: RefCell::new(None),
         toast,
         android: Cell::new(false),
+        arton: Cell::new(false),
+        pairing: RefCell::new(None),
         route: Cell::new(None),
         at: Cell::new(None),
         known: Box::new(known),
@@ -887,7 +950,7 @@ pub fn present(
     });
 
     let progress_page = page(tr("Add account"), "progress", &this.progress);
-    let networks = [this.matrix(), this.beeper(), this.whatsapp(), this.whatsapp_android(), this.telegram()];
+    let networks = [this.matrix(), this.beeper(), this.routes(), this.whatsapp(), this.whatsapp_arton(), this.whatsapp_android(), this.telegram()];
     for page in [this.networks()].iter().chain(&networks).chain([&progress_page]) {
         this.nav.add(page);
         let weak = this.me.clone();

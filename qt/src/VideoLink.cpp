@@ -5,9 +5,34 @@
 
 #include <QTransform>
 #include <QtEndian>
+#include <gst/gst.h>
 #include <optional>
 
 namespace {
+
+// What turns the peer's H.264 into pictures in ordinary memory. A decoder of
+// the device itself, which `decodebin` would take first on a phone, keeps its
+// pictures where nothing here can read them, and none is shown.
+QString decoder()
+{
+    static const struct {
+        const char *name, *description;
+    } KNOWN[] = {
+        // One thread: more of them hold pictures back.
+        {"avdec_h264", "avdec_h264 max-threads=1"},
+        {"openh264dec", "openh264dec"},
+        {"droidvdec", "droidvdec ! video/x-raw,format=I420"},
+    };
+    if (!cameras::startGStreamer())
+        return QStringLiteral("decodebin");
+    for (const auto &known : KNOWN) {
+        if (GstElementFactory *factory = gst_element_factory_find(known.name)) {
+            gst_object_unref(factory);
+            return QLatin1String(known.description);
+        }
+    }
+    return QStringLiteral("decodebin");
+}
 
 constexpr int HEADER = 13;
 constexpr quint32 MAX_PAYLOAD = 4 * 1024 * 1024;
@@ -56,8 +81,10 @@ VideoLink::VideoLink(const QString &socket, QObject *parent)
     // Each picture goes with its size: that changes when the peer takes another
     // camera, or turns it.
     decoder_.start(QStringLiteral("gst-launch-1.0"),
-        QProcess::splitCommand(QStringLiteral("-q fdsrc fd=0 do-timestamp=true ! video/x-h264,stream-format=byte-stream ! h264parse ! decodebin"
-                                              " ! videoconvert ! video/x-raw,format=RGB ! pnmenc ! fdsink fd=1 sync=false")));
+        QProcess::splitCommand(QStringLiteral("-q fdsrc fd=0 do-timestamp=true ! video/x-h264,stream-format=byte-stream ! h264parse ! %1"
+                                              " ! videoconvert ! video/x-raw,format=RGB ! pnmenc ! fdsink fd=1 sync=false")
+                                   .arg(decoder())));
+    qCInfo(LOG) << "[video] the peer's pictures are decoded by" << decoder();
 
     connect(capture_.get(), &Capture::encoded, this, &VideoLink::sendPicture);
     connect(capture_.get(), &Capture::seen, this, [this](const QImage &picture) {

@@ -11,6 +11,7 @@ AppDialog {
     property string page: "networks"
     // What was typed is still there on coming back to a page.
     property string number: ""
+    property bool fromArton: false
     property string email: ""
     property string server: "matrix.org"
     property string user: ""
@@ -39,6 +40,7 @@ AppDialog {
             SignIn.leave();
     }
     function begin(start, android) {
+        fromArton = page === "whatsapp-arton";
         SignIn.begin(start, !!android);
         go("progress");
     }
@@ -58,7 +60,7 @@ AppDialog {
     Loader {
         id: shown
         anchors.fill: parent
-        sourceComponent: ({ networks: networks, matrix: matrix, beeper: beeper, whatsapp: whatsapp, "whatsapp-android": android, telegram: telegram, progress: progress })[dialog.page]
+        sourceComponent: ({ networks: networks, matrix: matrix, beeper: beeper, whatsapp: routes, "whatsapp-web": whatsapp, "whatsapp-arton": arton, "whatsapp-android": android, telegram: telegram, progress: progress })[dialog.page]
     }
 
     component Page: Scroller {
@@ -126,21 +128,57 @@ AppDialog {
     }
 
     Component {
+        id: routes
+        WhatsappRoutes { onNext: tag => dialog.go(tag) }
+    }
+    Component {
+        id: arton
+        Page {
+            NetworkHead { of: "whatsapp"; help: T.of("Opens the app in a view of its own and types the code there.") }
+            NumberEntry {
+                text: dialog.number
+                onTextChanged: dialog.number = text
+                onGiven: digits => dialog.begin({ kind: "whatsapp_code", phone: digits })
+                Component.onCompleted: take()
+            }
+        }
+    }
+    Component {
         id: whatsapp
         Page {
-            NetworkHead { of: "whatsapp" }
-            // Where it is on this very device, that way before all others.
+            NetworkHead { of: "whatsapp"; help: T.of("Confluence as a linked device of the WhatsApp on your phone.") }
+            // Where the WhatsApp of the phone is on this very device: two ways
+            // that need no second screen, each under its own name and only
+            // where its Android is. The ways for another phone come after them.
             Group {
-                visible: SignIn.androidHere
+                visible: SignIn.artonHere || SignIn.androidHere
+                title: T.of("With the WhatsApp on this device")
+                NetworkRow {
+                    objectName: "wa-arton"
+                    visible: SignIn.artonHere
+                    sign: SignIn.networks[0].icon
+                    shade: SignIn.networks[0].color
+                    title: T.of("Take the session from WhatsApp in ARTON")
+                    subtitle: T.of("Opens the app in a view of its own and types the code there.")
+                    onClicked: dialog.go("whatsapp-arton")
+                }
                 NetworkRow {
                     objectName: "wa-android"
-                    readonly property var about: SignIn.networks[0]
-                    sign: about.icon
-                    shade: about.color
-                    title: T.of("Link from Android on this device")
-                    subtitle: T.of("Uses WhatsApp inside Waydroid or Andromeda")
+                    visible: SignIn.androidHere
+                    sign: SignIn.networks[0].icon
+                    shade: SignIn.networks[0].color
+                    title: T.of("Sync with WhatsApp in Andromeda")
+                    subtitle: T.of("Only to link: types the code into the app in Andromeda or Waydroid.")
                     onClicked: dialog.go("whatsapp-android")
                 }
+            }
+            Txt {
+                visible: SignIn.artonHere || SignIn.androidHere
+                width: parent.width
+                horizontalAlignment: Text.AlignHCenter
+                text: T.of("With another phone")
+                font.bold: true
+                color: Theme.dim
             }
             TwoWays {
                 scan: T.of("Link with a QR code")
@@ -153,7 +191,7 @@ AppDialog {
     Component {
         id: android
         Page {
-            NetworkHead { of: "whatsapp"; help: T.of("Uses WhatsApp inside Waydroid or Andromeda") }
+            NetworkHead { of: "whatsapp"; help: T.of("Only to link: types the code into the app in Andromeda or Waydroid.") }
             NumberEntry {
                 text: dialog.number
                 onTextChanged: dialog.number = text
@@ -273,6 +311,7 @@ AppDialog {
     Component {
         id: progress
         LinkProgress {
+            fromArton: dialog.fromArton
             narrow: dialog.narrow
             onElsewhere: {
                 dialog.trail = SignIn.network ? ["networks"] : [];

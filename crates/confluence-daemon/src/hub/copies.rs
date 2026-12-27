@@ -78,6 +78,10 @@ pub(super) struct Copies {
 }
 
 impl Hub {
+    pub(super) fn whatsapp_copying(&self) -> bool {
+        lock(&self.copies.now).as_ref().is_some_and(|(_, account)| !self.active_chat(account, ""))
+    }
+
     /// Every linked account with its network.
     pub(super) fn linked(&self) -> Vec<Linked> {
         lock(&self.accounts).iter().filter(|e| !e.provisional).map(|e| (e.account.id.clone(), e.account.protocol)).collect()
@@ -87,7 +91,7 @@ impl Hub {
     pub(super) fn takers(&self) -> Vec<Target> {
         lock(&self.accounts)
             .iter()
-            .filter(|e| !e.provisional && e.account.state == AccountState::Online)
+            .filter(|e| !e.provisional && e.account.state == AccountState::Online && self.active_chat(&e.account.id, ""))
             .filter_map(|e| Some(Target { account: e.account.id.clone(), network: e.account.protocol, backend: e.backend.clone()? }))
             .collect()
     }
@@ -200,6 +204,9 @@ impl Hub {
     /// Waits for an account's answer about a sticker, for as long as a copy
     /// may take.
     async fn answered(&self, sticker: &str, account: &str, work: impl Future<Output = Result<()>>) -> Answer {
+        if !self.active_chat(account, "") {
+            return Answer::Wait(PAUSE);
+        }
         let key = (sticker.to_string(), account.to_string());
         let error = match tokio::time::timeout(TIMEOUT, work).await {
             Ok(Ok(())) => {
@@ -903,6 +910,19 @@ impl Hub {
     pub(super) fn forget_copies_of(&self, account: &str) {
         self.forget_asked(|_, of| of == account);
         lock(&self.copies.paused).remove(account);
+    }
+
+    /// An account goes on under the id of another: what `from` held, `into`
+    /// holds.
+    pub(super) fn hand_stickers_over(&self, from: &str, into: &str) {
+        self.change_stickers(|s| {
+            for holders in [&mut s.accounts, &mut s.mirrored_accounts] {
+                if holders.iter().any(|id| id == from) {
+                    holders.retain(|id| id != from && id != into);
+                    holders.push(into.to_string());
+                }
+            }
+        });
     }
 
     fn change_stickers(&self, change: impl Fn(&mut Sticker)) {

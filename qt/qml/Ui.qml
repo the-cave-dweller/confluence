@@ -7,6 +7,7 @@ import Confluence
 QtObject {
     // Set by the window once it is made.
     property var host
+    function shareWhatsapp(path) { host.official("share", path); }
 
     // What covers the window, the one on top at the end. A short note is shown
     // over the one the user looks at, so each screen says when it opens and

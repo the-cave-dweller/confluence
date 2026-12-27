@@ -69,6 +69,21 @@ private Q_SLOTS:
         QCOMPARE(Lamp::of(account("error"), true), (Lamp{"off", text("Paused")}));
     }
 
+    void theNoticeOfAnAccountToLinkAgainGoesOnceItWasSeen()
+    {
+        // A service of this version: the notice is of the accounts.
+        p_->link.start();
+        QTRY_VERIFY(p_->settings.known());
+        p_->accounts.replace({account("needs_login")});
+        QVERIFY(p_->accounts.notice().endsWith(text("Needs to be linked again")));
+        p_->accounts.relinkSeen();
+        QCOMPARE(p_->accounts.notice(), QString());
+        // It is linked, and then that happens again.
+        p_->accounts.replace({account("online")});
+        p_->accounts.replace({account("needs_login")});
+        QVERIFY(p_->accounts.notice().endsWith(text("Needs to be linked again")));
+    }
+
     void noNetworkIsConnectedThroughAnAccountThatIsNot()
     {
         const QJsonObject on{{"connected", true}}, off{{"connected", false}};

@@ -89,6 +89,65 @@ fn read(file: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Fit one library WebP to an Android sticker pack. Never turn an animated
+/// selection into a still without the user's knowledge. Preserve compatible
+/// bytes, including the original frame timing, whenever possible.
+pub fn pack_webp(bytes: &[u8], animated: bool) -> Result<Vec<u8>> {
+    use frames::{SIDE, pad};
+    use image::{ImageDecoder, codecs::webp::WebPDecoder};
+    ensure!(bytes.len() as u64 <= MAX_INPUT, "Sticker too large");
+    let decoder = WebPDecoder::new(std::io::Cursor::new(bytes))?;
+    ensure!(decoder.has_animation() == animated, "Sticker type changed");
+    let square = decoder.dimensions() == (SIDE as u32, SIDE as u32);
+    let limit = if animated {
+        WHATSAPP_ANIMATED_BYTES
+    } else {
+        WHATSAPP_STILL_BYTES
+    };
+    // Walk RIFF chunk boundaries without decoding every frame into memory.
+    let mut offset = 12usize;
+    let mut total = 0u64;
+    let mut timing_ok = true;
+    let mut frame_count = 0;
+    while offset + 8 <= bytes.len() {
+        let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into()?) as usize;
+        let end = offset + 8 + size;
+        ensure!(end <= bytes.len(), "Invalid WebP chunk");
+        if &bytes[offset..offset + 4] == b"ANMF" {
+            ensure!(size >= 16, "Invalid WebP frame");
+            let p = &bytes[offset + 20..offset + 23];
+            let ms = u32::from_le_bytes([p[0], p[1], p[2], 0]);
+            timing_ok &= ms >= WHATSAPP_MIN_FRAME_MS as u32;
+            total += u64::from(ms);
+            frame_count += 1;
+        }
+        offset = end + (size & 1);
+    }
+    ensure!(
+        !animated || (frame_count > 1 && total <= WHATSAPP_MAX_DURATION_MS as u64),
+        "Invalid animation duration"
+    );
+    if square && bytes.len() <= limit && timing_ok {
+        return Ok(bytes.to_vec());
+    }
+    let _turn = turn();
+    let mut clip = webp::decode(bytes, 12.0, WHATSAPP_MAX_DURATION_MS)?;
+    if (clip.width, clip.height) != (SIDE, SIDE) {
+        for frame in &mut clip.frames {
+            *frame = pad(frame, clip.width, clip.height, (SIDE, SIDE));
+        }
+        clip.width = SIDE;
+        clip.height = SIDE;
+    }
+    let out = webp::animate(&clip)?;
+    let result = WebPDecoder::new(std::io::Cursor::new(&out))?;
+    ensure!(
+        out.len() <= limit && result.has_animation() == animated,
+        "Cannot preserve sticker type"
+    );
+    Ok(out)
+}
+
 /// The animated formats that are converted to WebP.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Animated {

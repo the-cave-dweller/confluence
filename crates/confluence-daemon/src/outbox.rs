@@ -784,6 +784,10 @@ pub(crate) struct Outbox {
 }
 
 impl Outbox {
+    pub(crate) fn whatsapp_busy(&self, hub: &Hub) -> bool {
+        lock(&self.flights).iter().any(|f| !hub.active_chat(&f.account, &f.chat))
+    }
+
     pub fn with(timing: Timing) -> Self {
         Outbox { timing, ..Outbox::default() }
     }
@@ -908,6 +912,7 @@ impl Hub {
     /// `new_chat`: the chat need not be known here.
     pub(crate) fn queue(&self, account: &str, chat: &str, item: Outgoing, options: SendOptions, new_chat: bool) -> Result<Message> {
         let about = self.account(account).ok_or_else(|| anyhow!(NO_ACCOUNT))?;
+        self.require_chat(account, chat)?;
         if self.is_paused(account) {
             bail!(PAUSED);
         }
@@ -1351,7 +1356,7 @@ impl Hub {
             return (next, id);
         }
         let (about, stored) = (self.account(account), store.chat(account, chat).ok().flatten());
-        let paused = self.is_paused(account);
+        let paused = self.is_paused(account) || !self.active_chat(account, chat);
         match gate(&row, about.as_ref(), stored.as_ref(), paused, now_ms(), &self.outbox.timing) {
             Gate::End => over(),
             Gate::Hold { code, at } => {
@@ -1547,7 +1552,7 @@ impl Hub {
         };
         let offline = |e: anyhow::Error| SendFailed { code: fail::OFFLINE, detail: Some(e.to_string()), retry_at: None }.into();
         // The network was given nothing.
-        Some(self.backend(&row.account).map_err(offline).map(|backend| (backend, chat, item, options)))
+        Some(self.require_chat(&row.account, &chat).and_then(|()| self.backend(&row.account)).map_err(offline).map(|backend| (backend, chat, item, options)))
     }
 
     /// Waits until a backend is through with what it was given: until it says
@@ -1660,7 +1665,7 @@ impl Hub {
         }
         let next = lock(&self.store).outbox_media_ahead(account, AHEAD).unwrap_or_default();
         for row in next {
-            if lock(&self.outbox.prepared).insert(of(&row)) {
+            if self.active_chat(account, &row.chat) && lock(&self.outbox.prepared).insert(of(&row)) {
                 self.transfers.spawn(self.arc().prepare(row));
             }
         }
@@ -1680,7 +1685,7 @@ impl Hub {
             let (flight, signal) = self.take_off(&row, Way::Ahead);
             (row, flight, signal)
         };
-        let given = match self.backend(&row.account) {
+        let given = match self.require_chat(&row.account, &row.chat).and_then(|()| self.backend(&row.account)) {
             Ok(backend) => {
                 let filled = |(local, file): (&str, &OutgoingMedia)| OutgoingMedia { local_id: Some(local.into()), ..file.clone() };
                 let (chat, files): (_, Vec<_>) = (row.chat.clone(), row.files().into_iter().map(filled).collect());
@@ -1955,6 +1960,7 @@ impl Hub {
     /// other keeps the time that was chosen for it, unless that has passed.
     pub(crate) fn retry(&self, account: &str, chat: &str, id: &str) -> Result<Message> {
         self.account(account).ok_or_else(|| anyhow!(NO_ACCOUNT))?;
+        self.require_chat(account, chat)?;
         if self.is_paused(account) {
             bail!(PAUSED);
         }

@@ -1692,9 +1692,9 @@ impl ChatView {
     }
 
     /// The linked accounts changed.
-    pub fn set_accounts(&self, accounts: &[Account]) {
+    pub fn set_accounts(&self, accounts: &[Account], sticker_targets: &[Account]) {
         self.state.borrow_mut().accounts = accounts.to_vec();
-        self.stickers.set_accounts(accounts);
+        self.stickers.set_accounts(sticker_targets);
         if self.key().is_some() {
             self.dress_buttons();
         }

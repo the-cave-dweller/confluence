@@ -31,6 +31,8 @@ pub struct About<'a> {
     pub small: Option<gdk::Texture>,
     /// Sends it, where there is a conversation to send it to.
     pub send: Option<Box<dyn Fn()>>,
+    /// Sharing leaves recipient selection and confirmation to the official app.
+    pub official: bool,
 }
 
 struct Preview {
@@ -111,6 +113,13 @@ pub fn open(parent: &impl IsA<gtk::Widget>, sticker: &Rc<Sticker>, about: About)
     column.add_css_class("sticker-preview");
     for part in [frame.upcast_ref::<gtk::Widget>(), line.upcast_ref(), send.upcast_ref(), acts.upcast_ref()] {
         column.append(part);
+    }
+    let path = std::path::PathBuf::from(&sticker.path);
+    if about.official && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("webp")) && path.is_file() {
+        let share = gtk::Button::with_label(tr("Share on WhatsApp · ARTON"));
+        share.add_css_class("pill");
+        share.connect_clicked(move |button| crate::official::share(button, &path));
+        column.append(&share);
     }
     let header = adw::HeaderBar::new();
     header.set_show_title(false);

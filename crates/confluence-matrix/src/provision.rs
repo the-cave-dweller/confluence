@@ -223,15 +223,15 @@ impl Session {
         if !self.beeper {
             return Vec::new();
         }
-        let known = lock(&self.networks).logins.clone();
-        if let Some(logins) = known {
-            return logins;
-        }
-        // It has not been asked for yet.
-        if let Err(e) = self.read_bridges().await {
+        let unknown = lock(&self.networks).logins.is_none();
+        if unknown && let Err(e) = self.read_bridges().await {
             log::debug!("[matrix] the bridges of {} are not known: {e:#}", self.account);
         }
-        lock(&self.networks).logins.clone().unwrap_or_default()
+        // Keep the authoritative list intact. A mode change must take
+        // effect immediately, including for cached contacts and pack lists.
+        let mut logins = lock(&self.networks).logins.clone().unwrap_or_default();
+        logins.retain(|login| self.host.uses_bridge(&login.network));
+        logins
     }
 
     async fn ask_login(
@@ -253,6 +253,9 @@ impl Session {
         about: Option<(&str, &str)>,
         body: Option<&Value>,
     ) -> Result<Value, Failed> {
+        if !self.host.uses_bridge(&login.network) {
+            return Err(Failed::without_answer());
+        }
         let mut whole =
             vec!["_matrix", "client", "unstable", "com.beeper.bridge", &login.bridge, "_matrix", "provision", "v3"];
         whole.extend_from_slice(path);
@@ -333,7 +336,7 @@ impl Session {
                 }
             }
         }
-        found.extend(known.into_iter().filter(|offer| silent.contains(&offer.network)));
+        found.extend(known.into_iter().filter(|offer| silent.contains(&offer.network) || !self.host.uses_bridge(&offer.network)));
         let mut seen = HashSet::new();
         found.retain(|offer| seen.insert(offer.url.clone()));
         (found, complete)

@@ -284,6 +284,7 @@ async fn over_to(hub: &Hub, fake: &Fake, network: &str, sticker: &Sticker) -> (M
 async fn a_sticker_becomes_what_is_taken_behind_the_bridge() {
     let _guard = lock(&ENV);
     let (hub, fake, _dir) = queue_with("queue-sticker", true, quick());
+    crate::hub::tests::set(&hub, serde_json::json!({"accounts":{"whatsapp":"matrix"}})).await.unwrap();
     let sides = |path: &str| image::image_dimensions(path).unwrap();
     let small = crate::stickers::tests::webp_of(100, 40);
     let (small, _) = crate::stickers::add_bytes(&hub.store, &small, false, 0, None).unwrap();
@@ -1169,6 +1170,7 @@ async fn offline_while_the_state_is_online_is_tried_again() {
 /// what is answered once it is back.
 async fn over_a_bridge(name: &str) -> (Arc<Hub>, Arc<Fake>, Folder, Message) {
     let (hub, fake, dir) = queue_with(name, true, quick());
+    crate::hub::tests::set(&hub, serde_json::json!({"accounts":{"whatsapp":"matrix"}})).await.unwrap();
     ana(&hub, |chat| chat.network = Some("whatsapp".into()));
     bridge(&hub, true);
     let sent = say(&hub, "ana", "a");
@@ -1181,6 +1183,26 @@ async fn over_a_bridge(name: &str) -> (Arc<Hub>, Arc<Fake>, Folder, Message) {
 
 fn bridge(hub: &Hub, connected: bool) {
     hub.account_bridges("demo-1", vec![BridgeState { network: "whatsapp".into(), connected, ..Default::default() }]);
+}
+
+#[tokio::test]
+async fn a_waiting_portal_message_can_only_leave_on_its_original_route() {
+    let _guard = lock(&ENV);
+    let (hub, fake, _dir, sent) = over_a_bridge("queue-inactive").await;
+    let choose = |mode: &str| crate::hub::tests::set(&hub, serde_json::json!({"accounts": {"whatsapp": mode}}));
+    choose("bridge").await.unwrap();
+    bridge(&hub, true);
+    nothing_more().await;
+    assert!(fake.sending().is_empty());
+    assert_eq!(tokens(&fake), [sent.id.clone()]);
+    choose("matrix").await.unwrap();
+    is_given(&fake, &sent).await;
+    // The user cannot switch again while the network is still sending.
+    assert!(choose("arton").await.is_err());
+    assert_eq!(hub.whatsapp_mode(), WhatsappMode::Matrix);
+    fake.answer(&sent.id, Ok("m1".into()));
+    is_sent(&hub, &sent).await;
+    assert_eq!(tokens(&fake), [sent.id.clone(), sent.id.clone()]);
 }
 
 #[tokio::test]

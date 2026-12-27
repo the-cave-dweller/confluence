@@ -43,6 +43,8 @@ class SignIn : public QObject
     Q_PROPERTY(QVariantMap account READ account NOTIFY stepChanged)
     // WhatsApp for Android runs on this very device.
     Q_PROPERTY(bool androidHere READ androidHere CONSTANT)
+    // ARTON, which runs the WhatsApp of Android on this system, is here.
+    Q_PROPERTY(bool artonHere READ artonHere CONSTANT)
     // The code goes to that WhatsApp, not to another phone.
     Q_PROPERTY(bool android READ android NOTIFY stepChanged)
     Q_PROPERTY(bool typing READ typing NOTIFY typingChanged)
@@ -75,6 +77,7 @@ public:
     bool copied() const { return copied_.isActive(); }
     QVariantMap account() const { return account_; }
     bool androidHere() const;
+    bool artonHere() const;
     bool android() const { return route_ == steps::Route::WhatsappAndroid; }
     bool typing() const { return typing_; }
     bool askTelegram() const { return askTelegram_; }

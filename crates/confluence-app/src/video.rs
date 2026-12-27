@@ -100,6 +100,27 @@ fn encoder() -> Option<&'static str> {
     .map(|(_, description)| description)
 }
 
+/// The size of the pictures sent: as large as fits into 640 by 640 with the
+/// proportion of the camera, which on a phone is higher than wide, in square
+/// pixels and even numbers, as the encoders want them. Naming a width and a
+/// height here would press every camera into that shape.
+const SIZE: &str = "video/x-raw,pixel-aspect-ratio=1/1,width=[2,640,2],height=[2,640,2]";
+
+/// What turns the peer's H.264 into pictures in ordinary memory. A decoder
+/// of the device itself, which `decodebin` would take first on a phone, keeps
+/// its pictures where nothing here can read them, and none is shown.
+fn h264_decoder() -> &'static str {
+    [
+        // One thread: more of them hold pictures back.
+        ("avdec_h264", "avdec_h264 max-threads=1"),
+        ("openh264dec", "openh264dec"),
+        ("droidvdec", "droidvdec ! video/x-raw,format=I420"),
+    ]
+    .into_iter()
+    .find(|(name, _)| gst::ElementFactory::find(name).is_some())
+    .map_or("decodebin", |(_, description)| description)
+}
+
 /// Turns an RGBA picture clockwise by `turns` quarter turns. Returns the
 /// pixels without padding between the rows, and the new width and height;
 /// `None` when the picture is not as large as it says.
@@ -204,8 +225,7 @@ fn capture(shot: &Shot, eye: &Eye, came: mpsc::SyncSender<()>) -> Result<gst::Pi
         _ => "! videoflip method=counterclockwise",
     };
     let description = format!(
-        "videoconvert ! videoscale ! videorate \
-         ! video/x-raw,width=640,height=480,framerate=15/1 {turn} ! tee name=t \
+        "videoconvert ! videoscale ! videorate ! {SIZE},framerate=15/1 {turn} ! tee name=t \
          t. ! queue leaky=downstream max-size-buffers=2 ! videoconvert ! video/x-raw,format=RGBA \
             ! appsink name=preview max-buffers=1 drop=true sync=false \
          t. ! queue leaky=downstream max-size-buffers=4 ! videoconvert ! video/x-raw,format=I420 ! {encoder} \
@@ -437,14 +457,25 @@ impl VideoLink {
         let writer = Arc::new(Mutex::new(socket.try_clone()?));
         let (tx, rx) = async_channel::bounded::<ToScreen>(4);
 
-        let decoder = gst::parse::launch(
+        let decoder = gst::parse::launch(&format!(
             "appsrc name=src is-live=true do-timestamp=true format=time \
                caps=video/x-h264,stream-format=byte-stream,alignment=au \
-             ! h264parse ! decodebin ! videoconvert ! video/x-raw,format=RGBA \
+             ! h264parse ! {} ! videoconvert ! video/x-raw,format=RGBA \
              ! appsink name=sink max-buffers=2 drop=true sync=false",
-        )?
+            h264_decoder()
+        ))?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow!("the decoder is not a pipeline"))?;
+        log::info!("[video] the peer's pictures are decoded by {}", h264_decoder());
+        // Without this a decoder that fails leaves an empty screen and no word.
+        if let Some(bus) = decoder.bus() {
+            bus.set_sync_handler(|_, message| {
+                if let gst::MessageView::Error(e) = message.view() {
+                    log::warn!("[video] decoder: {} ({})", e.error(), e.debug().unwrap_or_default());
+                }
+                gst::BusSyncReply::Drop
+            });
+        }
         // Quarter turns to give the peer's pictures, as the peer last said.
         let turns = Arc::new(AtomicU8::new(0));
         forward_pictures(&decoder, "sink", Shown::Remote(turns.clone()), tx.clone())?;

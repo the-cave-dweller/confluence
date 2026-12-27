@@ -615,6 +615,9 @@ impl Hub {
         let mut kinds: HashMap<(String, String), ChatKind> = HashMap::new();
         let mut late = Vec::new();
         for key in wanted {
+            if !self.active_chat(&key.account, &key.chat) {
+                continue;
+            }
             // As it is now: it was some moments ago that it was looked at.
             let Some(stored) = self.get_message(&key.account, &key.chat, &key.message) else { continue };
             let Content::Media(media) = &stored.content else { continue };
@@ -1321,7 +1324,7 @@ impl Hub {
         let state = |phase| if phase == Phase::Waiting { TransferState::Waiting } else { TransferState::Running };
         let downloads = queue.items.iter().map(|(key, item)| (item.number, item.transfer(key, state(item.phase))));
         let uploads = queue.uploads.iter().map(|(key, upload)| (upload.number, upload.transfer(key, state(upload.phase))));
-        let mut all: Vec<_> = downloads.chain(uploads).collect();
+        let mut all: Vec<_> = downloads.chain(uploads).filter(|(_, t)| self.active_chat(&t.account, &t.chat)).collect();
         all.sort_by_key(|(number, _)| *number);
         Reply::Transfers { transfers: all.into_iter().map(|(_, transfer)| transfer).collect() }
     }

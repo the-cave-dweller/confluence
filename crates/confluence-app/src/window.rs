@@ -173,6 +173,9 @@ pub struct MainWindow {
     search: gtk::SearchEntry,
     search_bar: gtk::SearchBar,
     banner: adw::Banner,
+    /// The accounts whose need of being linked again the user has seen in the
+    /// accounts: the banner does not say it again, until it happens again.
+    relink_seen: RefCell<std::collections::HashSet<String>>,
     chat_view: Rc<ChatView>,
     call_screen: Rc<CallScreen>,
     player: Rc<Player>,
@@ -480,6 +483,7 @@ impl MainWindow {
         // Sidebar: header, banner, search, list.
         let menu = gio::Menu::new();
         menu.append(Some(tr("Settings")), Some("app.settings"));
+        menu.append(Some(tr("WhatsApp")), Some("app.whatsapp"));
         menu.append(Some(tr("Sticker manager")), Some("app.stickers"));
         menu.append(Some(tr("About Confluence")), Some("app.about"));
         let menu_button = gtk::MenuButton::new();
@@ -643,6 +647,7 @@ impl MainWindow {
             search,
             search_bar,
             banner,
+            relink_seen: RefCell::default(),
             chat_view,
             call_screen,
             player,
@@ -852,11 +857,20 @@ impl MainWindow {
             let Some(this) = weak.upgrade() else { return };
             // A locked account goes straight to its recovery key; anything
             // else is sorted out in the accounts list.
-            let reconnect = this.accounts.borrow().iter().any(|a| a.state == AccountState::NeedsLogin);
+            let unlinked: Vec<String> =
+                this.accounts.borrow().iter().filter(|a| a.state == AccountState::NeedsLogin).map(|a| a.id.clone()).collect();
+            let reconnect = unlinked.iter().any(|id| !this.relink_seen.borrow().contains(id));
             let locked = this.accounts.borrow().iter().find(|a| a.needs_verification).map(|a| a.id.clone());
             match locked {
                 Some(account) if !reconnect => settings::ask_recovery_key(&this.window, &this.client, &account, this.toast.clone()),
-                _ => this.show_settings(Some(Page::Accounts)),
+                _ => {
+                    // The accounts say it from here on: the banner has done its part.
+                    if reconnect {
+                        this.relink_seen.borrow_mut().extend(unlinked);
+                        this.refresh_status();
+                    }
+                    this.show_settings(Some(Page::Accounts));
+                }
             }
         });
         let weak = this.me.clone();
@@ -914,7 +928,7 @@ impl MainWindow {
     /// Has the menu lead to the list of the keys, where there is a keyboard.
     fn offer_keys(&self, wide: bool) {
         // After the settings and the stickers.
-        const PLACE: i32 = 2;
+        const PLACE: i32 = 3;
         let is_there = self.menu.n_items() > PLACE + 1;
         if wide && !is_there {
             self.menu.insert(PLACE, Some(tr("Keyboard shortcuts")), Some("app.shortcuts"));
@@ -1739,13 +1753,15 @@ impl MainWindow {
         self.call_screen.settings(&settings.calls);
         self.chat_view.want_previews(settings.privacy.link_previews);
         self.chat_view.enter_sends(settings.composer.enter_sends);
+        let route_changed = self.told.borrow().as_ref().map(|(s, _)| s.accounts.whatsapp) != Some(settings.accounts.whatsapp);
         self.chat_view.group_stickers(settings.stickers.grouping);
         if let Some(manager) = self.sticker_manager.borrow().as_ref() {
             manager.set_grouping(settings.stickers.grouping);
+            manager.set_official(settings.accounts.whatsapp == WhatsappMode::Arton);
         }
         *self.kept.borrow_mut() = Some(Choice::remembered(&settings.interface));
         *self.told.borrow_mut() = Some((settings, status));
-        if changed {
+        if changed || route_changed {
             // No conversation begins from an account that is paused.
             self.refresh_status();
         }
@@ -1933,9 +1949,10 @@ impl MainWindow {
     /// Shows the current state everywhere. The sidebar follows in a moment,
     /// and once for all that is told until then.
     fn refresh_status(&self) {
-        self.chat_view.set_accounts(&self.accounts.borrow());
+        let targets = self.sticker_accounts();
+        self.chat_view.set_accounts(&self.accounts.borrow(), &targets);
         if let Some(manager) = self.sticker_manager.borrow().as_ref() {
-            manager.set_accounts(&self.accounts.borrow());
+            manager.set_accounts(&targets);
         }
         if self.stale.replace(true) {
             return;
@@ -2039,13 +2056,15 @@ impl MainWindow {
             self.heading.show(&if self.linked.get() { tabs::trouble(accounts) } else { Trouble::default() });
         }
 
+        // One that is linked, or gone, is told of when it happens again.
+        self.relink_seen.borrow_mut().retain(|id| accounts.iter().any(|a| a.id == *id && a.state == AccountState::NeedsLogin));
         let (title, button) = if !self.linked.get() {
             // The page says it, or it is still early to say so.
             let told = matches!(side, Side::Loading | Side::OutOfReach);
             (if told { String::new() } else { tr("Background service not reachable").to_string() }, None)
         } else if self.mismatch.get() {
             (tr("The background service is from another version of Confluence. Restart it or the device.").to_string(), None)
-        } else if let Some(a) = accounts.iter().find(|a| a.state == AccountState::NeedsLogin) {
+        } else if let Some(a) = accounts.iter().find(|a| a.state == AccountState::NeedsLogin && !self.relink_seen.borrow().contains(&a.id)) {
             (format!("{} · {}", a.label, tr("Needs to be linked again")), Some(tr("Accounts")))
         } else if accounts.iter().any(|a| a.needs_verification) {
             (tr("Encrypted history is locked").to_string(), Some(tr("Unlock")))
@@ -2195,6 +2214,10 @@ impl MainWindow {
         }
     }
 
+    pub fn show_whatsapp(&self) {
+        self.link_account(&self.window, At::Network("whatsapp"), self.toast.clone());
+    }
+
     pub fn show_login(&self) {
         self.link_account(&self.window, At::Networks, self.toast.clone());
     }
@@ -2279,9 +2302,17 @@ impl MainWindow {
         self.chats.borrow().get(&(account.to_string(), chat.to_string())).cloned()
     }
 
+    /// A saved companion session is not a sync target while another route is active.
+    fn sticker_accounts(&self) -> Vec<Account> {
+        let direct = !self.client.has(feature::WHATSAPP_MODE)
+            || self.told.borrow().as_ref().is_some_and(|(s, _)| s.accounts.whatsapp == WhatsappMode::Bridge);
+        self.accounts.borrow().iter().filter(|a| direct || a.protocol != Protocol::Whatsapp).cloned().collect()
+    }
+
     pub fn show_stickers(&self) {
         let grouping = self.told.borrow().as_ref().map(|(settings, _)| settings.stickers.grouping).unwrap_or_default();
-        let manager = StickerManager::new(self.client.clone(), &self.accounts.borrow(), grouping, self.toast.clone());
+        let official = self.told.borrow().as_ref().is_some_and(|(s, _)| s.accounts.whatsapp == WhatsappMode::Arton);
+        let manager = StickerManager::new(self.client.clone(), &self.sticker_accounts(), grouping, official, self.toast.clone());
         let weak = self.me.clone();
         manager.on_closed(move || {
             if let Some(this) = weak.upgrade() {
