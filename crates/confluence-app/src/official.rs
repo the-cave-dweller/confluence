@@ -200,6 +200,12 @@ pub fn add_pack(parent: &impl IsA<gtk::Widget>, name: &str, ids: Vec<String>) {
     present(parent, json!({"action":"stickers","pack":{"name":name,"ids":ids}}), None);
 }
 
+/// Asks WhatsApp about the next pack that waits for the user: of this one of the
+/// library, or of any with an empty id.
+pub fn approve(parent: &impl IsA<gtk::Widget>, pack: &str) {
+    present(parent, json!({"action":"stickers","pack":{"source":pack}}), None);
+}
+
 pub fn open(parent: &impl IsA<gtk::Widget>) {
     present(parent, json!({"action":"layout"}), None);
 }

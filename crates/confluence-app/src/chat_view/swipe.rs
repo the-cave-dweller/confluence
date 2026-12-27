@@ -141,7 +141,7 @@ impl ChatView {
     /// The message at a point of the list that can be answered, with its row
     /// and what holds its bubble. That of an album is its first one.
     fn at(&self, x: f64, y: f64) -> Option<(String, Row, gtk::Widget)> {
-        if !self.writes() {
+        if !self.answers() {
             return None;
         }
         let picked = self.list.pick(x, y, gtk::PickFlags::DEFAULT)?;
@@ -243,7 +243,7 @@ impl ChatView {
             let chosen = answers(pull.by.get());
             this.let_go(&pull);
             // As it is by now.
-            if let Some(m) = this.message(&pull.id).filter(|m| chosen && this.writes() && message_menu::can_reply(m)) {
+            if let Some(m) = this.message(&pull.id).filter(|m| chosen && this.answers() && message_menu::can_reply(m)) {
                 this.set_reply(Some(m));
             }
         });

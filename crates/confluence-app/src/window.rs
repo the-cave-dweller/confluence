@@ -2304,9 +2304,16 @@ impl MainWindow {
 
     /// A saved companion session is not a sync target while another route is active.
     fn sticker_accounts(&self) -> Vec<Account> {
-        let direct = !self.client.has(feature::WHATSAPP_MODE)
-            || self.told.borrow().as_ref().is_some_and(|(s, _)| s.accounts.whatsapp == WhatsappMode::Bridge);
-        self.accounts.borrow().iter().filter(|a| direct || a.protocol != Protocol::Whatsapp).cloned().collect()
+        let told = self.told.borrow();
+        let mode = told.as_ref().map(|(s, _)| s.accounts.whatsapp).unwrap_or_default();
+        let direct = !self.client.has(feature::WHATSAPP_MODE) || mode == WhatsappMode::Bridge;
+        // The one in ARTON takes packs, whether or not its chats are here.
+        let takes = |a: &&Account| match a.protocol {
+            Protocol::Whatsapp if a.id == NATIVE_WHATSAPP => mode == WhatsappMode::Arton,
+            Protocol::Whatsapp => direct,
+            _ => true,
+        };
+        self.accounts.borrow().iter().filter(takes).cloned().collect()
     }
 
     pub fn show_stickers(&self) {

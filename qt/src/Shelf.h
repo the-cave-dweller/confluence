@@ -25,6 +25,8 @@ struct Sticker {
 struct PackPresence {
     QString network, state, reason;
     int count = 0;
+    // Packs of WhatsApp it was made into that the user has yet to accept there.
+    int waiting = 0;
 };
 
 struct StickerPack {
@@ -123,6 +125,8 @@ struct Mark {
         PutOn,
         // `says` why it is not possible; another tap tries again.
         Tell,
+        // WhatsApp waits for a yes to the pack that it `says`, or to any.
+        Approve,
         Nothing,
     };
     QString network;

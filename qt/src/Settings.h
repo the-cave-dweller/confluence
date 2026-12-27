@@ -42,6 +42,8 @@ public:
     // once more: a converter may have been installed.
     Q_INVOKABLE void ask();
     Q_INVOKABLE void chooseWhatsapp(const QString &mode);
+    // Of the one in ARTON: its chats here, or only its own interface.
+    Q_INVOKABLE void chooseNativeChats(bool chats);
     // One of them, by its group and key: `storage.images_days`.
     Q_INVOKABLE QVariant value(const QString &name) const;
     // Changes that one and no other.
@@ -60,6 +62,7 @@ Q_SIGNALS:
     void toast(const QString &text);
 
 private:
+    void chooseRoute(const QJsonObject &accounts);
     struct Change {
         QJsonObject changes;
         bool quietly = false;

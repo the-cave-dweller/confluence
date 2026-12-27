@@ -16,6 +16,14 @@ QString nameFor(const QString &protocol, const QJsonArray &accounts);
 QString icon(const QString &protocol);
 // The networks with a linked account, each once, in the order linked.
 QStringList linked(const QJsonArray &accounts);
+// The WhatsApp that runs in ARTON, which takes whole packs and no stickers by
+// themselves, and the networks that do take those.
+bool isNative(const QJsonObject &account);
+bool hasNative(const QJsonArray &accounts);
+QStringList forStickers(const QJsonArray &accounts);
+// Whether the WhatsApp connection in use is the one of this account. The
+// accounts of other networks have nothing to do with it.
+bool uses(const QJsonObject &account, const QJsonObject &settings);
 
 // The network of one account, by the name the user knows it by.
 QString accountName(const QJsonObject &account);

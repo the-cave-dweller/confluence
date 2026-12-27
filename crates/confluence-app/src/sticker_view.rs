@@ -878,6 +878,17 @@ impl StickerView {
             Step::Nothing => {}
             Step::PutOn => self.put(&section, network, true),
             Step::TakeOff => self.put(&section, network, false),
+            Step::Approve(pack) => {
+                let choices = [("list-add-symbolic", tr("Add in WhatsApp…").to_string(), false), ("list-remove-symbolic", tr("Do not add it").to_string(), false)];
+                let (weak, section, pack) = (self.me.clone(), section.clone(), pack.clone());
+                sheet::choose(heading, &choices, move |at| {
+                    let Some(this) = weak.upgrade() else { return };
+                    match at {
+                        0 => crate::official::approve(&this.root, &pack),
+                        _ => this.put(&section, network, false),
+                    }
+                });
+            }
             Step::Tell(reason) => {
                 let of = (section.key.clone(), network);
                 if self.told.borrow_mut().remove(&of) {

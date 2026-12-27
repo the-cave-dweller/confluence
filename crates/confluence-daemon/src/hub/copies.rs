@@ -82,16 +82,22 @@ impl Hub {
         lock(&self.copies.now).as_ref().is_some_and(|(_, account)| !self.active_chat(account, ""))
     }
 
-    /// Every linked account with its network.
+    /// Every linked account with its network. The WhatsApp in ARTON takes whole
+    /// packs only, and by another way (`native_packs`).
     pub(super) fn linked(&self) -> Vec<Linked> {
-        lock(&self.accounts).iter().filter(|e| !e.provisional).map(|e| (e.account.id.clone(), e.account.protocol)).collect()
+        lock(&self.accounts)
+            .iter()
+            .filter(|e| !e.provisional && e.account.id != native::ACCOUNT)
+            .map(|e| (e.account.id.clone(), e.account.protocol))
+            .collect()
     }
 
     /// The accounts that are connected.
     pub(super) fn takers(&self) -> Vec<Target> {
         lock(&self.accounts)
             .iter()
-            .filter(|e| !e.provisional && e.account.state == AccountState::Online && self.active_chat(&e.account.id, ""))
+            .filter(|e| !e.provisional && e.account.id != native::ACCOUNT)
+            .filter(|e| e.account.state == AccountState::Online && self.active_chat(&e.account.id, ""))
             .filter_map(|e| Some(Target { account: e.account.id.clone(), network: e.account.protocol, backend: e.backend.clone()? }))
             .collect()
     }
@@ -100,7 +106,7 @@ impl Hub {
     fn connected_to(&self, network: Protocol) -> Vec<String> {
         lock(&self.accounts)
             .iter()
-            .filter(|e| !e.provisional && e.account.protocol == network && e.backend.is_some())
+            .filter(|e| !e.provisional && e.account.protocol == network && e.account.id != native::ACCOUNT && e.backend.is_some())
             .map(|e| e.account.id.clone())
             .collect()
     }

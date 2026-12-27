@@ -555,7 +555,7 @@ QVariant Conversation::look(const Item &item, int role) const
     case MenuRole:
         return kindOf(m) != QLatin1String("deleted") && kindOf(m) != QLatin1String("service");
     case AnswerRole:
-        return writes() && menu::canReply(m);
+        return answers() && menu::canReply(m);
     case FaceRole:
         return m["outgoing"].toBool() ? QString() : faces_.value(m["sender"].toString());
     case SenderColorRole:
@@ -2413,13 +2413,13 @@ menu::Gates Conversation::gatesOf(const QJsonObject &message) const
 {
     return {link_->has(QStringLiteral("resend")), link_->has(QStringLiteral("edit")), link_->has(QStringLiteral("forward")),
         link_->has(QStringLiteral("storage")), features(account())["edit"].toBool(), messages::isMedia(message) && hasFile(message), onefile::isOurs(message["content"]["path"].toString()),
-        !accounts_->empty(), writes()};
+        !networks::forStickers(accounts_->raw()).isEmpty(), answers()};
 }
 
 QVariantMap Conversation::menuOf(const QJsonObject &message) const
 {
     const QString path = message["content"]["path"].toString();
-    const QStringList linked = networks::linked(accounts_->raw());
+    const QStringList linked = networks::forStickers(accounts_->raw());
     QVariantList entries, details, keep;
     const QList<menu::Entry> offered = menu::entries(message, gatesOf(message));
     for (const menu::Entry entry : offered) {
@@ -2438,7 +2438,7 @@ QVariantMap Conversation::menuOf(const QJsonObject &message) const
         if (one["mine"].toBool())
             mine = one["emoji"].toString();
     return {{"account", account()}, {"chat", chat()}, {"message", message["id"].toString()}, {"entries", entries},
-        {"reacts", menu::canReact(message)}, {"mine", mine}, {"text", messages::textOf(message)}, {"path", path}, {"copyName", onefile::copyName(message)},
+        {"reacts", !textOnly() && menu::canReact(message)}, {"mine", mine}, {"text", messages::textOf(message)}, {"path", path}, {"copyName", onefile::copyName(message)},
         {"line", messages::oneLine(summary(message))},
         {"everyone", message["outgoing"].toBool() && message["status"].toString() != QLatin1String("failed") && features(account())["delete"].toBool()},
         {"atOnce", menu::deletesAtOnce(message)}, {"details", details}, {"keep", keep}};

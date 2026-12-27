@@ -1589,6 +1589,15 @@ impl ChatView {
             self.sticker_toggle.set_active(false);
         }
         self.bottom.set_visible(writes);
+        if self.is_text_only() {
+            self.sticker_toggle.set_active(false);
+        }
+        self.sticker_toggle.set_visible(!self.is_text_only());
+        if let Some(row) = self.sticker_toggle.parent() {
+            row.set_margin_start(if self.is_text_only() { 12 } else { 0 });
+        }
+        self.dress_action();
+        self.dress_attach();
         self.left.set_visible(!writes);
         if chat.membership != Membership::Member {
             self.leave_sheet();
@@ -2119,6 +2128,7 @@ impl ChatView {
         let recording = self.recording_look();
         let empty = self.text().trim().is_empty();
         let editing = self.state.borrow().editing.is_some();
+        let text_only = self.is_text_only();
         let microphone = ("audio-input-microphone-symbolic", tr("Record a voice message"));
         let send = "confluence-send-symbolic";
         let (icon, tip) = match recording {
@@ -2126,7 +2136,7 @@ impl ChatView {
             Some(recording::Look::Held) => microphone,
             Some(_) => (send, tr("Send recording")),
             None if editing => ("object-select-symbolic", tr("Edit")),
-            None if empty => microphone,
+            None if empty && !text_only => microphone,
             None => (send, tr("Send")),
         };
         motion::swap_icon(&self.action, icon);
@@ -2139,13 +2149,13 @@ impl ChatView {
             self.action.remove_css_class("held");
         }
         // A message cannot be changed into nothing.
-        self.action.set_sensitive(recording.is_some() || !(editing && empty));
+        self.action.set_sensitive(recording.is_some() || !((editing || text_only) && empty));
     }
 
     /// The button that attaches goes where the text needs its room.
     fn dress_attach(&self) {
         let written = self.entry.buffer().char_count() > 0;
-        self.attach.set_visible(composer::shows_attach(written, self.scroller.width()));
+        self.attach.set_visible(!self.is_text_only() && composer::shows_attach(written, self.scroller.width()));
     }
 
     fn text_changed(&self) {

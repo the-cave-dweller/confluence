@@ -14,7 +14,7 @@ Rectangle {
     // There is a recording, under way or waiting to be sent or discarded.
     readonly property bool recording: Recorder.look !== ""
     // Whether the button beside the entry records.
-    readonly property bool microphone: !recording && !writing && !Chat.editing
+    readonly property bool microphone: !recording && !writing && !Chat.editing && !Chat.textOnly
     readonly property bool narrow: Ui.host?.narrow ?? false
 
     color: Theme.window
@@ -205,6 +205,7 @@ Rectangle {
                                 id: stickers
                                 objectName: "stickers"
                                 anchors { left: parent.left; bottom: parent.bottom }
+                                visible: !Chat.textOnly
                                 name: panel.shown ? "keyboard" : "confluence-sticker-symbolic"
                                 text: T.of("Stickers")
                                 enabled: !Chat.editing
@@ -217,7 +218,7 @@ Rectangle {
                             }
                             Flickable {
                                 id: field
-                                anchors { left: stickers.right; right: attach.visible ? attach.left : parent.right; rightMargin: attach.visible ? 0 : 12; bottom: parent.bottom }
+                                anchors { left: stickers.visible ? stickers.right : parent.left; leftMargin: stickers.visible ? 0 : 12; right: attach.visible ? attach.left : parent.right; rightMargin: attach.visible ? 0 : 12; bottom: parent.bottom }
                                 height: Math.min(160, Math.max(44, entry.implicitHeight))
                                 clip: true
                                 boundsBehavior: Flickable.StopAtBounds
@@ -270,7 +271,7 @@ Rectangle {
                                 objectName: "attach"
                                 anchors { right: parent.right; bottom: parent.bottom }
                                 // On a small phone the text gets its room.
-                                visible: entry.length === 0 || composer.width >= 380
+                                visible: !Chat.textOnly && (entry.length === 0 || composer.width >= 380)
                                 name: "attach"
                                 text: T.of("Attach a file")
                                 // A text that is being changed takes none.
@@ -311,10 +312,10 @@ Rectangle {
                 rim: held ? -4 : 0
                 filled: true
                 name: composer.microphone || held ? "mic" : Chat.editing && !composer.recording ? "check" : "send"
-                text: held ? "" : composer.recording ? T.of("Send recording") : Chat.editing || composer.writing ? T.of("Send") : T.of("Record a voice message")
+                text: held ? "" : composer.recording ? T.of("Send recording") : Chat.editing || Chat.textOnly || composer.writing ? T.of("Send") : T.of("Record a voice message")
                 // The text of a message cannot become nothing: that is what
                 // deleting it is for.
-                enabled: composer.recording || !Chat.editing || composer.writing
+                enabled: composer.recording || !(Chat.editing || Chat.textOnly) || composer.writing
                 onClicked: {
                     if (composer.recording) {
                         Recorder.send();

@@ -29,7 +29,7 @@ QList<StickerPack> packsOf(const QJsonObject &reply)
         pack.hasAlias = p["original_title"].isString();
         const QJsonArray on = p["on"].toArray();
         for (const QJsonValue &o : on)
-            pack.on.append({o["network"].toString(), o["state"].toString(), o["reason"].toString(), o["count"].toInt()});
+            pack.on.append({o["network"].toString(), o["state"].toString(), o["reason"].toString(), o["count"].toInt(), o["waiting"].toInt()});
         packs.append(pack);
     }
     return packs;
@@ -95,10 +95,12 @@ Library::Library(Link *link, Accounts *accounts, Settings *settings, QObject *pa
 // the one there was.
 void Library::follow()
 {
-    const bool direct = !link_->has(QStringLiteral("whatsapp_mode"))
-        || settings_->value(QStringLiteral("accounts.whatsapp")).toString() == QLatin1String("bridge");
-    if (direct_ != direct) {
+    const QString mode = settings_->value(QStringLiteral("accounts.whatsapp")).toString();
+    const bool direct = !link_->has(QStringLiteral("whatsapp_mode")) || mode == QLatin1String("bridge");
+    const bool native = mode == QLatin1String("arton");
+    if (direct_ != direct || native_ != native) {
         direct_ = direct;
+        native_ = native;
         if (wanted_)
             Q_EMIT changed();
     }
@@ -113,10 +115,12 @@ void Library::follow()
 QJsonArray Library::stickerAccounts() const
 {
     QJsonArray accounts = accounts_->raw();
-    if (!direct_)
-        for (qsizetype i = accounts.size(); i > 0; --i)
-            if (accounts.at(i - 1)["protocol"].toString() == QLatin1String("whatsapp"))
-                accounts.removeAt(i - 1);
+    for (qsizetype i = accounts.size(); i > 0; --i) {
+        const QJsonObject account = accounts.at(i - 1).toObject();
+        // The one in ARTON takes packs, whether or not its chats are here.
+        if (account["protocol"].toString() == QLatin1String("whatsapp") && !(networks::isNative(account) ? native_ : direct_))
+            accounts.removeAt(i - 1);
+    }
     return accounts;
 }
 
@@ -244,6 +248,16 @@ void Library::setSync(bool on)
 void Library::undoSync()
 {
     sync({{"method", "undo_sticker_sync"}});
+}
+
+int Library::waiting() const
+{
+    int count = 0;
+    if (stock_.packs && native_)
+        for (const StickerPack &pack : *stock_.packs)
+            for (const PackPresence &on : pack.on)
+                count += on.waiting;
+    return count;
 }
 
 int Library::syncCopies() const

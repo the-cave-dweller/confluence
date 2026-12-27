@@ -130,6 +130,8 @@ Q_SIGNALS:
     void wentTo(qreal top);
     // A pack or a folder is only taken off a network after a yes to this.
     void asks(const QString &question, const QString &section, const QString &network);
+    // WhatsApp has to be asked about this pack, or about any that waits.
+    void approves(const QString &pack, const QString &section, const QString &network);
 
 private:
     // Where the parts of a section lie.

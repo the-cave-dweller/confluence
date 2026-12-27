@@ -49,6 +49,8 @@ pub struct StickerManager {
     count: gtk::Label,
     export: gio::SimpleAction,
     whatsapp_pack: gio::SimpleAction,
+    /// Packs that WhatsApp was not asked about yet.
+    waits: adw::Banner,
     select_all: gio::SimpleAction,
     client: Client,
     toast: Toast,
@@ -205,6 +207,9 @@ impl StickerManager {
         let sync = SyncRow::new(client.clone(), accounts, toast.clone());
         sync_list.append(&sync.row);
 
+        let waits = adw::Banner::new("");
+        waits.set_button_label(Some(tr("Add in WhatsApp…")));
+
         let this = Rc::new_cyclic(|me: &Weak<StickerManager>| {
             let with = |f: fn(&StickerManager, &Rc<Sticker>)| {
                 let weak = me.clone();
@@ -249,6 +254,7 @@ impl StickerManager {
                 count,
                 export,
                 whatsapp_pack,
+                waits,
                 select_all,
                 client,
                 toast,
@@ -268,6 +274,13 @@ impl StickerManager {
         body.append(&this.view.root);
         let page = adw::ToolbarView::new();
         page.add_top_bar(&header);
+        page.add_top_bar(&this.waits);
+        let weak = this.me.clone();
+        this.waits.connect_button_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                crate::official::approve(&this.dialog, "");
+            }
+        });
         page.set_content(Some(&body));
         page.add_bottom_bar(&this.bar);
         overlay.set_child(Some(&page));
@@ -480,6 +493,11 @@ impl StickerManager {
             selected.retain(|id| visible.contains(id));
             self.select((!is_empty).then_some(selected));
         }
+        let waiting = if self.state.borrow().official { library.waiting() } else { 0 };
+        if waiting > 0 {
+            self.waits.set_title(&trn("{} pack waits for your approval in WhatsApp", "{} packs wait for your approval in WhatsApp", waiting));
+        }
+        self.waits.set_revealed(waiting > 0);
         self.export.set_enabled(!is_empty);
         self.whatsapp_pack.set_enabled(!is_empty && self.state.borrow().official);
         self.select_all.set_enabled(!is_empty);
@@ -590,8 +608,8 @@ impl StickerManager {
     fn choose_network(&self, button: &gtk::Button, add: bool) {
         let accounts = self.state.borrow().accounts.clone();
         // Only a linked network can take a sticker in.
-        let mut networks = if add { network::linked(&accounts) } else { self.loader.library().networks(&accounts) };
-        networks.retain(|n| *n != Protocol::Whatsapp || accounts.iter().any(|a| a.protocol == *n));
+        let mut networks = if add { network::for_stickers(&accounts) } else { self.loader.library().networks(&accounts) };
+        networks.retain(|n| *n != Protocol::Whatsapp || network::for_stickers(&accounts).contains(n));
         if networks.is_empty() {
             return (self.toast)(tr("No linked network is available for this action").to_string());
         }

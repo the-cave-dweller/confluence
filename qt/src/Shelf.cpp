@@ -136,6 +136,8 @@ Mark markOf(const StickerPack &pack, const PackPresence &on, const QString &name
         mark = {on.network, QStringLiteral("refused"), of(QT_TR_NOOP("{} on {}: not possible")), Mark::Tell};
     else
         mark.tip = of(QT_TR_NOOP("{} on {}: not there"));
+    if (on.waiting > 0)
+        mark = {on.network, QStringLiteral("half"), of(isThere(on.state) ? QT_TR_NOOP("{} on {}: a part of it") : QT_TR_NOOP("{} on {}: waits for your approval")), Mark::Approve, pack.id};
     if (mark.step == Mark::Tell)
         mark.says = reason.isEmpty() ? mark.tip : reason;
     if (isThere(on.state) && on.count < pack.count)
@@ -149,16 +151,21 @@ Mark markOf(const StickerPack &pack, const PackPresence &on, const QString &name
 Mark markOf(const QString &title, const QList<StickerPack> &packs, const QString &network, const QString &name)
 {
     QStringList states;
+    bool waits = false, isAsked = true;
     for (const StickerPack &pack : packs)
         for (const PackPresence &on : pack.on)
             if (on.network == network) {
                 states.append(on.state);
+                waits = waits || on.waiting > 0;
+                isAsked = isAsked && (on.waiting > 0 || isThere(on.state));
                 break;
             }
     const qsizetype there = std::count_if(states.begin(), states.end(), isThere);
     const auto of = [&](const QString &sentence) { return textWith2(sentence, title, name); };
     if (states.contains(QLatin1String("working")))
         return {network, QStringLiteral("busy"), of(QT_TR_NOOP("{} on {}: copying…")), Mark::Nothing};
+    if (waits && isAsked)
+        return {network, QStringLiteral("half"), of(QT_TR_NOOP("{} on {}: waits for your approval")), Mark::Approve};
     if (there == 0)
         return {network, QStringLiteral("dim"), of(QT_TR_NOOP("{} on {}: not there")), Mark::PutOn};
     if (there < states.size())
@@ -413,7 +420,8 @@ QList<Stock::Packed> Stock::byPack(const QList<Sticker> &shown, bool withGaps, c
 // may be on it.
 bool Stock::canBeMarked(const StickerPack &pack, const QJsonArray &accounts) const
 {
-    return packs && pack.kind == QLatin1String("stickers") && networks::linked(accounts).size() > 1;
+    // The one in ARTON never has a pack by itself.
+    return packs && pack.kind == QLatin1String("stickers") && (networks::linked(accounts).size() > 1 || networks::hasNative(accounts));
 }
 
 // The section of a pack that is one by itself.

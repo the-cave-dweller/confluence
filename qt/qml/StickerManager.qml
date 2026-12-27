@@ -134,6 +134,14 @@ AppDialog {
         id: alike
         anchors { top: parent.top; left: parent.left; right: parent.right; margins: 12; topMargin: 4 }
         SyncRow {}
+        ActionRow {
+            objectName: "packs-waiting"
+            visible: Library.waiting > 0
+            title: T.count("{} pack waits for your approval in WhatsApp", "{} packs wait for your approval in WhatsApp", Library.waiting)
+            subtitle: T.of("Add in WhatsApp…")
+            arrow: true
+            onClicked: Ui.host.official("stickers", JSON.stringify({ source: "" }))
+        }
     }
     Item {
         id: networks

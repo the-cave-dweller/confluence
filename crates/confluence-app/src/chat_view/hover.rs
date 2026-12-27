@@ -150,7 +150,7 @@ impl ChatView {
             let Some(this) = weak.upgrade() else { return };
             let message = this.hover.message().and_then(|id| this.message(&id));
             this.hover.hide();
-            if let Some(m) = message.filter(|m| this.writes() && message_menu::can_reply(m)) {
+            if let Some(m) = message.filter(|m| this.answers() && message_menu::can_reply(m)) {
                 this.set_reply(Some(m));
             }
         });
@@ -203,7 +203,7 @@ impl ChatView {
 
     fn hover_over(&self, id: String, bubble: &gtk::Widget) {
         let Some(m) = self.message(&id) else { return };
-        let (react, reply) = (message_menu::is_reactable(&m), self.writes() && message_menu::can_reply(&m));
+        let (react, reply) = (!self.is_text_only() && message_menu::is_reactable(&m), self.answers() && message_menu::can_reply(&m));
         let Some(bounds) = bubble.compute_bounds(&self.over).filter(|_| react || reply) else { return };
         self.hover.react.set_visible(react);
         self.hover.reply.set_visible(reply);

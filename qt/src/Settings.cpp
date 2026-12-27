@@ -169,14 +169,26 @@ void Settings::hint()
 
 void Settings::chooseWhatsapp(const QString &mode)
 {
+    chooseRoute({{"whatsapp", mode}});
+}
+
+void Settings::chooseNativeChats(bool chats)
+{
+    chooseRoute({{"whatsapp", "arton"}, {"whatsapp_chats", chats}});
+}
+
+void Settings::chooseRoute(const QJsonObject &accounts)
+{
     if (!link_->has(QStringLiteral("whatsapp_mode"))) {
         Q_EMIT whatsappChoice(false);
         return;
     }
-    const QJsonObject changes{{"accounts", QJsonObject{{"whatsapp",mode}}}};
-    link_->request({{"method","set_settings"},{"changes",changes}},this,[this](const QJsonObject &reply,const QString &error) {
-        if (error.isEmpty()) take(reply);
-        else Q_EMIT toast(explain(error,"Could not save the settings"));
+    const QJsonObject changes{{"accounts", accounts}};
+    link_->request({{"method", "set_settings"}, {"changes", changes}}, this, [this](const QJsonObject &reply, const QString &error) {
+        if (error.isEmpty())
+            take(reply);
+        else
+            Q_EMIT toast(explain(error, "Could not save the settings"));
         Q_EMIT whatsappChoice(error.isEmpty());
     });
 }

@@ -34,6 +34,8 @@ class Library : public QObject
     // [{id, path, animated}], the first favourites: to begin a conversation
     // with one tap.
     Q_PROPERTY(QVariantList greetings READ greetings NOTIFY changed)
+    // Packs that wait for the user to accept them in WhatsApp.
+    Q_PROPERTY(int waiting READ waiting NOTIFY changed)
 
 public:
     Library(Link *link, Accounts *accounts, Settings *settings, QObject *parent = nullptr);
@@ -54,6 +56,7 @@ public:
     QString syncText() const;
     qreal syncDone() const { return progress_.fraction(); }
     int syncCopies() const;
+    int waiting() const;
     QString syncPlan() const;
     QVariantList greetings() const;
 
@@ -124,6 +127,8 @@ private:
     QString grouping_ = QStringLiteral("pack");
     bool groupable_ = false;
     bool direct_ = true;
+    // It is the one in ARTON.
+    bool native_ = false;
     QSet<QObject *> lookers_;
     // It was asked for once; it changed since; it is being read; it changed
     // while it was.

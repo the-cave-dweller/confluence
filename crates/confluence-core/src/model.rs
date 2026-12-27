@@ -281,6 +281,16 @@ pub struct Chat {
     pub scheduled: u32,
 }
 
+impl Chat {
+    /// Whether nothing but plain text goes from here to this chat: no files,
+    /// recordings or stickers, and no answers or reactions either.
+    pub fn takes_text_only(&self) -> bool {
+        let has = |name: &str| self.caps.iter().flatten().any(|cap| cap == name);
+        let more = [cap::SEND_PHOTO, cap::SEND_FILE, cap::SEND_VOICE, cap::SEND_STICKER, cap::SEND_REPLY, cap::MSG_REACT];
+        has(cap::SEND_TEXT) && !more.into_iter().any(has)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaKind {
@@ -1361,6 +1371,9 @@ impl Default for StickerSettings {
     }
 }
 
+/// The account of the WhatsApp that runs in ARTON. There is one at most.
+pub const NATIVE_WHATSAPP: &str = "whatsapp-native";
+
 /// Sole route for WhatsApp in this user profile. Matrix keeps its other
 /// rooms connected even when its WhatsApp portals are not in use.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -1381,6 +1394,9 @@ pub enum WhatsappMode {
 pub struct AccountSettings {
     /// None until the user explicitly chooses how to use WhatsApp.
     pub whatsapp: WhatsappMode,
+    /// With `Arton`: the chats of the application are shown here, as an
+    /// account. Without it, only its own interface.
+    pub whatsapp_chats: bool,
     /// Manage a dedicated local mautrix-whatsapp user unit on mode changes.
     pub whatsapp_service: bool,
     /// Per account, by account id; an id that is absent counts as `true`.
@@ -1534,6 +1550,16 @@ impl Settings {
     /// Whether messages and calls of this account may notify.
     pub fn notifies(&self, account: &str) -> bool {
         self.notifications.accounts.get(account).copied().unwrap_or(true)
+    }
+
+    /// Whether the WhatsApp connection in use is the one of this account. The
+    /// accounts of other networks have nothing to do with it.
+    pub fn uses(&self, account: &str, protocol: Protocol) -> bool {
+        match protocol {
+            Protocol::Whatsapp if account == NATIVE_WHATSAPP => self.accounts.whatsapp == WhatsappMode::Arton && self.accounts.whatsapp_chats,
+            Protocol::Whatsapp => self.accounts.whatsapp == WhatsappMode::Bridge,
+            _ => true,
+        }
     }
 
     /// Whether this account is to be connected (not paused).
@@ -3863,6 +3889,10 @@ pub struct PackPresence {
     /// next try.
     #[serde(default)]
     pub reason: Option<String>,
+    /// Packs of WhatsApp that this one was made into and that wait for the
+    /// user to accept them there.
+    #[serde(default)]
+    pub waiting: u32,
 }
 
 /// A sticker pack of the library.
@@ -4181,7 +4211,7 @@ mod tests {
             },
             "service": { "background": true, "autostart": true },
             "stickers": { "import": true, "grouping": "pack" },
-            "accounts": { "connect": {}, "whatsapp": "none", "whatsapp_service": false },
+            "accounts": { "connect": {}, "whatsapp": "none", "whatsapp_chats": false, "whatsapp_service": false },
             "calls": {
                 "camera": "last", "last_camera": null, "rotation": {},
                 "voice_route": null, "video_route": null, "microphone": null, "ringtone": true,

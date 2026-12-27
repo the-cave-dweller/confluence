@@ -136,7 +136,7 @@ DEFAULT_SETTINGS = {
     "notifications": {"enabled": True, "preview": True, "sound": True, "groups": "all", "calls": True, "accounts": {}},
     "service": {"background": True, "autostart": True},
     "stickers": {"import": True, "grouping": "pack"},
-    "accounts": {"connect": {}, "whatsapp":"none", "whatsapp_service":False},
+    "accounts": {"connect": {}, "whatsapp":"none", "whatsapp_chats": False, "whatsapp_service":False},
     "calls": {"camera": "last", "last_camera": None, "rotation": {}, "voice_route": None, "video_route": None,
               "microphone": None, "ringtone": True},
     "composer": {"enter_sends": "auto"},

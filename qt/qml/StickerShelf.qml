@@ -65,6 +65,10 @@ Item {
             flick.cancelFlick();
             flick.contentY = top;
         }
+        onApproves: (pack, section, network) => Ui.menu(head, [
+            { text: T.of("Add in WhatsApp…"), icon: "plus", run: () => Ui.host.official("stickers", JSON.stringify({ source: pack })) },
+            { text: T.of("Do not add it"), icon: "minus", run: () => Library.setOnNetwork(section, network, false) },
+        ])
         onAsks: (question, section, network) => Ui.ask(question, "", T.of("Remove"), true, () => Library.setOnNetwork(section, network, false))
     }
 

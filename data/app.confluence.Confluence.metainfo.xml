@@ -12,6 +12,18 @@
   </description>
   <launchable type="desktop-id">app.confluence.Confluence.desktop</launchable>
   <releases>
+    <release version="0.2.3" date="2026-12-27">
+      <description>
+        <p>The WhatsApp that runs in ARTON can be used from here, and it takes your sticker packs.</p>
+        <p xml:lang="es">El WhatsApp que funciona en ARTON se puede usar desde aquí, y acepta tus paquetes de stickers.</p>
+        <ul>
+          <li>Its chats are shown with the others, or it keeps its original interface: read, receive and send text</li>
+          <li xml:lang="es">Sus chats salen con los demás, o conserva su interfaz original: leer, recibir y enviar texto</li>
+          <li>Any pack of the library, also one of Telegram, goes to it once you accept it there, and then follows by itself</li>
+          <li xml:lang="es">Cualquier paquete de la biblioteca, también de Telegram, pasa a él cuando lo aceptas ahí, y luego se actualiza solo</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.2" date="2026-12-27">
       <description>
         <p>WhatsApp has three connections to choose from, and linking an account again keeps its history.</p>

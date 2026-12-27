@@ -101,6 +101,34 @@ impl Dialog {
                 options.add(&row);
             }
             rows.append(&options);
+            if mode == WhatsappMode::Arton {
+                let ways = adw::PreferencesGroup::new();
+                ways.set_title(tr("How to use it"));
+                for (chats, title, help) in [
+                    (true, tr("Chats in Confluence"), tr("Its conversations are here with the others. You write text here; the rest is done in WhatsApp.")),
+                    (false, tr("Original interface"), tr("Its conversations stay in WhatsApp. Your sticker packs can be added to it.")),
+                ] {
+                    let row = adw::ActionRow::new();
+                    row.set_title(title);
+                    row.set_subtitle(help);
+                    row.set_activatable(true);
+                    if chats == settings.accounts.whatsapp_chats {
+                        let check = gtk::Image::from_icon_name("object-select-symbolic");
+                        check.add_css_class("success");
+                        check.set_tooltip_text(Some(tr("Selected")));
+                        row.add_suffix(&check);
+                    }
+                    let (weak, target) = (weak.clone(), rows.downgrade());
+                    row.connect_activated(move |_| {
+                        if let (Some(this), Some(target)) = (weak.upgrade(), target.upgrade()) {
+                            let changes = json!({"accounts":{"whatsapp":"arton","whatsapp_chats":chats}});
+                            this.choose(&target, Request::SetSettings { changes });
+                        }
+                    });
+                    ways.add(&row);
+                }
+                rows.append(&ways);
+            }
             let next = adw::PreferencesGroup::new();
             rows.append(&next);
             match mode {

@@ -1,6 +1,6 @@
 //! All requests to ARTON come from the same executable. Keep pixels out of
 //! the account protocol and let a stalled viewer exert back pressure.
-mod packs;
+pub(crate) mod packs;
 
 use crate::hub::Hub;
 use anyhow::{Context, Result, ensure};
@@ -39,7 +39,7 @@ fn executable() -> PathBuf {
     PathBuf::from("/usr/bin/arton")
 }
 
-fn command(action: &str) -> Result<Command> {
+pub(crate) fn command(action: &str) -> Result<Command> {
     // In a demo even a machine with the real runtime installed stays offline.
     let exe = if std::env::var_os("CONFLUENCE_DEMO").is_some() {
         std::env::var_os("CONFLUENCE_DEMO_ARTON").context("Demo has no Android session")?
@@ -60,7 +60,11 @@ fn command(action: &str) -> Result<Command> {
 }
 
 async fn control(action: &str) -> Result<Value> {
-    let mut child = command(action)?.spawn().context("Could not start ARTON")?;
+    control_with(action, &[]).await
+}
+
+pub(crate) async fn control_with(action: &str, args: &[&std::ffi::OsStr]) -> Result<Value> {
+    let mut child = command(action)?.args(args).spawn().context("Could not start ARTON")?;
     let read = async {
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap().take(8192))
@@ -75,7 +79,7 @@ async fn control(action: &str) -> Result<Value> {
         Ok(result)
     };
     timeout(
-        if matches!(action, "request" | "hide") {
+        if matches!(action, "request" | "hide" | "request-chats") {
             PROMPT
         } else {
             SHORT
@@ -83,6 +87,17 @@ async fn control(action: &str) -> Result<Value> {
         read,
     )
     .await?
+}
+
+/// Reading and writing messages is a permission of its own in ARTON.
+pub async fn allow_chats() -> Result<()> {
+    let state = control("status").await?;
+    ensure!(state["chats"] == true, "Update ARTON to show the chats of WhatsApp here");
+    if state["messages"] != true {
+        let answer = control("request-chats").await;
+        ensure!(answer.is_ok_and(|a| a["messages"] == true), "Access to the chats of WhatsApp was not granted");
+    }
+    Ok(())
 }
 
 pub async fn active() -> bool {
@@ -163,6 +178,7 @@ async fn handle(hub: Arc<Hub>, socket: &mut UnixStream) -> Result<()> {
     // Never route two views (including a share sheet) to one Android session.
     let _exclusive = timeout(Duration::from_secs(4), VIEW.lock()).await?;
     ensure!(allowed(), "Inactive route");
+    let _held = crate::native::hold(&hub).await;
     let mut cmd = command(action)?;
     if action == "share" {
         cmd.arg(sticker(request["file"].as_str().unwrap_or(""))?);
@@ -177,8 +193,10 @@ async fn handle(hub: Arc<Hub>, socket: &mut UnixStream) -> Result<()> {
         );
         let catalog = hub.clone();
         let selected = request["pack"].clone();
-        let assets =
-            tokio::task::spawn_blocking(move || packs::prepare(&catalog, selected)).await??;
+        let assets = match selected["source"].as_str() {
+            Some(pack) => hub.next_native_pack(pack).await?,
+            None => tokio::task::spawn_blocking(move || packs::prepare(&catalog, selected)).await??,
+        };
         ensure!(allowed(), "Inactive route");
         let fd = std::os::fd::AsRawFd::as_raw_fd(input.get_ref().as_ref());
         let mut poll = libc::pollfd {
@@ -214,6 +232,9 @@ async fn handle(hub: Arc<Hub>, socket: &mut UnixStream) -> Result<()> {
     drop(stdout);
     if timeout(Duration::from_secs(3), child.wait()).await.is_err() {
         let _ = child.kill().await;
+    }
+    if action == "stickers" {
+        hub.look_at_native_packs();
     }
     Ok(())
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 #pragma once
+#include "Rights.h"
 #include "Album.h"
 #include "ChatList.h"
 #include "Drafts.h"
@@ -63,6 +64,8 @@ class Conversation : public QAbstractListModel
     Q_PROPERTY(bool written READ written NOTIFY headerChanged)
     // Whether something can be written in it: not in a group that was left.
     Q_PROPERTY(bool writes READ writes NOTIFY headerChanged)
+    // Only text goes to it.
+    Q_PROPERTY(bool textOnly READ textOnly NOTIFY headerChanged)
     // Whether what others sent has their faces beside it. In a channel all comes
     // from the same one, which the header shows.
     Q_PROPERTY(bool faces READ faces NOTIFY headerChanged)
@@ -173,6 +176,8 @@ public:
     bool keepable() const;
     bool keepMedia() const { return chat_["keep_media"].toBool(); }
     bool writes() const { return !hasLeft(chat_); }
+    bool textOnly() const { return rights::textOnly(chat_); }
+    bool answers() const { return writes() && !textOnly(); }
     bool written() const { return !typing_.isEmpty(); }
     bool faces() const { return chat_["kind"].toString() == QLatin1String("group"); }
     bool previews() const;

@@ -228,3 +228,20 @@ viewers are not supported here	aquí no se puede ver quién lo vio
 Choose the matching WhatsApp connection in Settings	Elige la conexión de WhatsApp correspondiente en Ajustes
 Wait for the WhatsApp call or transfer to finish	Espera a que termine la llamada o la transferencia de WhatsApp
 Could not switch the local mautrix-whatsapp.service	No se pudo cambiar el estado del puente local mautrix-whatsapp.service
+Open WhatsApp in ARTON and register your number	Abre WhatsApp en ARTON y registra tu número
+WhatsApp is open in ARTON. Close it there to use it here	WhatsApp está abierto en ARTON. Ciérralo ahí para usarlo aquí
+ARTON does not give access to the chats of WhatsApp	ARTON no da acceso a los chats de WhatsApp
+WhatsApp did not confirm it. Look at the chat before you send it again	WhatsApp no lo confirmó. Revisa el chat antes de volver a enviarlo
+WhatsApp did not accept the message in this chat	WhatsApp no aceptó el mensaje en este chat
+WhatsApp has not downloaded this file. Open the chat in WhatsApp	WhatsApp no ha descargado este archivo. Abre el chat en WhatsApp
+Only text can be sent from here. Share the rest in WhatsApp	Desde aquí solo se puede enviar texto. Comparte lo demás en WhatsApp
+WhatsApp is not running	WhatsApp no está en marcha
+Could not start ARTON	No se pudo iniciar ARTON
+Access to the chats of WhatsApp was not granted	No se dio acceso a los chats de WhatsApp
+Update ARTON to show the chats of WhatsApp here	Actualiza ARTON para ver aquí los chats de WhatsApp
+Update ARTON to keep packs in WhatsApp	Actualiza ARTON para llevar paquetes a WhatsApp
+WhatsApp needs at least three stickers of a kind	WhatsApp necesita al menos tres stickers del mismo tipo
+Delete it in WhatsApp too, under its stickers	Bórralo también en WhatsApp, en sus stickers
+No pack waits for WhatsApp	Ningún paquete espera a WhatsApp
+Open WhatsApp to see this message	Abre WhatsApp para ver este mensaje
+View once message	Mensaje para ver una vez

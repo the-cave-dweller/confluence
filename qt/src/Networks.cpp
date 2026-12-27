@@ -125,6 +125,35 @@ QStringList linked(const QJsonArray &accounts)
     return out;
 }
 
+bool isNative(const QJsonObject &account)
+{
+    return account["id"].toString() == QLatin1String("whatsapp-native");
+}
+
+bool hasNative(const QJsonArray &accounts)
+{
+    return std::any_of(accounts.begin(), accounts.end(), [](const QJsonValue &a) { return isNative(a.toObject()); });
+}
+
+QStringList forStickers(const QJsonArray &accounts)
+{
+    QJsonArray some;
+    for (const QJsonValue &a : accounts)
+        if (!isNative(a.toObject()))
+            some.append(a);
+    return linked(some);
+}
+
+bool uses(const QJsonObject &account, const QJsonObject &settings)
+{
+    if (account["protocol"].toString() != QLatin1String("whatsapp"))
+        return true;
+    const QJsonObject chosen = settings["accounts"].toObject();
+    if (isNative(account))
+        return chosen["whatsapp"].toString() == QLatin1String("arton") && chosen["whatsapp_chats"].toBool();
+    return chosen["whatsapp"].toString() == QLatin1String("bridge");
+}
+
 QString accountName(const QJsonObject &account)
 {
     return isBeeper(account) ? text("Beeper") : name(account["protocol"].toString());

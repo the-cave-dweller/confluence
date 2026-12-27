@@ -1762,6 +1762,18 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Every fact whose name begins like this, by the rest of its name.
+    pub fn metas(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let mut st = self.db.prepare_cached("SELECT substr(key, length(?1) + 1), value FROM meta WHERE substr(key, 1, length(?1)) = ?1")?;
+        let rows = st.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn drop_meta(&self, key: &str) -> Result<()> {
+        self.db.execute("DELETE FROM meta WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
     pub fn set_pack_alias(&self, pack: &str, name: Option<&str>) -> Result<()> {
         let key = format!("pack-alias:{pack}");
         if let Some(name) = name {

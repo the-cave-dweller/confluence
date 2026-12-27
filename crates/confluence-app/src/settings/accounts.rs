@@ -192,8 +192,7 @@ impl Dialog {
             for ((id, listed), account) in rows.iter().zip(&view.accounts) {
                 listed.row.set_title(name(account));
                 listed.row.set_subtitle(&account.label);
-                let inactive = account.protocol == confluence_core::model::Protocol::Whatsapp &&
-                    view.settings.accounts.whatsapp != confluence_core::model::WhatsappMode::Bridge;
+                let inactive = !view.settings.uses(&account.id, account.protocol);
                 listed.lamp.show(state_of(account, inactive || !view.settings.connects(id)));
                 listed.connected.set_sensitive(!inactive);
                 let connected = Row::Connected(id.clone());

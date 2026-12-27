@@ -27,6 +27,7 @@ use crate::demo;
 use crate::demo_linking;
 use crate::idle::Presence;
 use crate::links::Links;
+use crate::native;
 use crate::network::Network;
 use crate::notify::{self, Note};
 use crate::outbox::{self, Outbox};
@@ -40,6 +41,7 @@ use crate::transfers::{NO_MESSAGE, Transfers, UploadEnd};
 
 pub(crate) mod copies;
 pub(crate) mod identity;
+mod native_packs;
 mod twins;
 mod whatsapp;
 pub(crate) mod packs;
@@ -332,6 +334,8 @@ pub struct Hub {
     settings_turn: Mutex<()>,
     mode_turn: tokio::sync::Mutex<()>,
     routes: Mutex<whatsapp::Routes>,
+    pub(crate) native: native::Control,
+    native_packs: native_packs::Work,
     pub(crate) network: Network,
     pub(crate) transfers: Transfers,
     converter: Converter,
@@ -467,7 +471,9 @@ impl Hub {
             focus: Mutex::new(None),
             calls: Mutex::new(HashMap::new()),
             notes,
-            routes: Mutex::new(whatsapp::Routes::new(settings.accounts.whatsapp)),
+            routes: Mutex::new(whatsapp::Routes::new(&settings)),
+            native: native::Control::default(),
+            native_packs: Default::default(),
             mode_turn: tokio::sync::Mutex::new(()),
             settings: Mutex::new(settings),
             settings_file,
@@ -728,16 +734,19 @@ impl Hub {
 
     /// Puts settings in place of the old ones, and has everything follow them.
     fn apply_settings(&self, old: &Settings, settings: Settings) -> Reply {
-        let switched = old.accounts.whatsapp != settings.accounts.whatsapp;
+        let switched = old.accounts.whatsapp != settings.accounts.whatsapp
+            || whatsapp::shows_native(old) != whatsapp::shows_native(&settings);
         if switched {
             let mut routes = lock(&self.routes);
             routes.mode = settings.accounts.whatsapp;
+            routes.native = whatsapp::shows_native(&settings);
             routes.changing = false;
         }
         let status = self.tell(Some(settings.clone()));
         if (&old.notifications, &old.accounts) != (&settings.notifications, &settings.accounts) {
             self.note(Note::Recheck { settings: Box::new(settings.clone()) });
         }
+        self.add_native(&settings);
         self.pause_and_go_on(old, &settings);
         if switched {
             self.refresh_routes(old.accounts.whatsapp);
@@ -824,6 +833,8 @@ impl Hub {
             lock(&self.accounts).push(entry);
             tokio::spawn(self.arc().settle(s.id, link));
         }
+        self.add_native(&self.settings());
+        tokio::spawn(self.arc().follow_native_packs());
         self.kick_account(None);
     }
 
@@ -867,7 +878,7 @@ impl Hub {
     /// once, and one that is not any more is connected as at the start.
     fn pause_and_go_on(&self, old: &Settings, new: &Settings) {
         let connects = |s: &Settings, a: &Account| {
-            s.connects(&a.id) && (a.protocol != Protocol::Whatsapp || s.accounts.whatsapp == WhatsappMode::Bridge)
+            s.connects(&a.id) && s.uses(&a.id, a.protocol)
         };
         let moved: Vec<(String, bool, Arc<Link>)> = lock(&self.accounts)
             .iter_mut()
@@ -1617,6 +1628,10 @@ impl Hub {
                 }).collect(),
             },
             Request::RemoveAccount { account } => {
+                if account == native::ACCOUNT {
+                    // It would be back at once.
+                    self.set_settings(serde_json::json!({"accounts": {"whatsapp_chats": false}})).await?;
+                }
                 self.remove_account(&account).await?;
                 Reply::Ok
             }
@@ -1844,7 +1859,11 @@ impl Hub {
                 Reply::Ok
             }
             Request::SetPackNetwork { pack, folder, network, present } => {
-                self.set_pack_network(pack.as_deref(), folder.as_deref(), network, present)?
+                if network == Protocol::Whatsapp && self.whatsapp_mode() == WhatsappMode::Arton {
+                    self.set_native_packs(pack.as_deref(), folder.as_deref(), present).await?
+                } else {
+                    self.set_pack_network(pack.as_deref(), folder.as_deref(), network, present)?
+                }
             }
             Request::SetPackFolder { pack, folder } => self.set_pack_folder(&pack, &folder)?,
             Request::SetPackAlias { pack, name } => self.set_pack_alias(&pack, name.as_deref())?,
@@ -2204,6 +2223,9 @@ async fn login(ctx: LoginContext, hub: Weak<Hub>, start: LoginStart) -> Result<B
 }
 
 async fn restore(host: HostRef, hub: Weak<Hub>, protocol: Protocol, account: &str) -> Result<BackendRef> {
+    if account == native::ACCOUNT {
+        return Ok(native::open(host, hub));
+    }
     match protocol {
         #[cfg(feature = "matrix")]
         Protocol::Matrix => confluence_matrix::restore(host, account).await,

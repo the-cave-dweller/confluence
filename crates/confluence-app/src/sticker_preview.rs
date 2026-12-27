@@ -197,7 +197,7 @@ impl Preview {
     /// The linked networks that do not hold it yet.
     fn others(&self) -> Vec<Protocol> {
         let networks = self.networks.borrow();
-        network::linked(&self.accounts).into_iter().filter(|network| !networks.contains(network)).collect()
+        network::for_stickers(&self.accounts).into_iter().filter(|network| !networks.contains(network)).collect()
     }
 
     /// Asks for something, and runs `then` once it is done.

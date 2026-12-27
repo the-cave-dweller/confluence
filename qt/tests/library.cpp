@@ -3,6 +3,7 @@
 
 #include "Accounts.h"
 #include "Link.h"
+#include "Networks.h"
 #include "Peer.h"
 #include "Settings.h"
 #include "Tests.h"
@@ -520,6 +521,28 @@ private Q_SLOTS:
         QCOMPARE(panel.chosen(), QString());
         QCOMPARE(panel.shown(), (QStringList{"a1", "a2"}));
         QVERIFY(!panel.empty());
+    }
+
+    void aPackWaitsForAYesInWhatsapp()
+    {
+        const StickerPack one{"a", "A", {}, {}, "installed", "stickers", {}, 40, 0, false, {{"whatsapp", "absent", {}, 0, 2}}};
+        shelf::Stock stock;
+        stock.packs = QList<StickerPack>{one};
+        stock.known = true;
+        const QJsonArray accounts{QJsonObject{{"id", "whatsapp-native"}, {"protocol", "whatsapp"}}};
+        shelf::Look look;
+        look.accounts = accounts;
+        // There is one network only, and it still may take the pack.
+        const QList<shelf::Section> sections = stock.sections(look);
+        QCOMPARE(sections.size(), 1);
+        QCOMPARE(sections[0].marks.size(), 1);
+        QCOMPARE(sections[0].marks[0].step, shelf::Mark::Approve);
+        QCOMPARE(sections[0].marks[0].says, "a");
+        QVERIFY(networks::forStickers(accounts).isEmpty());
+        const auto uses = [&](const char *mode, bool chats) {
+            return networks::uses(accounts[0].toObject(), {{"accounts", QJsonObject{{"whatsapp", mode}, {"whatsapp_chats", chats}}}});
+        };
+        QVERIFY(uses("arton", true) && !uses("arton", false) && !uses("bridge", true));
     }
 
     void aTapOnAMarkIsASwitch()

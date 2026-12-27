@@ -130,6 +130,7 @@ impl Hub {
     /// Tells the interfaces that packs or folders changed: at once, unless they
     /// were told a moment ago.
     pub(super) fn tell_packs(&self) {
+        self.look_at_native_packs();
         {
             let mut told = lock(&self.packs.told);
             if told.1 {
@@ -181,6 +182,7 @@ impl Hub {
                 pack.original_title = Some(std::mem::replace(&mut pack.title, name));
             }
         }
+        self.show_native_packs(&mut packs);
         let folders = shelf.folders(&packs, &all, user);
         Ok(Reply::StickerPacks { packs, folders, next: None })
     }

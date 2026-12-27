@@ -262,6 +262,9 @@ impl ChatView {
     /// Takes the files and the picture of the clipboard, if it may have any.
     /// Returns whether it does: the entry pastes a mere text by itself.
     fn paste(&self) -> bool {
+        if self.is_text_only() {
+            return false;
+        }
         let offer = Offer::Copied(self.page.clipboard());
         let formats = offer.formats();
         let (picture, text) = (formats.contains_type(gdk::Texture::static_type()), formats.contains_type(glib::Type::STRING));

@@ -122,6 +122,12 @@ pub fn linked(accounts: &[Account]) -> Vec<Protocol> {
     out
 }
 
+/// Those that take a sticker by itself. The WhatsApp in ARTON takes packs.
+pub fn for_stickers(accounts: &[Account]) -> Vec<Protocol> {
+    let some: Vec<Account> = accounts.iter().filter(|a| a.id != confluence_core::model::NATIVE_WHATSAPP).cloned().collect();
+    linked(&some)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

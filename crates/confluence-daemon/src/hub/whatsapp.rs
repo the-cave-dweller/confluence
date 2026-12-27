@@ -19,9 +19,16 @@ const UNIT: &str = "mautrix-whatsapp.service";
 #[derive(Default)]
 pub(super) struct Routes {
     pub mode: WhatsappMode,
+    /// The chats of the application in ARTON are shown.
+    pub native: bool,
     pub changing: bool,
     accounts: HashMap<String, Protocol>,
     portals: HashMap<String, HashSet<String>>,
+}
+
+/// Whether the chats of the application in ARTON are to be here.
+pub(super) fn shows_native(settings: &Settings) -> bool {
+    settings.uses(native::ACCOUNT, Protocol::Whatsapp)
 }
 
 fn whatsapp(id: &str) -> bool {
@@ -29,8 +36,8 @@ fn whatsapp(id: &str) -> bool {
 }
 
 impl Routes {
-    pub fn new(mode: WhatsappMode) -> Self {
-        Self { mode, ..Self::default() }
+    pub fn new(settings: &Settings) -> Self {
+        Self { mode: settings.accounts.whatsapp, native: shows_native(settings), ..Self::default() }
     }
 
     pub fn account(&mut self, id: &str, protocol: Protocol) {
@@ -58,7 +65,9 @@ impl Routes {
     }
 
     fn route(&self, account: &str, chat: &str) -> Option<WhatsappMode> {
-        if self.direct(account) {
+        if account == native::ACCOUNT {
+            Some(Arton)
+        } else if self.direct(account) {
             Some(Bridge)
         } else if self.portals.get(account).is_some_and(|set| set.contains(chat)) {
             Some(Matrix)
@@ -68,14 +77,14 @@ impl Routes {
     }
 
     pub fn allowed(&self, account: &str, chat: &str) -> bool {
-        self.route(account, chat).is_none_or(|required| !self.changing && self.mode == required)
+        self.route(account, chat).is_none_or(|required| !self.changing && self.mode == required && (required != Arton || self.native))
     }
 
     pub fn project(&self, account: &mut Account) {
         if self.mode != Matrix {
             account.bridges.retain(|b| !whatsapp(&b.network));
         }
-        if account.protocol == Protocol::Whatsapp && self.mode != Bridge {
+        if account.protocol == Protocol::Whatsapp && !self.allowed(&account.id, "") {
             account.state = AccountState::Offline;
         }
     }
@@ -172,8 +181,8 @@ impl Hub {
         let allowed = match request {
             Login { start: LoginStart::WhatsappCode { .. } | LoginStart::WhatsappQr } => selected(Bridge),
             Login { start: LoginStart::Network { network, .. } } if whatsapp(network) => selected(Matrix),
-            SetPackNetwork { network: Protocol::Whatsapp, .. }
-            | FileSticker { network: Protocol::Whatsapp, .. }
+            SetPackNetwork { network: Protocol::Whatsapp, .. } => selected(Bridge) || selected(Arton),
+            FileSticker { network: Protocol::Whatsapp, .. }
             | UnfileSticker { network: Protocol::Whatsapp, .. } => selected(Bridge),
             SaveSticker { network: Some(Protocol::Whatsapp), .. } if !selected(Bridge) => false,
             Forward { account, chat, to_account, to_chat, .. } => routes.allowed(account, chat) && routes.allowed(to_account, to_chat),
@@ -312,13 +321,15 @@ impl Hub {
         let (before, after) = (old.accounts.whatsapp, new.accounts.whatsapp);
         let explicit = changes.pointer("/accounts/whatsapp").is_some();
         let switch = before != after;
+        let (shown, shows) = (shows_native(&old), shows_native(&new));
+        let turned = switch || shown != shows;
         let manage = new.accounts.whatsapp_service && (switch || !old.accounts.whatsapp_service || explicit);
-        let claim = after == Arton && (switch || explicit);
+        let claim = after == Arton && (turned || explicit);
         let release = before == Arton && switch;
-        if !switch && !manage && !claim {
+        if !turned && !manage && !claim {
             return self.save_changes(changes).await;
         }
-        if switch {
+        if turned {
             lock(&self.routes).changing = true;
             if self.outbox.whatsapp_busy(self)
                 || self.whatsapp_copying()
@@ -327,7 +338,7 @@ impl Hub {
                 lock(&self.routes).changing = false;
                 bail!(BUSY);
             }
-            if before == Bridge {
+            if before == Bridge || shown {
                 self.suspend_whatsapp().await;
             }
         }
@@ -346,6 +357,9 @@ impl Hub {
                 let already = crate::official::active().await;
                 crate::official::change(claim).await?;
                 claimed = claim && !already;
+                if shows {
+                    crate::official::allow_chats().await?;
+                }
             }
             self.save_changes(changes).await
         }
@@ -359,9 +373,9 @@ impl Hub {
             {
                 log::warn!("[whatsapp] restoring local bridge: {e}");
             }
-            if switch {
+            if turned {
                 lock(&self.routes).changing = false;
-                if before == Bridge {
+                if before == Bridge || shown {
                     let mut stopped = old.clone();
                     stopped.accounts.whatsapp = WhatsappMode::None;
                     self.pause_and_go_on(&stopped, &old);
@@ -370,6 +384,32 @@ impl Hub {
             }
         }
         result
+    }
+
+    /// Lists the application in ARTON as an account while it is the one in use.
+    pub(super) fn add_native(&self, settings: &Settings) {
+        let known = lock(&self.accounts).iter().any(|e| e.account.id == native::ACCOUNT);
+        if known || settings.accounts.whatsapp != Arton {
+            return;
+        }
+        let account = Account {
+            label: "ARTON".into(),
+            display_name: Some("WhatsApp".into()),
+            state: if self.is_paused(native::ACCOUNT) { AccountState::Offline } else { AccountState::Connecting },
+            calls: false,
+            ..new_account(native::ACCOUNT, Protocol::Whatsapp)
+        };
+        let entry = Entry::new(account.clone(), false);
+        let link = entry.link.clone();
+        lock(&self.accounts).push(entry);
+        lock(&self.routes).account(native::ACCOUNT, Protocol::Whatsapp);
+        if let Err(e) = lock(&self.store).save_account(&account) {
+            log::error!("[hub] saving the account of ARTON: {e:#}");
+        }
+        self.emit(Event::Account { account });
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(self.arc().settle(native::ACCOUNT.into(), link));
+        }
     }
 
     async fn suspend_whatsapp(&self) {

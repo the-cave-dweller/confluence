@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use confluence_core::ipc::Request;
 use confluence_core::model::{
-    Account, AccountState, PackPresence, PackState, Protocol, Sticker, StickerFolder, StickerGrouping, StickerPack, StickerSyncCount,
+    Account, AccountState, NATIVE_WHATSAPP, PackPresence, PackState, Protocol, Sticker, StickerFolder, StickerGrouping, StickerPack, StickerSyncCount,
     StickerSyncStatus,
 };
 
@@ -391,6 +391,8 @@ pub enum Step {
     PutOn,
     /// Says why it is not possible; another tap tries again.
     Tell(String),
+    /// WhatsApp waits for a yes to this pack, or to any with an empty id.
+    Approve(String),
     Nothing,
 }
 
@@ -422,6 +424,12 @@ fn mark_of_pack(pack: &StickerPack, on: &PackPresence, name: &str) -> Mark {
             (Look::Refused, tip, Step::Tell(told))
         }
     };
+    let (look, step) = if on.waiting > 0 {
+        tip = of(if is_there(on.state) { "{} on {}: a part of it" } else { "{} on {}: waits for your approval" });
+        (Look::Half, Step::Approve(pack.id.clone()))
+    } else {
+        (look, step)
+    };
     if is_there(on.state) && on.count < pack.count {
         tip = format!("{tip}\n{}", trf2("{} of {} stickers", &on.count.to_string(), &pack.count.to_string()));
     }
@@ -433,12 +441,15 @@ fn mark_of_pack(pack: &StickerPack, on: &PackPresence, name: &str) -> Mark {
 
 /// The mark of a folder for a network, over the packs in it that can be there.
 fn mark_of_folder(title: &str, packs: &[&StickerPack], network: Protocol, name: &str) -> Mark {
-    let states: Vec<PackState> =
-        packs.iter().filter_map(|pack| pack.on.iter().find(|on| on.network == network)).map(|on| on.state).collect();
+    let on: Vec<&PackPresence> = packs.iter().filter_map(|pack| pack.on.iter().find(|on| on.network == network)).collect();
+    let states: Vec<PackState> = on.iter().map(|on| on.state).collect();
+    let is_asked = on.iter().any(|on| on.waiting > 0) && on.iter().all(|on| on.waiting > 0 || is_there(on.state));
     let there = states.iter().filter(|state| is_there(**state)).count();
     let of = |sentence: &'static str| trf2(sentence, title, name);
     let (look, tip, step) = if states.contains(&PackState::Working) {
         (Look::Busy, of("{} on {}: copying…"), Step::Nothing)
+    } else if is_asked {
+        (Look::Half, of("{} on {}: waits for your approval"), Step::Approve(String::new()))
     } else if there == 0 {
         (Look::Dim, of("{} on {}: not there"), Step::PutOn)
     } else if there < states.len() {
@@ -497,6 +508,11 @@ impl Library {
 
     fn packs(&self) -> &[StickerPack] {
         self.packs.as_ref().map_or(&[], |(packs, _)| packs)
+    }
+
+    /// How many packs of WhatsApp wait for the user to accept them there.
+    pub fn waiting(&self) -> usize {
+        self.packs().iter().flat_map(|pack| &pack.on).map(|on| on.waiting as usize).sum()
     }
 
     /// The folders the user made: their ids and names.
@@ -605,7 +621,9 @@ impl Library {
     /// Whether there is anything to choose between: another network, and a pack
     /// that may be on it.
     fn can_be_marked(&self, pack: &StickerPack, accounts: &[Account]) -> bool {
-        self.packs.is_some() && pack.kind == STICKERS && network::linked(accounts).len() > 1
+        // The one in ARTON never has a pack by itself.
+        let some = network::linked(accounts).len() > 1 || accounts.iter().any(|a| a.id == NATIVE_WHATSAPP);
+        self.packs.is_some() && pack.kind == STICKERS && some
     }
 
     /// The sections for a way of looking at the library, one after the other.
@@ -866,7 +884,7 @@ mod tests {
 
     fn pack(id: &str, folder: &str, (have, count): (u32, u32), on: &[(Protocol, PackState)]) -> StickerPack {
         let there = |state| if is_there(state) { count } else { 0 };
-        let on = on.iter().map(|(network, state)| PackPresence { network: *network, state: *state, count: there(*state), reason: None });
+        let on = on.iter().map(|(network, state)| PackPresence { network: *network, state: *state, count: there(*state), reason: None, waiting: 0 });
         StickerPack {
             id: id.into(),
             title: id.to_uppercase(),
@@ -1102,7 +1120,7 @@ mod tests {
     #[test]
     fn a_mark_says_how_a_pack_is_on_a_network_and_what_a_tap_does() {
         let of = |state, count, reason: Option<&str>| {
-            let on = PackPresence { network: WHATSAPP, state, count, reason: reason.map(str::to_string) };
+            let on = PackPresence { network: WHATSAPP, state, count, reason: reason.map(str::to_string), waiting: 0 };
             mark_of_pack(&pack("a", "installed", (4, 4), &[]), &on, "WhatsApp")
         };
         let seen = |state| {
@@ -1118,6 +1136,13 @@ mod tests {
         let refused = of(PackState::Refused, 0, Some("Only so many packs"));
         assert_eq!((refused.look, &refused.step), (Look::Refused, &Step::Tell("Only so many packs".into())));
         assert_eq!(refused.tip, format!("{}\nOnly so many packs", trf2("{} on {}: not possible", "A", "WhatsApp")));
+        // Another tap leads to WhatsApp, which asks.
+        let waits = PackPresence { network: WHATSAPP, state: PackState::Absent, count: 0, reason: None, waiting: 2 };
+        let asked = StickerPack { on: vec![waits.clone()], ..pack("a", "installed", (4, 4), &[]) };
+        let mark = mark_of_pack(&asked, &waits, "WhatsApp");
+        assert_eq!((mark.look, mark.step), (Look::Half, Step::Approve("a".into())));
+        assert_eq!(mark_of_folder("Mine", &[&asked], WHATSAPP, "WhatsApp").step, Step::Approve(String::new()));
+        assert_eq!(Library::new(Vec::new(), Some((vec![asked], Vec::new()))).waiting(), 2);
         // Only some of its stickers are there.
         let whole = trf2("{} on {}: copy", "A", "WhatsApp");
         assert_eq!(of(PackState::Copied, 4, None).tip, whole);

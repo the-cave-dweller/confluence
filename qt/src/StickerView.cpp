@@ -535,6 +535,9 @@ void StickerView::tapMark(const QString &section, const QString &network)
         case shelf::Mark::TakeOff:
             library_->setOnNetwork(section, network, false, true);
             break;
+        case shelf::Mark::Approve:
+            Q_EMIT approves(mark.says, section, network);
+            break;
         case shelf::Mark::Ask:
             Q_EMIT asks(mark.says, section, network);
             break;
@@ -629,7 +632,7 @@ QVariantMap StickerView::describe(const QString &sticker) const
             about.append(s.pack);
         QVariantList free;
         const QJsonArray &accounts = library_->stickerAccounts();
-        const QStringList linked = networks::linked(accounts);
+        const QStringList linked = networks::forStickers(accounts);
         for (const QString &id : linked)
             if (!s.networks.contains(id))
                 free.append(network(id, accounts));
@@ -645,7 +648,7 @@ QVariantList StickerView::targets(bool add) const
     QVariantList out;
     const QJsonArray &accounts = library_->stickerAccounts();
     // Only a linked network can take a sticker in.
-    const QStringList linked = networks::linked(accounts);
+    const QStringList linked = networks::forStickers(accounts);
     const QStringList offered = add ? linked : library_->stock().networks(accounts);
     for (const QString &id : offered)
         if (id != QLatin1String("whatsapp") || linked.contains(id))

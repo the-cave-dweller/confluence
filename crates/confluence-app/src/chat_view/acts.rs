@@ -52,8 +52,9 @@ impl ChatView {
             edits: self.features(&m.account).edit,
             file: bubbles::has_file(m),
             ours: path.is_some_and(one_file::is_ours),
-            keeps: !network::linked(&self.state.borrow().accounts).is_empty(),
-            writes: self.writes(),
+            keeps: !network::for_stickers(&self.state.borrow().accounts).is_empty(),
+            writes: self.answers(),
+            reacts: !self.is_text_only(),
         }
     }
 
@@ -352,6 +353,16 @@ impl ChatView {
     /// left.
     pub(super) fn writes(&self) -> bool {
         self.state.borrow().chat.as_ref().is_none_or(|chat| chat.membership != Membership::Left)
+    }
+
+    /// Whether only text goes to the chat, as with the one in ARTON.
+    pub(super) fn is_text_only(&self) -> bool {
+        self.state.borrow().chat.as_ref().is_some_and(|chat| chat.takes_text_only())
+    }
+
+    /// Whether its messages can be answered.
+    pub(super) fn answers(&self) -> bool {
+        self.writes() && !self.is_text_only()
     }
 
     /// Goes to a message of the chat on screen and marks it for a moment.

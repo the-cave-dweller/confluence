@@ -21,6 +21,12 @@ Scroller {
             Settings.chooseWhatsapp(route);
         }
     }
+    function chats(shown) {
+        if (busy)
+            return;
+        busy = true;
+        Settings.chooseNativeChats(shown);
+    }
     function query(action) {
         checking = true;
         permission.start(action);
@@ -87,6 +93,29 @@ Scroller {
         text: page.allowed ? T.of("Open WhatsApp") : T.of("Request access in ARTON")
         suggested: true
         onClicked: page.allowed ? Ui.host.official("layout", "") : page.choose("arton")
+    }
+    Group {
+        visible: page.mode === "arton"
+        enabled: !page.busy && !page.checking
+        title: T.of("How to use it")
+        Repeater {
+            model: [
+                { chats: true, name: T.of("Chats in Confluence"), help: T.of("Its conversations are here with the others. You write text here; the rest is done in WhatsApp.") },
+                { chats: false, name: T.of("Original interface"), help: T.of("Its conversations stay in WhatsApp. Your sticker packs can be added to it.") }
+            ]
+            ActionRow {
+                required property var modelData
+                objectName: modelData.chats ? "native-chats" : "native-original"
+                current: (page.accounts.whatsapp_chats ?? false) === modelData.chats
+                tappable: true
+                title: modelData.name
+                subtitle: modelData.help
+                Accessible.checkable: true
+                Accessible.checked: current
+                Icon { name: "check"; visible: parent.current ?? false; color: Theme.accentText; anchors.verticalCenter: parent.verticalCenter }
+                onClicked: page.chats(modelData.chats)
+            }
+        }
     }
     Group {
         enabled: !page.busy && !page.checking

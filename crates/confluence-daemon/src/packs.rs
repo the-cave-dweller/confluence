@@ -278,7 +278,7 @@ impl Shelf {
     fn presence(&self, pack: &StoredPack, network: Protocol, here: &[&Sticker], count: u32) -> PackPresence {
         let on = self.on(&pack.pack.id, network);
         let there = here.iter().filter(|s| self.is_there(s, network)).count() as u32;
-        let at = |state, count, reason| PackPresence { network, state, count, reason };
+        let at = |state, count, reason| PackPresence { network, state, count, reason, waiting: 0 };
         if on.state == PackState::Working {
             return at(PackState::Working, there, None);
         }

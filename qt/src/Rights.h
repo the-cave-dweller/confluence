@@ -15,6 +15,15 @@ inline bool allows(const QJsonObject &account, const QJsonObject &chat, const ch
     return (own.isArray() ? own : account["caps"]).toArray().contains(QLatin1String(what));
 }
 
+// Whether nothing but plain text goes from here to a chat: no files, recordings
+// or stickers, and no answers or reactions either.
+inline bool textOnly(const QJsonObject &chat)
+{
+    const QJsonArray own = chat["caps"].toArray();
+    const auto has = [&](const char *what) { return own.contains(QLatin1String(what)); };
+    return has("send.text") && !has("send.photo") && !has("send.file") && !has("send.voice") && !has("send.sticker") && !has("send.reply") && !has("msg.react");
+}
+
 inline bool isDirect(const QJsonObject &chat)
 {
     return chat["kind"].toString(QStringLiteral("direct")) == QLatin1String("direct");

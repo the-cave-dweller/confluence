@@ -64,6 +64,7 @@ pub struct Gates {
     pub keeps: bool,
     /// Something can be written in the chat: not in a group that was left.
     pub writes: bool,
+    pub reacts: bool,
 }
 
 fn is_local(m: &Message) -> bool {
@@ -242,7 +243,7 @@ fn networks(pages: &gtk::Stack, accounts: &[Account], choose: &Choose) -> gtk::W
         }
     });
     column.append(&back);
-    for protocol in network::linked(accounts) {
+    for protocol in network::for_stickers(accounts) {
         let row = sheet::row(network::icon(protocol), &trf("Save in {}", network::name_for(protocol, accounts)));
         let choose = choose.clone();
         row.connect_clicked(move |row| {
@@ -263,12 +264,12 @@ pub fn show(row: &gtk::Box, at: (f64, f64), m: &Message, may: &Gates, accounts: 
     }
     let choose: Choose = Rc::new(choose);
     let first = sheet::column();
-    if can_react(m) {
+    if may.reacts && can_react(m) {
         first.append(&reactions(m, &choose));
     }
     let pages = gtk::Stack::new();
     pages.set_vhomogeneous(false);
-    let linked = network::linked(accounts);
+    let linked = network::for_stickers(accounts);
     for entry in entries {
         let line = sheet::row(icon(entry), label(entry));
         if entry == Entry::Delete {
@@ -423,6 +424,7 @@ mod tests {
         ours: true,
         keeps: true,
         writes: true,
+        reacts: true,
     };
 
     fn text(outgoing: bool) -> Message {
