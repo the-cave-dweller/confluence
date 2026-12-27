@@ -31,10 +31,12 @@ Base.AbstractButton {
 
     contentItem: Item {
         Picture {
+            objectName: "sticker-picture"
             id: picture
             anchors.fill: parent
             path: spot.here ? spot.message.path : spot.message.thumbnail
             animated: spot.here && spot.message.animated
+            stands: !spot.here
         }
         Spinner { visible: !spot.here && spot.awaited; anchors.centerIn: parent }
         MediaMark {

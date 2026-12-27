@@ -160,6 +160,12 @@ bool messages::isWaiting(const QJsonObject &message)
     return message["send"]["phase"].toString() == QLatin1String("waiting");
 }
 
+bool messages::sayTheSame(const QJsonObject &one, const QJsonObject &other)
+{
+    // Its file may have another name by now.
+    return (isText(one) || isMedia(one)) && kindOf(one) == kindOf(other) && textOf(one).trimmed() == textOf(other).trimmed();
+}
+
 bool messages::canRetry(const QJsonObject &message, bool resend)
 {
     // One that is on the network under an id of its own cannot be sent again.

@@ -48,6 +48,7 @@ Used by tests/qt_shots.py. Words that make it do things, sent as a text:
                   better copy of it
     album N       somebody sends N photos together, that come one by one
     part          one more that belongs to those comes late
+    quick         somebody sends a sticker that is large and moves fast
     rename NAME   the network calls this chat something else: it has another
                   id, and that name; no file arrives until then
 
@@ -882,6 +883,21 @@ class Fake:
     def sends_part(self, body, i):
         self.comes(body, f"{self.album['id']}-{i + 1}", self.view(i, **({} if i else {"caption": "Las últimas"})), ts=self.album["ts"], order=i, album=self.album["id"])
 
+    def sends_quick(self, body):
+        """A sticker of 512 by 512 with a new picture every 16 ms."""
+        from PIL import Image, ImageDraw
+
+        path = os.path.join(self.data, "quick.webp")
+        if not os.path.exists(path):
+            frames = []
+            for i in range(48):
+                image = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+                x, y = (256 + 130 * turn(2 * math.pi * i / 48) for turn in (math.cos, math.sin))
+                ImageDraw.Draw(image).ellipse((x - 110, y - 110, x + 110, y + 110), fill=(250, 5 * i, 90, 255))
+                frames.append(image)
+            frames[0].save(path, save_all=True, append_images=frames[1:], duration=16, loop=0, method=0)
+        self.comes(body, "quick", {"type": "media", "kind": "sticker", "mime": "image/webp", "path": path, "width": 512, "height": 512})
+
     def renames(self, body, name):
         """The chat goes on under another id, which is told in every way there is."""
         with self.lock:
@@ -1596,6 +1612,8 @@ class Fake:
         elif word == "part":
             self.later(1.5, self.sends_part, body, self.album["many"])
             self.album["many"] += 1
+        elif word == "quick":
+            self.later(0.1, self.sends_quick, body)
         elif word.startswith("rename "):
             # What is asked for until then is still on its way.
             self.files_wait = True

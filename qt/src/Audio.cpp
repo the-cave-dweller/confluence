@@ -39,7 +39,7 @@ Recorder::Recorder(ChatList *chats, Conversation *chat, Calls *calls, QObject *p
     , conversation_(chat)
 {
     now_.start();
-    tick_.setInterval(100);
+    tick_.setInterval(STEP_MS);
     connect(&tick_, &QTimer::timeout, this, [this] {
         // By the clock: a microphone may hear less than that.
         if (const TakePtr take = shown(); take && take->open() >= limitMs)
@@ -119,6 +119,11 @@ QVariantList Recorder::levels() const
             out.append(level);
     }
     return out;
+}
+
+int Recorder::counted() const
+{
+    return active() ? int(shown()->microphone->levels().size()) : 0;
 }
 
 QVariantList Recorder::waveform() const

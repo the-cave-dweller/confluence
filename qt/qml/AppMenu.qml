@@ -137,6 +137,8 @@ Base.Popup {
                         id: pick
                         required property string modelData
                         readonly property bool mine: menu.reactions?.mine === modelData
+                        property real drawn: pressed ? Motion.pressed : 1
+                        Behavior on drawn { NumberAnimation { duration: Motion.press } }
                         objectName: "reaction-pick"
                         width: faces.each
                         height: 48
@@ -151,6 +153,7 @@ Base.Popup {
                             }
                         }
                         contentItem: Text {
+                            scale: pick.drawn
                             text: pick.modelData
                             font.pixelSize: menu.sheet ? 27 : 24
                             horizontalAlignment: Text.AlignHCenter

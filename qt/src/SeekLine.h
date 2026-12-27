@@ -17,17 +17,23 @@ class SeekLine : public QQuickPaintedItem
     // What is recorded right now: the last of the samples with a bar each, all of
     // them in the whole colour. New ones come in at the right.
     Q_PROPERTY(bool live MEMBER live_ NOTIFY repaint)
+    // How many steps the last of those have still to go: a new one comes in from
+    // the right, growing, while those before it move over.
+    Q_PROPERTY(qreal lag MEMBER lag_ NOTIFY repaint)
     // A line instead of bars, and whether it has its knob.
     Q_PROPERTY(bool plain MEMBER plain_ NOTIFY repaint)
     Q_PROPERTY(bool knob MEMBER knob_ NOTIFY repaint)
+    // How much of its growth the knob has, from 0 to 1. Under a finger it is
+    // larger.
+    Q_PROPERTY(qreal swell MEMBER swell_ NOTIFY repaint)
     // 0 to 1.
     Q_PROPERTY(qreal progress MEMBER progress_ NOTIFY repaint)
     Q_PROPERTY(QColor color MEMBER color_ NOTIFY repaint)
 
 public:
-    // The middle of the knob goes from end to end of the line, which is this
-    // much shorter at each.
-    static constexpr qreal KNOB = 6;
+    // The middle of the knob goes from end to end of the line, which is shorter
+    // at each by what the knob needs when it is held.
+    static constexpr qreal KNOB = 6, HELD = 1.3, INSET = KNOB * HELD;
 
     explicit SeekLine(QQuickItem *parent = nullptr);
     void paint(QPainter *painter) override;
@@ -53,14 +59,14 @@ Q_SIGNALS:
 private:
     void paintBars(QPainter *painter) const;
     void paintLive(QPainter *painter, const QList<int> &samples) const;
-    // One with its left edge at `x`.
-    void paintBar(QPainter *painter, qreal x, int loud, qreal alpha) const;
+    // One with its left edge at `x`, and so much of it.
+    void paintBar(QPainter *painter, qreal x, int loud, qreal alpha, qreal grown = 1) const;
     void paintLine(QPainter *painter) const;
     QColor shade(qreal alpha) const;
 
     QVariantList samples_;
     QString seed_;
     QColor color_;
-    qreal progress_ = 0;
+    qreal progress_ = 0, lag_ = 0, swell_ = 0;
     bool plain_ = false, knob_ = false, live_ = false;
 };

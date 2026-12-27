@@ -24,6 +24,9 @@ Item {
     // Whether there is something to go back from.
     readonly property bool deep: searching.checked || Chats.archive
     signal wanted(string screen, string page)
+    // The chats of another tab come in where the others were.
+    property real come: 1
+    Fade { id: turned; target: page; property: "come" }
     // A message that was found is to be shown in its conversation.
     signal messageWanted(string account, string chat, string message)
 
@@ -200,6 +203,7 @@ Item {
         objectName: "chats"
         anchors { top: top.bottom; topMargin: 2; left: parent.left; right: parent.right; bottom: parent.bottom; bottomMargin: page.narrow ? tabs.height : 0 }
         visible: Chats.state === "list"
+        opacity: page.come
         model: Chats
         clip: true
         // On a phone, pulling it down brings up the search. It stays where it
@@ -213,8 +217,6 @@ Item {
         bottomMargin: page.round ? 88 : 6
         reuseItems: true
         Base.ScrollBar.vertical: Bar {}
-        move: Transition { NumberAnimation { property: "y"; duration: Motion.normal } }
-        displaced: Transition { NumberAnimation { property: "y"; duration: Motion.normal } }
         delegate: ChatRow { width: view.width; measure: page.measure }
 
         header: Item {
@@ -270,7 +272,10 @@ Item {
         onEndingChanged: page.goOn()
         Connections {
             target: Chats
-            function onChosen() { view.positionViewAtBeginning(); }
+            function onChosen() {
+                view.positionViewAtBeginning();
+                turned.run();
+            }
         }
         // A page that is shorter than the window has no end to come near to.
         Connections {
@@ -308,6 +313,7 @@ Item {
         objectName: "all-archived"
         visible: view.visible && !Chats.searching && !Chats.archive && view.count === 0
         anchors { fill: view; topMargin: page.measure.height }
+        opacity: page.come
         icon: "confluence-chat-symbolic"
         title: T.of("No chats yet")
         help: T.of("Chats appear here as they sync.")
@@ -338,6 +344,7 @@ Item {
             "nothing": { icon: Chats.icon, title: Chats.nothing, action: T.of("Show all"), run: () => Chats.showAll() },
         })[Chats.state] ?? null
         visible: about !== null
+        opacity: page.come
         anchors.fill: view
         icon: about?.icon ?? "confluence-chat-symbolic"
         title: about?.title ?? ""

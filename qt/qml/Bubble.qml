@@ -59,6 +59,19 @@ Rectangle {
     readonly property int px: Math.round(Theme.fontSize * Theme.messageScale)
     readonly property int smallPx: Math.max(11, Math.round(Theme.small * Theme.messageScale))
 
+    // How many there were of each reaction when it last looked. Those it was
+    // made with are not new.
+    property var counted: ({})
+    function count() {
+        const counted = {};
+        for (const one of message.reactions)
+            counted[one.emoji] = one.count;
+        return counted;
+    }
+    readonly property bool liked: message.reactions.length > 0
+    onLikedChanged: if (!liked) counted = ({})
+    Component.onCompleted: counted = count()
+
     // Whether the time goes under what is in it, and not on a picture or beside
     // the length of a sound. It stands in the last line of what is written where
     // nothing comes after that and there is room left.

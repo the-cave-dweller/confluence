@@ -13,12 +13,84 @@ Item {
     property int tries: 0
 
     function tap(name, nth) { return [() => { tour.tap(name, nth ?? 0); }, 450]; }
-    function shot(name) { return [() => { tour.shot(name); }, 30]; }
+    // With the animations off all is there at once: each picture is taken twice, a
+    // moment after the last thing that was done and at its usual time. What the
+    // two have in common is up to qt_shots.py.
+    readonly property bool twice: tour.option("MOTION") === "off"
+    // What goes on by itself in each picture and is never twice the same, by its
+    // place: what turns while it waits, plays, is recorded or counts, and a note
+    // on its way out.
+    property var moves: JSON.parse(tour.read(tour.option("MOVES")) || "{}")
+    readonly property var lively: [
+        [/^(Spinner|RecordRow|Writing|FilmItem|VideoItem|Toaster)/, () => true],
+        [/^MediaMark/, item => item.turns],
+        [/^(VoiceNote|PlayerBar)/, item => item.shown ?? item.loaded],
+        [/^MessageRow/, item => item.sought],
+        // What the daemon tells once it knows: who is there, how far a message got
+        // and where a chat begins.
+        [/^(Delivery|chat-detail$)/, () => true],
+        // What says how long it takes until something happens.
+        [/^(waits|code-left)$/, () => true],
+        // What is there for a pointer that stays, or that something moved under.
+        [/^(hover-bar|tip)$/, () => true],
+        [/^(call-ring|call-status|call-back|viewer-time|viewer-seek|viewer-play|messages-bar|moving-picture|play-mark)$/, () => true],
+    ]
+    // What two pictures of the same run have in common, and those of two do not:
+    // what the user recorded, the minute in which a message was sent and how much
+    // all of it takes on the disk.
+    readonly property var made: [
+        [/^(stamp-text|chat-time)$/, () => true],
+        [/^/, item => /^[\d,.]+\s[kMGT]?B$/.test(item.text ?? "")],
+        [/^VoiceNote/, item => item.voice && item.message.outgoing],
+    ]
+    function note(name) {
+        const places = [];
+        const box = (item, once) => {
+            const place = item.mapToItem(null, Qt.rect(0, 0, item.width, item.height));
+            places.push([place.x, place.y, place.right, place.bottom, once === true]);
+        };
+        const isOne = (list, item) => list.some(([kind, does]) => (kind.test(item) || kind.test(item.objectName)) && does(item));
+        const go = item => {
+            if (!item.visible || item.opacity === 0)
+                return;
+            if (isOne(lively, item)) {
+                box(item);
+                return;
+            }
+            if (isOne(made, item))
+                box(item, true);
+            else if (item.objectName === "chat-begins")
+                box(item.parent);
+            for (let i = 0; i < item.children.length; ++i)
+                go(item.children[i]);
+        };
+        let top = Ui.host.contentItem;
+        while (top.parent)
+            top = top.parent;
+        go(top);
+        moves[name] = places;
+        tour.write(tour.option("MOVES"), JSON.stringify(moves));
+    }
+    function still(step) { step.still = true; return step; }
+    function shot(name) {
+        const step = [() => {
+            if (tour.option("MOTION"))
+                note(name);
+            tour.shot(name);
+        }, 30];
+        step.picture = name;
+        return step;
+    }
+    // The picture that is the next thing after a step, if nothing is done before it.
+    function next(at) {
+        while (++at < steps.length && steps[at].still);
+        return steps[at]?.picture ?? "";
+    }
     function type(text) { return [() => { tour.type(text); }, 150]; }
     function key(k, held) { return [() => { tour.key(k, held ?? 0); }, 350]; }
     // What is written goes: a narrow window has the Enter key begin a line.
     function enter() { return key(Qt.Key_Return, narrow ? Qt.ControlModifier : 0); }
-    function wait(ms) { return [() => {}, ms]; }
+    function wait(ms) { return still([() => {}, ms]); }
     function until(check) { return [() => check() ? undefined : false, 350]; }
     function hold(name, nth) { return [[() => { tour.press(name, nth ?? 0); }, 1000], [() => { tour.release(); }, 250]]; }
     function act(name, parameter) { return [() => { App.act(name, parameter ?? ""); }, 500]; }
@@ -29,13 +101,13 @@ Item {
     // The account that the daemon has for tests.
     function linkDemo() { return [act("add-account"), tap("net-demo"), until(() => count("chat-row") >= 4 && !tour.find("linked"))]; }
     function check(what, ok) {
-        return [() => {
+        return still([() => {
             if (ok())
                 return;
             console.warn("[tour] failed:", what);
             tour.shot("failed");
             tour.finish(1);
-        }, 10];
+        }, 10]);
     }
     // Scrolls the page to it.
     function reveal(name, nth) {
@@ -205,7 +277,7 @@ Item {
             tap(narrow ? "round-new" : "new-chat"), until(() => count("person") > 4), wait(200), shot("07e-new"), tap("new-group"), until(() => count("person") > 4), [() => { tour.find("person-field").forceActiveFocus(); }, 50],
             type("bruno"), until(() => count("person") === 1), key(Qt.Key_Return), [() => { tour.find("person-field").text = ""; }, 100], type("elena"), until(() => count("person") === 1), tap("person"), tap("group-name"), type("Excursión"), check("two of them", () => count("person-chip") === 2), shot("07f-group"),
             tap("group-create"), until(() => Chat.name === "Excursión"), wait(600), check("open", () => App.chatShown && count("group-create") === 0), shot("07g-group-made"), tap("entry"), type("¿A qué hora quedamos?"), enter(), until(() => rows("¿A qué hora quedamos?") === 1), wait(300), ...leaveChat(),
-            shot("07h-in-the-list"), [() => { root.other = Chat.chat; }, 10], ...menuOfChat(() => root.other), check("its menu", () => entries().includes(T.of("Delete and leave"))), pick("Delete and leave"), check("it asks", () => questionSays().includes(T.of("You will leave the group."))), shot("07i-leave"), tap("ask-accept"), until(() => !Chat.open), until(() => !listed().includes(root.other)),
+            wait(400), shot("07h-in-the-list"), [() => { root.other = Chat.chat; }, 10], ...menuOfChat(() => root.other), check("its menu", () => entries().includes(T.of("Delete and leave"))), pick("Delete and leave"), check("it asks", () => questionSays().includes(T.of("You will leave the group."))), shot("07i-leave"), tap("ask-accept"), until(() => !Chat.open), until(() => !listed().includes(root.other)),
 
             open("family"), until(() => count("bubble") > 1), shot("08-family"), ...leaveChat(),
 
@@ -380,7 +452,7 @@ Item {
             tap("stickers.import"), wait(200), wants("stickers.import", false), tap("playback.continue_next"), wait(200), wants("playback.continue_next", false),
             // The same as in the sticker manager.
             tap("sync-toggle"), shot("s4e-sync"), tap("ask-accept"), wait(300), check("on, and nothing to take back while it copies", () => Library.syncOn && count("sync-undo") === 0 && tour.find("sync-bar") !== null), shot("s4ea-copying"),
-            closeAll(), act("stickers"), check("there too", () => Library.syncOn && tour.find("sync-bar") !== null), until(() => Library.syncCopies === 14), tap("manager-more"), check("and it can be undone", () => entries().includes(T.of("Remove the copies"))), key(Qt.Key_Escape), closeDialog(),
+            closeAll(), act("stickers"), check("there too, for as long as it copies", () => Library.syncOn && (tour.find("sync-bar") !== null) === (Library.syncCopies < 14)), until(() => Library.syncCopies === 14), tap("manager-more"), check("and it can be undone", () => entries().includes(T.of("Remove the copies"))), key(Qt.Key_Escape), closeDialog(),
             act("settings"), ...turnTo("media"), reveal("sync-undo"), shot("s4f-synced"), closeAll(),
             // What was installed since is found when they are opened again.
             ...talk("ffmpeg"), check("nobody was told", () => !Settings.status.voice_converter), act("settings-page", "media"), check("straight to the page", () => tour.find("converter") !== null), until(() => shownSubtitle("converter") === "ffmpeg"), shot("s4g-converter"), reveal("sync-toggle"), tap("sync-undo"), tap("ask-accept"), until(() => Library.syncCopies === 0 && !Library.syncOn),
@@ -470,7 +542,7 @@ Item {
             tap("chat-row", 0), until(() => count("bubble") > 3), wait(400), shot("32-end"),
             check("opens where the new ones begin", () => newsAt() > 40 && newsAt() < 120),
             tap("to-end"), wait(300), check("and goes to the newest", () => tour.find("messages").fromEnd < 4),
-            [() => { const view = tour.find("messages"); view.stuck = false; view.contentY -= view.height * 0.8; }, 400], shot("33-middle"),
+            [() => { const view = tour.find("messages"); view.stuck = false; view.contentY -= Math.round(view.height * 0.8); }, 400], shot("33-middle"),
             tap("play"), wait(900), check("a voice message plays", () => Player.playing && Player.position > 200), shot("33b-playing"), tap("play"),
             check("and pauses", () => !Player.playing), tap("bar-close"),
             [() => { const view = tour.find("messages"); view.contentY -= view.height * 0.8; }, 400], shot("34-older"),
@@ -560,6 +632,7 @@ Item {
             const view = tour.find("messages");
             view.stuck = false;
             view.positionViewAtIndex(holdingRow(idOf(message)), ListView.Center);
+            view.stuck = view.fromEnd < view.near;
         };
         return [[go, 150], [go, 150]];
     }
@@ -1751,7 +1824,7 @@ Item {
             [() => { id = theirs(); }, 10], ...goTo(() => id),
             pull(() => id, 40), check("it goes with the finger", () => view().pulled === id && view().by > 0), lift(), check("not far enough", () => Chat.reply.id === undefined && view().by === 0),
             pull(() => id, 10, -60), lift(), check("that was to scroll", () => Chat.reply.id === undefined && view().pulled === ""),
-            pull(() => id, 90), shot("78-pulled"), lift(), check("answered", () => Chat.reply.id === id), tap("entry"), type(answered), shot("78b-draft"),
+            pull(() => id, 90), wait(200), shot("78-pulled"), lift(), check("answered", () => Chat.reply.id === id), tap("entry"), type(answered), shot("78b-draft"),
             ...(narrow ? leaveChat() : [open("ana")]), check("it waits", () => draftOf("luis") === answered), shot("78c-draft-in-the-list"),
             // So does a recording that is under way when another chat comes.
             open("wa-marta"), tap("send"), wait(1500), check("it records", () => Recorder.active), open("luis"), check("the text and its answer", () => entry().text === answered && Chat.reply.id === id), shot("78d-draft-taken-up"),
@@ -1769,7 +1842,7 @@ Item {
         return [
             until(() => count("chat-row") >= 6), wait(600), check("it still waits", () => draftOf("luis") === "Llevo el postre"), shot("78e-list-after-a-restart"),
             open("luis"), check("the text and what it answers", () => entry().text === "Llevo el postre" && Chat.reply.id === id), shot("78f-draft-after-a-restart"),
-            tap("entry"), enter(), until(() => saying("Llevo el postre") !== null), wait(300), check("it answers", () => saying("Llevo el postre").quoteWhat !== ""), shot("78g-sent"),
+            tap("entry"), enter(), until(() => saying("Llevo el postre") !== null), wait(300), check("it answers", () => saying("Llevo el postre").quoteWhat !== ""), until(() => count("writing") === 1), wait(300), shot("78g-sent"),
             open("wa-marta"), check("the recording as well", () => Recorder.look === "kept" && !Recorder.active), shot("78k-recorded-before-the-restart"), tap("send"), until(() => newest().kind === "voice"),
             until(() => drafts().length === 0), wait(1500),
 
@@ -2418,6 +2491,212 @@ Item {
         ];
     }
 
+    // What moves: noted at each step of it, from `watch` to `watched`.
+    property var watcher: null
+    property var frames: []
+    FrameAnimation { running: root.watcher !== null; onTriggered: { const one = root.watcher(); if (one) root.frames.push(one); } }
+    function watch(watcher) { return still([() => { root.frames = []; root.watcher = watcher; }, 0]); }
+    function watched(what, ok) {
+        return [still([() => { root.watcher = null; }, 0]), check(what, () => {
+            const good = ok(root.frames);
+            if (!good)
+                console.warn("[tour] frames:", JSON.stringify(root.frames));
+            return good;
+        })];
+    }
+    readonly property bool moving: tour.option("MOTION") !== "off"
+    // Done once, a moment after the next message came or somebody began to write:
+    // while the list is on its way to the end.
+    property var soon: null
+    Connections {
+        target: Chat
+        function onArrived() { if (root.soon) shortly.restart(); }
+        function onHeaderChanged() { if (root.soon && Chat.written) shortly.restart(); }
+    }
+    Timer { id: shortly; interval: 50; onTriggered: { const what = root.soon; root.soon = null; what(); } }
+    // It only goes one way, and gets there.
+    function oneWay(values, to) {
+        const way = Math.sign(to - values[0]);
+        return values.every((value, i) => i === 0 || (value - values[i - 1]) * way >= -0.01) && Math.abs(values[values.length - 1] - to) < 0.01;
+    }
+    // Something was seen between where it began and where it ended, or it was not
+    // when nothing is to move. The first that is seen may be late, and a size has
+    // little left to go by then.
+    function passed(values) {
+        const first = values[0], last = values[values.length - 1], least = Math.max(0.001, Math.min(0.02, Math.abs(last - first) / 10));
+        return values.some(value => Math.abs(value - first) > least && Math.abs(value - last) > least) === moving;
+    }
+    // What the program took of a processor so far, in seconds.
+    function spent() {
+        const told = tour.read("/proc/self/stat"), parts = told.slice(told.lastIndexOf(")") + 2).split(" ");
+        return (Number(parts[11]) + Number(parts[12])) / 100;
+    }
+    // With nothing in sight that plays or moves it has nothing to do: the cursor
+    // of the text blinks, and that is all.
+    function idle(what) {
+        let before = 0;
+        return [[() => { tour.blink(true); }, 3000], [() => { before = spent(); }, 10000], check("it rests with " + what, () => {
+            const took = spent() - before;
+            console.log("[tour] with", what, "it took", took.toFixed(2), "s of a processor in ten, of", spent().toFixed(2), "so far");
+            tour.blink(false);
+            return took <= 0.1;
+        })];
+    }
+
+    // What is sent and what arrives, at each step of its way, and what the program
+    // does once all of it is there.
+    function movements() {
+        const list = () => tour.find("messages"), end = () => list().fromEnd;
+        const said = text => { for (let row = 0; row < every.count; ++row) if (every.objectAt(row).body === text) return row; return -1; };
+        // Where the bubble that says it is on screen, and how much is there of it.
+        const at = text => {
+            const row = list().itemAtIndex(said(text)), bubble = row?.bubble;
+            return bubble ? { y: row.y + row.height - list().contentY, w: bubble.width, h: bubble.height, o: bubble.opacity, s: bubble.scale } : null;
+        };
+        const all = (frames, text, what) => frames.map(frame => frame[text]?.[what]).filter(value => value !== undefined);
+        // It comes in once, from nothing.
+        const comes = (frames, text) => {
+            const seen = all(frames, text, "o"), sizes = all(frames, text, "s");
+            return oneWay(seen, 1) && passed(seen) && oneWay(sizes, 1) && passed(sizes);
+        };
+        // Everything stands where it stood after the first of them came to rest.
+        const rests = (frames, text) => {
+            const from = frames.findIndex(frame => frame[text]?.o === 1 && Math.abs(frame.end) < 0.01);
+            return from >= 0 && ["y", "w", "h"].every(what => new Set(all(frames.slice(from), text, what)).size === 1);
+        };
+        const quick = ["uno", "dos", "tres", "cuatro", "cinco"];
+        let last = "", before = 0, kept = null, place = 0, far = "";
+        const seen = id => {
+            const row = rowOf(id), item = list().itemAtIndex(row), y = item ? item.y - list().contentY : -1;
+            return item && y > -item.height && y < list().height;
+        };
+        // Somebody asks for a message that is far away while something else makes
+        // the list go to its end.
+        const elsewhere = (what, ...makes) => [
+            [() => { far = every.objectAt(Math.floor(every.count / 2)).message; place = 0; root.soon = () => { place = Math.abs(end()); Chat.reach(far); }; }, 10], ...makes, until(() => root.soon === null), wait(900),
+            check("it was on its way, with " + what, () => place > 0.5 === moving), check("and stays at the message, with " + what, () => !list().stuck && end() > 80 && seen(far)),
+        ];
+        return [
+            ...linkDemo(), wait(600), [() => { App.openChat("demo-1", "wa-marta"); }, 700], until(() => count("bubble") > 3), wait(400), shot("01-chat"),
+
+            // A message of the user: one row from the first moment, and its tick
+            // takes the place of the clock.
+            [() => { last = newest().body; before = every.count; }, 10], watch(() => said("¿Vienes?") < 0 ? null : { mine: at("¿Vienes?"), last: at(last), end: end() }),
+            tap("entry"), type("¿Vienes?"), enter(), until(() => ["sent", "delivered", "read"].includes(every.objectAt(said("¿Vienes?"))?.status)), wait(150),
+            ...watched("it comes in once", frames => comes(frames, "mine")),
+            check("the ones above make room", () => oneWay(all(frames, "last", "y"), at(last).y) && passed(all(frames, "last", "y")) && passed(frames.map(frame => frame.end))),
+            check("the tick moves nothing", () => rests(frames, "mine")), check("one row", () => every.count === before + 1 && rows("¿Vienes?") === 1), shot("02-sent"),
+
+            // The other side writes, and says it.
+            watch(() => ({ mine: at("¿Vienes?"), writes: count("writing"), end: end() })), until(() => count("writing") === 1), wait(300), check("the end is in sight", () => Math.abs(end()) < 0.01), shot("03-writes"),
+            ...watched("the list makes room", frames => oneWay(all(frames, "mine", "y"), at("¿Vienes?").y) && passed(all(frames, "mine", "y"))),
+            watch(() => ({ theirs: at("You said: ¿Vienes?"), mine: at("¿Vienes?"), end: end() })), until(() => said("You said: ¿Vienes?") === 0), wait(400),
+            ...watched("the answer comes in once", frames => comes(frames, "theirs") && oneWay(all(frames, "mine", "y"), at("¿Vienes?").y)), check("nobody writes any more", () => count("writing") === 0), shot("04-answered"),
+
+            // Several, one right after another.
+            [() => { before = every.count; }, 10], watch(() => { const frame = {}; quick.forEach(text => { frame[text] = at(text); }); return frame; }),
+            ...quick.map(text => [() => { Chat.sendText(text); }, 90]), until(() => quick.every(text => ["sent", "delivered", "read"].includes(every.objectAt(said(text))?.status))),
+            ...watched("each comes in once", frames => quick.every(text => comes(frames, text))), check("a row for each", () => quick.every(text => rows(text) === 1)), shot("05-five"),
+            until(() => newest().body.startsWith("You said") && count("writing") === 0), wait(3000),
+
+            // Far from the end nothing moves, but the number on the way back. The
+            // finger rests before it goes: the list has no speed then.
+            [() => { Chat.sendText("luego"); }, 200], [() => { tour.pull("messages", 0, 260); }, 500], lift(), wait(700), check("away from the end", () => !list().stuck && end() > 80),
+            [() => { kept = list().itemAt(100, list().contentY + list().height / 2); place = kept.mapToItem(null, 0, 0).y; }, 10], until(() => count("writing") === 1), until(() => tour.find("to-end-count")), wait(300),
+            check("what is read stays there", () => kept.mapToItem(null, 0, 0).y === place && list().missed > 0), shot("06-away"),
+            watch(() => ({ end: end() })), tap("to-end"), wait(200), ...watched("the way back", frames => oneWay(frames.map(frame => frame.end), 0) && passed(frames.map(frame => frame.end))), shot("07-back"),
+
+            // The user has the last word on where it goes.
+            [() => { tour.pull("messages", 0, 300); }, 260], lift(), wait(900), [() => { tour.tap("to-end"); }, 40], [() => { tour.pull("messages", 0, 200); }, 260], lift(), wait(900), check("a finger stops it", () => !list().stuck && end() > 80), tap("to-end"), wait(300),
+            check("and it goes there again", () => Math.abs(end()) < 0.01),
+            until(() => count("writing") === 0), wait(300), ...elsewhere("one that is sent", [() => { Chat.sendText("de paso"); }, 10]), until(() => Chat.written), wait(300), shot("07b-elsewhere"), tap("to-end"), wait(300),
+            [() => { Chat.sendText("otra vez"); }, 300], ...elsewhere("somebody who writes"), until(() => count("writing") === 0), wait(300), tap("to-end"), wait(300),
+
+            tap("entry"), ...idle("a conversation"), tap("send"), until(() => Recorder.active), wait(1500), shot("08-records"), tap("record-discard"), until(() => !Recorder.active), ...idle("the recorder closed"),
+        ];
+    }
+
+    // The stickers that play, the viewer, a sticker that is held and a call that
+    // rings, at each step of their way.
+    function playing() {
+        const list = () => tour.find("messages"), black = () => tour.find("viewer-black");
+        const field = what => frames.map(frame => frame[what]).filter(value => value !== undefined);
+        // The stickers of the conversation from the lowest one up, whether each
+        // plays, and whether its middle is in sight.
+        const stickers = () => {
+            const out = [], top = list().mapToItem(null, 0, 0).y;
+            for (let nth = count("sticker-picture"); nth > 0; --nth) {
+                const picture = tour.find("sticker-picture", nth - 1), middle = picture.mapToItem(null, 0, picture.height / 2).y - top;
+                out.push({ plays: picture.moves, seen: middle >= 0 && middle <= list().height });
+            }
+            return out;
+        };
+        // The three lowest of those in sight, and no others.
+        const right = () => {
+            let left = moving ? 3 : 0;
+            return stickers().every(one => one.plays === (one.seen && left > 0 && left-- > 0)) && count("moving-picture") === (moving ? Math.min(3, stickers().filter(one => one.seen).length) : 0);
+        };
+        const zoomed = () => page().zoom;
+        const sheet = () => tour.find("viewer-picture"), ring = nth => tour.find("call-ring", nth ?? 0);
+        let place = null, pictures = 0;
+        const quick = () => {
+            for (let nth = count("moving-picture"); nth > 0; --nth)
+                if (String(tour.find("moving-picture", nth - 1).path).endsWith("quick.webp"))
+                    return tour.find("moving-picture", nth - 1);
+            return null;
+        };
+        return [
+            until(() => count("chat-row") >= 6), [() => { Theme.set("media_motion", moving ? "always" : undefined); App.openChat("whatsapp-1", "marta"); }, 700], until(() => count("bubble") > 0),
+            ...Array.from({ length: 6 }, () => [() => { Chat.sendSticker("moving"); }, 250]), wait(900),
+            check("as many as may", () => stickers().filter(one => one.seen).length >= 4 && right()), shot("01-stickers"),
+            [() => { tour.pull("messages", 0, 330); }, 500], lift(), wait(2200), check("others, further up", () => right()), shot("02-further-up"),
+            [() => { Theme.set("media_motion", "never"); }, 300], check("none of them", () => count("moving-picture") + count("play-mark") === 0), shot("03-never"),
+            [() => { Theme.set("media_motion", "tap"); }, 300], check("each waits for its own tap", () => count("moving-picture") === 0 && count("play-mark") === stickers().length), tap("play-mark", 1), check("that one", () => count("moving-picture") === 1), shot("04-tapped"),
+            until(() => count("moving-picture") === 0), [() => { Theme.set("media_motion", "always"); }, 400], check("always is also without the rest", () => count("moving-picture") === 3), [() => { Theme.set("media_motion", moving ? "always" : undefined); }, 300],
+            tap("to-end"), wait(400), check("at the end again", () => right()),
+
+            // However large and fast one is, it is shown small and thirty times a
+            // second.
+            say("quick"), until(() => tour.find("sticker-picture", count("sticker-picture") - 1).path.endsWith("quick.webp")), wait(900), check("it plays with the others", () => right()),
+            ...(moving ? [until(() => quick()?.drawn), watch(() => { const one = quick(); return one && { shot: one.shot, side: Math.max(one.frame.width, one.frame.height) }; }), [() => { pictures = 0; quick().shotChanged.connect(() => { ++pictures; }); }, 2000],
+                ...watched("as small as it is seen", () => field("side").every(side => side === 192)), check("thirty a second", () => pictures > 40 && pictures <= 64)] : []),
+
+            // What is pressed goes down, and the place for a finger does not.
+            [() => { place = tour.find("send").mapToItem(null, 0, 0); tour.press("stickers"); }, 200], check("a round button", () => tour.find("stickers").drawn === (moving ? 0.92 : 1) && tour.find("send").mapToItem(null, 0, 0).x === place.x), [() => { tour.cancel(); }, 300],
+            check("and comes back", () => tour.find("stickers").drawn === 1),
+
+            // Held, one grows out of the panel.
+            tap("stickers"), until(() => tour.find("sticker-cell")), wait(400), shot("05-panel"),
+            [() => { tour.press("sticker-cell"); }, 200], check("pressed", () => tour.find("sticker-cell").drawn === (moving ? 0.92 : 1)),
+            watch(() => { const page = tour.find("sticker-preview"); return page ? { wide: page.mapToItem(null, page.width, 0).x - page.mapToItem(null, 0, 0).x, low: page.mapToItem(null, 0, page.height).y } : null; }),
+            until(() => tour.find("sticker-preview")), wait(400), [() => { tour.release(); }, 250],
+            ...watched("it grows from its lower edge", () => frames.length > 3 && (frames[0].wide < 200) === moving && Math.max(...field("low")) - Math.min(...field("low")) < 24), check("it plays, wherever the others are", () => tour.find("sticker-preview").width === 268 && count("moving-picture") >= 1), shot("06-held"),
+            key(Qt.Key_Escape), tap("stickers"), wait(300),
+
+            // A call rings.
+            say("call"), until(() => Calls.phase === "ringing"), watch(() => ring() ? { one: ring(0).scale, other: ring(1).scale, seen: ring(0).opacity } : null), wait(1700),
+            ...watched("the rings breathe, one after the other", () => moving ? Math.max(...field("one")) > 1.07 && Math.min(...field("seen")) < 0.4 && frames.some(frame => Math.abs(frame.one - frame.other) > 0.01) : frames.every(frame => frame.one === 1 && frame.other === 1 && frame.seen === 1)), shot("07-rings"),
+            tap("call-accept"), until(() => Calls.phase === "going"), wait(300), check("no more", () => ring(0).scale === 1 && ring(1).scale === 1 && ring(0).opacity === 1 && ring(1).opacity === 1), shot("08-in-call"), tap("call-hangup"), until(() => Calls.phase === ""),
+
+            // The viewer: it comes up, a picture is made larger, dragged down and
+            // let go too early, and then not.
+            [() => { App.openChat("whatsapp-1", "files"); }, 800], ...goTo("image-here"),
+            watch(() => black() ? { seen: tour.find("viewer").opacity, size: tour.find("viewer-pages").scale } : null), [() => { tour.tap("media-tile", nthOf("media-tile", "image-here")); }, 500],
+            ...watched("it comes up", () => oneWay(field("seen"), 1) && passed(field("seen")) && oneWay(field("size"), 1) && passed(field("size"))), check("the picture", () => viewing("image-here")), shot("09-viewer"),
+            watch(() => sheet() ? { wide: sheet().width, off: sheet().x } : null), [() => { tour.off(60, 40); tour.press("viewer-pages"); tour.release(); tour.off(60, 40); tour.press("viewer-pages"); tour.release(); }, 500],
+            ...watched("larger, by steps", () => oneWay(field("wide"), sheet().width) && passed(field("wide")) && oneWay(field("off"), sheet().x)), check("larger", () => zoomed() > 1.5), shot("10-larger"),
+            [() => { tour.tapTwice("viewer-pages"); }, 500], check("and back", () => zoomed() === 1 && sheet().width === page().whole.width),
+            [() => { tour.pull("viewer-pages", 0, 60); }, 260], check("it follows the finger", () => page().fallen > 40 && Math.abs(sheet().mapToItem(null, 0, 0).y - (page().height - sheet().height) / 2 - page().fallen) < 0.01 && black().opacity < 1 && !tour.find("viewer-close")), shot("11-dragged"),
+            watch(() => ({ fallen: page().fallen })), lift(), ...watched("back to its place", () => oneWay(field("fallen"), 0) && passed(field("fallen"))), check("it stays, with its bars", () => viewing("image-here") && black().opacity === 1 && tour.find("viewer-close")), shot("12-let-go"),
+            [() => { tour.pull("viewer-pages", 0, -120); }, 260], check("up it goes nowhere", () => page().fallen === 0), lift(), check("there", () => viewing("image-here")),
+            [() => { tour.pull("viewer-pages", 10, 140); }, 260], lift(), check("dragged away", () => !tour.find("viewer-pages")), shot("13-closed"),
+
+            // The picture comes in over what stood for it.
+            [() => { Chat.sendText("clean"); }, 500], until(() => viewOf("image-remote") !== "here"), ...goTo("image-remote"), wait(300), watch(() => { const picture = tour.find("media-picture", nthOf("media-picture", "image-remote")); return picture ? { seen: picture.seen } : null; }),
+            [() => { Chat.fetch("image-remote"); }, 100], until(() => viewOf("image-remote") === "here"), wait(400), ...watched("the picture after its preview", () => field("seen")[field("seen").length - 1] === 1 && field("seen").some(value => value < 0.9) === moving), shot("14-came"),
+        ];
+    }
+
     function run(list) { steps = steps.concat(list); }
     Component.onCompleted: {
         const scene = tour.option("SCENE");
@@ -2426,12 +2705,21 @@ Item {
             tour.resize(parseInt(tour.option("WIDTH")), parseInt(tour.option("HEIGHT")));
         const motion = tour.option("MOTION");
         run([check("the motion asked for", () => !motion || Motion.choice === motion && Motion.on === (motion === "on")), scheme(tour.option("SCHEME") || "dark")]);
-        run(scene === "demo" ? demo() : scene === "calls" ? calls() : scene === "camera" ? camera() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "writing" ? writing() : scene === "stickers" ? stickers() : scene === "conversation" ? conversation() : scene === "states" ? states() : scene === "details" ? details() : scene === "photos" ? photos() : scene === "bubbles" ? bubbles() : scene === "groups" ? groups() : scene === "sends" ? sends() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "rows" ? list() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "linking" ? linking() : scene === "signin" ? signin() : scene === "window" ? (tour.option("ROUND") === "2" ? windowAgain() : windowFirst()) : scene === "trouble" ? trouble() : full());
+        run(scene === "demo" ? demo() : scene === "calls" ? calls() : scene === "camera" ? camera() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "writing" ? writing() : scene === "stickers" ? stickers() : scene === "conversation" ? conversation() : scene === "states" ? states() : scene === "details" ? details() : scene === "photos" ? photos() : scene === "bubbles" ? bubbles() : scene === "groups" ? groups() : scene === "sends" ? sends() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "rows" ? list() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "linking" ? linking() : scene === "signin" ? signin() : scene === "window" ? (tour.option("ROUND") === "2" ? windowAgain() : windowFirst()) : scene === "trouble" ? trouble() : scene === "motion" ? movements() : scene === "playing" ? playing() : full());
         run([[() => { tour.finish(0); }, 100]]);
-        next.start();
+        goOn.start();
     }
     Timer {
-        id: next
+        id: moment
+        property string name
+        interval: 100
+        onTriggered: {
+            root.note(name + "-early");
+            tour.shot(name + "-early");
+        }
+    }
+    Timer {
+        id: goOn
         interval: 300
         onTriggered: {
             if (root.at >= root.steps.length)
@@ -2455,8 +2743,13 @@ Item {
                 interval = 200;
             } else {
                 root.tries = 0;
-                ++root.at;
                 interval = step[1];
+                moment.name = !root.twice || step.still || step.picture ? "" : root.next(root.at);
+                if (moment.name !== "") {
+                    moment.start();
+                    interval = Math.max(interval, moment.interval + 30);
+                }
+                ++root.at;
             }
             start();
         }

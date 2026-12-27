@@ -15,6 +15,10 @@ Base.AbstractButton {
     property color ink: Theme.onAccent
     // From the edge to its round background.
     property int rim: 2
+    // It goes down under a finger: what is in it, and not the button, or a tap at
+    // its edge would be outside of it.
+    property real drawn: pressed ? Motion.pressed : 1
+    Behavior on drawn { NumberAnimation { duration: Motion.press } }
     // Whoever used it knows what it is, and its tip would lie over what it
     // opened: there is none until the pointer comes back.
     property bool used: false
@@ -26,7 +30,8 @@ Base.AbstractButton {
     opacity: enabled ? 1 : 0.4
     Accessible.name: text
     contentItem: Item {
-        Icon {
+        scale: button.drawn
+        Sign {
             anchors.centerIn: parent
             name: button.name
             size: button.size
@@ -34,6 +39,7 @@ Base.AbstractButton {
         }
     }
     background: Item {
+        scale: button.drawn
         Rectangle {
             anchors.centerIn: parent
             width: Math.min(parent.width, parent.height) - 2 * button.rim

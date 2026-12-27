@@ -214,7 +214,7 @@ Item {
         // The user has not moved it since the conversation was opened.
         property bool untouched: true
         function toEnd() {
-            glide.stop();
+            rest();
             fresh = -1;
             stuck = true;
             positionViewAtBeginning();
@@ -228,17 +228,42 @@ Item {
                 positionViewAtBeginning();
         }
         // The same as `toEnd`, and it is seen how it gets there. From far away
-        // only the last of it is.
+        // only the last page of the way is.
         function glideToEnd() {
-            const end = originY + contentHeight - height;
+            const far = fromEnd;
             fresh = -1;
             untouched = false;
             stuck = true;
-            glide.from = Math.max(contentY, end - 1.5 * height);
-            glide.to = end;
-            glide.restart();
+            glideBy(far);
         }
+        // On its way to the end: how far from it. The end is looked up at each
+        // step, as rows that still take their form move it.
+        property real behind: 0
+        function glideBy(far) {
+            glide.stop();
+            behind = Math.max(-height, Math.min(height, far));
+            glide.start();
+        }
+        function rest() {
+            glide.stop();
+            behind = 0;
+        }
+        onBehindChanged: if (glide.running || behind !== 0) contentY = originY + contentHeight - height - behind
+        // The end is this much further away than it was: what is on screen goes
+        // there from where it is.
+        function drift(more) {
+            if (!stuck || moved || more === 0)
+                return;
+            if (Motion.on)
+                glideBy(behind + more);
+            else
+                view.toEnd();
+        }
+        // The last message before others come after it, and where it began.
+        property Item last: null
+        property real lastTop: 0
         function goToNews(row) {
+            rest();
             fresh = row;
             toNews();
             // Their heights are only guessed at before they were on screen.
@@ -311,7 +336,29 @@ Item {
         verticalLayoutDirection: ListView.BottomToTop
         // Upside down: the header is the space under the newest. Each message
         // has some above it.
-        header: Item { width: 1; height: 8 }
+        header: Item {
+            id: foot
+            width: view.width
+            height: 8 + (writer.active ? writer.height + 8 : 0)
+            property real before: 8
+            onHeightChanged: {
+                const more = height - before;
+                before = height;
+                view.drift(more);
+            }
+            // Somebody who is writing, where that will be.
+            Loader {
+                id: writer
+                active: Chat.written
+                x: Math.max(8, (view.width - page.most) / 2) + (Chat.faces ? 32 + 6 : 0)
+                y: 8
+                transform: Translate { id: up }
+                transformOrigin: Item.BottomLeft
+                sourceComponent: Writing { objectName: "writing" }
+                onLoaded: comes.run()
+                Arrival { id: comes; target: writer; by: up }
+            }
+        }
         // Where the chat begins, once that is reached.
         footer: Item {
             width: view.width
@@ -353,7 +400,7 @@ Item {
         readonly property bool moved: moving || bar.pressed
         onMovedChanged: {
             if (moved) {
-                glide.stop();
+                rest();
                 fresh = -1;
                 untouched = false;
             } else {
@@ -372,6 +419,10 @@ Item {
                 day.tell();
         }
         onCountChanged: {
+            if (opens && count > 0) {
+                opens = false;
+                together.run();
+            }
             Qt.callLater(view.stay);
             look();
         }
@@ -387,11 +438,15 @@ Item {
         NumberAnimation {
             id: glide
             target: view
-            property: "contentY"
-            duration: Motion.slow
+            property: "behind"
+            to: 0
+            duration: Motion.normal
             easing.type: Easing.OutCubic
             onFinished: view.toEnd()
         }
+        // The messages of a conversation that is opened come in all together.
+        property bool opens: false
+        Fade { id: together; target: view }
         // What the links on screen lead to, once the list rests: nothing is
         // asked of those that only pass by, nor while something covers them.
         readonly property bool looks: Chat.previews && page.over === "" && App.visible && App.chatShown && !(Ui.host?.covered ?? false)
@@ -511,14 +566,35 @@ Item {
         Connections {
             target: Chat
             function onSent() {
-                view.toEnd();
+                // One that is on its way there goes on.
+                if (!view.stuck || !glide.running)
+                    view.toEnd();
                 view.untouched = false;
             }
             function onOpened() {
                 day.told = false;
                 view.toEnd();
                 view.untouched = true;
+                view.opens = true;
                 view.look();
+            }
+            function onRowsAboutToBeInserted(parent, first) {
+                if (first > 0 || view.last)
+                    return;
+                view.last = view.itemAtIndex(0);
+                view.lastTop = view.last?.y ?? 0;
+                // Whatever becomes of it.
+                Qt.callLater(() => { view.last = null; });
+            }
+            function onArrived(rows) {
+                view.opens = false;
+                if (!view.stuck || !Motion.on)
+                    return;
+                view.forceLayout();
+                view.drift(view.last ? view.lastTop - view.last.y : 0);
+                view.last = null;
+                for (const row of rows)
+                    view.itemAtIndex(row)?.rise();
             }
             function onReloaded() {
                 view.toEnd();
@@ -540,6 +616,8 @@ Item {
                     view.goToNews(row);
             }
             function onReached(row, message) {
+                // It may be on its way to the end, which would have the last word.
+                view.rest();
                 view.fresh = -1;
                 view.untouched = false;
                 view.stuck = false;
@@ -577,7 +655,7 @@ Item {
     Timer { id: light; interval: 1000; onTriggered: view.sought = "" }
 
     // The circle that comes up where a bubble was that is pulled.
-    Rectangle {
+    Item {
         id: mark
         objectName: "reply-mark"
         readonly property bool ready: Swipe.answers(view.by)
@@ -589,14 +667,19 @@ Item {
         visible: view.aim === Swipe.Pulls && view.pulled !== ""
         width: 32
         height: 32
-        radius: 16
         opacity: Swipe.part(view.by)
-        color: ready ? Theme.accent : Theme.card
-        border.width: ready ? 0 : 1
-        border.color: Theme.line
-        scale: ready ? 1.12 : 1
-        Behavior on scale { NumberAnimation { duration: Motion.quick; easing.type: Easing.OutCubic } }
-        Icon { anchors.centerIn: parent; name: "reply"; size: 18; color: mark.ready ? Theme.onAccent : Theme.text }
+        // From here on letting go answers it.
+        onReadyChanged: if (ready) pops.run()
+        Pop { id: pops; target: circle }
+        Rectangle {
+            id: circle
+            anchors.fill: parent
+            radius: 16
+            color: mark.ready ? Theme.accent : Theme.card
+            border.width: mark.ready ? 0 : 1
+            border.color: Theme.line
+            Icon { anchors.centerIn: parent; name: "reply"; size: 18; color: mark.ready ? Theme.onAccent : Theme.text }
+        }
     }
 
     // What goes on, where the older messages come in or else where the messages

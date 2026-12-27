@@ -28,8 +28,12 @@ Base.AbstractButton {
     }
     contentItem: Item {
         Txt {
+            id: number
             anchors.centerIn: parent
             text: pill.text
+            property bool made: false
+            Component.onCompleted: made = true
+            onTextChanged: if (made && pill.visible) pop.run()
             color: pill.ink
             font.pixelSize: Math.min(15, Theme.small)
             font.weight: Font.DemiBold
@@ -37,6 +41,7 @@ Base.AbstractButton {
             wrapMode: Text.NoWrap
         }
     }
+    Pop { id: pop; target: number }
     Loader {
         active: pill.hovered
         sourceComponent: Tip { parent: pill; text: T.of("Playback speed"); visible: true }

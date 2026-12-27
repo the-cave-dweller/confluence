@@ -46,6 +46,7 @@ Row {
     Delivery {
         objectName: "delivery"
         status: stamp.signed ? stamp.message.status : ""
+        fades: true
         anchors.verticalCenter: parent.verticalCenter
         size: stamp.sign
         arrived: stamp.arrived

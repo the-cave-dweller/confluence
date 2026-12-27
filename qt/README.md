@@ -205,10 +205,32 @@ can be marked.
   drawings are those of the GTK interface.
 - **Motion** decides whether things move: the user's choice in Appearance or
   else the system's (the settings portal, the speed of animations of Plasma
-  and, from Qt 6.12, its accessibility hints).
-- **Animated stickers** use the WebP plugin of Qt (`AnimatedImage`), and stop
-  while the window is not visible. `Picture` plays them always, three times
-  after a tap, or never, as `Motion.media` says.
+  and, from Qt 6.12, its accessibility hints). What is animated is the opacity,
+  the scale and a `Translate` of plain items: `Fade`, `Pop` (a number or a mark
+  that is new), `Sign` (an icon that becomes another one), `Arrival` (a bubble
+  that comes in) and `Blend` (a picture that takes the place of its preview)
+  run when they are told to, over what is there already.
+- **A message that arrives** is told by `Chat.arrived`, for up to three that
+  came at the end in front of the user (`Arrivals.h`): never for what is loaded,
+  nor for the row of one that was sent and got its id. A daemon without
+  `replaces` tells of that one as of a message that is gone and another one: the
+  row waits a moment for it (`Conversation::pendingOf`). The list glides there by
+  how far it is from its end (`behind` in `ChatPage`), a page at the most, and
+  the user stops it by moving it. The bubble of whoever writes is in the header
+  of the list, which is under the newest message.
+- **Voice messages** go on evenly between two reports of the player
+  (`Playhead.h`), only the one that plays, and with a new picture for each half
+  pixel at the most. While one is recorded there is a bar for each tenth of a
+  second (`Recorder.step`).
+- **Animated stickers** are read with the WebP plugin of Qt, by `Reel`: once for
+  all the copies that play, on another thread, with pictures of 192 pixels and
+  thirty a second at the most, and at their own speed. `Picture` plays them
+  always, three times after a tap, or never, as `Motion.media` says, and `Cast`
+  chooses which do: three at once, the newest of those whose middle is in sight,
+  and always the one that the user opened, and none while the window is not
+  visible. The others have only their first picture. It looks again when the list
+  moves or changes, and not by the clock. An animated picture that is no sticker
+  plays as its file says (`AnimatedImage`).
 - **Stickers** are grouped as `stickers.grouping` says, in the panel and in the
   manager alike. A pack that is not here has its places in grey and is
   downloaded once it is less than a window away, two at a time; one that fails
@@ -376,7 +398,13 @@ can be marked.
 - No polling and no animation at rest.
 - How long a movement takes is `Motion.quick`, `Motion.normal` or
   `Motion.slow`, never a number: they are zero with motion off. One without an
-  end runs only while `Motion.on`.
+  end runs only while `Motion.on`, and while what it stands for goes on.
+- Something is what it will be at once, and moves after that: nothing waits for
+  a movement to end. What follows a finger is exactly where that is.
+- The rows of the list of chats and older messages do not move, nor does what is
+  taken away.
+- What the height of the messages depends on goes by whole points: the list goes
+  to one each time it changes.
 - A field takes the focus only when the user asked to write.
 - The other button of a mouse is `OtherTap`: to a handler of its own for it,
   every tap of a finger is one as well.
@@ -459,9 +487,18 @@ messages that wait or did not leave of the demo account. `groups` shows a
 conversation as a whole, in light and in dark: messages in a row from several
 people, every ready-made theme, the patterns, the tails, the ticks and the days.
 An error of QML in
-the log makes a scene fail, and so does a camera that is no pattern. With
-`--motion off` the pictures are of a program that does not move. Variables of the
-program that tests set:
+the log makes a scene fail, and so does a camera that is no pattern.
+
+The scenes `motion` and `playing` look at each step of what moves: the messages of
+the demo account that are sent and arrive, and stickers, the viewer and a call
+that rings. The first of them also measures that the program takes nothing of a
+processor once all is still. With `--motion off` the pictures are of a program
+that does not move, and each is taken twice, a moment after the last tap and at
+its usual time: it fails if the two differ and it is not known why (`LATE` in
+the script). `--motion both` does that with one beside it that moves, and at rest
+they have to look the same.
+
+Variables of the program that tests set:
 
 - `CONFLUENCE_MICROPHONE`: the GStreamer element to record from.
 - `CONFLUENCE_CAMERAS`: the cameras there are, instead of those of the system,

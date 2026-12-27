@@ -14,7 +14,10 @@ AppDialog {
     // What was not taken can be offered again while this one is still going:
     // only what is on show now is what the user does not send.
     onAboutToHide: Outgoing.drop()
-    onAboutToShow: words.text = Outgoing.words
+    onAboutToShow: {
+        words.text = Outgoing.words;
+        words.cursorPosition = words.length;
+    }
     // On a phone the keyboard would cover what there is to look at.
     onOpened: if (!narrow) words.forceActiveFocus()
 

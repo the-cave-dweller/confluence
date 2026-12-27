@@ -14,6 +14,7 @@
 #include <QMetaObject>
 #include <QMouseEvent>
 #include <QPointingDevice>
+#include <QStyleHints>
 #include <QTimer>
 #include <QUrl>
 #include <QWheelEvent>
@@ -71,6 +72,12 @@ Tour::Tour(QQuickWindow *window, QObject *parent)
     , window_(window)
     , out_(qEnvironmentVariable("CONFLUENCE_QT_TOUR_OUT", QStringLiteral(".")))
 {
+    blink(false);
+}
+
+void Tour::blink(bool on)
+{
+    QGuiApplication::styleHints()->setCursorFlashTime(on ? 1000 : 0);
 }
 
 void Tour::resize(int width, int height)

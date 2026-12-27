@@ -15,10 +15,11 @@ Base.ApplicationWindow {
     // The keyboard is in a field that is not the one of the conversation.
     readonly property bool typesElsewhere: activeFocusItem?.selectedText !== undefined
     // Where the list and the conversation begin: under the bar of a call and
-    // that of the player, as far as each of them is there.
-    property real called: call.shown ? call.height : 0
-    property real played: player.shown ? player.height : 0
-    readonly property real below: called + played
+    // that of the player, as far as each of them is there. By whole points: a
+    // list goes to one each time its height changes, and would drift away.
+    property int called: call.shown ? call.height : 0
+    property int played: player.shown ? player.height : 0
+    readonly property int below: called + played
     Behavior on called { NumberAnimation { duration: Motion.normal; easing.type: Easing.OutCubic } }
     Behavior on played { NumberAnimation { duration: Motion.normal; easing.type: Easing.OutCubic } }
     // Where short notes go when nothing covers the window.
@@ -235,13 +236,16 @@ Base.ApplicationWindow {
         width: window.narrow ? window.width : Math.max(300, Math.min(420, Math.round(window.width * 0.32)))
         y: window.below
         height: window.height - y
-        x: window.narrow && window.inChat ? -width / 4 : 0
+        // By whole points here, too: what is as wide as the page would not be as
+        // wide by a hair.
+        property int at: window.narrow && window.inChat ? -width / 4 : 0
+        x: at
         visible: (!window.narrow || conversation.x > 0) && !welcome.visible
         enabled: !viewer.active
         narrow: window.narrow
         onWanted: (screen, page) => window.show(screen, page)
         onMessageWanted: (account, chat, message) => window.showMessage(account, chat, message)
-        Behavior on x {
+        Behavior on at {
             enabled: window.narrow
             NumberAnimation { duration: Motion.normal; easing.type: Easing.OutCubic }
         }
@@ -256,7 +260,8 @@ Base.ApplicationWindow {
     }
     ChatPage {
         id: conversation
-        x: !window.narrow ? list.width + 1 : window.inChat ? 0 : window.width
+        property int at: !window.narrow ? list.width + 1 : window.inChat ? 0 : window.width
+        x: at
         width: window.narrow ? window.width : window.width - list.width - 1 - aside.width
         y: window.below
         height: window.height - y
@@ -264,7 +269,7 @@ Base.ApplicationWindow {
         enabled: !viewer.active
         canGoBack: window.narrow
         onBack: window.leaveChat()
-        Behavior on x {
+        Behavior on at {
             enabled: window.narrow
             NumberAnimation { duration: Motion.normal; easing.type: Easing.OutCubic }
         }

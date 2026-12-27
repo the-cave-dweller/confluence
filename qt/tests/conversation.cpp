@@ -2942,6 +2942,148 @@ private Q_SLOTS:
         QVERIFY(chat_->index(3).data(Conversation::EditedRole).toBool());
     }
 
+    // What moves in front of the user: a few that came at the end, once each.
+    void aFewAtTheEndAreSeenToArrive()
+    {
+        fill(5, [](int i) { return 1000 * (i + 1); });
+        QSignalSpy arrived(chat_.get(), &Conversation::arrived);
+        const auto rows = [&arrived] { return arrived.isEmpty() ? QList<int>{-1} : arrived.takeFirst()[0].value<QList<int>>(); };
+        open();
+        // What was there before is.
+        QCOMPARE(arrived.size(), 0);
+        peer_->say(reported({message("n1", 9000)}));
+        QTRY_COMPARE(shown().last(), "n1");
+        QCOMPARE(rows(), QList<int>{0});
+        peer_->say(reported({message("n2", 9100), message("n3", 9200), message("n4", 9300)}));
+        QTRY_COMPARE(shown().last(), "n4");
+        QCOMPARE(rows(), QList<int>({0, 1, 2}));
+        // More of them do not, nor one that belongs further up, nor what changes.
+        peer_->say(reported({message("o1", 9400), message("o2", 9500), message("o3", 9600), message("o4", 9700)}));
+        QTRY_COMPARE(shown().last(), "o4");
+        peer_->say(reported({message("between", 3500)}));
+        QTRY_VERIFY(shown().contains("between"));
+        peer_->say(reported({with(message("o4", 9700), "edited", true)}));
+        QTRY_VERIFY(chat_->index(0).data(Conversation::EditedRole).toBool());
+        QCOMPARE(arrived.size(), 0);
+    }
+
+    void oneThatWasSentArrivesOnce()
+    {
+        fill(3, [](int i) { return 1000 * (i + 1); });
+        open();
+        QSignalSpy arrived(chat_.get(), &Conversation::arrived), inserted(chat_.get(), &Conversation::rowsInserted), removed(chat_.get(), &Conversation::rowsRemoved);
+        QJsonObject pending = with(with(message("local-1", 9000), "outgoing", true), "status", "pending");
+        peer_->say(reported({pending}));
+        QTRY_COMPARE(shown().last(), "local-1");
+        QCOMPARE(arrived.size(), 1);
+        QJsonObject sent = with(with(pending, "id", "real"), "status", "sent");
+        sent["replaces"] = "local-1";
+        peer_->say(reported({sent}));
+        QTRY_COMPARE(shown().last(), "real");
+        // The same row says it has left.
+        QCOMPARE(arrived.size(), 1);
+        QCOMPARE(inserted.size(), 1);
+        QCOMPARE(removed.size(), 0);
+        // Both at once are one, too.
+        QJsonObject next = with(pending, "id", "local-2"), told = with(sent, "id", "other");
+        told["replaces"] = "local-2";
+        peer_->say(reported({next, told}));
+        QTRY_COMPARE(shown().last(), "other");
+        QCOMPARE(arrived.size(), 2);
+        QCOMPARE(arrived.last()[0].value<QList<int>>(), QList<int>{0});
+    }
+
+    // A daemon from before `replaces` tells of it as of one that is gone and
+    // another one.
+    void soDoesOneOfAnOlderDaemon()
+    {
+        fill(3, [](int i) { return 1000 * (i + 1); });
+        open();
+        QSignalSpy arrived(chat_.get(), &Conversation::arrived), inserted(chat_.get(), &Conversation::rowsInserted), removed(chat_.get(), &Conversation::rowsRemoved);
+        const auto pending = [](const char *id, qint64 time, const char *text) {
+            return with(with(with(message(id, time), "outgoing", true), "status", "pending"), "content", QJsonObject{{"type", "text"}, {"body", text}});
+        };
+        const auto sent = [](const QJsonObject &was, const char *id) { return with(with(was, "id", id), "status", "sent"); };
+        const auto gone = [](const char *id) { return QJsonObject{{"event", "message_removed"}, {"account", "a"}, {"chat", "ana"}, {"message", id}}; };
+        // Two that say the same, and one that does not.
+        const QJsonObject first = pending("local-1", 9000, "yes"), second = pending("local-2", 9100, "yes"), other = pending("local-3", 9200, "no");
+        for (const QJsonObject &one : {first, second, other})
+            peer_->say(reported({one}));
+        QTRY_COMPARE(shown().last(), "local-3");
+        QCOMPARE(arrived.size(), 3);
+        inserted.clear();
+        peer_->say(gone("local-1"));
+        peer_->say(reported({sent(first, "real-1")}));
+        QTRY_VERIFY(shown().contains("real-1"));
+        QCOMPARE(shown().last(3), QStringList({"real-1", "local-2", "local-3"}));
+        // In the other order as well.
+        peer_->say(reported({sent(second, "real-2")}));
+        peer_->say(gone("local-2"));
+        QTRY_VERIFY(shown().contains("real-2"));
+        // What another device sends meanwhile is another one.
+        peer_->say(reported({with(pending("elsewhere", 9300, "maybe"), "status", "sent")}));
+        QTRY_COMPARE(shown().last(4), QStringList({"real-1", "real-2", "local-3", "elsewhere"}));
+        QCOMPARE(arrived.size(), 4);
+        QCOMPARE(inserted.size(), 1);
+        QCOMPARE(removed.size(), 0);
+        // One that nothing came of goes, a little later; one that failed at once.
+        QElapsedTimer since;
+        since.start();
+        peer_->say(gone("local-3"));
+        QTRY_VERIFY(!shown().contains("local-3"));
+        QVERIFY(since.elapsed() > 300);
+        QCOMPARE(removed.size(), 1);
+        peer_->say(reported({with(pending("local-4", 9400, "yes"), "status", "failed")}));
+        QTRY_COMPARE(shown().last(), "local-4");
+        peer_->say(reported({sent(pending("local-4", 9400, "yes"), "real-4")}));
+        QTRY_COMPARE(shown().last(2), QStringList({"local-4", "real-4"}));
+        since.start();
+        peer_->say(gone("local-4"));
+        QTRY_VERIFY(!shown().contains("local-4"));
+        QVERIFY(since.elapsed() < 300);
+        // One that says which it was needs nothing of that.
+        greetAs({"transfers", "settings", "replaces"});
+        QTRY_VERIFY(!chat_->loading());
+        peer_->say(reported({pending("local-5", 9500, "yes")}));
+        QTRY_COMPARE(shown().last(), "local-5");
+        peer_->say(reported({with(pending("again", 9600, "yes"), "status", "sent")}));
+        QTRY_COMPARE(shown().last(2), QStringList({"local-5", "again"}));
+    }
+
+    void theFirstOnesOfAChatAreItsHistory()
+    {
+        instead_["get_messages"] = {};
+        QSignalSpy arrived(chat_.get(), &Conversation::arrived);
+        chat_->show(chat("ana"));
+        QTRY_COMPARE(peer_->asked("get_messages").size(), 1);
+        // They were reported before the list came.
+        peer_->say(reported({message("early", 9000)}));
+        instead_.clear();
+        peer_->reply(peer_->idOf("get_messages"), answer("get_messages", peer_->asked("get_messages").first()));
+        QTRY_VERIFY(!chat_->loading());
+        QTRY_COMPARE(shown(), QStringList{"early"});
+        QCOMPARE(arrived.size(), 0);
+        peer_->say(reported({message("late", 9100)}));
+        QTRY_COMPARE(arrived.size(), 1);
+    }
+
+    void itSaysWhetherSomebodyWrites()
+    {
+        open();
+        QVERIFY(!chat_->written());
+        const auto writes = [this](const QJsonArray &who, const char *chat = "ana") { peer_->say({{"event", "typing"}, {"account", "a"}, {"chat", chat}, {"users", who}}); };
+        writes({"Ana"});
+        QTRY_VERIFY(chat_->written());
+        writes({});
+        QTRY_VERIFY(!chat_->written());
+        // Of the chat on screen only.
+        writes({"Eva"}, "other");
+        writes({"Ana"});
+        QTRY_VERIFY(chat_->written());
+        open("third");
+        QVERIFY(!chat_->written());
+    }
+
     void openedAndClosedAreToldApart()
     {
         QSignalSpy opened(chat_.get(), &Conversation::opened), closed(chat_.get(), &Conversation::closed), reloaded(chat_.get(), &Conversation::reloaded);

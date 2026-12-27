@@ -73,7 +73,7 @@ qreal SeekLine::played(int bar, int count, qreal progress)
 
 qreal SeekLine::partAt(qreal x) const
 {
-    const qreal inset = plain_ ? KNOB : 0, length = width() - 2 * inset;
+    const qreal inset = plain_ ? INSET : 0, length = width() - 2 * inset;
     return length <= 0 ? 0 : std::clamp((x - inset) / length, 0.0, 1.0);
 }
 
@@ -111,13 +111,16 @@ void SeekLine::paintBars(QPainter *painter) const
 void SeekLine::paintLive(QPainter *painter, const QList<int> &samples) const
 {
     const QList<int> drawn = latest(samples, barCount(width()));
-    for (int i = 0; i < drawn.size(); ++i)
-        paintBar(painter, width() - BAR - (drawn.size() - 1 - i) * (BAR + GAP), drawn[i], 1);
+    for (int i = 0; i < drawn.size(); ++i) {
+        // How many came after it, less those that are still on their way.
+        const qreal steps = drawn.size() - 1 - i - lag_;
+        paintBar(painter, width() - BAR - steps * (BAR + GAP), drawn[i], 1, std::clamp(1 + steps, 0.0, 1.0));
+    }
 }
 
-void SeekLine::paintBar(QPainter *painter, qreal x, int loud, qreal alpha) const
+void SeekLine::paintBar(QPainter *painter, qreal x, int loud, qreal alpha, qreal grown) const
 {
-    const qreal tall = std::min(LOW + (HIGH - LOW) * std::clamp(loud, 0, 100) / 100, height());
+    const qreal tall = std::min(LOW + (HIGH - LOW) * std::clamp(loud, 0, 100) / 100 * grown, height());
     painter->setPen(Qt::NoPen);
     painter->setBrush(shade(alpha));
     painter->drawRoundedRect(QRectF(x, (height() - tall) / 2, BAR, tall), BAR / 2, BAR / 2);
@@ -125,7 +128,7 @@ void SeekLine::paintBar(QPainter *painter, qreal x, int loud, qreal alpha) const
 
 void SeekLine::paintLine(QPainter *painter) const
 {
-    const qreal y = height() / 2, from = KNOB, to = std::max(KNOB, width() - KNOB);
+    const qreal y = height() / 2, from = INSET, to = std::max(INSET, width() - INSET);
     const qreal at = from + (to - from) * std::clamp(progress_, 0.0, 1.0);
     const auto line = [&](qreal end, qreal alpha) {
         painter->setPen(QPen(shade(alpha), BAR, Qt::SolidLine, Qt::RoundCap));
@@ -137,6 +140,7 @@ void SeekLine::paintLine(QPainter *painter) const
     if (knob_) {
         painter->setPen(Qt::NoPen);
         painter->setBrush(shade(1));
-        painter->drawEllipse(QPointF(at, y), KNOB, KNOB);
+        const qreal size = KNOB * (1 + (HELD - 1) * std::clamp(swell_, 0.0, 1.0));
+        painter->drawEllipse(QPointF(at, y), size, size);
     }
 }

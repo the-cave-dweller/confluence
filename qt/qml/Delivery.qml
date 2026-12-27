@@ -11,6 +11,17 @@ Icon {
     property color arrived: Theme.dim
     property color read: Theme.accentText
     property color failed: Theme.error
+    // Whether another one comes in from nothing. In a row that is used again it
+    // is that of another message.
+    property bool fades: false
+    property string before
+    Component.onCompleted: before = status
+    onStatusChanged: {
+        if (fades && before !== "" && status !== "")
+            fade.run();
+        before = status;
+    }
+    Fade { id: fade; target: mark; to: mark.color.a }
     readonly property var signs: ({ pending: "clock", sent: "check", delivered: "checks", read: "checks", failed: "warning" })
     // What it says to who does not see it.
     readonly property string says: {

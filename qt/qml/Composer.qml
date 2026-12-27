@@ -188,100 +188,112 @@ Rectangle {
                         }
                     }
 
+                    // One goes as the other comes. How high it is changes at
+                    // once.
                     Item {
-                        // What is only out of sight would keep the keyboard.
-                        enabled: !composer.recording
-                        visible: enabled
                         width: parent.width
-                        height: field.height
-                        IconButton {
-                            id: stickers
-                            objectName: "stickers"
-                            anchors { left: parent.left; bottom: parent.bottom }
-                            name: panel.shown ? "keyboard" : "confluence-sticker-symbolic"
-                            text: T.of("Stickers")
-                            enabled: !Chat.editing
-                            onClicked: {
-                                panel.shown = !panel.shown;
-                                // Off the entry, so an on-screen keyboard makes
-                                // room, and back to it.
-                                (panel.shown ? stickers : entry).forceActiveFocus();
-                            }
-                        }
-                        Flickable {
-                            id: field
-                            anchors { left: stickers.right; right: attach.visible ? attach.left : parent.right; rightMargin: attach.visible ? 0 : 12; bottom: parent.bottom }
-                            height: Math.min(160, Math.max(44, entry.implicitHeight))
-                            clip: true
-                            boundsBehavior: Flickable.StopAtBounds
-                            Base.ScrollBar.vertical: Bar {}
-                            Base.TextArea.flickable: Base.TextArea {
-                                id: entry
-                                objectName: "entry"
-                                implicitHeight: contentHeight + topPadding + bottomPadding
-                                leftPadding: 4
-                                rightPadding: 8
-                                topPadding: Math.round((44 - metrics.height) / 2)
-                                bottomPadding: topPadding
-                                color: Theme.text
-                                selectionColor: Theme.accent
-                                selectedTextColor: Theme.onAccent
-                                font.pixelSize: Theme.fontSize
-                                textFormat: TextEdit.PlainText
-                                wrapMode: TextEdit.Wrap
-                                selectByMouse: true
-                                Accessible.name: T.of("Message")
-                                onTextChanged: {
-                                    Chat.draft = text;
-                                    const some = text.trim() !== "";
-                                    if (!some || !composer.filling)
-                                        Chat.writing(some);
+                        height: composer.recording ? recorder.height : field.height
+                        Item {
+                            // What is only out of sight would keep the keyboard.
+                            enabled: !composer.recording
+                            opacity: enabled ? 1 : 0
+                            visible: opacity > 0
+                            Behavior on opacity { NumberAnimation { duration: Motion.quick } }
+                            width: parent.width
+                            height: field.height
+                            IconButton {
+                                id: stickers
+                                objectName: "stickers"
+                                anchors { left: parent.left; bottom: parent.bottom }
+                                name: panel.shown ? "keyboard" : "confluence-sticker-symbolic"
+                                text: T.of("Stickers")
+                                enabled: !Chat.editing
+                                onClicked: {
+                                    panel.shown = !panel.shown;
+                                    // Off the entry, so an on-screen keyboard makes
+                                    // room, and back to it.
+                                    (panel.shown ? stickers : entry).forceActiveFocus();
                                 }
-                                onPressAndHold: event => edit.openAt(Qt.point(event.x, event.y))
-                                EditMenu { id: edit; editor: entry; pasting: composer.paste }
-                                Keys.onPressed: event => {
-                                    if (event.matches(StandardKey.Paste)) {
-                                        composer.paste();
-                                        event.accepted = true;
+                            }
+                            Flickable {
+                                id: field
+                                anchors { left: stickers.right; right: attach.visible ? attach.left : parent.right; rightMargin: attach.visible ? 0 : 12; bottom: parent.bottom }
+                                height: Math.min(160, Math.max(44, entry.implicitHeight))
+                                clip: true
+                                boundsBehavior: Flickable.StopAtBounds
+                                Base.ScrollBar.vertical: Bar {}
+                                Base.TextArea.flickable: Base.TextArea {
+                                    id: entry
+                                    objectName: "entry"
+                                    implicitHeight: contentHeight + topPadding + bottomPadding
+                                    leftPadding: 4
+                                    rightPadding: 8
+                                    topPadding: Math.round((44 - metrics.height) / 2)
+                                    bottomPadding: topPadding
+                                    color: Theme.text
+                                    selectionColor: Theme.accent
+                                    selectedTextColor: Theme.onAccent
+                                    font.pixelSize: Theme.fontSize
+                                    textFormat: TextEdit.PlainText
+                                    wrapMode: TextEdit.Wrap
+                                    selectByMouse: true
+                                    Accessible.name: T.of("Message")
+                                    onTextChanged: {
+                                        Chat.draft = text;
+                                        const some = text.trim() !== "";
+                                        if (!some || !composer.filling)
+                                            Chat.writing(some);
+                                    }
+                                    onPressAndHold: event => edit.openAt(Qt.point(event.x, event.y))
+                                    EditMenu { id: edit; editor: entry; pasting: composer.paste }
+                                    Keys.onPressed: event => {
+                                        if (event.matches(StandardKey.Paste)) {
+                                            composer.paste();
+                                            event.accepted = true;
+                                        }
+                                    }
+                                    FontMetrics { id: metrics; font: entry.font }
+                                    Txt {
+                                        x: entry.leftPadding
+                                        y: entry.topPadding
+                                        width: entry.width - x - entry.rightPadding
+                                        visible: entry.length === 0 && !entry.preeditText
+                                        text: T.of("Message")
+                                        color: Theme.dim
+                                        wrapMode: Text.NoWrap
+                                        elide: Text.ElideRight
                                     }
                                 }
-                                FontMetrics { id: metrics; font: entry.font }
-                                Txt {
-                                    x: entry.leftPadding
-                                    y: entry.topPadding
-                                    width: entry.width - x - entry.rightPadding
-                                    visible: entry.length === 0 && !entry.preeditText
-                                    text: T.of("Message")
-                                    color: Theme.dim
-                                    wrapMode: Text.NoWrap
-                                    elide: Text.ElideRight
-                                }
+                            }
+                            IconButton {
+                                id: attach
+                                objectName: "attach"
+                                anchors { right: parent.right; bottom: parent.bottom }
+                                // On a small phone the text gets its room.
+                                visible: entry.length === 0 || composer.width >= 380
+                                name: "attach"
+                                text: T.of("Attach a file")
+                                // A text that is being changed takes none.
+                                enabled: !Chat.editing
+                                onClicked: Ui.menu(attach, [
+                                    { text: T.of("Photos and videos"), icon: "pictures", run: () => composer.attachFrom([T.of("Photos and videos") + " (" + composer.looks + ")"], T.of("Photos and videos"), false) },
+                                    { text: T.of("File"), icon: "file", run: () => composer.attachFrom([], T.of("File"), true) },
+                                    { text: T.of("Audio"), icon: "music", run: () => composer.attachFrom([T.of("Audio") + " (" + composer.sounds + ")"], T.of("Audio"), false) },
+                                ], undefined, { sheet: true })
                             }
                         }
-                        IconButton {
-                            id: attach
-                            objectName: "attach"
-                            anchors { right: parent.right; bottom: parent.bottom }
-                            // On a small phone the text gets its room.
-                            visible: entry.length === 0 || composer.width >= 380
-                            name: "attach"
-                            text: T.of("Attach a file")
-                            // A text that is being changed takes none.
-                            enabled: !Chat.editing
-                            onClicked: Ui.menu(attach, [
-                                { text: T.of("Photos and videos"), icon: "pictures", run: () => composer.attachFrom([T.of("Photos and videos") + " (" + composer.looks + ")"], T.of("Photos and videos"), false) },
-                                { text: T.of("File"), icon: "file", run: () => composer.attachFrom([], T.of("File"), true) },
-                                { text: T.of("Audio"), icon: "music", run: () => composer.attachFrom([T.of("Audio") + " (" + composer.sounds + ")"], T.of("Audio"), false) },
-                            ], undefined, { sheet: true })
-                        }
-                    }
 
-                    RecordRow {
-                        visible: composer.recording
-                        width: parent.width
-                        onDiscarded: {
-                            Recorder.discard();
-                            composer.writeOn();
+                        RecordRow {
+                            id: recorder
+                            enabled: composer.recording
+                            opacity: enabled ? 1 : 0
+                            visible: opacity > 0
+                            Behavior on opacity { NumberAnimation { duration: Motion.quick } }
+                            width: parent.width
+                            onDiscarded: {
+                                Recorder.discard();
+                                composer.writeOn();
+                            }
                         }
                     }
                 }

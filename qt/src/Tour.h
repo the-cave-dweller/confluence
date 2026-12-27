@@ -62,6 +62,9 @@ public:
     Q_INVOKABLE void write(const QString &path, const QString &text);
     Q_INVOKABLE QString read(const QString &path) const;
     Q_INVOKABLE void close() { window_->close(); }
+    // The text cursor stands still unless it is asked for: no picture depends on
+    // when it was taken.
+    Q_INVOKABLE void blink(bool on);
     Q_INVOKABLE void finish(int code = 0);
     Q_INVOKABLE QString option(const QString &name) const { return qEnvironmentVariable(("CONFLUENCE_QT_TOUR_" + name).toLatin1().constData()); }
 

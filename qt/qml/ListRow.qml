@@ -131,6 +131,7 @@ Base.AbstractButton {
                     status: row.status
                 }
                 Txt {
+                    objectName: "chat-time"
                     text: row.time
                     color: row.lit ? Theme.accentText : Theme.dim
                     font.pixelSize: Theme.small

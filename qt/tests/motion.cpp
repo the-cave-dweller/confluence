@@ -31,8 +31,8 @@ class MotionTest : public QObject
     {
         QVERIFY(QMetaObject::invokeMethod(&motion, "settingChanged", QString::fromLatin1(group), QString::fromLatin1(key), QDBusVariant(value)));
     }
-    static QList<int> lengths(const Motion &motion) { return {motion.quick(), motion.normal(), motion.slow()}; }
-    const QList<int> usual{120, 180, 240}, none{0, 0, 0};
+    static QList<int> lengths(const Motion &motion) { return {motion.quick(), motion.normal(), motion.slow(), motion.press(), motion.flash()}; }
+    const QList<int> usual{120, 180, 240, 90, 900}, none{0, 0, 0, 0, 0};
 
 private Q_SLOTS:
     void init()
@@ -113,6 +113,22 @@ private Q_SLOTS:
         QCOMPARE(again.look()["media_motion"], "never");
     }
 
+    // What goes down under a finger does so only while things move. A movement
+    // without an end is stopped by the switch, and keeps its length: with one of
+    // zero it would run as fast as it can.
+    void whatHasNoEndKeepsItsLength()
+    {
+        Theme theme;
+        Motion motion(&theme);
+        const auto endless = [&motion] { return QList<int>{motion.turn(), motion.beat(), motion.breath(), motion.breathLater(), motion.wave(), motion.waveLater(), motion.patience()}; };
+        const QList<int> before = endless();
+        QCOMPARE(motion.pressed(), 0.92);
+        theme.set("motion", "off");
+        QCOMPARE(motion.pressed(), 1.0);
+        QCOMPARE(endless(), before);
+        QVERIFY(!before.contains(0));
+    }
+
     // Every field is written, as the other interface does; what is not chosen
     // says so.
     void bothKeysAreInTheFile()
@@ -135,7 +151,7 @@ private Q_SLOTS:
         QCOMPARE(lengths(Motion(&theme)), usual);
         qputenv("XDG_CURRENT_DESKTOP", "KDE");
         Motion motion(&theme);
-        QCOMPARE(lengths(motion), (QList<int>{60, 90, 120}));
+        QCOMPARE(lengths(motion), (QList<int>{60, 90, 120, 45, 450}));
         // It is followed while the program runs.
         plasma("0");
         QTRY_VERIFY(!motion.on());
@@ -145,7 +161,7 @@ private Q_SLOTS:
         QCOMPARE(lengths(motion), usual);
         theme.set("motion", "system");
         QVERIFY(!motion.on());
-        plasma("3");
+        plasma("3.0");
         QTRY_COMPARE(lengths(motion), usual);
         plasma(nullptr);
         QTRY_COMPARE(lengths(motion), usual);

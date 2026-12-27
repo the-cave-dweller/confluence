@@ -2,6 +2,7 @@
 #include "Conversation.h"
 
 #include "Accounts.h"
+#include "Arrivals.h"
 #include "Details.h"
 #include "Link.h"
 #include "Log.h"
@@ -35,6 +36,8 @@ constexpr int SETTLE_MS = 300;
 constexpr int HUNT_SETTLE_MS = 50;
 // How often the others are told that a voice message is being recorded.
 constexpr int NOTICE_MS = 4000;
+// How long a pending message that is gone stays for the one that came of it.
+constexpr int HANDOVER_MS = 400;
 
 // The roles that change with the file of a message.
 const QList<int> FILE_ROLES{Conversation::ViewRole, Conversation::PercentRole, Conversation::NoteRole, Conversation::FileLineRole,
@@ -86,6 +89,12 @@ QJsonObject sameIn(const QList<QJsonObject> &messages, const QJsonObject &was)
         if (const auto at = std::find_if(messages.begin(), messages.end(), is); at != messages.end())
             return *at;
     return {};
+}
+
+// Whether it was sent from here and is on its way.
+bool isPending(const QJsonObject &message)
+{
+    return messages::isLocal(message) && !messages::isFailed(message);
 }
 
 // What is kept of a message that is replied to.
@@ -206,28 +215,60 @@ void Conversation::heed(const QJsonObject &chat)
     }
 }
 
-// What the daemon reports about the conversation on screen.
-void Conversation::apply(const QJsonObject &event)
+// A daemon from before `replaces` only says that a pending message is gone and
+// that there is another one, in this order. The pending one that it was: the
+// first of those that say the same.
+QString Conversation::pendingOf(const QJsonObject &message) const
+{
+    if (link_->has(QStringLiteral("replaces")) || !message["outgoing"].toBool() || messages::isLocal(message) || find(message["id"].toString()) >= 0)
+        return {};
+    const auto it = std::find_if(items_.crbegin(), items_.crend(), [&message](const Item &one) { return isPending(one.message) && messages::sayTheSame(one.message, message); });
+    return it == items_.crend() ? QString() : it->message["id"].toString();
+}
+
+// What the daemon reports about the conversation on screen. `live`: it happens
+// in front of the user, and was not reported while the list was on its way.
+void Conversation::apply(const QJsonObject &event, bool live)
 {
     const QString kind = event["event"].toString();
     if (kind == QLatin1String("messages")) {
         bool incoming = false;
+        // The first ones of an empty list may be its history.
+        live = live && !(items_.isEmpty() && fetching_);
+        QStringList added;
         const QJsonArray messages = event["messages"].toArray();
-        for (const QJsonValue &message : messages) {
+        for (const QJsonValue &told : messages) {
+            QJsonObject message = told.toObject();
+            if (const QString pending = pendingOf(message); !pending.isEmpty())
+                message["replaces"] = pending;
             incoming |= !message["outgoing"].toBool();
             const QString id = message["id"].toString(), replaced = message["replaces"].toString();
             // One that lies beyond comes, as it is by then, with its page.
-            if (!paging_.beyond(message["ts"].toInteger()) || find(id) >= 0 || (!replaced.isEmpty() && find(replaced) >= 0))
-                put(message.toObject(), {});
-            else
+            if (paging_.beyond(message["ts"].toInteger()) && find(id) < 0 && (replaced.isEmpty() || find(replaced) < 0))
                 refused_.remove(id);
+            else if (put(message, {}))
+                added.append(id);
+            else if (added.removeOne(replaced))
+                added.append(id);
         }
         markFurther();
+        if (live) {
+            QSet<int> fresh;
+            for (const QString &id : std::as_const(added))
+                fresh.insert(find(id));
+            if (const arrivals::Seen seen = arrivals::of(fresh, [this](int row) { return runOf(row); }); seen.ends)
+                Q_EMIT arrived(seen.rise);
+        }
         if (incoming)
             Q_EMIT received();
         say();
     } else if (kind == QLatin1String("message_removed")) {
         const QString id = event["message"].toString();
+        // One that leaves: what came of it is told next and takes its row.
+        if (const int at = find(id); live && at >= 0 && !link_->has(QStringLiteral("replaces")) && isPending(items_.at(at).message)) {
+            QTimer::singleShot(HANDOVER_MS, this, [this, event] { apply(event, false); });
+            return;
+        }
         if (const bool some = !items_.isEmpty(); take(id), some && items_.isEmpty()) {
             // The network would only bring again what was cleared. The store may
             // have older ones, and there is nothing to scroll to get them.
@@ -801,7 +842,8 @@ void Conversation::lookAgain()
 
 // Shows a message. One that is loaded already changes where it is, unless its
 // time is another by now; one that was sent takes the row of the pending one.
-void Conversation::put(const QJsonObject &message, const rows::Way &way)
+// Returns whether there is a row more.
+bool Conversation::put(const QJsonObject &message, const rows::Way &way)
 {
     const QString id = message["id"].toString();
     const Item item = itemOf(message);
@@ -829,7 +871,7 @@ void Conversation::put(const QJsonObject &message, const rows::Way &way)
         const Item &old = items_.at(put.from);
         // A download can end with the very same message: only its file came.
         if (old.message == message && old.here == item.here)
-            return;
+            return false;
         before = old.message["id"].toString();
         const bool moved = old.place != item.place;
         refused_.remove(id);
@@ -900,6 +942,7 @@ void Conversation::put(const QJsonObject &message, const rows::Way &way)
         else
             leaveEditOf(editing_->message["id"].toString());
     }
+    return put.what == rows::Put::New;
 }
 
 void Conversation::take(const QString &id)
@@ -1180,7 +1223,7 @@ void Conversation::loaded(const QString &error, bool few, Load why)
     opening_ = false;
     const auto early = std::exchange(early_, {});
     for (const QJsonObject &event : early)
-        apply(event);
+        apply(event, false);
     setLoading(false);
     seek(key());
     bringAgain();

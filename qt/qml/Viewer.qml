@@ -8,6 +8,7 @@ import Confluence
 // phone would make as large.
 FocusScope {
     id: viewer
+    objectName: "viewer"
     // The one on show.
     property string message
     // How large the window was before it filled the screen.
@@ -39,6 +40,8 @@ FocusScope {
         forceActiveFocus();
         Ui.cover(viewer);
         wake();
+        if (Motion.on)
+            arrival.restart();
     }
     function close() {
         ready = false;
@@ -86,6 +89,12 @@ FocusScope {
             size = Ui.host.visibility;
             Ui.host.visibility = Window.FullScreen;
         }
+    }
+    // It comes up over the conversation.
+    ParallelAnimation {
+        id: arrival
+        NumberAnimation { target: viewer; property: "opacity"; from: 0; to: 1; duration: Motion.slow; easing.type: Easing.OutCubic }
+        NumberAnimation { target: view; property: "scale"; from: 0.92; to: 1; duration: Motion.slow; easing.type: Easing.OutCubic }
     }
     // The bars are there while something is done, and go after a while.
     function wake() {
@@ -181,7 +190,13 @@ FocusScope {
         event.accepted = event.key !== Qt.Key_Tab && event.key !== Qt.Key_Backtab;
     }
 
-    Rectangle { anchors.fill: parent; color: "#000000" }
+    // The conversation shows through as a picture is dragged down.
+    Rectangle {
+        objectName: "viewer-black"
+        anchors.fill: parent
+        color: "#000000"
+        opacity: 1 - Math.min(1, (viewer.page?.fallen ?? 0) / Math.max(1, viewer.height / 2))
+    }
     HoverHandler {
         property point last
         onPointChanged: {
@@ -189,7 +204,8 @@ FocusScope {
             if (point.position === last || !hovered)
                 return;
             last = point.position;
-            viewer.wake();
+            if (!(viewer.page?.falls ?? false))
+                viewer.wake();
         }
     }
 
@@ -208,7 +224,7 @@ FocusScope {
         highlightMoveDuration: Motion.normal
         highlightMoveVelocity: -1
         boundsBehavior: Flickable.StopAtBounds
-        interactive: count > 1 && !(viewer.page?.zoomed ?? false)
+        interactive: count > 1 && !(viewer.page?.zoomed ?? false) && !(viewer.page?.falls ?? false)
         // The ones beside it are read before they are wanted.
         cacheBuffer: Math.max(0, width)
         onCurrentIndexChanged: viewer.follow()
@@ -222,6 +238,8 @@ FocusScope {
             plays: viewer.first === message
             quiet: viewer.quiet
             onTapped: viewer.bars ? viewer.bars = false : viewer.wake()
+            onFallsChanged: falls ? viewer.bars = false : viewer.wake()
+            onDropped: viewer.close()
         }
     }
 

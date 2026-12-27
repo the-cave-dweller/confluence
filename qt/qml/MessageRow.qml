@@ -68,8 +68,17 @@ Item {
     // How far its bubble is pulled to the side.
     property real by: 0
     readonly property alias bubble: bubble
+    // It has just come, and is seen to.
+    function rise() { arrival.run(); }
+    Arrival { id: arrival; target: bubble; by: up }
     // The one the user asked for: it stands out for a moment.
     property bool sought: false
+    onSoughtChanged: if (sought && Motion.on) flash.restart()
+    SequentialAnimation {
+        id: flash
+        NumberAnimation { target: bubble; property: "opacity"; to: 0.45; duration: Motion.flash * 0.3; easing.type: Easing.InOutSine }
+        NumberAnimation { target: bubble; property: "opacity"; to: 1; duration: Motion.flash * 0.7; easing.type: Easing.InOutSine }
+    }
     // Its menu is open, or that of one of its parts.
     readonly property bool marked: Ui.marked !== "" && (Ui.marked === message || parts.some(part => part.message === Ui.marked))
 
@@ -133,13 +142,15 @@ Item {
         anchors.bottom: parent.bottom
         anchors.bottomMargin: 3
         text: row.service ? row.body + " · " + row.time : ""
+        opacity: bubble.opacity
     }
     Loader {
         objectName: "face-place"
         active: row.faced && row.ends
         anchors.bottom: parent.bottom
         x: row.side
-        transform: Translate { x: row.by }
+        opacity: bubble.opacity
+        transform: Translate { x: row.by; y: up.y }
         sourceComponent: Avatar { objectName: "face"; size: 32; name: row.who; path: row.face }
     }
     Bubble {
@@ -147,7 +158,8 @@ Item {
         visible: !row.service && !row.joined
         anchors.bottom: parent.bottom
         x: row.outgoing ? row.width - row.side - width : row.side + row.faceRoom
-        transform: Translate { x: row.by }
+        transformOrigin: row.outgoing ? Item.BottomRight : Item.BottomLeft
+        transform: Translate { id: up; x: row.by }
         message: row
         // With a face the other side leaves less, so that the words keep theirs.
         most: Math.min(520, row.width - 2 * row.side - (row.faced ? row.faceRoom + 24 : 44))

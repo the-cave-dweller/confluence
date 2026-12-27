@@ -23,5 +23,5 @@ Item {
             opacity: 0.2 + 0.1 * index
         }
     }
-    RotationAnimation on rotation { from: 0; to: 360; duration: 900; loops: Animation.Infinite; running: Motion.on && spinner.visible && App.visible }
+    RotationAnimation on rotation { from: 0; to: 360; duration: Motion.turn; loops: Animation.Infinite; running: Motion.on && spinner.visible && App.visible }
 }

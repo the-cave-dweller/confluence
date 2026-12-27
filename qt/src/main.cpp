@@ -6,6 +6,7 @@
 #include "Backdrop.h"
 #include "Background.h"
 #include "Calls.h"
+#include "Cast.h"
 #include "ChatList.h"
 #include "ChatMenu.h"
 #include "Conversation.h"
@@ -30,6 +31,7 @@
 #include "Pictures.h"
 #include "Player.h"
 #include "Preferences.h"
+#include "Reel.h"
 #include "SeekLine.h"
 #include "Settings.h"
 #include "Shell.h"
@@ -120,6 +122,7 @@ int main(int argc, char **argv)
     Texts texts;
     Theme theme;
     Motion motion(&theme);
+    Cast cast;
     Accounts accounts(&link);
     Settings settings(&link);
     ChatList chats(&link, &accounts, &settings);
@@ -189,6 +192,7 @@ int main(int argc, char **argv)
     bridge("T", &texts);
     bridge("Theme", &theme);
     bridge("Motion", &motion);
+    bridge("Cast", &cast);
     bridge("Accounts", &accounts);
     bridge("Chats", &chats);
     bridge("Chat", &chat);
@@ -231,6 +235,7 @@ int main(int argc, char **argv)
     qmlRegisterType<TailItem>(uri, 1, 0, "Tail");
     qmlRegisterType<FilmItem>(uri, 1, 0, "FilmItem");
     qmlRegisterType<QrItem>(uri, 1, 0, "QrItem");
+    qmlRegisterType<ReelItem>(uri, 1, 0, "ReelItem");
     qmlRegisterType<VideoItem>(uri, 1, 0, "VideoItem");
 
     QQmlApplicationEngine engine;

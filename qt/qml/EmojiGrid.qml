@@ -83,11 +83,14 @@ Item {
             width: grid.cellWidth
             height: grid.cellHeight
             Accessible.name: name
+            property real drawn: pressed ? Motion.pressed : 1
+            Behavior on drawn { NumberAnimation { duration: Motion.press } }
             background: Rectangle {
                 radius: 10
                 color: cell.pressed ? Theme.press : cell.hovered || cell.visualFocus ? Theme.hover : "transparent"
             }
             contentItem: Text {
+                scale: cell.drawn
                 text: cell.emoji
                 font.pixelSize: 28
                 horizontalAlignment: Text.AlignHCenter

@@ -112,6 +112,32 @@ private Q_SLOTS:
         QCOMPARE(dark(drawn(line, {18, 28}), 16, 14), 0);
     }
 
+    // The new one grows from the lowest while the row moves one step over.
+    void aNewBarComesInWhileTheRowMovesOver()
+    {
+        SeekLine line;
+        line.setProperty("color", QColor(Qt::black));
+        line.setProperty("live", true);
+        line.setProperty("samples", QVariantList{0, 100});
+        // It is one step away: outside, and the one before it at the end.
+        line.setProperty("lag", 1);
+        QImage image = drawn(line, {18, 28});
+        QCOMPARE(dark(image, 16, 14), 255);
+        QCOMPARE(dark(image, 16, 4), 0);
+        QCOMPARE(dark(image, 11, 14), 0);
+        // Nearly there, and nearly as high as it will be.
+        line.setProperty("lag", 0.2);
+        image = drawn(line, {18, 28});
+        QVERIFY(dark(image, 16, 6) > 200);
+        QVERIFY(dark(image, 16, 2) < 50);
+        QCOMPARE(dark(image, 12, 14), 255);
+        line.setProperty("lag", 0);
+        image = drawn(line, {18, 28});
+        QVERIFY(dark(image, 16, 2) > 200);
+        QCOMPARE(dark(image, 11, 14), 255);
+        QCOMPARE(dark(image, 11, 4), 0);
+    }
+
     void aPlaceOnItIsAPartOfTheLength()
     {
         SeekLine line;
@@ -121,14 +147,24 @@ private Q_SLOTS:
         QCOMPARE(line.partAt(500), 1.0);
         // The knob stays inside.
         line.setProperty("plain", true);
-        QCOMPARE(line.partAt(6), 0.0);
-        QCOMPARE(line.partAt(56), 0.25);
-        QCOMPARE(line.partAt(206), 1.0);
+        const qreal ends = SeekLine::INSET, way = 212 - 2 * ends;
+        QCOMPARE(line.partAt(ends), 0.0);
+        QCOMPARE(line.partAt(ends + way / 4), 0.25);
+        QCOMPARE(line.partAt(212 - ends), 1.0);
         line.setProperty("color", QColor(Qt::black));
         line.setProperty("progress", 0.25);
-        QCOMPARE(dark(drawn(line, {212, 28}), 56, 9), 0);
+        const int at = int(ends + way / 4);
+        QCOMPARE(dark(drawn(line, {212, 28}), at, 9), 0);
         line.setProperty("knob", true);
-        QCOMPARE(dark(drawn(line, {212, 28}), 56, 10), 255);
+        QCOMPARE(dark(drawn(line, {212, 28}), at, 10), 255);
+        // Under a finger it is larger, and still inside at both ends.
+        QCOMPARE(dark(drawn(line, {212, 28}), at, 7), 0);
+        line.setProperty("swell", 1);
+        QVERIFY(dark(drawn(line, {212, 28}), at, 7) > 200);
+        line.setProperty("progress", 0);
+        QVERIFY(dark(drawn(line, {212, 28}), 1, 14) > 200);
+        line.setProperty("progress", 1);
+        QVERIFY(dark(drawn(line, {212, 28}), 210, 14) > 200);
         line.setSize({0, 28});
         QCOMPARE(line.partAt(3), 0.0);
     }

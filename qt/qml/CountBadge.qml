@@ -7,6 +7,25 @@ Rectangle {
     id: badge
     property int count: 0
     property bool muted: false
+    // Whose they are: a row that is used again counts those of another chat.
+    property string of
+    // It pops when there are more than it said before.
+    property int known: 0
+    property string knownOf
+    function look() {
+        if (count > known && of === knownOf)
+            pop.run();
+        known = count;
+        knownOf = of;
+    }
+    Component.onCompleted: {
+        known = count;
+        knownOf = of;
+    }
+    // Both of them are told by then.
+    onCountChanged: Qt.callLater(look)
+    onOfChanged: Qt.callLater(look)
+    Pop { id: pop; target: badge }
 
     visible: count > 0
     width: count > 0 ? Math.max(20, number.implicitWidth + 12) : 0

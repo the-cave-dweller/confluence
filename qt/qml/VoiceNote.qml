@@ -38,7 +38,7 @@ Row {
             opacity: 1
             anchors.verticalCenter: parent.verticalCenter
             rim: 0
-            name: note.coming ? "" : note.playing ? "pause" : note.open ? "play" : note.message.fileState === "failed" ? "retry" : note.broken ? "warning" : "play"
+            name: mark.turns ? (mark.stoppable ? "stop" : "") : note.playing ? "pause" : note.open ? "play" : note.message.fileState === "failed" ? "retry" : note.broken ? "warning" : "play"
             text: note.coming ? mark.action : note.playing ? T.of("Pause") : name === "retry" || name === "warning" ? T.of("Try again") : T.of("Play")
             filled: true
             fill: note.message.outgoing ? Qt.alpha(note.holder.accent, 0.18) : Theme.accent
@@ -52,11 +52,13 @@ Row {
                 else
                     note.play(0);
             }
+            // What is around it while its file comes.
             MediaMark {
                 id: mark
-                visible: note.coming
+                visible: turns
+                signed: false
                 anchors.fill: parent
-                view: note.message.fileState
+                view: note.open ? "here" : note.message.fileState
                 percent: note.message.percent
                 stoppable: note.message.stoppable
                 up: note.message.goesUp

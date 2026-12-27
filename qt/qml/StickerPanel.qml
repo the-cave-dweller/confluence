@@ -23,9 +23,11 @@ Item {
     function forget() { field.clear(); }
 
     visible: height > 0
-    height: shown ? tall : 0
+    // By whole points, or the messages above it would drift.
+    property int open: shown ? tall : 0
+    height: open
     clip: true
-    Behavior on height { NumberAnimation { duration: Motion.normal; easing.type: Easing.OutCubic } }
+    Behavior on open { NumberAnimation { duration: Motion.normal; easing.type: Easing.OutCubic } }
     onShownChanged: if (!shown) forget()
 
     SearchField {

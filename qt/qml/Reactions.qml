@@ -17,6 +17,19 @@ Flow {
         return sum;
     }
 
+    // What is new, or was given once more than its bubble knew of, pops.
+    function look() {
+        const counted = {};
+        given.forEach((one, index) => {
+            counted[one.emoji] = one.count;
+            if (one.count > (holder.counted[one.emoji] ?? 0))
+                pills.itemAt(index)?.pop();
+        });
+        holder.counted = counted;
+    }
+    Component.onCompleted: Qt.callLater(look)
+    onGivenChanged: Qt.callLater(look)
+
     width: Math.min(holder.across, Math.ceil(whole))
     spacing: 4
     Repeater {
@@ -26,6 +39,8 @@ Flow {
         Base.AbstractButton {
             id: pill
             required property int index
+            function pop() { pops.run(); }
+            Pop { id: pops; target: pill }
             // {emoji, count, mine, picture, of}
             readonly property var one: all.given[index] ?? ({ emoji: "", count: 0, mine: false, picture: "", of: "" })
             // One of the network's own pictures. A sign stands for one that is

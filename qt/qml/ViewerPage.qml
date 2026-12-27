@@ -41,7 +41,14 @@ Item {
     readonly property bool broken: film !== null && film.trouble !== FilmItem.Trouble.None
     readonly property bool zoomed: zoom > 1
 
+    // How far a finger has it below its place, and whether one does. Let go so far
+    // down, it is given up.
+    property real fallen: 0
+    readonly property bool falls: pull.active && !zoomed
+    readonly property int gone: 80
+
     signal tapped()
+    signal dropped()
 
     function settle() {
         if (here && !(video && current && held !== "" && !broken))
@@ -56,6 +63,7 @@ Item {
         if (current) {
             show();
         } else {
+            hold();
             zoom = 1;
             plays = false;
         }
@@ -102,11 +110,35 @@ Item {
     function zoomTo(value, at) {
         if (video || held === "")
             return;
+        hold();
         const next = Math.max(1, Math.min(8, value)), grown = next / zoom;
         const x = (at?.x ?? width / 2) - width / 2, y = (at?.y ?? height / 2) - height / 2;
         zoom = next;
         bound(x - (x - pan.x) * grown, y - (y - pan.y) * grown);
     }
+    // After a double tap what is seen follows on its way there, zoom and place
+    // together: what is under the finger stays there.
+    property real way: 1
+    property real zoomBefore: 1
+    property point panBefore: Qt.point(0, 0)
+    readonly property real seenZoom: zoom + (zoomBefore - zoom) * (1 - way)
+    readonly property point seenPan: Qt.point(pan.x + (panBefore.x - pan.x) * (1 - way), pan.y + (panBefore.y - pan.y) * (1 - way))
+    // It goes on from what is seen.
+    function hold() {
+        glide.stop();
+        const on = seenZoom, at = seenPan;
+        way = 1;
+        zoom = on;
+        pan = at;
+    }
+    function glideTo(value, at) {
+        const on = seenZoom, from = seenPan;
+        zoomTo(value, at);
+        zoomBefore = on;
+        panBefore = from;
+        glide.restart();
+    }
+    NumberAnimation { id: glide; target: page; property: "way"; from: 0; to: 1; duration: Motion.slow; easing.type: Easing.OutCubic }
     onWidthChanged: bound(pan.x, pan.y)
     onHeightChanged: bound(pan.x, pan.y)
 
@@ -115,22 +147,23 @@ Item {
     Item {
         id: sheet
         objectName: page.current ? "viewer-picture" : ""
-        width: page.whole.width * page.zoom
-        height: page.whole.height * page.zoom
-        x: (page.width - width) / 2 + page.pan.x
-        y: (page.height - height) / 2 + page.pan.y
+        width: page.whole.width * page.seenZoom
+        height: page.whole.height * page.seenZoom
+        x: (page.width - width) / 2 + page.seenPan.x
+        y: (page.height - height) / 2 + page.seenPan.y + page.fallen
         visible: !page.film?.drawn
         Loader {
             id: moving
             anchors.fill: parent
             active: page.held !== "" && page.animated && !page.video
-            sourceComponent: Picture { path: page.held; animated: true; opened: true }
+            sourceComponent: Picture { path: page.held; animated: true; opened: page.current; whole: true }
         }
-        Image {
+        Blend {
             // Every point of it, once the user wants to see them.
             property bool fine: false
             visible: !moving.active
             anchors.fill: parent
+            stands: page.held === ""
             source: moving.active ? "" : App.picture(page.held !== "" && !page.video ? page.held : page.thumbnail, 0)
             sourceSize: fine || page.zoomed ? Qt.size(4096, 4096)
                 : Qt.size(Math.ceil(page.width * Screen.devicePixelRatio), Math.ceil(page.height * Screen.devicePixelRatio))
@@ -141,13 +174,14 @@ Item {
                     App.toast(T.of("Could not open the file"), false);
             }
             fillMode: Image.PreserveAspectFit
-            retainWhileLoading: true
             mipmap: true
         }
     }
     Loader {
         id: movie
-        anchors.fill: parent
+        width: page.width
+        height: page.height
+        y: page.fallen
         active: page.video && page.current && page.held !== ""
         sourceComponent: FilmItem {
             objectName: "film"
@@ -169,7 +203,7 @@ Item {
         onTapped: point => {
             if (tapCount === 2) {
                 alone.stop();
-                page.zoomTo(page.zoomed ? 1 : page.natural, point.position);
+                page.glideTo(page.zoomed ? 1 : page.natural, point.position);
             } else {
                 alone.restart();
             }
@@ -181,16 +215,45 @@ Item {
         property real from: 1
         target: null
         enabled: !page.video && page.held !== ""
-        onActiveChanged: if (active) from = page.zoom
+        onActiveChanged: {
+            if (active) {
+                page.hold();
+                from = page.zoom;
+            }
+        }
         onActiveScaleChanged: if (active) page.zoomTo(from * activeScale, centroid.position)
     }
     DragHandler {
         property point from
         target: null
         enabled: page.zoomed
-        onActiveChanged: if (active) from = page.pan
+        onActiveChanged: {
+            if (active) {
+                page.hold();
+                from = page.pan;
+            }
+        }
         onTranslationChanged: if (active) page.bound(from.x + activeTranslation.x, from.y + activeTranslation.y)
     }
+    // One that is not enlarged is dragged down to leave it. It follows the finger
+    // exactly, and goes back when it is let go too early.
+    DragHandler {
+        id: pull
+        target: null
+        enabled: !page.zoomed && page.current
+        xAxis.enabled: false
+        onActiveChanged: {
+            back.stop();
+            if (active)
+                page.fallen = 0;
+            else if (page.fallen >= page.gone)
+                page.dropped();
+            else
+                back.start();
+        }
+        onTranslationChanged: if (active) page.fallen = Math.max(0, activeTranslation.y)
+    }
+    NumberAnimation { id: back; target: page; property: "fallen"; to: 0; duration: Motion.normal; easing.type: Easing.OutCubic }
     WheelHandler {
         acceptedModifiers: Qt.ControlModifier
         target: null
@@ -200,6 +263,7 @@ Item {
     // What is missing, or a video that waits to be played.
     Column {
         visible: !page.broken && (page.held === "" || (page.film !== null && !page.film.playing && !page.starting))
+        opacity: page.fallen > 0 ? 0 : 1
         anchors.centerIn: parent
         spacing: 10
         MediaMark {

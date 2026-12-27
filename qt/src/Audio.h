@@ -41,6 +41,9 @@ class Recorder : public QObject, private hold::Records
     Q_PROPERTY(qint64 elapsed READ elapsed NOTIFY ticked)
     // How loud the last tenths of a second were, 0 to 100, while it records.
     Q_PROPERTY(QVariantList levels READ levels NOTIFY ticked)
+    Q_PROPERTY(int step MEMBER STEP_MS CONSTANT)
+    // How many tenths of a second there were in all, while it records.
+    Q_PROPERTY(int counted READ counted NOTIFY ticked)
     // How loud all of it is, while it can be heard.
     Q_PROPERTY(QVariantList waveform READ waveform NOTIFY ticked)
 
@@ -56,6 +59,7 @@ public:
     qreal hint() const { return hint_; }
     qint64 elapsed() const;
     QVariantList levels() const;
+    int counted() const;
     QVariantList waveform() const;
     // What was recorded so far, while that can be heard.
     std::optional<Track> soFar() const;
@@ -65,6 +69,8 @@ public:
     static inline int leastMs = 700;
     // Bars of what is recorded now.
     static constexpr int LEVELS = 40;
+    // Each stands for so many milliseconds.
+    static constexpr int STEP_MS = 100;
 
     // A finger is put on the microphone, is so far from there, and goes; or
     // something else took it away.

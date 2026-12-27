@@ -42,6 +42,8 @@ bool hasFile(const QJsonObject &message);
 bool isLocal(const QJsonObject &message);
 bool isFailed(const QJsonObject &message);
 bool isWaiting(const QJsonObject &message);
+// Whether both say the same, as one that was sent and the one that came of it.
+bool sayTheSame(const QJsonObject &one, const QJsonObject &other);
 // Whether one more try is offered for one that was not sent. `resend`: the
 // daemon can.
 bool canRetry(const QJsonObject &message, bool resend);

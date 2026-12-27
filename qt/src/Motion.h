@@ -18,6 +18,23 @@ class Motion : public QObject
     Q_PROPERTY(int quick READ quick NOTIFY changed)
     Q_PROPERTY(int normal READ normal NOTIFY changed)
     Q_PROPERTY(int slow READ slow NOTIFY changed)
+    // Of what goes down under a finger, and the size it has then.
+    Q_PROPERTY(int press READ press NOTIFY changed)
+    Q_PROPERTY(qreal pressed READ pressed NOTIFY changed)
+    // Of a message that is pointed out.
+    Q_PROPERTY(int flash READ flash NOTIFY changed)
+    // Of one round of what has no end. That runs only while `on`, and is never
+    // stopped by a length of zero: a mark that turns, a dot that says it is
+    // recording, the rings of a call, and how much later the outer one begins;
+    // the dots of who is writing, and how much later each begins.
+    Q_PROPERTY(int turn READ turn CONSTANT)
+    Q_PROPERTY(int beat READ beat CONSTANT)
+    Q_PROPERTY(int breath READ breath CONSTANT)
+    Q_PROPERTY(int breathLater READ breathLater CONSTANT)
+    Q_PROPERTY(int wave READ wave CONSTANT)
+    Q_PROPERTY(int waveLater READ waveLater CONSTANT)
+    // What is done sooner than this does not say that it goes on.
+    Q_PROPERTY(int patience READ patience CONSTANT)
     // Animated stickers: "always", "tap" or "never".
     Q_PROPERTY(QString media READ media NOTIFY changed)
     // What the user chose: "system", "on" or "off".
@@ -43,6 +60,16 @@ public:
     int quick() const { return lasting(120); }
     int normal() const { return lasting(180); }
     int slow() const { return lasting(240); }
+    int press() const { return lasting(90); }
+    qreal pressed() const { return way_.on ? 0.92 : 1; }
+    int flash() const { return lasting(900); }
+    int turn() const { return 900; }
+    int beat() const { return 1000; }
+    int breath() const { return 1600; }
+    int breathLater() const { return 200; }
+    int wave() const { return 1100; }
+    int waveLater() const { return 160; }
+    int patience() const { return 150; }
     QString media() const { return way_.media; }
     QString choice() const { return way_.choice; }
 

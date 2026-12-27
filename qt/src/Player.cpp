@@ -115,8 +115,23 @@ qint64 Player::position() const
     return sounds ? engine_->position() : state_.position;
 }
 
+void Player::note(qint64 position)
+{
+    noted_ = position;
+    since_.start();
+}
+
+qreal Player::reached(qreal shown) const
+{
+    const bool sounds = state_.playing && !state_.waiting && engine_ && !opening_ && !held_.isValid() && since_.isValid();
+    if (!sounds)
+        return state_.fraction();
+    return Playhead{double(noted_), double(state_.length), double(since_.elapsed()), state_.speed / 100.0, true}.after(shown);
+}
+
 void Player::tell()
 {
+    note(position());
     state_.more = !queue_.empty();
     if (state_.playing && !state_.waiting)
         tick_.start();
@@ -257,6 +272,7 @@ void Player::open()
                     ended();
             });
     });
+    connect(engine_.get(), &QMediaPlayer::positionChanged, this, &Player::note);
     connect(engine_.get(), &QMediaPlayer::errorOccurred, this, [this, mine](QMediaPlayer::Error, const QString &why) { mine([this, why] { fail(why); }); });
     engine_->setSource(QUrl::fromLocalFile(state_.track->path));
 }
@@ -345,6 +361,7 @@ void Player::seek(qreal fraction, bool held)
         held_.invalidate();
     else if (!held_.isValid())
         held_.start();
+    note(state_.position);
     Q_EMIT moved();
     if (!held)
         Q_EMIT jumped();

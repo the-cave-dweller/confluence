@@ -62,13 +62,35 @@ Base.Popup {
         function onClosed() { screen.choosing = false; }
     }
 
-    // Around the picture of who it is with.
+    // Half of a breath of a ring.
+    component Breath: ParallelAnimation {
+        id: breath
+        required property Item ring
+        required property real opacity
+        required property real scale
+        NumberAnimation { target: breath.ring; property: "opacity"; to: breath.opacity; duration: Motion.breath / 2; easing.type: Easing.InOutSine }
+        NumberAnimation { target: breath.ring; property: "scale"; to: breath.scale; duration: Motion.breath / 2; easing.type: Easing.InOutSine }
+    }
+    // Around the picture of who it is with. They breathe while it rings, the
+    // outer one a little later.
     component Ring: Rectangle {
+        id: circle
         property real across
+        property int later: 0
         anchors.centerIn: parent
         width: Math.round(across)
         height: width
         radius: width / 2
+        SequentialAnimation {
+            running: Motion.on && Calls.pulses && screen.visible && App.visible
+            onStopped: circle.opacity = circle.scale = 1
+            PauseAnimation { duration: circle.later }
+            SequentialAnimation {
+                loops: Animation.Infinite
+                Breath { ring: circle; opacity: 0.35; scale: 1.08 }
+                Breath { ring: circle; opacity: 1; scale: 1 }
+            }
+        }
     }
 
     // A round button with what it does written under it.
@@ -182,8 +204,8 @@ Base.Popup {
                 anchors.horizontalCenter: parent.horizontalCenter
                 width: 208 * part
                 height: width
-                Ring { across: 208 * portrait.part; color: Qt.alpha(Theme.accent, 0.06) }
-                Ring { across: 168 * portrait.part; color: Qt.alpha(Theme.accent, 0.12) }
+                Ring { objectName: "call-ring"; later: Motion.breathLater; across: 208 * portrait.part; color: Qt.alpha(Theme.accent, 0.06) }
+                Ring { objectName: "call-ring"; across: 168 * portrait.part; color: Qt.alpha(Theme.accent, 0.12) }
                 Avatar { objectName: "call-face"; anchors.centerIn: parent; size: Math.round(128 * portrait.part); name: Calls.name; path: Calls.face }
             }
             Column {
@@ -201,6 +223,15 @@ Base.Popup {
                     elide: Text.ElideRight
                 }
                 Txt {
+                    id: status
+                    // Another state comes in; its length a second later does not.
+                    property string before
+                    onTextChanged: {
+                        if (before !== "" && !(/^\d/.test(before) && /^\d/.test(status.text)))
+                            stated.run();
+                        before = status.text;
+                    }
+                    Fade { id: stated; target: status }
                     objectName: "call-status"
                     width: parent.width - 36
                     anchors.horizontalCenter: parent.horizontalCenter
@@ -226,7 +257,16 @@ Base.Popup {
         Item {
             id: stage
             anchors { top: who.bottom; topMargin: 8; bottom: below.top; left: parent.left; right: parent.right; leftMargin: 12; rightMargin: 12 }
-            VideoItem { objectName: "call-remote"; anchors.fill: parent; visible: Calls.seesRemote; radius: 12 }
+            VideoItem {
+                id: remote
+                readonly property bool comes: Calls.seesRemote
+                onComesChanged: if (comes) pictured.run()
+                objectName: "call-remote"
+                anchors.fill: parent
+                visible: comes
+                radius: 12
+                Fade { id: pictured; target: remote }
+            }
         }
         VideoItem {
             objectName: "call-own"

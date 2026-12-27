@@ -20,6 +20,8 @@ Base.AbstractButton {
     signal held()
 
     readonly property int picture: side - 14
+    property real drawn: pressed ? Motion.pressed : 1
+    Behavior on drawn { NumberAnimation { duration: Motion.press } }
 
     x: atX
     y: atY
@@ -45,6 +47,7 @@ Base.AbstractButton {
         }
     }
     contentItem: Item {
+        scale: tile.drawn
         Image {
             id: image
             anchors.centerIn: parent

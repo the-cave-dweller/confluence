@@ -98,6 +98,7 @@ ListRow {
         CountBadge {
             objectName: "chat-count"
             count: row.unread
+            of: row.account + "\n" + row.chat
             muted: row.muted
             anchors.verticalCenter: parent.verticalCenter
         }

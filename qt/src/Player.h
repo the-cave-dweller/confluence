@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
 #pragma once
 #include "MediaList.h"
+#include "Playhead.h"
 #include "Track.h"
 
 #include <QElapsedTimer>
@@ -93,6 +94,12 @@ public:
     QString times() const { return state_.times(); }
     QStringList broken() const { return broken_; }
 
+    // The part that was played right now, worked out from the last report, when
+    // `shown` is what a line says that shows it, and whether that line, so many
+    // pixels wide, is due for another one after so many milliseconds.
+    Q_INVOKABLE qreal reached(qreal shown) const;
+    Q_INVOKABLE static bool isDue(qreal shown, qreal now, qreal width, qreal ms) { return Playhead::isDue(shown, now, width, ms); }
+
     // Plays a message of the conversation on screen from a part of its length,
     // and then the voice messages after it: the loaded ones, or those of a
     // list the message was found in.
@@ -157,6 +164,8 @@ private:
     void hear(const QJsonObject &event);
     void renamed(const ChatKey &old, const ChatKey &now);
     void tell();
+    // It is there now, and goes on from it.
+    void note(qint64 position);
 
     Link *link_;
     Conversation *conversation_;
@@ -187,6 +196,9 @@ private:
     bool told_ = false;
     // Since the sound last followed the finger; not valid without one.
     QElapsedTimer held_;
+    // Where it was when that was last known, and since when.
+    qint64 noted_ = 0;
+    QElapsedTimer since_;
     // Whether the next one plays, as the daemon last said. It does while nobody
     // says otherwise.
     bool goesOn_ = true;

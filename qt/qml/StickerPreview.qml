@@ -44,9 +44,11 @@ Base.Popup {
     y: Math.round(((parent?.height ?? 0) - height) / 2)
     onAboutToShow: Ui.cover(contentItem)
     onAboutToHide: Ui.uncover(contentItem)
+    // It grows out of the small one, which is below.
+    transformOrigin: Base.Popup.Bottom
     enter: Transition {
-        NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Motion.normal }
-        NumberAnimation { property: "scale"; from: 0.92; to: 1; duration: Motion.normal }
+        NumberAnimation { property: "opacity"; from: 0.4; to: 1; duration: Motion.normal }
+        NumberAnimation { property: "scale"; from: 0.35; to: 1; duration: Motion.normal; easing.type: Easing.OutBack; easing.overshoot: 0.8 }
     }
     exit: Transition { NumberAnimation { property: "opacity"; from: 1; to: 0; duration: Motion.quick } }
     Base.Overlay.modal: Rectangle { color: "#80000000" }

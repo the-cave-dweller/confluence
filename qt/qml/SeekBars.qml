@@ -27,7 +27,36 @@ SeekLine {
 
     height: 28
     knob: active
-    progress: loaded ? Player.fraction : Math.max(0, held)
+    swell: Motion.on && active && finger.pressed ? 1 : 0
+    Behavior on swell { NumberAnimation { duration: Motion.quick } }
+    // Between two reports of the player it goes on evenly, for the one that
+    // plays only and while somebody sees it.
+    readonly property bool flows: loaded && Player.playing && !Player.waiting && held < 0 && visible && Motion.on && App.visible
+    property real reached: 0
+    onFlowsChanged: if (flows) reached = Player.fraction
+    progress: flows ? reached : loaded ? Player.fraction : Math.max(0, held)
+    FrameAnimation {
+        property real since: 0
+        running: line.flows
+        onRunningChanged: since = 0
+        onTriggered: {
+            since += frameTime * 1000;
+            const now = Player.reached(line.reached);
+            if (!Player.isDue(line.reached, now, line.width, since))
+                return;
+            line.reached = now;
+            since = 0;
+        }
+    }
+    // It ends: what was filled goes, and the bars come in empty.
+    property real before: 0
+    onProgressChanged: if (loaded && progress > 0) before = progress
+    onLoadedChanged: {
+        if (!loaded && before > 0 && held < 0)
+            rest.run();
+        before = 0;
+    }
+    Fade { id: rest; target: line }
     MouseArea {
         id: finger
         property point from

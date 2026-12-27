@@ -77,17 +77,15 @@ Base.AbstractButton {
             id: picture
             anchors.fill: parent
             active: (tile.here || tile.message.goesUp) && tile.message.animated && !tile.video
-            sourceComponent: Picture { path: tile.message.path; animated: true; cover: true }
+            sourceComponent: Picture { path: tile.message.path; animated: true; cover: true; whole: true }
         }
-        Image {
+        Blend {
+            objectName: "media-picture"
             visible: !picture.active
             anchors.fill: parent
+            stands: !tile.here && !tile.message.goesUp
             source: picture.active ? "" : App.shaped(tile.shown, Array.from(tile.corners, radius => Math.round(radius * Screen.devicePixelRatio)))
             sourceSize: Qt.size(Math.ceil(width * Screen.devicePixelRatio), Math.ceil(height * Screen.devicePixelRatio))
-            fillMode: Image.Stretch
-            // The preview stays until the picture is read, and the usual copy
-            // until the better one is.
-            retainWhileLoading: true
         }
         Column {
             visible: tile.more === 0 && (tile.video || !tile.here)

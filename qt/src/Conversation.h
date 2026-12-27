@@ -59,6 +59,8 @@ class Conversation : public QAbstractListModel
     Q_PROPERTY(bool keepable READ keepable NOTIFY stoppableChanged)
     // Whether its media are never deleted by age.
     Q_PROPERTY(bool keepMedia READ keepMedia NOTIFY headerChanged)
+    // Whether somebody is writing in it.
+    Q_PROPERTY(bool written READ written NOTIFY headerChanged)
     // Whether something can be written in it: not in a group that was left.
     Q_PROPERTY(bool writes READ writes NOTIFY headerChanged)
     // Whether what others sent has their faces beside it. In a channel all comes
@@ -171,6 +173,7 @@ public:
     bool keepable() const;
     bool keepMedia() const { return chat_["keep_media"].toBool(); }
     bool writes() const { return !hasLeft(chat_); }
+    bool written() const { return !typing_.isEmpty(); }
     bool faces() const { return chat_["kind"].toString() == QLatin1String("group"); }
     bool previews() const;
     // Whether the user wants to see what links lead to. The sites learn of it.
@@ -383,6 +386,10 @@ Q_SIGNALS:
     void received();
     // The same of one message, which is the last one now.
     void came();
+    // Up to three messages came at the end while the conversation was on screen,
+    // or somebody sent them there. These rows have a new bubble; what joined an
+    // album has none.
+    void arrived(const QList<int> &rows);
     // Messages that were not read yet begin at this row.
     void newsFound(int row);
     // They begin further back than was known when that was told: at this row.
@@ -461,8 +468,9 @@ private:
     int now(const QString &id) const;
     QString nameNow(const QString &id) const;
     QJsonObject features(const QString &account) const;
-    void put(const QJsonObject &message, const rows::Way &way);
-    void apply(const QJsonObject &event);
+    bool put(const QJsonObject &message, const rows::Way &way);
+    void apply(const QJsonObject &event, bool live = true);
+    QString pendingOf(const QJsonObject &message) const;
     void clear();
     void leave();
     // Why the newest messages are asked for: the conversation is opened, its

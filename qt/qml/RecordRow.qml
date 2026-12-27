@@ -7,7 +7,10 @@ import Confluence
 // over. It is sent with the button beside it.
 Item {
     id: row
-    readonly property string look: Recorder.look
+    // What there was last while it goes away.
+    readonly property string look: Recorder.look || look
+    // The microphone is open.
+    readonly property bool open: Recorder.look === "held" || Recorder.look === "runs"
     readonly property bool held: look === "held"
     // Only what rests can be heard.
     readonly property bool heard: look === "paused" || look === "kept"
@@ -49,12 +52,19 @@ Item {
         height: 8
         radius: 4
         color: Theme.error
+        SequentialAnimation on opacity {
+            loops: Animation.Infinite
+            running: Motion.on && row.open && row.visible && App.visible
+            onStopped: dot.opacity = 1
+            NumberAnimation { to: 0.25; duration: Motion.beat / 2; easing.type: Easing.InOutSine }
+            NumberAnimation { to: 1; duration: Motion.beat / 2; easing.type: Easing.InOutSine }
+        }
     }
     Txt {
         id: time
         objectName: "record-time"
         anchors { left: row.heard ? listen.right : dot.right; leftMargin: row.heard ? 4 : 8; verticalCenter: parent.verticalCenter }
-        text: App.clock(row.heard && Player.take ? Player.position : Recorder.elapsed)
+        text: Recorder.look === "" ? text : App.clock(row.heard && Player.take ? Player.position : Recorder.elapsed)
         // The figures are all as wide, so that nothing beside them moves.
         font.features: ({ tnum: 1 })
         wrapMode: Text.NoWrap
@@ -65,6 +75,7 @@ Item {
     readonly property real begins: time.x + time.width + 8
     readonly property real most: (held ? hint.x : turn.visible ? turn.x : width - 4) - 8 - begins
     SeekBars {
+        id: bars
         objectName: "record-bars"
         x: row.begins
         anchors.verticalCenter: parent.verticalCenter
@@ -73,9 +84,28 @@ Item {
         live: !row.heard
         active: row.heard
         loaded: row.heard && Player.take
-        samples: row.heard ? Recorder.waveform : Recorder.levels
+        samples: Recorder.look === "" ? samples : row.heard ? Recorder.waveform : Recorder.levels
         seed: "recording"
         onAsked: part => Player.listen(part)
+        // Each tenth of a second comes in evenly until the next one is there.
+        property int counted: 0
+        function count() {
+            const more = Recorder.counted - counted;
+            counted = Recorder.counted;
+            // All of them are back at once when it goes on after a pause.
+            if (more > 0 && moves.running)
+                lag = more > 3 ? 0 : Math.min(3, lag + more);
+        }
+        Connections {
+            target: Recorder
+            function onTicked() { bars.count(); }
+        }
+        FrameAnimation {
+            id: moves
+            running: Motion.on && row.open && row.visible && App.visible
+            onRunningChanged: if (!running) bars.lag = 0
+            onTriggered: if (bars.lag > 0) bars.lag = Math.max(0, bars.lag - frameTime * 1000 / Recorder.step)
+        }
     }
     Item {
         id: hint
