@@ -16,7 +16,6 @@ use confluence_core::APP_ID;
 use crate::audio::{PlayState, Player, Track};
 use crate::i18n::trf;
 
-const NAME: &str = "org.mpris.MediaPlayer2.confluence";
 const PATH: &str = "/org/mpris/MediaPlayer2";
 const ROOT: &str = "org.mpris.MediaPlayer2";
 const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
@@ -256,7 +255,7 @@ impl Mpris {
         }
         let owner = gio::bus_own_name_on_connection(
             &self.connection,
-            NAME,
+            &format!("{ROOT}.{}", confluence_core::FLATPAK_ID.unwrap_or("confluence")),
             gio::BusNameOwnerFlags::NONE,
             |_, _| {},
             |_, name| log::warn!("[mpris] the name {name} is taken"),

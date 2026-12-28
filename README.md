@@ -119,6 +119,21 @@ Al actualizar el paquete, el servicio de quien tenga la sesión abierta se reini
 lleva systemd. Si en *Segundo plano* hay algo apagado, en vez de reiniciarse se para, y vuelve al abrir la app. Si lo
 lanzó la app o el arranque de la sesión, sigue el anterior hasta que se abre la app nueva, que lo cambia por el suyo.
 
+### Flatpak para Phosh y el escritorio
+
+La edición GTK también se distribuye como Flatpak para `aarch64` (FuriPhone FLX1s) y `x86_64`.
+Con Flatpak y Flathub configurados, desde la carpeta del paquete ejecuta
+
+```bash
+flatpak install --user --bundle "./io.github.the_cave_dweller.Confluence-$(uname -m).flatpak"
+flatpak run io.github.the_cave_dweller.Confluence
+```
+
+Esta edición guarda sus propias cuentas y ajustes. Si usabas el paquete Debian, debes vincular las cuentas
+en el Flatpak. Telegram pide tu API ID y API hash la primera vez. Los archivos se eligen a través del portal
+de escritorio. Las integraciones con ARTON, Andromeda y Waydroid requieren el paquete Debian.
+Consulta [las pruebas y los límites de la edición Flatpak](docs/FLATPAK.md).
+
 ## Compilar
 
 Hace falta Rust 1.96 o posterior, `cmake`, un compilador de C y C++, Python 3 y los paquetes de desarrollo de GTK 4
@@ -153,6 +168,11 @@ teléfono, o en un contenedor `arm64` de esa versión) para que las bibliotecas 
 binarios de otra arquitectura que la pedida.
 `.github/workflows/deb.yml` lo hace en GitHub Actions para `arm64` y `amd64` sobre Debian forky, y deja
 `install.sh` junto a los paquetes.
+
+Para generar el Flatpak de la arquitectura actual, instala también `flatpak`, `appstream`, `appstream-util`
+y `desktop-file-utils`. Ejecuta `packaging/build-flatpak.sh`. El paquete y su suma SHA-256 quedan en `dist/`.
+El flujo `.github/workflows/flatpak.yml` compila y prueba las dos arquitecturas al crear una etiqueta
+`v*` o al iniciarlo manualmente. Los paquetes Debian mantienen su propio flujo.
 
 ## Partes
 

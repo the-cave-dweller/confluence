@@ -39,11 +39,16 @@ pub fn cache_dir() -> PathBuf {
     xdg("XDG_CACHE_HOME", ".cache").join(DIR)
 }
 
-/// Sockets: `$XDG_RUNTIME_DIR/confluence`, or a private directory under the
-/// cache when the session has no runtime directory.
+/// The per-app directory is shared by launches of the same Flatpak. The rest
+/// of its runtime directory is private to a single sandbox instance.
 pub fn runtime_dir() -> PathBuf {
-    match env::var_os("XDG_RUNTIME_DIR") {
-        Some(v) if !v.is_empty() => PathBuf::from(v).join(DIR),
+    sockets(env::var_os("XDG_RUNTIME_DIR"), crate::FLATPAK_ID)
+}
+
+fn sockets(runtime: Option<std::ffi::OsString>, flatpak: Option<&str>) -> PathBuf {
+    match (runtime.filter(|v| !v.is_empty()), flatpak) {
+        (Some(v), Some(id)) => PathBuf::from(v).join("app").join(id),
+        (Some(v), None) => PathBuf::from(v).join(DIR),
         _ => cache_dir().join("run"),
     }
 }
@@ -56,6 +61,14 @@ pub fn socket_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launches_of_one_flatpak_share_a_socket_directory_separate_from_the_host() {
+        let run = || Some("/run/user/1000".into());
+        assert_eq!(sockets(run(), None), PathBuf::from("/run/user/1000/confluence"));
+        assert_eq!(sockets(run(), Some("org.example.App")), PathBuf::from("/run/user/1000/app/org.example.App"));
+        assert_eq!(sockets(None, Some("org.example.App")), cache_dir().join("run"));
+    }
 
     #[test]
     fn what_is_remembered_has_a_folder_of_its_own() {
