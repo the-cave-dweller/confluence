@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use confluence_core::backend::{BackendRef, Host, Refused, RetryAfter, SendFailed};
-use confluence_core::ipc::Event;
+use confluence_core::ipc::{Event, FileSelection};
 use confluence_core::model::*;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, Semaphore};
@@ -39,6 +39,9 @@ const FAILED_ECHO: Duration = Duration::from_secs(300);
 const NAP: Duration = Duration::from_secs(30);
 /// How many files of an account go up before the turn of their messages.
 const AHEAD: u32 = 2;
+/// Bound concurrent disk copies and conversions even when one selection
+/// turns into many independent messages.
+static FILE_WORK: Semaphore = Semaphore::const_new(2);
 /// How much later than it was written a network may say that a message was sent
 /// which looked as if it had not been.
 const LATE: Timestamp = 15 * 60_000;
@@ -229,7 +232,11 @@ impl Row {
     }
 
     fn has_files(&self) -> bool {
-        !self.files().is_empty()
+        match &self.item {
+            Some(Outgoing::Media(_)) => true,
+            Some(Outgoing::Album { items }) => !items.is_empty(),
+            _ => false,
+        }
     }
 
     fn lacks_a_file(&self) -> bool {
@@ -906,11 +913,7 @@ impl Hub {
         }))
     }
 
-    /// Writes down something that is to be sent, and what stands for it in its
-    /// chat, and sends it when it is its turn. Returns the first message.
-    /// Nothing here waits for a network, for a copy or for a conversion.
-    /// `new_chat`: the chat need not be known here.
-    pub(crate) fn queue(&self, account: &str, chat: &str, item: Outgoing, options: SendOptions, new_chat: bool) -> Result<Message> {
+    fn destination(&self, account: &str, chat: &str, new_chat: bool) -> Result<(Account, Chat)> {
         let about = self.account(account).ok_or_else(|| anyhow!(NO_ACCOUNT))?;
         self.require_chat(account, chat)?;
         if self.is_paused(account) {
@@ -921,6 +924,43 @@ impl Hub {
             None if new_chat => Chat { account: account.into(), id: chat.into(), ..Chat::default() },
             None => bail!(NO_CHAT),
         };
+        Ok((about, stored))
+    }
+
+    /// One selection is one local transaction, even if several messages
+    /// have to leave on the wire. A lost reply must not duplicate a batch.
+    pub(crate) fn send_files(&self, account: &str, chat: &str, selection: FileSelection) -> Result<Message> {
+        let (about, stored) = self.destination(account, chat, true)?;
+        if !is_good_id(&selection.local_id) {
+            bail!(BAD_REQUEST);
+        }
+        {
+            let store = lock(&self.store);
+            let id = store.name_of(account, chat, &selection.local_id)?;
+            if let Some(known) = store.message(account, chat, &id)? {
+                return Ok(known);
+            }
+            if id != selection.local_id || store.is_hidden(account, chat, &id)? {
+                bail!(BAD_REQUEST);
+            }
+        }
+        let now = now_ms();
+        let local_id = selection.local_id.clone();
+        let caption = selection.caption.clone();
+        let plan = rules::file_plan(&about, &stored, selection, now).map_err(|why| anyhow!(why))?;
+        let first = self.commit_plan(&about, &stored, local_id, plan, now, None)?;
+        if !caption.trim().is_empty() {
+            self.draft_has_left(account, chat, Some(&caption));
+        }
+        Ok(first)
+    }
+
+    /// Writes down something that is to be sent, and what stands for it in its
+    /// chat, and sends it when it is its turn. Returns the first message.
+    /// Nothing here waits for a network, for a copy or for a conversion.
+    /// `new_chat`: the chat need not be known here.
+    pub(crate) fn queue(&self, account: &str, chat: &str, item: Outgoing, options: SendOptions, new_chat: bool) -> Result<Message> {
+        let (about, stored) = self.destination(account, chat, new_chat)?;
         let now = now_ms();
         let local_id = match &options.local_id {
             None => self.new_local_id(),
@@ -955,10 +995,23 @@ impl Hub {
         let origin = options.reply_chat.as_ref().and_then(|from| self.get_chat(account, from));
         let sendable = rules::sendable(&about, &stored, origin.as_ref(), item, options, now);
         let (item, options) = sendable.map_err(|why| anyhow!(why))?;
-        let options = self.with_names(account, chat, options);
+        let plan = rules::pieces(&about, &stored, item, options);
+        self.commit_plan(&about, &stored, local_id, plan, now, made)
+    }
 
-        let mut rows = Vec::new();
-        for (at, (item, options)) in rules::pieces(&about, &stored, item, options).into_iter().enumerate() {
+    fn commit_plan(
+        &self,
+        about: &Account,
+        stored: &Chat,
+        local_id: String,
+        plan: Vec<(Outgoing, SendOptions)>,
+        now: Timestamp,
+        made: Option<(PathBuf, String)>,
+    ) -> Result<Message> {
+        let (account, chat) = (about.id.as_str(), stored.id.as_str());
+        let mut rows = Vec::with_capacity(plan.len());
+        for (at, (item, options)) in plan.into_iter().enumerate() {
+            let options = if options.reply_to.is_some() { self.with_names(account, chat, options) } else { options };
             let local_id = if at == 0 { local_id.clone() } else { self.new_local_id() };
             let mut row = Row::new(account, chat, &local_id, item, options, now);
             if let Some(Outgoing::Album { items }) = &row.item {
@@ -973,7 +1026,7 @@ impl Hub {
             std::fs::write(file, text)
         };
         let kept = made.as_ref().map_or(Ok(()), write).map_err(anyhow::Error::from);
-        let kept = kept.and_then(|()| self.look_at_files(&about, &stored, &rows)).and_then(|()| self.push(&about, &mut rows));
+        let kept = kept.and_then(|()| self.look_at_files(about, stored, &rows)).and_then(|()| self.push(about, &mut rows));
         if let (Err(_), Some((file, _))) = (&kept, &made) {
             // No message has it, and it says whom the user knows.
             let _ = std::fs::remove_file(file);
@@ -1150,24 +1203,35 @@ impl Hub {
     async fn ready(&self, of: &Of) -> bool {
         let turn = lock(&self.outbox.readying).entry(of.clone()).or_default().clone();
         let _turn = turn.lock().await;
+        let written = self.ready_once(of).await;
+        let mut turns = lock(&self.outbox.readying);
+        // Only the map and this task hold it. A waiter must keep using the
+        // same lock, including when the file was already prepared.
+        if Arc::strong_count(&turn) == 2 {
+            turns.remove(of);
+        }
+        written
+    }
+
+    async fn ready_once(&self, of: &Of) -> bool {
         let (account, chat, local_id) = of;
         let row = self.row_of(&lock(&self.store), account, chat, local_id);
         let Some(row) = row.filter(|row| row.done.is_none() && row.origin.is_none() && row.has_files()) else { return true };
         let _pending = self.is_pending();
+        let Ok(permit) = FILE_WORK.acquire().await else { return false };
         let hub = self.arc();
         let made = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let made = hub.make_files(&row);
             (row, made)
         });
-        let written = match made.await {
+        match made.await {
             Ok((row, made)) => self.are_ready(&row, made),
             Err(e) => {
                 log::error!("[outbox] making a file ready broke off: {e}");
                 self.is_unfit(of, fail::OTHER, BROKE_OFF.into())
             }
-        };
-        lock(&self.outbox.readying).remove(of);
-        written
+        }
     }
 
     /// What the files of a row are once they can leave. An error is why they

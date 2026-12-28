@@ -101,6 +101,7 @@ fn in_order(request: &Request) -> bool {
             | Request::Send { .. }
             | Request::SendText { .. }
             | Request::SendMedia { .. }
+            | Request::SendFiles { .. }
             | Request::SendSticker { .. }
             | Request::Resend { .. }
             | Request::RetrySend { .. }

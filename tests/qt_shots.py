@@ -7,11 +7,11 @@ there is no display, the bus address leads nowhere and HOME is a new folder.
 Nor does it reach a real camera, microphone or sound card: it fails if a
 program of the run holds one open.
 
-    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene absent|bubbles|calls|camera|conversation|demo|details|full|groups|leave|limited|linking|looks|media|messages|motion|older|photos|playing|replaced|rows|sends|settings|signin|states|stickers|tabs|trouble|voice|window|writing]...
+    python3 tests/qt_shots.py OUT_DIR [--size 400x760]... [--scene absent|attachments|bubbles|calls|camera|conversation|demo|details|full|groups|leave|limited|linking|looks|media|messages|motion|older|photos|playing|replaced|rows|sends|settings|signin|states|stickers|tabs|trouble|voice|window|writing]...
                               [--scheme dark|light] [--motion on|off|both] [--lang es_MX.UTF-8]
                               [--bin DIR] [--app BINARY] [--daemon BINARY] [--older-service]
 
-Scenes: `demo`, `conversation`, `linking`, `motion` and `sends` use the real daemon with its
+Scenes: `attachments`, `demo`, `conversation`, `linking`, `motion` and `sends` use the real daemon with its
 demo account; the others use tests/qt_fake_daemon.py, which has more networks and
 contacts nothing. `bubbles` is what is inside one: who it is from, what it
 quotes, its files with their words, what others gave it, and where its links
@@ -98,11 +98,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 from daemon_smoke import Client, built, stage_sends, write_png  # noqa: E402
 
-SCENES = ["absent", "bubbles", "calls", "camera", "conversation", "demo", "details", "full", "groups", "leave", "limited", "linking", "looks", "media", "messages", "motion", "older", "photos", "playing", "replaced", "rows", "sends", "settings", "signin", "states", "stickers", "tabs", "trouble", "voice", "window", "writing"]
+SCENES = ["absent", "attachments", "bubbles", "calls", "camera", "conversation", "demo", "details", "full", "groups", "leave", "limited", "linking", "looks", "media", "messages", "motion", "older", "photos", "playing", "replaced", "rows", "sends", "settings", "signin", "states", "stickers", "tabs", "trouble", "voice", "window", "writing"]
 SIZES = {scene: ["360x720", "1100x720"] for scene in ("bubbles", "calls", "camera", "conversation", "groups", "limited", "linking", "media", "messages", "motion", "photos", "playing", "rows", "sends", "settings", "signin", "states", "stickers", "tabs", "voice", "window", "writing")}
 SIZES["details"] = ["360x720", "1100x720", "1300x720"]
 # Those with the real daemon.
-REAL = ("conversation", "demo", "linking", "motion", "sends")
+REAL = ("attachments", "conversation", "demo", "linking", "motion", "sends")
 
 # With the animations off, the pictures that are not the same a moment later, by
 # what goes on in them. Nothing in these waits for something to move.
@@ -421,7 +421,7 @@ def run(options, scene, size, motion):
         if scene in REAL:
             fills, given = (leave_sends, (socket_path,)) if scene == "sends" else (fill_library, (socket_path, home))
             # Here the accounts are not those with the chats that are filled.
-            if scene != "linking":
+            if scene not in ("linking", "attachments"):
                 threading.Thread(target=fills, args=given, daemon=True).start()
             if "transfers" in features(socket_path) and not options.older_service:
                 del env["CONFLUENCE_KEEP_SERVICE"]
@@ -459,6 +459,12 @@ def run(options, scene, size, motion):
             "CONFLUENCE_QT_TOUR_DRAFTS": os.path.join(home, ".local", "state", "confluence", "drafts-qt.json"),
             "CONFLUENCE_QT_TOUR_ROUND": "1",
         }
+
+        if scene == "attachments":
+            for name, color in (("RED", (220, 35, 35, 255)), ("BLUE", (35, 35, 220, 255))):
+                path = os.path.join(home, name.lower() + ".png")
+                write_png(path, 640, 400, color)
+                app_env["CONFLUENCE_QT_TOUR_" + name] = path
 
         program = options.app
         if scene == "signin":

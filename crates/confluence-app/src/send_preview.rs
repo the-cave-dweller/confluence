@@ -1,6 +1,6 @@
 //! A look at files before they are sent: what they are, words to go with
 //! them, and in which form they leave. Nothing in here is lost when the
-//! service does not take it: the dialog comes back with what is left.
+//! service does not take it: the dialog keeps what is left.
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -11,13 +11,13 @@ use std::rc::{Rc, Weak};
 use adw::prelude::*;
 use anyhow::{Context as _, Result, anyhow};
 use gtk::{gdk, gio, glib};
+use confluence_core::ipc::{ChosenFile, FileSelection};
 use confluence_core::model::*;
 use confluence_core::paths;
 
 use crate::audio;
 use crate::bubbles::size_text;
-use crate::i18n::{tr, trn};
-use crate::toasts::{self, Toast};
+use crate::i18n::{known, tr, trn};
 use crate::{media_tile, pictures};
 
 /// Longest side a picture is kept at here, and its height at most.
@@ -25,6 +25,8 @@ const PICTURE_SIDE: u32 = 960;
 const PICTURE_HEIGHT: i32 = 260;
 /// Side of the small one in a list of several.
 const SMALL: i32 = 48;
+/// Keep the list sharp even at triple scale without retaining full previews.
+const TILE_SIDE: u32 = SMALL as u32 * 3;
 
 /// What is to be sent.
 #[derive(Clone)]
@@ -125,9 +127,10 @@ fn can_be_voice(items: &[Item], converts: bool) -> bool {
 pub enum Step {
     Text(String),
     Media(Box<OutgoingMedia>),
+    Files(FileSelection),
 }
 
-/// What leaves next: the first file, with the words that were written. Not
+/// Compatibility with an older service that only accepts one file. Not
 /// every network carries words with a sound, so there they go before it.
 fn step(kind: MediaKind, path: &Path, mime: Option<String>, words: &str, form: Form) -> Step {
     let kind = leaves_as(kind, form);
@@ -169,10 +172,12 @@ pub struct Preview {
     as_voice: adw::SwitchRow,
     forms: adw::PreferencesGroup,
     words: gtk::Entry,
-    toast: Toast,
+    error: gtk::Label,
     items: RefCell<Vec<Item>>,
     account: String,
     send: Send,
+    selection_id: Option<String>,
+    sending: Cell<bool>,
     /// The service has a program that converts sounds.
     converts: Cell<bool>,
     /// Itself, while the dialog is there or something is being sent.
@@ -184,13 +189,13 @@ pub struct Preview {
 /// `parent`. `as_files` is whether pictures are taken for files at first.
 pub fn show(
     parent: &impl IsA<gtk::Widget>,
-    account: &str,
-    name: &str,
+    destination: (&str, &str),
+    send_files: bool,
     items: Vec<Item>,
     as_files: bool,
-    toast: Toast,
     send: Send,
 ) -> Rc<Preview> {
+    let (account, name) = destination;
     let title = adw::WindowTitle::new(name, "");
     let header = adw::HeaderBar::new();
     header.set_title_widget(Some(&title));
@@ -228,13 +233,19 @@ pub fn show(
     let view = adw::ToolbarView::new();
     view.add_top_bar(&header);
     view.set_content(Some(&scroll));
+    let error = gtk::Label::new(None);
+    error.set_wrap(true);
+    error.set_xalign(0.0);
+    error.set_margin_start(16);
+    error.set_margin_end(16);
+    error.set_visible(false);
+    error.add_css_class("error");
+    view.add_bottom_bar(&error);
     view.add_bottom_bar(&bottom);
-    let overlay = adw::ToastOverlay::new();
-    overlay.set_child(Some(&view));
     let dialog = adw::Dialog::new();
     dialog.set_title(name);
     dialog.set_content_width(440);
-    dialog.set_child(Some(&overlay));
+    dialog.set_child(Some(&view));
     dialog.set_default_widget(Some(&go));
     words.set_activates_default(true);
 
@@ -247,10 +258,12 @@ pub fn show(
         as_voice,
         forms,
         words,
-        toast: toasts::over(&overlay, toasts::USUAL, toast),
+        error,
         items: RefCell::new(items),
         account: account.to_string(),
         send,
+        selection_id: send_files.then(|| format!("local-{}", glib::uuid_string_random())),
+        sending: Cell::new(false),
         converts: Cell::new(false),
         held: RefCell::new(None),
         me: me.clone(),
@@ -312,11 +325,12 @@ impl Preview {
         while let Some(old) = self.files.first_child() {
             self.files.remove(&old);
         }
-        let items = self.items.borrow().clone();
+        let items = self.items.borrow();
+        let mut pictures = Vec::new();
         self.title.set_subtitle(&if items.len() > 1 { trn("1 file", "{} files", items.len()) } else { String::new() });
         match items.as_slice() {
             [one] if one.kind == MediaKind::Image => {
-                let picture = picture_of(one);
+                let picture = picture_of(one, PICTURE_SIDE, &mut pictures);
                 picture.set_content_fit(gtk::ContentFit::Contain);
                 picture.set_size_request(-1, PICTURE_HEIGHT);
                 self.files.append(&picture);
@@ -326,18 +340,33 @@ impl Preview {
                 list.set_selection_mode(gtk::SelectionMode::None);
                 list.add_css_class("boxed-list");
                 for (at, item) in several.iter().enumerate() {
-                    list.append(&self.card(at, item, several.len() > 1));
+                    list.append(&self.card(at, item, several.len() > 1, &mut pictures));
                 }
                 self.files.append(&list);
             }
         }
         self.dress_forms();
+        // A decoder may hold several full-size buffers. Do not start a
+        // decoder per row or keep working for a list that has disappeared.
+        if !pictures.is_empty() {
+            glib::spawn_future_local(async move {
+                for (weak, path, side) in pictures {
+                    if weak.upgrade().is_none() {
+                        continue;
+                    }
+                    let fitted = pictures::fitted(&path, side).await;
+                    if let (Some(picture), Some(fitted)) = (weak.upgrade(), fitted) {
+                        picture.set_paintable(Some(&fitted.texture));
+                    }
+                }
+            });
+        }
     }
 
     /// One file of the list.
-    fn card(&self, at: usize, item: &Item, removable: bool) -> gtk::Box {
+    fn card(&self, at: usize, item: &Item, removable: bool, pictures: &mut Vec<PendingPicture>) -> gtk::Box {
         let face: gtk::Widget = if item.kind == MediaKind::Image {
-            let picture = picture_of(item);
+            let picture = picture_of(item, TILE_SIDE, pictures);
             picture.set_content_fit(gtk::ContentFit::Cover);
             picture.set_overflow(gtk::Overflow::Hidden);
             picture.add_css_class("bubble-picture");
@@ -391,67 +420,110 @@ impl Preview {
         card
     }
 
-    /// Sends everything, one after the other. The dialog goes at once and
-    /// comes back with what the service did not take.
+    /// Keep the dialog alive until the service accepts the selection. A
+    /// second tap must not enqueue it again while the first request waits.
     fn go(self: &Rc<Self>) {
+        if self.sending.replace(true) {
+            return;
+        }
         let (this, form) = (self.clone(), self.form());
-        self.dialog.close();
+        self.error.set_visible(false);
+        self.dialog.set_can_close(false);
+        self.dialog.set_focus(None::<&gtk::Widget>);
+        self.dialog.set_sensitive(false);
         glib::spawn_future_local(async move {
-            loop {
-                let next = this.items.borrow().first().cloned();
-                let Some(item) = next else { return };
-                if let Err(e) = this.send_one(item, form).await {
+            let before = this.items.borrow().len();
+            let result = this.submit(form).await;
+            this.sending.set(false);
+            this.dialog.set_sensitive(true);
+            this.dialog.set_can_close(true);
+            match result {
+                Ok(()) => { this.dialog.close(); }
+                Err(e) => {
                     log::warn!("[ui] sending a file: {e:#}");
-                    this.dress();
-                    this.present();
-                    // Now that there is something to show it on.
-                    let toast = this.toast.clone();
-                    glib::idle_add_local_once(move || toast(tr("Could not send the file").to_string()));
-                    return;
+                    if this.items.borrow().len() != before {
+                        this.dress();
+                    }
+                    let why = known(&e.to_string()).unwrap_or_else(|| tr("Could not send the file").to_string());
+                    this.error.set_label(&why);
+                    this.error.set_visible(true);
+                    this.words.grab_focus();
+                    this.words.set_position(-1);
                 }
             }
         });
     }
 
-    /// Sends the first file, or what goes before it.
-    async fn send_one(&self, item: Item, form: Form) -> Result<()> {
+    async fn submit(&self, form: Form) -> Result<()> {
+        if let Some(local_id) = &self.selection_id {
+            let count = self.items.borrow().len();
+            let mut files = Vec::with_capacity(count);
+            for at in 0..count {
+                files.push(self.file(at).await?);
+            }
+            return (self.send)(Step::Files(FileSelection {
+                local_id: local_id.clone(),
+                files,
+                as_files: form.as_file,
+                as_voice: form.as_voice,
+                caption: self.words.text().to_string(),
+                reply_to: None,
+            })).await;
+        }
+
+        // An older service accepts one file at a time. Only leave the
+        // unaccepted suffix in the dialog on a refusal.
+        let count = self.items.borrow().len();
+        let mut done = 0;
+        let result = async {
+            while done < count {
+                let file = self.file(done).await?;
+                let step = step(file.kind, Path::new(&file.path), file.mime, &self.words.text(), form);
+                let is_file = matches!(step, Step::Media(_));
+                (self.send)(step).await?;
+                self.words.set_text("");
+                done += usize::from(is_file);
+            }
+            Ok(())
+        }.await;
+        if result.is_err() {
+            self.items.borrow_mut().drain(..done);
+        }
+        result
+    }
+
+    async fn file(&self, at: usize) -> Result<ChosenFile> {
+        let item = self.items.borrow()[at].clone();
         let path = match item.source {
             Source::File(path) => path,
             Source::Picture(texture) => {
                 let account = self.account.clone();
                 let written = gio::spawn_blocking(move || write(&texture, &account)).await;
                 let path = written.map_err(|_| anyhow!("writing the picture"))??;
-                if let Some(first) = self.items.borrow_mut().first_mut() {
+                if let Some(first) = self.items.borrow_mut().get_mut(at) {
                     first.source = Source::File(path.clone());
                 }
                 path
             }
         };
-        let step = step(item.kind, &path, item.mime, &self.words.text(), form);
-        let is_file = matches!(step, Step::Media(_));
-        (self.send)(step).await?;
-        // The words went, by themselves or with the file.
-        self.words.set_text("");
-        if is_file {
-            self.items.borrow_mut().remove(0);
-        }
-        Ok(())
+        Ok(ChosenFile { kind: item.kind, path: path.to_string_lossy().into_owned(), mime: item.mime })
     }
 }
 
-fn picture_of(item: &Item) -> gtk::Picture {
+type PendingPicture = (glib::WeakRef<gtk::Picture>, String, u32);
+
+fn picture_of(item: &Item, side: u32, pending: &mut Vec<PendingPicture>) -> gtk::Picture {
     let picture = gtk::Picture::new();
     picture.set_can_shrink(true);
     match &item.source {
         Source::Picture(texture) => picture.set_paintable(Some(texture)),
         Source::File(path) => {
-            let (weak, path) = (picture.downgrade(), path.to_string_lossy().into_owned());
-            glib::spawn_future_local(async move {
-                let fitted = pictures::fitted(&path, PICTURE_SIDE).await;
-                if let (Some(picture), Some(fitted)) = (weak.upgrade(), fitted) {
-                    picture.set_paintable(Some(&fitted.texture));
-                }
-            });
+            let path = path.to_string_lossy().into_owned();
+            if let Some(fitted) = pictures::kept(&path, side) {
+                picture.set_paintable(Some(&fitted.texture));
+            } else {
+                pending.push((picture.downgrade(), path, side));
+            }
         }
     }
     picture

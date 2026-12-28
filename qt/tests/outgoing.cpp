@@ -25,7 +25,7 @@ class OutgoingTest : public QObject
     std::unique_ptr<Stage> stage_;
     std::unique_ptr<Settings> settings_;
     std::unique_ptr<Outgoing> files_;
-    // What `send_media` and `send_text` are answered, one after the other.
+    // Answers to successive send requests.
     QList<QJsonObject> answers_;
     qint64 time_ = 1000;
 
@@ -89,7 +89,7 @@ class OutgoingTest : public QObject
         stage_->peer.answer = [this](const QString &method, const QJsonObject &) {
             if (method == "get_messages" || method == "load_older")
                 return QJsonObject{{"reply", "messages"}, {"messages", QJsonArray{}}, {"more", false}};
-            if (method.startsWith("send_") && !answers_.isEmpty())
+            if ((method == "send" || method.startsWith("send_")) && !answers_.isEmpty())
                 return answers_.takeFirst();
             return QJsonObject{{"reply", "ok"}};
         };
@@ -213,6 +213,69 @@ private Q_SLOTS:
         stage_->peer.reply(stage_->peer.idOf("send_media"), {{"reply", "sent"}});
         QTRY_COMPARE(sent(), QStringList({"image:sea.png:The sea:$q", "file:notes.txt::"}));
         QCOMPARE(stage_->toasts, QStringList());
+    }
+
+    void twoPngsLeaveTogetherOnceAndAnswerOnce()
+    {
+        start({"send_files"});
+        replyTo("$q");
+        const QString first = picture("sea.png"), second = picture("sun.png");
+        offer({first, second});
+        files_->setWords("The sea");
+        files_->send();
+        files_->send();
+        QTRY_COMPARE(stage_->peer.asked("send_files").size(), 1);
+        const auto selection = stage_->peer.asked("send_files").first().value("selection").toObject();
+        QCOMPARE(selection["reply_to"], "$q");
+        QCOMPARE(selection["caption"], "The sea");
+        QVERIFY(selection["local_id"].toString().startsWith("local-"));
+        const auto items = selection["files"].toArray();
+        QCOMPARE(items.size(), 2);
+        QCOMPARE(items[0]["kind"], "image");
+        QCOMPARE(items[0]["path"], first);
+        QCOMPARE(items[1]["path"], second);
+        QVERIFY(items[0]["caption"].isUndefined() && items[1]["caption"].isUndefined());
+        QCOMPARE(stage_->peer.asked("send_media").size(), 0);
+    }
+
+    void aRejectedSelectionKeepsItsOptionsAndToken()
+    {
+        start({"send_files"});
+        const QString first = picture("one.png"), last = picture("two.png");
+        offer({first, made("notes.txt"), last}, true);
+        files_->setWords("One");
+        answers_ = {{{"reply", "error"}, {"message", "The file is too large for this network"}}};
+        files_->send();
+        QTRY_COMPARE(files_->count(), 3);
+        QCOMPARE(files_->index(0).data(Outgoing::NameRole).toString(), "one.png");
+        QCOMPARE(files_->words(), "One");
+        QCOMPARE(stage_->toasts, QStringList{text("The file is too large for this network")});
+        files_->send();
+        QTRY_COMPARE(stage_->peer.asked("send_files").size(), 2);
+        const auto sent = stage_->peer.asked("send_files");
+        QCOMPARE(sent.first(), sent.last());
+        const auto selection = sent.first().value("selection").toObject();
+        QVERIFY(selection["as_files"].toBool());
+        const auto items = selection["files"].toArray();
+        QCOMPARE(items.size(), 3);
+        QCOMPARE(items[0]["kind"], "image");
+        QCOMPARE(items[1]["kind"], "file");
+        QCOMPARE(items[2]["path"], last);
+    }
+
+    void evenALargeSelectionLeavesInOneRequest()
+    {
+        start({"send_files"});
+        QStringList paths;
+        for (int i = 0; i < 101; ++i)
+            paths.append(picture(qPrintable(QString::number(i) + ".png")));
+        offer(paths);
+        files_->send();
+        QTRY_COMPARE(stage_->peer.asked("send_files").size(), 1);
+        const auto items = stage_->peer.asked("send_files").first().value("selection")["files"].toArray();
+        QCOMPARE(items.size(), 101);
+        QCOMPARE(items.last()["path"], paths.last());
+        QCOMPARE(stage_->peer.asked("send_media").size(), 0);
     }
 
     void aPictureLeavesAsAFileWhenItWasChosenAsOne()

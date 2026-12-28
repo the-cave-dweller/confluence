@@ -15,10 +15,12 @@
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QImage>
+#include <QJsonArray>
 #include <QMimeData>
 #include <QMimeDatabase>
 #include <QPointer>
 #include <QThreadPool>
+#include <QUuid>
 #include <algorithm>
 
 std::optional<outgoing::Item> outgoing::itemOf(const QString &path)
@@ -129,6 +131,7 @@ Outgoing::Held Outgoing::batchTo(const QVariantMap &to)
     auto batch = std::make_shared<Batch>();
     batch->to = {to["account"].toString(), to["chat"].toString()};
     batch->name = to["name"].toString();
+    batch->localId = QStringLiteral("local-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
     batch->reply = to["reply"].toMap();
     return batch;
 }
@@ -287,35 +290,49 @@ void Outgoing::send()
     showWaiting();
 }
 
-// Sends the first file of them, or what goes before it.
 void Outgoing::next(const Held &batch)
 {
     if (batch->items.isEmpty())
         return;
     // It may have another id since they were chosen.
     batch->to = chat_->calledNow(batch->to);
-    const outgoing::Step step = outgoing::step(batch->items.first(), batch->words, batch->form);
     const QVariantMap reply = chat_->replyNow(batch->to, std::exchange(batch->reply, {}));
     // The line over the entry says it no more.
     if (!reply.isEmpty() && chat_->key() == batch->to && chat_->reply()["id"] == reply["id"])
         chat_->takeReply(batch->to);
     QJsonObject request{{"account", batch->to.first}, {"chat", batch->to.second}};
-    if (step.media.isEmpty()) {
-        request["method"] = QStringLiteral("send_text");
-        request["body"] = step.text;
-        request["reply_to"] = reply.isEmpty() ? QJsonValue() : QJsonValue(reply["id"].toString());
+    qsizetype count = 0;
+    const QJsonValue replyId = reply.isEmpty() ? QJsonValue() : QJsonValue(reply["id"].toString());
+    if (link_->has(QStringLiteral("send_files"))) {
+        QJsonArray files;
+        for (const auto &item : std::as_const(batch->items))
+            files.append(QJsonObject{{"kind", item.kind}, {"path", item.path}, {"mime", item.mime}});
+        request["method"] = QStringLiteral("send_files");
+        request["selection"] = QJsonObject{
+            {"local_id", batch->localId}, {"files", files}, {"caption", batch->words}, {"reply_to", replyId},
+            {"as_files", batch->form.asFile}, {"as_voice", batch->form.asVoice}};
+        count = files.size();
     } else {
-        QJsonObject media = step.media;
-        media["reply_to"] = chat_->quotable(batch->to.first, reply);
-        request["method"] = QStringLiteral("send_media");
-        request["media"] = media;
+        // Compatibility with an older service that takes one file at a time.
+        const outgoing::Step step = outgoing::step(batch->items.first(), batch->words, batch->form);
+        if (step.media.isEmpty()) {
+            request["method"] = QStringLiteral("send_text");
+            request["body"] = step.text;
+            request["reply_to"] = replyId;
+        } else {
+            count = 1;
+            QJsonObject media = step.media;
+            media["reply_to"] = chat_->quotable(batch->to.first, reply);
+            request["method"] = QStringLiteral("send_media");
+            request["media"] = media;
+        }
     }
-    chat_->deliver(request, [this, batch, reply, file = !step.media.isEmpty()](const QString &error) {
+    chat_->deliver(request, [this, batch, reply, count](const QString &error) {
         if (error.isEmpty()) {
             // The words went, by themselves or with the file.
             batch->words.clear();
-            if (file)
-                batch->items.removeFirst();
+            if (count)
+                batch->items.remove(0, count);
             next(batch);
             return;
         }
@@ -324,7 +341,7 @@ void Outgoing::next(const Held &batch)
         waiting_.append(batch);
         if (!now_)
             show(batch);
-        Q_EMIT toast(text("Could not send the file"));
+        Q_EMIT toast(knownText(error).value_or(text("Could not send the file")));
     });
 }
 

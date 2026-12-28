@@ -212,6 +212,7 @@ impl ChatView {
             return;
         }
         let To { key, name, reply } = to;
+        let send_files = self.client.has(feature::SEND_FILES);
         let (weak, reply, target) = (self.me.clone(), Rc::new(RefCell::new(reply)), key.clone());
         let send: Send = Rc::new(move |step| {
             let (weak, reply, key) = (weak.clone(), reply.clone(), target.clone());
@@ -232,6 +233,10 @@ impl ChatView {
                     Step::Text(body) => {
                         Request::SendText { account, chat, body, reply_to: replied.as_ref().map(|m| m.id.clone()) }
                     }
+                    Step::Files(mut selection) => {
+                        selection.reply_to = replied.as_ref().map(|m| m.id.clone());
+                        Request::SendFiles { account, chat, selection }
+                    }
                     Step::Media(mut media) => {
                         media.reply_to = this.quoted_by_media(&account, replied.as_ref());
                         Request::SendMedia { account, chat, media: *media }
@@ -245,7 +250,7 @@ impl ChatView {
                 sent.map(|_| ())
             })
         });
-        let preview = send_preview::show(&self.page, &key.0, &name, items, as_files, self.toast.clone(), send);
+        let preview = send_preview::show(&self.page, (&key.0, &name), send_files, items, as_files, send);
         // Without a service that converts, only what is a voice message
         // already can leave as one.
         if !preview.has_sounds() || !self.client.has(feature::VOICE_GUARD) || !self.client.has(feature::SETTINGS) {

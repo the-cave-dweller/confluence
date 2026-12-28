@@ -193,6 +193,7 @@ impl Hub {
             | LoadOlder { account, chat }
             | SendText { account, chat, .. }
             | SendMedia { account, chat, .. }
+            | SendFiles { account, chat, .. }
             | Resend { account, chat, .. }
             | RetrySend { account, chat, .. }
             | EditMessage { account, chat, .. }
@@ -471,7 +472,15 @@ mod tests {
         assert_eq!(listed(&hub).await, ["other", "tg"]);
         let direct = Request::Login { start: LoginStart::WhatsappQr };
         let portal = Request::SendText { account: account.clone(), chat: "wa".into(), body: "x".into(), reply_to: None };
-        for request in [direct.clone(), portal.clone()] {
+        let files = Request::SendFiles {
+            account: account.clone(),
+            chat: "wa".into(),
+            selection: confluence_core::ipc::FileSelection {
+                local_id: "local-portal".into(), files: Vec::new(), caption: String::new(),
+                as_files: false, as_voice: false, reply_to: None,
+            },
+        };
+        for request in [direct.clone(), portal.clone(), files.clone()] {
             assert!(matches!(hub.handle(request).await, Reply::Error { message } if message == INACTIVE));
         }
         let mut events = hub.subscribe();
@@ -495,11 +504,13 @@ mod tests {
         set(&hub, choose("matrix")).await.unwrap();
         assert!(hub.uses_bridge("whatsapp"));
         assert!(hub.check_route(&portal).is_ok() && hub.check_route(&direct).is_err());
+        assert!(hub.check_route(&files).is_ok());
         assert_eq!(listed(&hub).await, ["other", "tg", "wa"]);
         assert!(hub.get_message("matrix-1", "wa", "m").is_some());
         set(&hub, choose("arton")).await.unwrap();
         assert!(!hub.uses_bridge("whatsapp") && hub.uses_bridge("telegram"));
         assert!(hub.check_route(&portal).is_err() && hub.check_route(&direct).is_err());
+        assert!(hub.check_route(&files).is_err());
         assert_eq!(listed(&hub).await, ["other", "tg"]);
         let removed = told(&mut events, |e| match e {
             Event::ChatRemoved { chat, .. } => Some(chat),

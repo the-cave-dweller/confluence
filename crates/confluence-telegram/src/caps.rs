@@ -240,7 +240,7 @@ impl Look<'_> {
         put(text, &[SEND_TEXT, SEND_MENTION, SEND_FORMAT, SEND_LOCATION, SEND_CONTACT]);
         put(any, &[SEND_REPLY, SEND_QUOTE, SEND_SILENT, SEND_SCHEDULE]);
         put(photos || videos, &[SEND_SPOILER, SEND_HD]);
-        put(photos || videos || files, &[SEND_ALBUM]);
+        put(photos || videos || files || self.may_send(ban::AUDIOS), &[SEND_ALBUM]);
         put(photos, &[SEND_PHOTO]);
         put(videos, &[SEND_VIDEO]);
         put(files, &[SEND_FILE]);

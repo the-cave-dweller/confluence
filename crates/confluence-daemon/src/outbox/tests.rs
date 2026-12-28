@@ -1,7 +1,7 @@
 // See the tests of the hub about the lock.
 #![allow(clippy::await_holding_lock)]
 
-use confluence_core::ipc::{Reply, Request};
+use confluence_core::ipc::{ChosenFile, Reply, Request};
 
 use super::*;
 use crate::hub::tests::{Fake, all_sent, echo, file_of, hub_on, kept, link, plain, say, seed, told, told_messages, until};
@@ -1686,6 +1686,145 @@ async fn a_text_that_is_too_long_leaves_as_several() {
     all_sent(&hub).await;
     let given: Vec<_> = lock(&fake.given).iter().map(|(item, options)| (item.clone(), options.reply_to.clone())).collect();
     assert_eq!(given, [(plain("one two"), Some("m0".to_string())), (plain("three"), None), (plain("four"), None)]);
+}
+
+#[tokio::test]
+async fn no_lock_is_left_for_a_file_already_gone() {
+    let _guard = lock(&ENV);
+    let (hub, _fake, _dir) = queue_with("queue-clears-lock", true, quick());
+    let gone = ("demo-1".into(), "ana".into(), "local-gone".into());
+    assert!(hub.ready(&gone).await);
+    assert!(lock(&hub.outbox.readying).is_empty());
+}
+
+fn selection_of(dir: &Path, count: usize) -> FileSelection {
+    let files = (0..count).map(|i| {
+        let photo = photo_in(dir, &format!("{i}.jpg"));
+        ChosenFile { path: photo.path, kind: photo.kind, mime: photo.mime }
+    }).collect();
+    FileSelection {
+        local_id: "local-selection".into(), files, caption: "All".into(), reply_to: None,
+        as_files: false, as_voice: false,
+    }
+}
+
+async fn offer(hub: &Hub, selection: FileSelection) -> Result<Message, String> {
+    match hub.handle(Request::SendFiles { account: "demo-1".into(), chat: "ana".into(), selection }).await {
+        Reply::Sent { message } => Ok(message),
+        Reply::Error { message } => Err(message),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_selection_uses_current_permissions_and_is_queued_atomically() {
+    let _guard = lock(&ENV);
+    let (hub, _fake, dir) = queue_with("queue-selection", true, quick());
+    hub.account_state("demo-1", AccountState::Offline);
+    let mut selection = selection_of(&dir, 11);
+    selection.reply_to = Some("answer".into());
+    ana(&hub, |chat| {
+        chat.caps = Some(vec![cap::SEND_PHOTO.into(), cap::SEND_ALBUM.into(), cap::SEND_REPLY.into()]);
+        chat.limits = Some(ChatLimits { album: Some(10), ..Default::default() });
+    });
+    // A file in the final group can veto the entire operation.
+    let mut mixed = selection.clone();
+    mixed.files[10].kind = MediaKind::File;
+    assert_eq!(offer(&hub, mixed).await.unwrap_err(), say::NOT_THIS_KIND);
+    assert!(kept(&hub, "ana").is_empty());
+    let last = &selection.files[10].path;
+    std::fs::remove_file(last).unwrap();
+    assert_eq!(offer(&hub, selection.clone()).await.unwrap_err(), sentence(fail::FILE_MISSING));
+    assert!(kept(&hub, "ana").is_empty());
+    std::fs::write(last, "last").unwrap();
+    // The limits may have changed since the picker opened.
+    ana(&hub, |chat| chat.limits.as_mut().unwrap().album = Some(4));
+    let first = offer(&hub, selection.clone()).await.unwrap();
+    assert_eq!(offer(&hub, selection).await.unwrap().id, first.id);
+    let ids = kept(&hub, "ana");
+    assert_eq!(ids.len(), 11);
+    assert_eq!(first.id, ids[0]);
+    for (n, group) in ids.chunks(4).enumerate() {
+        let m = hub.get_message("demo-1", "ana", &group[0]).unwrap();
+        let row = row_of(&hub, &m).unwrap();
+        assert_eq!(row.options.reply_to.as_deref(), (n == 0).then_some("answer"));
+        let Some(Outgoing::Album { items }) = row.item else { panic!() };
+        assert_eq!(items.len(), group.len());
+        for (i, f) in items.iter().enumerate() {
+            assert_eq!(f.caption.as_deref(), (n + i == 0).then_some("All"));
+        }
+    }
+    until("all copies", || ids.chunks(4).all(|group| {
+        lock(&hub.store).outbox_row("demo-1", "ana", &group[0]).unwrap().unwrap().origin.is_some()
+    })).await;
+}
+
+#[tokio::test]
+async fn a_selection_replayed_after_confirmation_does_not_send_twice() {
+    let _guard = lock(&ENV);
+    let (hub, fake, dir) = queue_with("queue-files-replay", true, quick());
+    ana(&hub, |chat| chat.caps = Some(vec![cap::SEND_PHOTO.into()]));
+    let files = selection_of(&dir, 2);
+    let first = offer(&hub, files.clone()).await.unwrap();
+    let ids = kept(&hub, "ana");
+    for (id, name) in ids.iter().zip(["m1", "m2"]) {
+        until("a file", || fake.sending() == [id.clone()]).await;
+        fake.answer(id, Ok(name.into()));
+    }
+    all_sent(&hub).await;
+    assert_eq!(first.id, files.local_id);
+    assert_eq!(offer(&hub, files).await.unwrap().id, "m1");
+    assert_eq!(kept(&hub, "ana"), ["m1", "m2"]);
+    assert_eq!(tokens(&fake).len(), 2);
+}
+
+#[tokio::test]
+async fn a_selection_retries_only_the_rejected_message() {
+    let _guard = lock(&ENV);
+    let (hub, fake, dir) = queue_with("queue-files-retry", true, quick());
+    ana(&hub, |chat| chat.caps = Some(vec![cap::SEND_PHOTO.into()]));
+    let first = offer(&hub, selection_of(&dir, 2)).await.unwrap();
+    let second = hub.get_message("demo-1", "ana", &kept(&hub, "ana")[1]).unwrap();
+    is_given(&fake, &first).await;
+    fake.answer(&first.id, Ok("m1".into()));
+    is_given(&fake, &second).await;
+    fake.answer(&second.id, Err(failure(fail::BRIDGE_REFUSED)));
+    assert!(is_failed(&hub, &second).await.send.unwrap().retry);
+    hub.retry("demo-1", "ana", &second.id).unwrap();
+    is_given(&fake, &second).await;
+    fake.answer(&second.id, Ok("m2".into()));
+    all_sent(&hub).await;
+    assert_eq!(tokens(&fake), [first.id, second.id.clone(), second.id]);
+    assert_eq!(kept(&hub, "ana"), ["m1", "m2"]);
+}
+
+#[tokio::test]
+async fn a_hundred_photos_without_albums_stay_in_order() {
+    let _guard = lock(&ENV);
+    let (hub, _fake, dir) = queue_with("queue-a-hundred", true, quick());
+    hub.account_state("demo-1", AccountState::Offline);
+    ana(&hub, |chat| {
+        chat.caps = Some(vec![cap::SEND_PHOTO.into()]);
+        chat.limits = Some(ChatLimits { album: Some(100), ..Default::default() });
+    });
+    let first = offer(&hub, selection_of(&dir, 100)).await.unwrap();
+    let ids = kept(&hub, "ana");
+    assert_eq!(ids.len(), 100);
+    assert_eq!(ids[0], first.id);
+    let start = row_of(&hub, &first).unwrap().seq;
+    for (i, id) in ids.iter().enumerate() {
+        let photo = hub.get_message("demo-1", "ana", id).unwrap();
+        assert!(photo.album.is_none());
+        let row = row_of(&hub, &photo).unwrap();
+        assert_eq!(row.seq, start + i as i64);
+        let Some(Outgoing::Media(file)) = row.item else { panic!() };
+        assert!(file.path.ends_with(&format!("/{i}.jpg")));
+        assert_eq!(file.caption.as_deref(), (i == 0).then_some("All"));
+    }
+    until("all copies", || ids.iter().all(|id| {
+        lock(&hub.store).outbox_row("demo-1", "ana", id).unwrap().unwrap().origin.is_some()
+    })).await;
+    assert!(lock(&hub.outbox.readying).is_empty());
 }
 
 #[tokio::test]

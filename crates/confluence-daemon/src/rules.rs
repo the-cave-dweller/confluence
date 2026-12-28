@@ -2,6 +2,7 @@
 //! Nothing here reads a clock, a store or a file: whoever asks brings the
 //! facts.
 
+use confluence_core::ipc::FileSelection;
 use confluence_core::model::*;
 use confluence_core::rights;
 
@@ -326,6 +327,80 @@ pub fn sendable(
     Ok((item, options))
 }
 
+/// One policy for existing album requests and complete file selections.
+/// Only adjacent compatible files travel together. A selectable file is
+/// still a single message on a connection without outgoing albums.
+fn file_groups(account: &Account, chat: &Chat, items: Vec<OutgoingMedia>) -> Vec<Outgoing> {
+    let most = if may(account, chat, cap::SEND_ALBUM) {
+        chat.limits.as_ref().and_then(|limits| limits.album).unwrap_or(u32::MAX).max(1) as usize
+    } else {
+        1
+    };
+    let class = |file: &OutgoingMedia| match file.kind {
+        _ if file.round || file.gif || file.view_once => None,
+        MediaKind::Voice | MediaKind::Sticker => None,
+        MediaKind::Image | MediaKind::Video => Some(MediaKind::Image),
+        other => Some(other),
+    };
+    let mut groups = Vec::new();
+    let mut files = items.into_iter().peekable();
+    while let Some(first) = files.next() {
+        let kind = class(&first);
+        let matches = |file: &OutgoingMedia| kind.is_some() && class(file) == kind;
+        if most == 1 || !files.peek().is_some_and(matches) {
+            groups.push(Outgoing::Media(first));
+            continue;
+        }
+        let mut items = vec![first];
+        while items.len() < most && let Some(file) = files.next_if(matches) {
+            items.push(file);
+        }
+        groups.push(Outgoing::Album { items });
+    }
+    groups
+}
+
+/// Apply the user's choices to a fresh snapshot of the destination. Check
+/// every part, including a separate leading caption, before saving anything.
+pub fn file_plan(
+    account: &Account, chat: &Chat, selection: FileSelection, now: Timestamp,
+) -> Result<Vec<(Outgoing, SendOptions)>, &'static str> {
+    let mut files = Vec::with_capacity(selection.files.len());
+    for file in selection.files {
+        let kind = match file.kind {
+            MediaKind::Image | MediaKind::Video if selection.as_files => MediaKind::File,
+            MediaKind::Audio if selection.as_voice => MediaKind::Voice,
+            MediaKind::Voice | MediaKind::Sticker => return Err(crate::chats::BAD_REQUEST),
+            kind => kind,
+        };
+        files.push(OutgoingMedia { kind, path: file.path, mime: file.mime, ..Default::default() });
+    }
+    let first = files.first_mut().ok_or(crate::chats::BAD_REQUEST)?;
+    let caption = selection.caption.trim();
+    let mut prefix = None;
+    if !caption.is_empty() {
+        if matches!(first.kind, MediaKind::Audio | MediaKind::Voice) {
+            prefix = Some(Outgoing::Text { body: caption.into(), entities: Vec::new() });
+        } else {
+            first.caption = Some(caption.into());
+        }
+    }
+    let mut reply = selection.reply_to;
+    let mut plan = Vec::new();
+    for item in prefix.into_iter().chain(file_groups(account, chat, files)) {
+        may_write(chat, &item, now)?;
+        let reply_to = reply.take().filter(|_| may_reply(account, chat, &item));
+        let options = SendOptions { reply_to, ..Default::default() };
+        let (item, options) = sendable(account, chat, None, item, options, now)?;
+        if matches!(item, Outgoing::Text { .. }) {
+            plan.extend(pieces(account, chat, item, options));
+        } else {
+            plan.push((item, options));
+        }
+    }
+    Ok(plan)
+}
+
 /// The messages, or albums, that something leaves as where one cannot hold all
 /// of it. Only the first answers another message.
 pub fn pieces(account: &Account, chat: &Chat, item: Outgoing, options: SendOptions) -> Vec<(Outgoing, SendOptions)> {
@@ -338,32 +413,7 @@ pub fn pieces(account: &Account, chat: &Chat, item: Outgoing, options: SendOptio
             }
             None => vec![Outgoing::Text { body, entities }],
         },
-        Outgoing::Album { items } => {
-            let most = match limits.and_then(|limits| limits.album) {
-                _ if !may(account, chat, cap::SEND_ALBUM) => 1,
-                Some(most) => most.max(1) as usize,
-                None => usize::MAX,
-            };
-            // Pictures and videos go together, and nothing else does with them.
-            let class = |file: &OutgoingMedia| match file.kind {
-                MediaKind::Image | MediaKind::Video => 0,
-                MediaKind::Audio => 1,
-                _ => 2,
-            };
-            let mut albums: Vec<Vec<OutgoingMedia>> = Vec::new();
-            for file in items {
-                let same = albums.iter_mut().rev().find(|album| class(&album[0]) == class(&file));
-                match same.filter(|album| album.len() < most) {
-                    Some(album) => album.push(file),
-                    None => albums.push(vec![file]),
-                }
-            }
-            let whole = |mut items: Vec<OutgoingMedia>| match items.len() {
-                1 => Outgoing::Media(items.remove(0)),
-                _ => Outgoing::Album { items },
-            };
-            albums.into_iter().map(whole).collect()
-        }
+        Outgoing::Album { items } => file_groups(account, chat, items),
         item => vec![item],
     };
     let further = SendOptions {
@@ -514,6 +564,93 @@ mod tests {
 
     fn chat(kind: ChatKind) -> Chat {
         Chat { account: "a".into(), id: "c".into(), kind, ..Default::default() }
+    }
+
+    #[test]
+    fn a_selection_has_one_policy_for_captions_voice_and_documents() {
+        use confluence_core::ipc::ChosenFile;
+        use MediaKind::*;
+        let account: Account = serde_json::from_value(json!({
+            "id":"a", "label":"test", "protocol":"demo", "state":{"state":"online"}
+        })).unwrap();
+        let mut chat = chat(ChatKind::Direct);
+        chat.caps = Some([cap::SEND_REPLY, cap::SEND_TEXT, cap::SEND_FILE, cap::SEND_AUDIO,
+            cap::SEND_PHOTO, cap::SEND_VIDEO, cap::SEND_VOICE, cap::SEND_ALBUM].map(String::from).to_vec());
+        chat.limits = Some(ChatLimits { album: Some(10), ..Default::default() });
+        let pick = |kinds: &[MediaKind], as_files, as_voice| FileSelection {
+            local_id: "local-files".into(),
+            files: kinds.iter().enumerate().map(|(i, &kind)| ChosenFile {
+                path: i.to_string(), mime: None, kind,
+            }).collect(),
+            as_files, as_voice, caption: "  words  ".into(), reply_to: Some("answer".into()),
+        };
+        let mixed = [Audio, Audio, Image, Video, File, Image];
+        let plan = file_plan(&account, &chat, pick(&mixed, false, true), NOW).unwrap();
+        assert_eq!(plan.len(), 6);
+        assert!(matches!(&plan[0].0, Outgoing::Text { body, .. } if body == "words"));
+        assert_eq!(plan[0].1.reply_to.as_deref(), Some("answer"));
+        assert!(plan[1..].iter().all(|(_, opt)| opt.reply_to.is_none()));
+        for (item, _) in &plan[1..3] {
+            assert!(matches!(item, Outgoing::Media(m) if m.kind == Voice && m.caption.is_none()));
+        }
+        assert!(matches!(&plan[3].0, Outgoing::Album { items } if items.len() == 2));
+        let plan = file_plan(&account, &chat, pick(&mixed, true, false), NOW).unwrap();
+        assert_eq!(plan.len(), 3);
+        assert!(matches!(&plan[1].0, Outgoing::Album { items } if items.len() == 2 && items.iter().all(|m| m.kind == Audio)));
+        assert!(matches!(&plan[2].0, Outgoing::Album { items } if items.len() == 4 && items.iter().all(|m| m.kind == File)));
+        assert!(file_plan(&account, &chat, pick(&[], false, false), NOW).is_err());
+        let plan = file_plan(&account, &chat, pick(&[Image; 11], true, false), NOW).unwrap();
+        assert!(matches!(&plan[0].0, Outgoing::Album { items } if items.len() == 10 && items[0].caption.as_deref() == Some("words")));
+        assert!(matches!(&plan[1].0, Outgoing::Media(m) if m.kind == File && m.caption.is_none()));
+        chat.limits.as_mut().unwrap().album = Some(100);
+        let plan = file_plan(&account, &chat, pick(&[Image; 101], false, false), NOW).unwrap();
+        assert!(matches!(&plan[0].0, Outgoing::Album { items } if items.len() == 100));
+        assert!(matches!(&plan[1].0, Outgoing::Media(m) if m.kind == Image));
+    }
+
+    #[test]
+    fn file_batches_obey_the_chat_and_keep_selection_order() {
+        let account: Account = serde_json::from_value(json!({
+            "id":"a", "label":"test", "protocol":"demo", "state":{"state":"online"}
+        })).unwrap();
+        let mut chat = chat(ChatKind::Direct);
+        chat.caps = Some(vec![cap::SEND_ALBUM.into()]);
+        let plan = |chat: &Chat, kinds: &[MediaKind]| {
+            let items = kinds.iter().enumerate().map(|(i, &kind)| OutgoingMedia {
+                kind, path: i.to_string(), ..Default::default()
+            }).collect();
+            let options = SendOptions { reply_to: Some("q".into()), ..Default::default() };
+            let rows = pieces(&account, chat, Outgoing::Album { items }, options);
+            let mut order = Vec::new();
+            let mut lengths = Vec::new();
+            for (i, (item, opt)) in rows.into_iter().enumerate() {
+                assert_eq!(opt.reply_to.as_deref(), (i == 0).then_some("q"));
+                let batch = match item {
+                    Outgoing::Album { items } if items.len() > 1 => items,
+                    Outgoing::Media(file) => vec![file],
+                    _ => panic!("invalid attachment group"),
+                };
+                lengths.push(batch.len());
+                order.extend(batch.into_iter().map(|file| file.path));
+            }
+            assert_eq!(order, (0..kinds.len()).map(|i| i.to_string()).collect::<Vec<_>>());
+            lengths
+        };
+        use MediaKind::*;
+        for limit in [10, 100] {
+            chat.limits = Some(ChatLimits { album: Some(limit as u32), ..Default::default() });
+            for count in [1, 2, limit - 1, limit, limit + 1, limit * 2 + 1] {
+                let expected = vec![Image; count].chunks(limit).map(<[_]>::len).collect::<Vec<_>>();
+                assert_eq!(plan(&chat, &vec![Image; count]), expected);
+                assert_eq!(plan(&chat, &vec![File; count]), expected);
+            }
+        }
+        assert_eq!(plan(&chat, &[Image, Video, File, Image, Audio, Audio, File]), [2, 1, 1, 2, 1]);
+        chat.limits = Some(ChatLimits { album: Some(0), ..Default::default() });
+        assert_eq!(plan(&chat, &[Image, Image]), [1, 1]);
+        chat.limits = Some(ChatLimits { album: Some(100), ..Default::default() });
+        chat.caps = Some(vec![cap::SEND_PHOTO.into()]);
+        assert_eq!(plan(&chat, &[Image; 100]), vec![1; 100]);
     }
 
     fn message() -> Message {

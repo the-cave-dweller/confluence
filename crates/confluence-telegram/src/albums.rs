@@ -253,7 +253,18 @@ pub async fn send(
     let link = telegram.link()?;
     // A chat nobody knows, or an answer to what is no message there, must not
     // cost an upload.
-    album_request(shared, &to, [], options)?;
+    // An upload may change the class of a photo and split the album.
+    // Only the group with the original first item answers a message, even
+    // when some of the items were delivered on an earlier try.
+    let further = SendOptions {
+        reply_to: None,
+        quote: None,
+        reply_chat: None,
+        effect: None,
+        ..options.clone()
+    };
+    let for_group = |index: usize| if left[index].0 == 0 { options } else { &further };
+    album_request(shared, &to, [], for_group(0))?;
     let mut parts = Vec::new();
     for (_, media) in &left {
         let name = media.local_id.as_deref().unwrap_or_default();
@@ -273,6 +284,7 @@ pub async fn send(
             names.iter().for_each(|name| tell(name, None, Some(why.clone())));
             continue;
         }
+        let options = for_group(group[0]);
         let became = match &parts[..] {
             [part] => {
                 let item = Outgoing::Media(part.media.clone());
@@ -435,6 +447,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_real_pngs_become_one_photo_album() {
+        use tl::functions::messages::{SendMultiMedia, UploadMedia};
+        use tl::functions::upload::SaveFilePart;
+        let (dir, host, telegram, mut items) = files("album-png", 2);
+        for (index, file) in items.iter_mut().enumerate() {
+            let path = dir.path().join(format!("{index}.png"));
+            let color = image::Rgba([20u8, 80, index as u8 * 100, 255]);
+            image::RgbaImage::from_pixel(40, 30, color).save(&path).unwrap();
+            file.path = path.to_string_lossy().into_owned();
+            file.kind = MediaKind::Image;
+            file.mime = Some("image/png".into());
+        }
+        let link = Arc::new(scripted(|_, request| {
+            if is_a::<SaveFilePart>(request) {
+                return Ok(true.to_bytes());
+            }
+            if is_a::<UploadMedia>(request) {
+                let upload = UploadMedia::from_bytes(&request[4..]).unwrap();
+                assert!(matches!(upload.media, tl::enums::InputMedia::UploadedPhoto(_)));
+                return Ok(photo_media(random_id(), vec![]).to_bytes());
+            }
+            assert!(is_a::<SendMultiMedia>(request));
+            let sent = asked_for(request);
+            let parts = singles(&sent);
+            assert_eq!(parts.len(), 2);
+            assert_ne!(parts[0].random_id, parts[1].random_id);
+            assert!(parts.iter().all(|p| matches!(p.media, tl::enums::InputMedia::Photo(_))));
+            assert_eq!((parts[0].message.as_str(), parts[1].message.as_str()), ("All of them", ""));
+            Ok(arrived(&numbers(request), 12).to_bytes())
+        }));
+        telegram.shared().set_link(Some(link.clone()));
+        let options = SendOptions::default();
+        assert_eq!(telegram.send("5", &album(&items), &options).await.unwrap(), "12");
+        assert_eq!(host.outcomes(), [("5".into(), "local-1".into(), Some("13".into()))]);
+        let asked = link.asked();
+        assert_eq!(asked.iter().filter(|r| is_a::<SendMultiMedia>(r)).count(), 1);
+        assert_eq!(asked.iter().filter(|r| is_a::<SaveFilePart>(r)).count(), 2);
+        assert_eq!(telegram.send("5", &album(&items), &options).await.unwrap(), "12");
+        assert!(link.asked().is_empty());
+    }
+
+    #[tokio::test]
     async fn each_item_has_its_own_token() {
         let (_dir, _host, telegram, items) = files("album-tokens", 3);
         let link = server(|_| Err(rpc(400, "MEDIA_INVALID")));
@@ -509,14 +563,18 @@ mod tests {
         (items[2].kind, items[2].path) = (MediaKind::Voice, voice.to_string_lossy().into_owned());
         let link = server(|request| {
             if is_a::<tl::functions::messages::SendMultiMedia>(request) {
+                assert!(asked_for(request).reply_to.is_some());
                 return Ok(arrived(&numbers(request), 12).to_bytes());
             }
             assert!(is_a::<tl::functions::messages::SendMedia>(request));
+            let single = tl::functions::messages::SendMedia::from_bytes(&request[4..]).unwrap();
+            assert!(single.reply_to.is_none());
             Err(rpc(420, "SLOWMODE_WAIT_45"))
         });
         telegram.shared().set_link(Some(link.clone()));
         // The album went; what came behind it says apart that it did not.
-        assert_eq!(telegram.send("5", &album(&items), &SendOptions::default()).await.unwrap(), "12");
+        let options = SendOptions { reply_to: Some("8".into()), ..Default::default() };
+        assert_eq!(telegram.send("5", &album(&items), &options).await.unwrap(), "12");
         let told: Vec<_> = host.outcomes().into_iter().map(|(_, name, id)| (name, id)).collect();
         assert_eq!(told, [("local-1".into(), Some("13".into())), ("local-2".into(), None)]);
         // Only what goes together is made a file of the server first.

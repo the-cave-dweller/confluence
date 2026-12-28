@@ -254,6 +254,23 @@ Item {
         ];
     }
 
+    // Real service and demo chat. One selection should reach the view as
+    // two confirmed messages with a single caption and a shared bubble.
+    function attachments() {
+        const paths = ["RED", "BLUE"].map(name => App.fileUrl(tour.option(name)));
+        const sent = item => item && ["sent", "delivered", "read"].includes(item.status) && !item.message.startsWith("local-");
+        return [
+            wait(900), ...linkDemo(), wait(1000),
+            [() => { App.openChat("demo-1", "luis"); }, 800], until(() => count("bubble") > 1),
+            [() => { Outgoing.offer(Outgoing.here(), paths, false); }, 700],
+            check("two pictures", () => Outgoing.count === 2),
+            tap("send-words"), type("Red and blue"), shot("pair-preview"), tap("send-files-go"),
+            until(() => sent(saying("Red and blue")) && sent(newest())), wait(600),
+            check("one album", () => saying("Red and blue").parts.length === 2 && newest().joined),
+            check("one caption", () => rows("Red and blue") === 1), shot("pair-sent"),
+        ];
+    }
+
     // The real daemon with its demo account. Nothing here starts a sign-in on
     // a network: only the pages are opened.
     function demo() {
@@ -2705,7 +2722,7 @@ Item {
             tour.resize(parseInt(tour.option("WIDTH")), parseInt(tour.option("HEIGHT")));
         const motion = tour.option("MOTION");
         run([check("the motion asked for", () => !motion || Motion.choice === motion && Motion.on === (motion === "on")), scheme(tour.option("SCHEME") || "dark")]);
-        run(scene === "demo" ? demo() : scene === "calls" ? calls() : scene === "camera" ? camera() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "writing" ? writing() : scene === "stickers" ? stickers() : scene === "conversation" ? conversation() : scene === "states" ? states() : scene === "details" ? details() : scene === "photos" ? photos() : scene === "bubbles" ? bubbles() : scene === "groups" ? groups() : scene === "sends" ? sends() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "rows" ? list() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "linking" ? linking() : scene === "signin" ? signin() : scene === "window" ? (tour.option("ROUND") === "2" ? windowAgain() : windowFirst()) : scene === "trouble" ? trouble() : scene === "motion" ? movements() : scene === "playing" ? playing() : full());
+        run(scene === "attachments" ? attachments() : scene === "demo" ? demo() : scene === "calls" ? calls() : scene === "camera" ? camera() : scene === "leave" ? leave() : scene === "looks" ? looks() : scene === "media" ? media() : scene === "voice" ? voice() : scene === "messages" ? messages() : scene === "writing" ? writing() : scene === "stickers" ? stickers() : scene === "conversation" ? conversation() : scene === "states" ? states() : scene === "details" ? details() : scene === "photos" ? photos() : scene === "bubbles" ? bubbles() : scene === "groups" ? groups() : scene === "sends" ? sends() : scene === "older" ? older() : scene === "replaced" ? replaced() : scene === "tabs" ? tabs() : scene === "rows" ? list() : scene === "absent" ? absent() : scene === "settings" ? settings() : scene === "limited" ? limited() : scene === "linking" ? linking() : scene === "signin" ? signin() : scene === "window" ? (tour.option("ROUND") === "2" ? windowAgain() : windowFirst()) : scene === "trouble" ? trouble() : scene === "motion" ? movements() : scene === "playing" ? playing() : full());
         run([[() => { tour.finish(0); }, 100]]);
         goOn.start();
     }

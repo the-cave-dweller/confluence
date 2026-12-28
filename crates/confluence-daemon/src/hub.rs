@@ -104,6 +104,7 @@ pub const FEATURES: &[&str] = &[
     feature::CHAT_ACTIONS,
     feature::IDENTITY,
     feature::OUTBOX,
+    feature::SEND_FILES,
 ];
 /// The capabilities of a network (`model::cap`) whose requests this service
 /// answers. One it does not is not announced, whatever the backend says, for an
@@ -1676,6 +1677,9 @@ impl Hub {
             Request::SendText { account, chat, body, reply_to } => {
                 let item = Outgoing::Text { body, entities: Vec::new() };
                 Reply::Sent { message: self.send_plainly(&account, &chat, item, reply_to)? }
+            }
+            Request::SendFiles { account, chat, selection } => {
+                Reply::Sent { message: self.send_files(&account, &chat, selection)? }
             }
             Request::SendMedia { account, chat, media } => {
                 let reply_to = media.reply_to.clone();

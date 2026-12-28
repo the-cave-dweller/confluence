@@ -1341,8 +1341,11 @@ impl Store {
     /// of it or nothing. The rows get their places, after everything else.
     pub fn outbox_push(&self, rows: &mut [Row], messages: &[Message]) -> Result<()> {
         self.together(|s| {
+            // Reserve consecutive positions under the same transaction.
+            let mut seq: i64 = s.db.query_row("SELECT COALESCE(MAX(seq), 0) FROM outbox", [], |r| r.get(0))?;
             for row in rows {
-                row.seq = 1 + s.db.query_row("SELECT COALESCE(MAX(seq), 0) FROM outbox", [], |r| r.get::<_, i64>(0))?;
+                seq += 1;
+                row.seq = seq;
                 s.outbox_save(row)?;
             }
             s.save_messages(messages)

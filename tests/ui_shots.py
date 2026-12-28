@@ -5,7 +5,7 @@ demo account, drives a few steps with xdotool and saves screenshots.
 Nothing touches the real desktop, session bus or home directory, nor a real
 camera, microphone or sound card.
 
-    python3 tests/ui_shots.py [--older-service] OUT_DIR [WIDTHxHEIGHT] [LANG] [BIN_DIR]
+    python3 tests/ui_shots.py [--older-service] [--attachment-pair] OUT_DIR [WIDTHxHEIGHT] [LANG] [BIN_DIR]
 
 BIN_DIR holds `confluenced` and `confluence`; without it each is the one that
 was built last, release or debug. `cargo test` builds neither: run
@@ -14,6 +14,9 @@ was built last, release or debug. `cargo test` builds neither: run
 The steps know where things are at 400x760, the size it has without one, and at
 1100x720. From 1200 on, as with 1300x720, only the page beside the conversation
 is tried, which the others have no room for.
+
+--attachment-pair runs only the two-PNG preview, refusal and retry. With
+--older-service it checks the individual-file fallback.
 
 --older-service is for a `confluenced` made before the interface next to it:
 the interface keeps it instead of replacing it with the one installed. Such a
@@ -523,6 +526,7 @@ def main():
     parser.add_argument("lang", nargs="?", default="es_ES.UTF-8")
     parser.add_argument("bins", nargs="?")
     parser.add_argument("--older-service", action="store_true")
+    parser.add_argument("--attachment-pair", action="store_true", help="Exercise a two-file selection and retry only")
     args = parser.parse_args()
     out, size = os.path.abspath(args.out), args.size
     motion = os.environ.get("CONFLUENCE_SHOTS_MOTION")
@@ -869,7 +873,7 @@ def main():
         # Beside a conversation the list takes a third of the window, within these
         # limits.
         pane = 0 if narrow else min(max(width * 32 // 100, 300), 420)
-        if not args.older_service:
+        if not args.older_service and not args.attachment_pair:
             without_a_service()
         relay = Relay(service, os.path.join(home, "relay", "confluence", "daemon.sock"))
 
@@ -889,6 +893,50 @@ def main():
 
         def held_by(chat):
             return {m["id"]: m for m in client.call("get_messages", account=account, chat=chat, limit=100)["messages"]}
+
+        if args.attachment_pair:
+            from pathlib import Path
+            open_chat("luis")
+            paths = [Path(home) / name for name in ("red.png", "blue.png")]
+            for path, color in zip(paths, [(220, 35, 35, 255), (35, 35, 220, 255)]):
+                write_png(str(path), 640, 400, color)
+            uris = "\r\n".join(path.as_uri() for path in paths)
+            clip = subprocess.Popen([sys.executable, "-c", COPIED, uris], env=env, stdout=subprocess.PIPE, text=True)
+            procs.append(clip)
+            assert clip.stdout.readline() == "copied\n"
+            xdo("key", "ctrl+v")
+            time.sleep(1)
+            xdo("type", "--delay", "12", "Red and blue")
+            shot("pair-preview")
+
+            def pictures():
+                return [m for m in held_by("luis").values() if m["outgoing"] and m["content"].get("mime") == "image/png"]
+
+            method = "send_media" if args.older_service else "send_files"
+            relay.refused[method] = "This kind of message is not allowed in this chat"
+            xdo("key", "Return")
+            first = until("pictures offered", lambda: relay.requests(method))[0]
+            if not args.older_service:
+                selection = first["selection"]
+                assert [i["path"] for i in selection["files"]] == list(map(str, paths))
+                assert selection["caption"] == "Red and blue"
+                assert not relay.requests("send_media")
+            shot("pair-refused")
+            assert not pictures()
+            del relay.refused[method]
+            xdo("key", "Return")
+            until("the same pictures offered again", lambda: len(relay.requests(method)) >= 2)
+            assert relay.requests(method)[1] == first
+            until("two pictures sent", lambda: len(pictures()) == 2 and all(m["status"] == "sent" for m in pictures()))
+            sent = pictures()
+            if not args.older_service:
+                assert sent[0]["album"] and sent[0]["album"] == sent[1]["album"]
+                assert len(relay.requests(method)) == 2
+            else:
+                assert len(relay.requests(method)) == 3
+            assert [m["content"]["caption"] for m in sent] == ["Red and blue", None]
+            shot("pair-sent")
+            return 0
 
         def day_of(message):
             return time.localtime(message["ts"] / 1000)[:3]
@@ -1867,10 +1915,15 @@ def main():
             time.sleep(1.5)
             xdo("type", "--delay", "15", "Mira que cielo")
             shot("37-send-preview")
-            assert not relay.requests("send_media"), "it left before anybody looked at it"
+            files_method = "send_files" if "send_files" in client.call("hello")["features"] else "send_media"
+            assert not relay.requests(files_method), "it left before anybody looked at it"
             xdo("key", "Return")
-            sent = until("the picture left", lambda: relay.requests("send_media"))[0]["media"]
-            assert (sent["kind"], sent["caption"]) == ("image", "Mira que cielo"), sent
+            sent = until("the picture left", lambda: relay.requests(files_method))[0]
+            if files_method == "send_files":
+                assert sent["selection"]["files"][0]["kind"] == "image"
+                assert sent["selection"]["caption"] == "Mira que cielo"
+            else:
+                assert (sent["media"]["kind"], sent["media"]["caption"]) == ("image", "Mira que cielo"), sent
 
             # What was copied in a browser: a link is a text, and a picture
             # with its address is a picture.
@@ -1879,7 +1932,7 @@ def main():
                 browser = subprocess.Popen([sys.executable, "-c", COPIED, *what], env=env, stdout=subprocess.PIPE, text=True)
                 procs.append(browser)
                 assert browser.stdout.readline() == "copied\n"
-                texts, media = len(relay.requests("send_text")), len(relay.requests("send_media"))
+                texts, media = len(relay.requests("send_text")), len(relay.requests(files_method))
                 write("Lee ")
                 xdo("key", "ctrl+v")
                 time.sleep(1)
@@ -1890,8 +1943,9 @@ def main():
                     assert relay.requests("send_text")[-1]["body"] == "Lee " + link, relay.requests("send_text")[-1]
                 else:
                     xdo("key", "Return")
-                    until("the pasted picture left", lambda: relay.requests("send_media")[media:])
-                    assert relay.requests("send_media")[-1]["media"]["kind"] == "image"
+                    sent = until("the pasted picture left", lambda: relay.requests(files_method)[media:])[0]
+                    picture = sent["selection"]["files"][0] if files_method == "send_files" else sent["media"]
+                    assert picture["kind"] == "image"
                     assert len(relay.requests("send_text")) == texts, "the address left as well"
                 procs.remove(browser)
                 browser.terminate()

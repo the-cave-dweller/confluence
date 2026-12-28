@@ -103,7 +103,7 @@ public:
     bool takeAll(const QMimeData *data, bool dropped);
 
     Q_INVOKABLE void removeAt(int row);
-    // Sends everything, one after the other.
+    // Hands the selection to the service.
     Q_INVOKABLE void send();
     // The user does not send them.
     Q_INVOKABLE void drop();
@@ -140,6 +140,7 @@ private:
         // The first one answers this message, and no other does.
         QVariantMap reply;
         QList<outgoing::Item> items;
+        QString localId;
         outgoing::Form form;
         QString words;
     };

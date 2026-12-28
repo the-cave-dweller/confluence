@@ -74,6 +74,8 @@ pub mod feature {
     pub const AROUND: &str = "around";
     /// `Send`, `RetrySend`, `Message::send`, the durable outgoing queue.
     pub const OUTBOX: &str = "outbox";
+    /// Hand the complete attachment selection to the service in one request.
+    pub const SEND_FILES: &str = "send_files";
     /// The new `Content` variants, `VotePoll`, `ClosePoll`, `PollVoters`,
     /// `AnswerEvent`, `MarkChecklist`, and the message fields `entities`,
     /// `reply`, `forwarded`, `preview`, `buttons`.
@@ -193,6 +195,29 @@ pub enum Frame {
     Ev { body: Event },
 }
 
+/// A local file as seen by the picker, before applying any send options.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ChosenFile {
+    pub path: String,
+    pub kind: MediaKind,
+    pub mime: Option<String>,
+}
+
+/// User intent only. The service owns permissions, ordering, captions and
+/// grouping. The selection keeps its id across a lost response.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct FileSelection {
+    pub local_id: String,
+    pub files: Vec<ChosenFile>,
+    #[serde(default)]
+    pub caption: String,
+    #[serde(default)]
+    pub as_files: bool,
+    #[serde(default)]
+    pub as_voice: bool,
+    pub reply_to: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum Request {
@@ -229,6 +254,9 @@ pub enum Request {
     /// Returns `Reply::Sent` with the pending message.
     SendText { account: String, chat: String, body: String, reply_to: Option<String> },
     SendMedia { account: String, chat: String, media: OutgoingMedia },
+    /// All files are accepted into the local queue together or none are.
+    /// Returns Reply::Sent with the first message. Network delivery follows.
+    SendFiles { account: String, chat: String, selection: FileSelection },
     React { account: String, chat: String, message: String, emoji: String },
     MarkRead { account: String, chat: String },
     Typing {
