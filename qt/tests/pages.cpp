@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
+// SPDX-License-Identifier: MIT
 #include "Pages.h"
 #include "Tests.h"
 #include "Texts.h"

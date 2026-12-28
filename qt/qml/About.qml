@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
+// SPDX-License-Identifier: MIT
 import QtQuick
 import Confluence
 
@@ -26,6 +26,6 @@ AppDialog {
         }
         Txt { width: parent.width; horizontalAlignment: Text.AlignHCenter; color: Theme.dim; text: T.fill("Version {}", App.version) }
         Txt { width: parent.width; horizontalAlignment: Text.AlignHCenter; text: T.of("Messaging for Matrix, WhatsApp and Telegram") }
-        Txt { width: parent.width; horizontalAlignment: Text.AlignHCenter; color: Theme.dim; font.pixelSize: Theme.small; text: T.of("Licence: Reserved Commerce Covenant 1.0 · personal, non-commercial use") }
+        Txt { width: parent.width; horizontalAlignment: Text.AlignHCenter; color: Theme.dim; font.pixelSize: Theme.small; text: T.of("MIT License") }
     }
 }

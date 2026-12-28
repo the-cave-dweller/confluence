@@ -32,8 +32,8 @@ Telegram account.
 
 ## License and commits
 
-Confluence is covered by the [Reserved Commerce Covenant 1.0](LICENSE). Its section 3 welcomes contributions. The libraries it
-uses keep their own licenses.
+Confluence is distributed under the [MIT License](LICENSE). Contributions to
+Confluence use that license. Third-party libraries retain their own licenses.
 
 The people who publish a change sign it. The author and committer of each commit, and any `Signed-off-by` or
 `Co-authored-by` trailer, name the people who publish that change and answer for it. Before you push, check the
@@ -43,3 +43,19 @@ adds by itself. Preserve existing credits, mandatory disclosures and third-party
 Describe how you tested the change and identify the permissions you can grant. You retain your copyright. The
 maintainer must obtain permission for the intended uses before including a submission. Keep all applicable notices
 and licenses intact.
+
+## Publishing
+
+Push to `main` or run the Debian workflow manually on `main`. Only the native
+packages enter the automated release. Both architectures must finish their
+builds and tests. The release job checks each package and its checksum, uploads
+a draft, verifies the GitHub digests, then publishes the complete set. Builds
+of other branches are for testing only. Telegram credentials are excluded.
+
+For a new stable release, increase the workspace version, update Cargo.lock
+and add the first release entry to the AppStream metadata. A matching
+`docs/releases/vX.Y.Z.md` supplies custom notes. If missing, the workflow
+uses a short description. Do not create the tag manually. Subsequent commits
+with an unchanged version receive separate prereleases. Rerunning a published
+commit leaves its release untouched. The Flatpak workflow is manual while the
+Android integration is experimental.

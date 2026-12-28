@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
+// SPDX-License-Identifier: MIT
 #include "Track.h"
 
 #include "Texts.h"

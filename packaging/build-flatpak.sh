@@ -61,8 +61,6 @@ test "$(gzip -dc "$doc/THIRD-PARTY-LICENSES.txt.gz" | wc -l)" -gt 100
 
 meta="$share/metainfo/$id.metainfo.xml"
 sed -e "s/$native/$id/g" \
-    -e '/<metadata_license>/a\  <developer id="io.github.the_cave_dweller"><name>the-cave-dweller</name></developer>\n  <url type="homepage">https://github.com/the-cave-dweller/confluence</url>' \
-    -e 's|<project_license>.*</project_license>|<project_license>LicenseRef-proprietary</project_license>|' \
     "data/$native.metainfo.xml" > "$meta"
 desktop-file-validate "$share/applications/$id.desktop"
 appstreamcli validate --no-net "$meta"

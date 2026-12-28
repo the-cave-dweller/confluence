@@ -1,11 +1,14 @@
 # Builds the .deb packages on the Debian release the phone runs (forky), for
 # arm64 (phones) and amd64 (desktops): confluence-gtk and confluence-qt.
-name: deb
+name: Build and publish Confluence
 
 on:
   workflow_dispatch:
   push:
-    tags: ["v*"]
+    branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
   deb:
@@ -21,9 +24,11 @@ jobs:
     timeout-minutes: 150
     container: debian:forky
     env:
-      # Optional: with both set, Telegram accounts link with just a QR code.
-      CONFLUENCE_TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
-      CONFLUENCE_TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+      # Public builds never inherit the builder's Telegram credentials.
+      CONFLUENCE_TELEGRAM_API_ID: ""
+      CONFLUENCE_TELEGRAM_API_HASH: ""
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_BUILD_JOBS: "3"
     steps:
       - name: Install build dependencies
         run: |
@@ -39,6 +44,12 @@ jobs:
           apt-get install -y --no-install-recommends ffmpeg gstreamer1.0-tools gstreamer1.0-plugins-base \
             gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-pipewire
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check release metadata
+        run: |
+          test ! -e telegram-api.env
+          python3 tests/release_test.py
       - name: Install Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
@@ -47,7 +58,7 @@ jobs:
       # `confluence-lottie`, which goes into the packages with them. The changed
       # library in third_party/ comes with the checkout.
       - name: Build
-        run: cargo build --release --locked
+        run: cargo build --workspace --release --locked
       - name: Test
         env:
           # For the tests that run ffmpeg or GStreamer: here a missing program
@@ -76,3 +87,27 @@ jobs:
         with:
           name: deb-${{ matrix.arch }}
           path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: deb
+    if: github.repository == 'the-cave-dweller/confluence' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: confluence-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: deb-*
+          path: packages
+      - name: Verify all packages and publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/release.py --publish

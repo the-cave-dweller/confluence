@@ -5,13 +5,21 @@
   <summary>Messaging for Matrix, WhatsApp and Telegram</summary>
   <summary xml:lang="es">Mensajería para Matrix, WhatsApp y Telegram</summary>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>LicenseRef-proprietary=https://github.com/the-cave-dweller/confluence/blob/main/LICENSE</project_license>
+  <developer id="io.github.the_cave_dweller"><name>the-cave-dweller</name></developer>
+  <url type="homepage">https://github.com/the-cave-dweller/confluence</url>
+  <project_license>MIT</project_license>
   <description>
     <p>Confluence is a chat app made for phones running Phosh that also works on the desktop. Each account is a Matrix account (Beeper included), WhatsApp linked directly as a companion device, or Telegram. A background service keeps the accounts connected and notifies of new messages while the window is closed. One sticker library is shared by all accounts, and colours, chat bubbles and the chat background can be changed.</p>
     <p xml:lang="es">Confluence es una app de chat hecha para teléfonos con Phosh que también sirve en el escritorio. Cada cuenta es de Matrix (Beeper incluido), un WhatsApp vinculado directamente como dispositivo, o Telegram. Un servicio de fondo mantiene las cuentas conectadas y avisa de los mensajes nuevos con la ventana cerrada. Una sola biblioteca de stickers sirve a todas las cuentas, y se pueden cambiar los colores, las burbujas y el fondo del chat.</p>
   </description>
   <launchable type="desktop-id">app.confluence.Confluence.desktop</launchable>
   <releases>
+    <release version="0.2.4" date="2026-12-28">
+      <description>
+        <p>Confluence is now available under the MIT license. The service queues multiple attachments together. Public packages use your own Telegram API credentials.</p>
+        <p xml:lang="es">Confluence se publica con licencia MIT. El servicio pone en cola juntos los archivos que selecciones. Los paquetes públicos usan tus propias credenciales de la API de Telegram.</p>
+      </description>
+    </release>
     <release version="0.2.3" date="2026-12-27">
       <description>
         <p>The WhatsApp that runs in ARTON can be used from here, and it takes your sticker packs.</p>

@@ -205,10 +205,7 @@ fn main() -> glib::ExitCode {
             dialog.set_version(env!("CARGO_PKG_VERSION"));
             dialog.set_comments(tr("Messaging for Matrix, WhatsApp and Telegram"));
             dialog.set_copyright("© 2026 the-cave-dweller");
-            // A text of our own: setting it switches the license type to "custom".
-            dialog.set_license(tr(
-                "Reserved Commerce Covenant 1.0\n\nFree of charge for personal, non-commercial use. The author reserves commercial rights: any other use needs written permission.\n\nThe full text is in /usr/share/doc/confluence/LICENSE.",
-            ));
+            dialog.set_license_type(gtk::License::MitX11);
             dialog.present(Some(&main.window));
         });
         // Used by the daemon when a notification is clicked.

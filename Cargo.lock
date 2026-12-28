@@ -838,7 +838,7 @@ dependencies = [
 
 [[package]]
 name = "confluence-app"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "confluence-convert"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "flate2",
@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "confluence-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "confluence-daemon"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -912,7 +912,7 @@ dependencies = [
 
 [[package]]
 name = "confluence-matrix"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -937,7 +937,7 @@ dependencies = [
 
 [[package]]
 name = "confluence-telegram"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "confluence-whatsapp"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "async-channel",

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
+// SPDX-License-Identifier: MIT
 import QtQuick
 
 // The other button of a mouse. A finger has no buttons, and each of its taps

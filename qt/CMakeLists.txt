@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-Reserved-Commerce-Covenant-1.0
+# SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.22)
 
 # One version for the whole program: the one of the Rust workspace.

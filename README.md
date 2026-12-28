@@ -63,8 +63,8 @@ Menú → **Añadir cuenta** y se elige el protocolo.
     *Vincular desde Android en este dispositivo*: Confluence pide el código, lo copia, abre el WhatsApp de Android y,
     si se le deja (pide permiso de administrador), lo teclea en *Dispositivos vinculados*.
 - **Telegram**: código QR (*Ajustes → Dispositivos → Vincular dispositivo de escritorio* en el teléfono) o el
-  número y el código que Telegram envía. Telegram exige que cada programa tenga credenciales propias; quien
-  compila el paquete las pone una vez ([docs/TELEGRAM.md](docs/TELEGRAM.md)) y a quien lo usa no se le pide nada.
+  número y el código que Telegram envía. Los paquetes públicos piden tu API ID y API hash de Telegram
+  al vincular la primera cuenta. [Cómo obtenerlos](docs/TELEGRAM.md).
 
 ### Un WhatsApp de Android en otro idioma
 
@@ -88,6 +88,16 @@ pantalla. Los que falten siguen siendo los de español e inglés, y un archivo m
 código se puede teclear siempre a mano.
 
 ## Instalar
+
+[Descargar la versión estable](https://github.com/the-cave-dweller/confluence/releases/latest)
+· [Todas las versiones](https://github.com/the-cave-dweller/confluence/releases)
+
+| Entorno | Paquete para teléfono ARM64 | Paquete para PC AMD64 |
+| --- | --- | --- |
+| Phosh o GNOME | `confluence-gtk_*_arm64.deb` | `confluence-gtk_*_amd64.deb` |
+| Plasma, LXQt o Lomiri | `confluence-qt_*_arm64.deb` | `confluence-qt_*_amd64.deb` |
+
+Para usar WhatsApp mediante ARTON, elige el paquete nativo. La integración de Android en Flatpak sigue en pruebas.
 
 Hay un paquete por interfaz y arquitectura: `confluence-gtk` y `confluence-qt`, para `arm64` y `amd64`. Llevan el
 mismo servicio y se reemplazan entre sí, sin tocar cuentas ni ajustes. Con los `.deb` junto al script, esto instala
@@ -121,7 +131,7 @@ lanzó la app o el arranque de la sesión, sigue el anterior hasta que se abre l
 
 ### Flatpak para Phosh y el escritorio
 
-La edición GTK también se distribuye como Flatpak para `aarch64` (FuriPhone FLX1s) y `x86_64`.
+La edición GTK también se puede probar como Flatpak para `aarch64` (FuriPhone FLX1s) y `x86_64`.
 Con Flatpak y Flathub configurados, desde la carpeta del paquete ejecuta
 
 ```bash
@@ -171,8 +181,16 @@ binarios de otra arquitectura que la pedida.
 
 Para generar el Flatpak de la arquitectura actual, instala también `flatpak`, `appstream`, `appstream-util`
 y `desktop-file-utils`. Ejecuta `packaging/build-flatpak.sh`. El paquete y su suma SHA-256 quedan en `dist/`.
-El flujo `.github/workflows/flatpak.yml` compila y prueba las dos arquitecturas al crear una etiqueta
-`v*` o al iniciarlo manualmente. Los paquetes Debian mantienen su propio flujo.
+El flujo manual `Flatpak` de GitHub Actions compila y prueba las dos arquitecturas.
+Los paquetes de prueba quedan fuera de la publicación estable. La prueba de comunicación con
+Android utiliza un proveedor simulado.
+
+## Publicaciones automáticas
+
+Cada envío a `main` compila los paquetes nativos de ambas interfaces y arquitecturas.
+GitHub publica la versión estable al terminar las pruebas y comprobar las descargas.
+Si la versión ya existe, el nuevo commit recibe una compilación preliminar independiente.
+Las etiquetas estables y sus archivos se conservan.
 
 ## Partes
 
@@ -225,9 +243,9 @@ la carpeta de los binarios como cuarto argumento de `tests/ui_shots.py`.
 
 ## Licencia
 
-Confluence se publica bajo la [Reserved Commerce Covenant 1.0](LICENSE): es gratis para uso personal, no comercial, y su código se
-puede leer, compilar y modificar para ese uso. El autor se reserva los derechos comerciales: el uso en empresas u
-organizaciones, y repartir paquetes compilados, necesitan su permiso por escrito. Las bibliotecas que usa conservan sus
-propias licencias, que van dentro de cada paquete.
+El código propio de Confluence se publica con la [licencia MIT](LICENSE).
+Puedes usarlo, modificarlo y distribuirlo, incluso en productos comerciales.
+Conserva el aviso de autor y la licencia en las copias o partes sustanciales.
+Las bibliotecas de terceros conservan sus propias licencias, incluidas en los paquetes.
 
 Para contribuir, lee [CONTRIBUTING.md](CONTRIBUTING.md).

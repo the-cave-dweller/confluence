@@ -294,10 +294,6 @@ const ES: &[(&str, &str)] = &[
         "este número no tiene cuenta de Telegram; créala primero con la aplicación de Telegram en un teléfono",
     ),
     ("Telegram does not answer; check the network and try again", "Telegram no responde; revisa la red y vuelve a intentarlo"),
-    (
-        "Reserved Commerce Covenant 1.0\n\nFree of charge for personal, non-commercial use. The author reserves commercial rights: any other use needs written permission.\n\nThe full text is in /usr/share/doc/confluence/LICENSE.",
-        "Reserved Commerce Covenant 1.0\n\nGratis para uso personal, no comercial. El autor se reserva los derechos comerciales: cualquier otro uso necesita permiso por escrito.\n\nEl texto completo está en /usr/share/doc/confluence/LICENSE.",
-    ),
     // More texts of the interface itself.
     (
         "The background service is from another version of Confluence. Restart it or the device.",

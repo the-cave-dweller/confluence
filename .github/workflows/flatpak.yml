@@ -1,9 +1,7 @@
-name: Flatpak
+name: Flatpak (experimental)
 
 on:
   workflow_dispatch:
-  push:
-    tags: ["v*"]
 
 permissions:
   contents: read

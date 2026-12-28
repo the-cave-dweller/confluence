@@ -23,6 +23,9 @@ una aplicación por cuenta, y la página lo sigue mostrando cada vez que vuelvas
 
 ## 2. Usarlo
 
+Los paquetes públicos se distribuyen sin credenciales integradas. Usa la opción b
+para introducirlas en la aplicación. Reserva la opción a para compilaciones privadas.
+
 Hay dos formas; elige una.
 
 ### a) Dentro del programa (los usuarios solo escanean el QR)

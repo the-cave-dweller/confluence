@@ -1,9 +1,9 @@
 # Confluence on Flatpak
 
 The GTK 4 and libadwaita bundle targets Phosh and desktop Linux. The CI job
-runs on a native machine for each architecture and leaves private build artifacts.
-It runs on a version tag or manual dispatch. The Debian workflow still produces
-both GTK and Qt packages for arm64 and amd64.
+runs on a native machine for each architecture on manual dispatch. The
+resulting test artifacts are separate from native Debian releases. The
+production Android bridge is available only in the native packages.
 
 | Device | File |
 | --- | --- |
@@ -98,11 +98,9 @@ The release bundle does not request that test directory or host execution.
   consistent. The runtime repository in each bundle points to Flathub.
 - Record the device, FuriOS version and known limitations. Test touch input,
   picking files, notifications, audio and cameras separately on the device.
-- Section 4.2 of the project license requires prior written permission for
-  third-party redistribution. Obtain it before requesting inclusion.
-- Use a public, stable release containing the ARM bundle. A separate public
-  repository for approved release artifacts can keep the source project private.
-  FuriHub can match the file names above without a custom asset pattern.
+- Verify the MIT notice and the separate third-party license notices.
+- Test the Android integration with a real permission grant before distributing
+  a build advertised as compatible with ARTON.
 
 Building the bundles does not publish a release, add a remote to the phone or
 request inclusion in FuriHub.
