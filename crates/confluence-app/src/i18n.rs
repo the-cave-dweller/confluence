@@ -1522,6 +1522,7 @@ const ES: &[(&str, &str)] = &[
     ("Original interface", "Interfaz original"),
     ("Its conversations are here with the others. You write text here; the rest is done in WhatsApp.", "Sus conversaciones aparecen aquí con las demás. Aquí escribes texto; lo demás se hace en WhatsApp."),
     ("Its conversations stay in WhatsApp. Your sticker packs can be added to it.", "Sus conversaciones se quedan en WhatsApp. Puedes añadirle tus paquetes de stickers."),
+    ("Keyboard", "Teclado"),
 ];
 
 /// Whether the interface is in Spanish.

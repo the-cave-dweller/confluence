@@ -14,6 +14,12 @@
   </description>
   <launchable type="desktop-id">app.confluence.Confluence.desktop</launchable>
   <releases>
+    <release version="0.2.5" date="2026-12-28">
+      <description>
+        <p>Type directly in WhatsApp fields in the Android view. Search uses the selected WhatsApp connection.</p>
+        <p xml:lang="es">Escribe directamente en los campos de WhatsApp en la vista de Android. La búsqueda usa la conexión de WhatsApp seleccionada.</p>
+      </description>
+    </release>
     <release version="0.2.4" date="2026-12-28">
       <description>
         <p>Confluence is now available under the MIT license. The service queues multiple attachments together. Public packages use your own Telegram API credentials.</p>

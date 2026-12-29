@@ -21,6 +21,12 @@ use crate::paging::{self, Back};
 use crate::toasts::Toast;
 use crate::transfers::{Key, key_of};
 
+/// An offline account still has searchable history. A different WhatsApp
+/// connection is outside the route selected in Settings.
+pub fn includes(id: &str, protocol: Protocol, routes: bool, settings: Option<&Settings>) -> bool {
+    !routes || protocol != Protocol::Whatsapp || settings.is_some_and(|s| s.uses(id, protocol))
+}
+
 /// The next page is asked for this many pixels before the end of the list.
 const NEAR_END: f64 = 300.0;
 /// Letters before what was found in a message: the list is narrow.
@@ -328,16 +334,21 @@ impl Found {
     /// Looks for messages in these accounts, or for none without a query.
     pub fn look_for(&self, query: &str, accounts: impl IntoIterator<Item = String>) {
         let query = query.trim();
+        let same_sources;
         {
             let mut st = self.state.borrow_mut();
-            if st.query == query {
+            let accounts: Vec<_> = accounts.into_iter().collect();
+            same_sources = st.merge.0.iter().map(|s| &s.account).eq(accounts.iter());
+            if st.query == query && (query.is_empty() || same_sources) {
                 return;
             }
             let rows = std::mem::take(&mut st.rows);
             let merge = if query.is_empty() { Merge::default() } else { Merge::over(accounts) };
             *st = State { query: query.to_string(), merge, old: !rows.is_empty(), rows, wanted: paging::FOUND as usize, turn: st.turn + 1 };
         }
-        if query.is_empty() {
+        // Discard results from a deselected route, including late replies.
+        let clear = query.is_empty() || !same_sources;
+        if clear {
             self.clear();
         }
         self.fill();
@@ -519,6 +530,28 @@ mod tests {
 
     fn message(account: &str, id: &str, ts: Timestamp) -> Message {
         Message { account: account.into(), id: id.into(), ts, ..Message::default() }
+    }
+
+    #[test]
+    fn search_uses_only_the_selected_whatsapp_route() {
+        let wa = Protocol::Whatsapp;
+        let mut s = Settings::default();
+        for (mode, chats, native, web) in [
+            (WhatsappMode::Arton, true, true, false),
+            (WhatsappMode::Arton, false, false, false),
+            (WhatsappMode::Bridge, false, false, true),
+            (WhatsappMode::Matrix, true, false, false),
+            (WhatsappMode::None, false, false, false),
+        ] {
+            s.accounts.whatsapp = mode;
+            s.accounts.whatsapp_chats = chats;
+            assert_eq!(includes(NATIVE_WHATSAPP, wa, true, Some(&s)), native);
+            assert_eq!(includes("web", wa, true, Some(&s)), web);
+            assert!(includes("matrix", Protocol::Matrix, true, Some(&s)));
+            assert!(includes("telegram", Protocol::Telegram, true, Some(&s)));
+        }
+        assert!(!includes("web", wa, true, None));
+        assert!(includes("web", wa, false, None));
     }
 
     #[test]

@@ -31,7 +31,10 @@ AppDialog {
         function onVisibilityChanged() { surface.input(Ui.host.visibility === Window.Minimized ? "pause" : "resume"); }
     }
     actions: Component {
-        IconButton { enabled: surface.ready; name: "undo"; text: T.of("Back"); onClicked: surface.input("back") }
+        Row {
+            IconButton { visible: surface.editable; name: "keyboard"; text: T.of("Keyboard"); onClicked: surface.keyboard() }
+            IconButton { enabled: surface.ready; name: "undo"; text: T.of("Back"); onClicked: surface.input("back") }
+        }
     }
     Txt {
         id: how
@@ -116,7 +119,7 @@ AppDialog {
     Item {
         id: footer
         anchors { bottom: parent.bottom; left: parent.left; right: parent.right }
-        visible: surface.controls.length === 0
+        visible: dialog.pairing && surface.controls.length === 0
         height: visible ? 64 : 0
         enabled: surface.ready
         Row {
@@ -130,19 +133,6 @@ AppDialog {
                 text: T.of("Enter my code")
                 onClicked: { surface.input("text", SignIn.code.join("")); dialog.typed = true; }
             }
-        }
-        Row {
-            visible: !dialog.pairing
-            anchors.centerIn: parent
-            Field {
-                id: entry
-                width: footer.width - 140
-                label: T.of("Text for the selected field")
-                onAccepted: { surface.input("text", text); clear(); }
-            }
-            IconButton { anchors.verticalCenter: parent.verticalCenter; name: "edit"; text: T.of("Insert text"); onClicked: entry.accepted() }
-            IconButton { anchors.verticalCenter: parent.verticalCenter; name: "back"; text: T.of("Backspace"); onClicked: surface.input("backspace") }
-            IconButton { anchors.verticalCenter: parent.verticalCenter; name: "reply"; text: T.of("Enter"); onClicked: surface.input("enter") }
         }
     }
 }

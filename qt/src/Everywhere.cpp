@@ -8,6 +8,7 @@
 #include "Messages.h"
 #include "Networks.h"
 #include "Rights.h"
+#include "Settings.h"
 
 #include <algorithm>
 
@@ -107,12 +108,22 @@ bool Merge::isOver() const
     return std::all_of(sources_.begin(), sources_.end(), [](const Source &source) { return source.waiting.isEmpty() && source.back.ended(); });
 }
 
-Everywhere::Everywhere(Link *link, Accounts *accounts, ChatList *chats, QObject *parent)
+Everywhere::Everywhere(Link *link, Accounts *accounts, ChatList *chats, Settings *settings, QObject *parent)
     : QAbstractListModel(parent)
     , link_(link)
     , accounts_(accounts)
     , chats_(chats)
+    , settings_(settings)
 {
+    auto refresh = [this] {
+        if (!query_.isEmpty() && active_ != sources()) {
+            clear();
+            lookAgain();
+        }
+    };
+    connect(accounts, &Accounts::changed, this, refresh);
+    if (settings)
+        connect(settings, &Settings::changed, this, refresh);
     wait_.setSingleShot(true);
     connect(&wait_, &QTimer::timeout, this, &Everywhere::begin);
     connect(chats, &ChatList::queryChanged, this, [this] { lookFor(chats_->searching() ? chats_->query().trimmed() : QString()); });
@@ -153,13 +164,22 @@ void Everywhere::lookAgain()
     begin();
 }
 
-void Everywhere::begin()
+QStringList Everywhere::sources() const
 {
     QStringList accounts;
-    if (link_->has(QStringLiteral("search")))
-        for (const QJsonValue &account : accounts_->raw())
+    if (!link_->has(QStringLiteral("search"))) return accounts;
+    const bool routes = settings_ && link_->has(QStringLiteral("whatsapp_mode"));
+    for (const QJsonValue &account : accounts_->raw()) {
+        if (!routes || networks::uses(account.toObject(), settings_->raw()))
             accounts.append(account["id"].toString());
-    merge_ = Merge(accounts);
+    }
+    return accounts;
+}
+
+void Everywhere::begin()
+{
+    active_ = sources();
+    merge_ = Merge(active_);
     fill();
 }
 

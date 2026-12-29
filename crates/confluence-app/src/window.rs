@@ -1224,6 +1224,25 @@ impl MainWindow {
         }
     }
 
+    fn search_messages(&self, query: &str) {
+        let told = self.told.borrow();
+        let settings = told.as_ref().map(|(s, _)| s);
+        let routes = self.client.has(feature::WHATSAPP_MODE);
+        let enabled = self.client.has(feature::SEARCH);
+        let accounts = self.accounts.borrow().iter()
+            .filter(|a| enabled && search::includes(&a.id, a.protocol, routes, settings))
+            .map(|a| a.id.clone()).collect::<Vec<_>>();
+        drop(told);
+        self.found.look_for(query, accounts);
+    }
+
+    fn refresh_search(&self) {
+        let query = self.search.text();
+        if !search::wanted(&query).is_empty() {
+            self.search_messages(&query);
+        }
+    }
+
     /// Something else is searched for, or nothing any more.
     fn look_for(&self) {
         let query = self.search.text();
@@ -1233,11 +1252,7 @@ impl MainWindow {
             self.chats.borrow().iter().filter_map(|(key, chat)| Some((key.clone(), search::hit(chat, &wanted)?))).collect();
         self.list.invalidate_sort();
         let query = if wanted.is_empty() { "" } else { query.as_str() };
-        let accounts: Vec<String> = match self.client.has(feature::SEARCH) {
-            true => self.accounts.borrow().iter().map(|a| a.id.clone()).collect(),
-            false => Vec::new(),
-        };
-        self.found.look_for(query, accounts);
+        self.search_messages(query);
         self.refresh_list();
         self.list_scroll.vadjustment().set_value(0.0);
     }
@@ -1753,7 +1768,8 @@ impl MainWindow {
         self.call_screen.settings(&settings.calls);
         self.chat_view.want_previews(settings.privacy.link_previews);
         self.chat_view.enter_sends(settings.composer.enter_sends);
-        let route_changed = self.told.borrow().as_ref().map(|(s, _)| s.accounts.whatsapp) != Some(settings.accounts.whatsapp);
+        let route = |s: &Settings| (s.accounts.whatsapp, s.accounts.whatsapp_chats);
+        let route_changed = self.told.borrow().as_ref().map(|(s, _)| route(s)) != Some(route(&settings));
         self.chat_view.group_stickers(settings.stickers.grouping);
         if let Some(manager) = self.sticker_manager.borrow().as_ref() {
             manager.set_grouping(settings.stickers.grouping);
@@ -1761,6 +1777,9 @@ impl MainWindow {
         }
         *self.kept.borrow_mut() = Some(Choice::remembered(&settings.interface));
         *self.told.borrow_mut() = Some((settings, status));
+        if route_changed {
+            self.refresh_search();
+        }
         if changed || route_changed {
             // No conversation begins from an account that is paused.
             self.refresh_status();
@@ -2263,6 +2282,7 @@ impl MainWindow {
 
     fn accounts_changed(&self, settings: Option<Rc<settings::Dialog>>) {
         self.refresh_status();
+        self.refresh_search();
         if let Some(settings) = settings {
             settings.set_accounts(&self.accounts.borrow());
         }

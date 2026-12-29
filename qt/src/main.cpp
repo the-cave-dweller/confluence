@@ -136,7 +136,7 @@ int main(int argc, char **argv)
     ChatActs chatActs(&link, &accounts, &chats);
     ChatDetails chatDetails(&link, &accounts, &chats, &chat, &chatActs);
     Adding adding(&link, &chat);
-    Everywhere everywhere(&link, &accounts, &chats);
+    Everywhere everywhere(&link, &accounts, &chats, &settings);
     NewChat newChat(&link, &accounts, &chats, &settings);
     Outgoing outgoing(&chat, &settings, &link);
     Library library(&link, &accounts, &settings);

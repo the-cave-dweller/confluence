@@ -37,7 +37,7 @@ pub async fn status(action: &'static str) -> Option<bool> {
 
 enum Frame {
     PackResult(bool),
-    Pixels(i32, i32, Vec<u8>),
+    Pixels(i32, i32, Vec<u8>, Option<Editor>),
     Native(u64, Vec<Value>),
 }
 
@@ -144,7 +144,7 @@ fn frame(reader: &mut impl BufRead) -> Result<Frame> {
     ensure!(n <= 48 * 1024 * 1024 && h["size"] == n);
     let mut bytes = vec![0; n as usize];
     reader.read_exact(&mut bytes)?;
-    Ok(Frame::Pixels(w as i32, height as i32, bytes))
+    Ok(Frame::Pixels(w as i32, height as i32, bytes, Editor::parse(&h)?))
 }
 
 fn point(size: (i32, i32), viewport: (i32, i32), x: f64, y: f64, clamp: bool) -> Option<(i32, i32)> {
@@ -163,19 +163,194 @@ fn point(size: (i32, i32), viewport: (i32, i32), x: f64, y: f64, clamp: bool) ->
 }
 
 type SendInput = Rc<dyn Fn(Value)>;
+
+/// Only the input purpose and a tap serial travel with the pixels. Repeated
+/// frames do not summon the keyboard again after the user dismisses it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Editor {
+    kind: u8,
+    tap: u64,
+}
+
+impl Editor {
+    fn parse(header: &Value) -> Result<Option<Self>> {
+        let Some(value) = header.get("editor") else { return Ok(None) };
+        let kind = value.as_u64().filter(|k| *k <= 8).ok_or_else(|| anyhow::anyhow!("Invalid editor"))?;
+        let tap = header["editorTap"].as_u64().unwrap_or(0);
+        Ok(Some(Self { kind: kind as u8, tap }))
+    }
+
+    fn purpose(self) -> Option<gtk::InputPurpose> {
+        use gtk::InputPurpose::*;
+        match self.kind {
+            1 => Some(FreeForm),
+            2 => Some(Password),
+            3 => Some(Number),
+            4 => Some(Email),
+            5 => Some(Url),
+            6 => Some(Phone),
+            7 => Some(Pin),
+            _ => None,
+        }
+    }
+}
+
+fn commit(text: &str, send: &SendInput) {
+    if text.contains('\0') {
+        return;
+    }
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (part, remaining) = rest.split_at(rest.floor_char_boundary(1024));
+        send(json!({"op":"text","text":part}));
+        rest = remaining;
+    }
+}
+
+fn erase_count(offset: i32, count: i32) -> bool {
+    (1..=32).contains(&count) && offset == -count
+}
+
+struct Keyboard {
+    im: gtk::IMMulticontext,
+    keys: gtk::EventControllerKey,
+    editor: Cell<Option<Editor>>,
+    active: Cell<bool>,
+}
+
+impl Keyboard {
+    fn new(picture: &gtk::Picture, button: &gtk::Button, send: SendInput) -> Rc<Self> {
+        let im = gtk::IMMulticontext::new();
+        im.set_client_widget(Some(picture));
+        im.set_use_preedit(false);
+        im.set_input_hints(gtk::InputHints::NO_SPELLCHECK | gtk::InputHints::PRIVATE);
+        picture.set_focusable(true);
+        let keys = gtk::EventControllerKey::new();
+        picture.add_controller(keys.clone());
+        let kb = Rc::new(Self { im, keys, editor: Cell::new(None), active: Cell::new(false) });
+        let weak = Rc::downgrade(&kb);
+        let say = send.clone();
+        kb.im.connect_commit(move |_, text| {
+            if weak.upgrade().is_some_and(|kb| kb.accepts() && kb.active.get()) {
+                commit(text, &say);
+            }
+        });
+        let weak = Rc::downgrade(&kb);
+        let say = send.clone();
+        kb.im.connect_delete_surrounding(move |_, offset, count| {
+            if !erase_count(offset, count) || !weak.upgrade().is_some_and(|kb| kb.accepts() && kb.active.get()) {
+                return false;
+            }
+            for _ in 0..count {
+                say(json!({"op":"backspace"}));
+            }
+            true
+        });
+        let weak = Rc::downgrade(&kb);
+        kb.keys.connect_key_pressed(move |_, key, _, mods| {
+            let Some(kb) = weak.upgrade().filter(|kb| kb.accepts()) else { return glib::Propagation::Proceed };
+            if mods.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK) {
+                return glib::Propagation::Proceed;
+            }
+            match key {
+                gdk::Key::BackSpace => send(json!({"op":"backspace"})),
+                gdk::Key::Return | gdk::Key::KP_Enter => send(json!({"op":"enter"})),
+                gdk::Key::Escape | gdk::Key::Back if kb.active.get() => kb.hide(),
+                _ => {
+                    // Only keys the input method did not consume reach here.
+                    let Some(c) = key.to_unicode().filter(|c| !c.is_control()) else { return glib::Propagation::Proceed };
+                    commit(&c.to_string(), &send);
+                }
+            }
+            glib::Propagation::Stop
+        });
+        let weak = Rc::downgrade(&kb);
+        picture.connect_has_focus_notify(move |w| {
+            if !w.has_focus() {
+                if let Some(kb) = weak.upgrade() { kb.hide(); }
+            }
+        });
+        let weak = Rc::downgrade(&kb);
+        picture.connect_unmap(move |_| {
+            if let Some(kb) = weak.upgrade() { kb.hide(); }
+        });
+        button.set_focus_on_click(false);
+        let weak = Rc::downgrade(&kb);
+        button.connect_clicked(move |_| {
+            if let Some(kb) = weak.upgrade() {
+                kb.show();
+            }
+        });
+        kb
+    }
+
+    fn accepts(&self) -> bool {
+        self.keys.widget().is_some_and(|w| w.is_mapped() && w.has_focus())
+            && self.editor.get().is_none_or(|e| e.purpose().is_some())
+    }
+
+    fn hide(&self) {
+        if self.active.replace(false) {
+            self.im.reset();
+            self.im.focus_out();
+            self.keys.set_im_context(gtk::IMContext::NONE);
+        }
+    }
+
+    fn show(&self) {
+        let Some(w) = self.keys.widget().filter(|w| w.is_mapped()) else { return };
+        let purpose = match self.editor.get() {
+            None => gtk::InputPurpose::FreeForm,
+            Some(e) => match e.purpose() {
+                Some(p) => p,
+                None => return,
+            },
+        };
+        self.hide();
+        if !w.grab_focus() { return; }
+        self.im.set_input_purpose(purpose);
+        self.active.set(true);
+        self.keys.set_im_context(Some(&self.im));
+        self.im.focus_in();
+    }
+
+    fn update(&self, editor: Option<Editor>) {
+        let old = self.editor.replace(editor);
+        if old == editor { return; }
+        let Some(e) = editor else { return self.hide() };
+        if e.kind == 8 { return; } // A temporary panel, not an input target.
+        if e.purpose().is_none() {
+            self.hide();
+        } else if self.active.get() || (e.tap != 0 && old.is_none_or(|p| p.tap != e.tap)) {
+            self.show();
+        }
+    }
+}
 fn controls(picture: &gtk::Picture, size: Rc<Cell<(i32, i32)>>, send: SendInput) {
     let drag = gtk::GestureDrag::new();
     let held = Rc::new(Cell::new(false));
+    let touching = held.clone();
+    let surface = send.clone();
     let touch = move |gesture: &gtk::GestureDrag, op: &str, x: f64, y: f64| {
         let Some(widget) = gesture.widget() else { return };
-        if op != "down" && !held.get() {
+        if op != "down" && !touching.get() {
             return;
         }
         if let Some((x, y)) = point(size.get(), (widget.width(), widget.height()), x, y, op != "down") {
-            held.set(op != "up");
-            send(json!({"op":op,"x":x,"y":y}));
+            if op == "down" {
+                widget.grab_focus();
+            }
+            touching.set(op != "up");
+            surface(json!({"op":op,"x":x,"y":y}));
         }
     };
+    let cancel = held.clone();
+    let cancelled = send.clone();
+    drag.connect_cancel(move |_, _| {
+        if cancel.replace(false) {
+            cancelled(json!({"op":"cancel"}));
+        }
+    });
     let down = touch.clone();
     drag.connect_drag_begin(move |d, x, y| down(d, "down", x, y));
     let update = touch.clone();
@@ -271,6 +446,12 @@ fn present(parent: &impl IsA<gtk::Widget>, request: Value, code: Option<String>)
     let previous = send.clone();
     back.connect_clicked(move |_| previous(json!({"op":"back"})));
     controls(&picture, ready.clone(), send.clone());
+    let keyboard_button = gtk::Button::from_icon_name("input-keyboard-symbolic");
+    keyboard_button.set_tooltip_text(Some(tr("Keyboard")));
+    keyboard_button.set_visible(false);
+    bar.pack_end(&keyboard_button);
+    let keyboard = Keyboard::new(&picture, &keyboard_button, send.clone());
+    let pairing = code.is_some();
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     for side in ["margin-top", "margin-bottom", "margin-start", "margin-end"] {
         row.set_property(side, 6);
@@ -297,41 +478,8 @@ fn present(parent: &impl IsA<gtk::Widget>, request: Value, code: Option<String>)
         how.set_margin_end(8);
         how.add_css_class("caption");
         view.add_top_bar(&how);
-    } else {
-        let keyboard = gtk::Entry::new();
-        keyboard.set_hexpand(true);
-        keyboard.set_width_chars(4);
-        keyboard.set_placeholder_text(Some(tr("Text for the selected field")));
-        let say = send.clone();
-        keyboard.connect_activate(move |e| {
-            let text = e.text();
-            if !text.is_empty() {
-                let mut rest = text.as_str();
-                while !rest.is_empty() {
-                    let (part, remaining) = rest.split_at(rest.floor_char_boundary(1024));
-                    say(json!({"op":"text","text":part}));
-                    rest = remaining;
-                }
-                e.set_text("");
-            }
-        });
-        row.append(&keyboard);
-        let type_it = gtk::Button::from_icon_name("insert-text-symbolic");
-        type_it.set_tooltip_text(Some(tr("Insert text")));
-        type_it.connect_clicked(move |_| keyboard.emit_activate());
-        row.append(&type_it);
-        for (icon, name, op) in [
-            ("edit-clear-symbolic", tr("Backspace"), "backspace"),
-            ("keyboard-enter-symbolic", tr("Enter"), "enter"),
-        ] {
-            let button = gtk::Button::from_icon_name(icon);
-            button.set_tooltip_text(Some(name));
-            let send = send.clone();
-            button.connect_clicked(move |_| send(json!({"op":op})));
-            row.append(&button);
-        }
+        view.add_bottom_bar(&row);
     }
-    view.add_bottom_bar(&row);
     let pause = send.clone();
     let native = send.clone();
     stack.connect_unmap(move |_| pause(json!({"op":"pause"})));
@@ -372,7 +520,7 @@ fn present(parent: &impl IsA<gtk::Widget>, request: Value, code: Option<String>)
         *socket.borrow_mut() = linked.recv().await.ok();
         let mut pack_result = None;
         while let Ok(item) = display.recv().await {
-            let (w, h, bytes) = match item {
+            let (w, h, bytes, editor) = match item {
                 Frame::PackResult(added) => {
                     if adding_pack { pack_result = Some(added); }
                     break;
@@ -380,17 +528,21 @@ fn present(parent: &impl IsA<gtk::Widget>, request: Value, code: Option<String>)
                 Frame::Native(revision, controls) => {
                     ready.set((-1, -1));
                     wait.set_visible(false);
+                    keyboard.update(None);
+                    keyboard_button.set_visible(false);
                     row.set_visible(false);
                     picture.set_paintable(gdk::Paintable::NONE);
                     native_controls(&panel, revision, &controls, &native);
                     stack.set_visible_child_name("native");
                     continue;
                 }
-                Frame::Pixels(w, h, bytes) => (w, h, bytes),
+                Frame::Pixels(w, h, bytes, editor) => (w, h, bytes, editor),
             };
             stack.set_visible_child_name("android");
-            row.set_visible(true);
+            row.set_visible(pairing);
             ready.set((w, h));
+            keyboard_button.set_visible(editor.is_none_or(|e| e.purpose().is_some()));
+            keyboard.update(editor);
             wait.set_visible(false);
             row.set_sensitive(true);
             let texture = gdk::MemoryTexture::new(
@@ -406,6 +558,9 @@ fn present(parent: &impl IsA<gtk::Widget>, request: Value, code: Option<String>)
         while let Some(child) = panel.first_child() {
             panel.remove(&child);
         }
+        keyboard.hide();
+        keyboard.im.set_client_widget(gtk::Widget::NONE);
+        keyboard_button.set_visible(false);
         ready.set((0, 0));
         row.set_sensitive(false);
         picture.set_paintable(gdk::Paintable::NONE);
@@ -426,6 +581,36 @@ fn present(parent: &impl IsA<gtk::Widget>, request: Value, code: Option<String>)
 mod tests {
     use super::*;
     #[test]
+    fn editor_metadata_and_older_hosts() {
+        assert_eq!(Editor::parse(&json!({})).unwrap(), None);
+        assert!(Editor::parse(&json!({"editor":9})).is_err());
+        let header = b"{\"v\":1,\"ok\":true,\"width\":1,\"height\":1,\"size\":4,\"editor\":7,\"editorTap\":2}\n";
+        let data = [&header[..], &[0; 4]].concat();
+        let Frame::Pixels(_, _, _, Some(e)) = frame(&mut &data[..]).unwrap() else { panic!() };
+        assert_eq!(e.purpose(), Some(gtk::InputPurpose::Pin));
+        assert_eq!(e.tap, 2);
+        assert!(Editor { kind: 8, tap: 2 }.purpose().is_none());
+        assert!(Editor { kind: 0, tap: 3 }.purpose().is_none());
+    }
+
+    #[test]
+    fn input_preserves_unicode_and_only_erases_backwards() {
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let events = sent.clone();
+        let send: SendInput = Rc::new(move |e| events.borrow_mut().push(e));
+        let text = format!("{}👋🏽 ¡Qué tal!", "ñ".repeat(511));
+        commit(&text, &send);
+        commit("", &send);
+        commit("a\0b", &send);
+        let messages = sent.borrow();
+        assert_eq!(messages.len(), 2);
+        assert!(messages.iter().all(|m| m["op"] == "text" && m["text"].as_str().unwrap().len() <= 1024));
+        assert_eq!(messages.iter().map(|m| m["text"].as_str().unwrap()).collect::<String>(), text);
+        assert!(erase_count(-1, 1) && erase_count(-32, 32));
+        assert!(!erase_count(-2, 1) && !erase_count(0, 1) && !erase_count(-33, 33));
+    }
+
+    #[test]
     fn borders_and_pointer_capture() {
         assert_eq!(point((100, 200), (200, 200), 10., 100., false), None);
         assert_eq!(point((100, 200), (200, 200), 10., 100., true), Some((0, 100)));
@@ -445,7 +630,7 @@ mod tests {
         let header = b"{\"v\":1,\"ok\":true,\"width\":1,\"height\":1,\"size\":4}\n";
         assert!(frame(&mut &header[..]).is_err());
         let data = [&header[..], &[1, 2, 3, 4]].concat();
-        let Frame::Pixels(_, _, value) = frame(&mut &data[..]).unwrap() else {
+        let Frame::Pixels(_, _, value, None) = frame(&mut &data[..]).unwrap() else {
             panic!()
         };
         assert_eq!(value, [1, 2, 3, 4]);

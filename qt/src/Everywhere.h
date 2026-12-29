@@ -11,6 +11,7 @@
 #include <functional>
 #include <optional>
 
+class Settings;
 class Accounts;
 class Link;
 
@@ -79,7 +80,7 @@ class Everywhere : public QAbstractListModel
 public:
     enum Role { AccountRole = Qt::UserRole + 1, ChatRole, MessageRole, NameRole, AvatarRole, ArchivedRole, TimeRole, SenderRole, TextRole, NetworkIconRole, NetworkColorRole };
 
-    Everywhere(Link *link, Accounts *accounts, ChatList *chats, QObject *parent = nullptr);
+    Everywhere(Link *link, Accounts *accounts, ChatList *chats, Settings *settings = nullptr, QObject *parent = nullptr);
 
     bool looking() const { return wait_.isActive() || !merge_.isOver(); }
     int count() const { return int(rows_.size()); }
@@ -114,6 +115,9 @@ private:
     Link *link_;
     Accounts *accounts_;
     ChatList *chats_;
+    Settings *settings_;
+    QStringList sources() const;
+    QStringList active_;
     // What is looked for, and what the rows were found with.
     QString query_, found_;
     Merge merge_;

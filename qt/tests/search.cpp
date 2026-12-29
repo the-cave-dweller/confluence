@@ -3,6 +3,7 @@
 
 #include "Fold.h"
 #include "Stage.h"
+#include "Settings.h"
 #include "Tests.h"
 #include "Texts.h"
 
@@ -37,6 +38,27 @@ class SearchTest : public QObject
 
 private Q_SLOTS:
     void initTestCase() { Everywhere::waitMs = 10; }
+
+    void selectedWhatsAppOnly()
+    {
+        Stage stage({"search", "whatsapp_mode", "settings"});
+        Settings settings(&stage.link);
+        Everywhere found(&stage.link, &stage.accounts, &stage.chats, &settings);
+        stage.accounts.replace({QJsonObject{{"protocol", "whatsapp"}, {"id", "web"}},
+                                QJsonObject{{"protocol", "whatsapp"}, {"id", "whatsapp-native"}}});
+        const auto choose = [&](const char *mode) {
+            QJsonObject route{{"whatsapp", mode}, {"whatsapp_chats", true}};
+            stage.link.event({{"event", "settings"}, {"settings", QJsonObject{{"accounts", route}}}});
+        };
+        stage.peer.answer = [](const QString &, const QJsonObject &) { return page({}); };
+        choose("arton");
+        stage.chats.setQuery("sea");
+        QTRY_COMPARE(stage.peer.asked("search_messages").size(), 1);
+        QCOMPARE(stage.peer.asked("search_messages").first()["account"].toString(), QStringLiteral("whatsapp-native"));
+        choose("bridge");
+        QTRY_COMPARE(stage.peer.asked("search_messages").size(), 2);
+        QCOMPARE(stage.peer.asked("search_messages").last()["account"].toString(), QStringLiteral("web"));
+    }
 
     void accentsAndCapitalsDoNotCount()
     {
